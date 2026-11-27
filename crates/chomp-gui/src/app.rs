@@ -181,6 +181,8 @@ pub struct Chomp {
     grid: bool,
     /// The format menu is open.
     formats_open: bool,
+    /// The texture shown from the selected dictionary.
+    tex: Option<TexView>,
     counts: Counts,
     /// The text or hex view fills the space of the list and the detail.
     viewer_full: bool,
@@ -237,6 +239,7 @@ impl Chomp {
             cols: 1,
             grid: false,
             formats_open: false,
+            tex: None,
             counts: Counts::default(),
             viewer_full: false,
             viewer_scroll: UniformListScrollHandle::new(),
@@ -295,7 +298,7 @@ impl Chomp {
                         this.selected = None;
                         this.tree_sel = None;
                         this.expanded.clear();
-                        this.set_preview(None);
+                        this.set_preview(None, cx);
                         this.preview_for = None;
                     }
                     Err(e) => this.folder_error = Some(e.into()),
@@ -602,6 +605,8 @@ struct Preview {
     error: Option<SharedString>,
     /// Formats drawn as a picture (heightmaps), with a caption.
     picture: Option<(Arc<RenderImage>, SharedString)>,
+    /// A texture dictionary's textures; `bytes` holds their pixels.
+    textures: Option<Arc<Vec<chomp_vfs::texture::Texture>>>,
 }
 
 const KINDS: [(AssetKind, &str); 6] = [
@@ -663,9 +668,17 @@ impl Preview {
                     }
                 };
                 let picture = heightmap_picture(&b);
-                Self { bytes: Arc::new(b), whole, lines: lines.map(Arc::new), note, error: None, picture }
+                let (textures, lines, note) = if a.kind == AssetKind::Texture && whole {
+                    match chomp_vfs::texture::dictionary(&b, a.size as usize) {
+                        Ok(t) => (Some(Arc::new(t)), None, None),
+                        Err(e) => (None, None, Some(format!("Dicionário de texturas ilegível: {e}").into())),
+                    }
+                } else {
+                    (None, lines, note)
+                };
+                Self { bytes: Arc::new(b), whole, lines: lines.map(Arc::new), note, error: None, picture, textures }
             }
-            Err(e) => Self { bytes: Default::default(), whole: false, lines: None, note: None, error: Some(e.into()), picture: None },
+            Err(e) => Self { bytes: Default::default(), whole: false, lines: None, note: None, error: Some(e.into()), picture: None, textures: None },
         }
     }
 }
@@ -809,6 +822,7 @@ impl Chomp {
             self.stale.extend(old.image);
         }
         self.sounds = None;
+        self.drop_texture();
         let (Some(id), Some(lib)) = (id, self.lib.clone()) else { return };
         if lib.assets[id as usize].format.as_ref() == "Bink 2" {
             self.start_video(id, lib.clone(), cx);
@@ -822,7 +836,7 @@ impl Chomp {
             let p = cx.background_executor().spawn(async move { Preview::load(path, &a, PREVIEW_BYTES) }).await;
             this.update(cx, |this, cx| {
                 if this.preview_for == Some(id) {
-                    this.set_preview(Some((id, p)));
+                    this.set_preview(Some((id, p)), cx);
                     cx.notify();
                 }
             })
@@ -831,9 +845,70 @@ impl Chomp {
         .detach();
     }
 
-    fn set_preview(&mut self, p: Option<(u32, Preview)>) {
+    fn set_preview(&mut self, p: Option<(u32, Preview)>, cx: &mut Context<Self>) {
         if let Some((_, old)) = std::mem::replace(&mut self.preview, p) {
             self.stale.extend(old.picture.map(|(img, _)| img));
+        }
+        let keep = self.tex.as_ref().map_or(0, |t| t.index);
+        self.drop_texture();
+        if self.preview.as_ref().is_some_and(|(_, p)| p.textures.as_ref().is_some_and(|t| !t.is_empty())) {
+            self.show_texture(keep, cx);
+        }
+    }
+
+    fn drop_texture(&mut self) {
+        if let Some(Ok(img)) = self.tex.take().and_then(|t| t.image) {
+            self.stale.push(img);
+        }
+    }
+
+    /// Decodes texture `index` of the shown dictionary off the UI thread.
+    fn show_texture(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some((id, p)) = self.preview.as_ref() else { return };
+        let (id, bytes) = (*id, p.bytes.clone());
+        let Some(texs) = p.textures.clone() else { return };
+        let index = index.min(texs.len().saturating_sub(1));
+        self.drop_texture();
+        self.tex = Some(TexView { id, index, image: None });
+        cx.spawn(async move |this, cx| {
+            let img = cx
+                .background_executor()
+                .spawn(async move {
+                    use chomp_vfs::texture::{Codec, Layout, picture};
+                    let t = &texs[index];
+                    let c = Codec::of(t.format).ok_or_else(|| format!("formato DXGI {} ainda não suportado", t.format))?;
+                    let l = Layout::xbox(t, c)?;
+                    let mut px = picture(bytes.get(t.data..).unwrap_or_default(), t, c, &l)?;
+                    for q in px.chunks_exact_mut(4) {
+                        q.swap(0, 2); // RGBA -> BGRA
+                    }
+                    let img = image::RgbaImage::from_raw(t.width, t.height, px).ok_or("tamanho inválido")?;
+                    Ok::<_, String>(Arc::new(RenderImage::new(vec![image::Frame::new(img)])))
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                match this.tex.as_mut().filter(|t| t.id == id && t.index == index) {
+                    Some(t) => t.image = Some(img.map_err(SharedString::from)),
+                    None => {
+                        if let Ok(img) = img {
+                            this.stale.push(img);
+                        }
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn step_texture(&mut self, by: isize, cx: &mut Context<Self>) {
+        let Some(n) = self.shown_preview().and_then(|p| p.textures.as_ref()).map(|t| t.len()) else { return };
+        let cur = self.tex.as_ref().map_or(0, |t| t.index);
+        let i = (cur as isize + by).clamp(0, n as isize - 1) as usize;
+        if i != cur {
+            self.show_texture(i, cx);
+            cx.notify();
         }
     }
 
@@ -847,7 +922,7 @@ impl Chomp {
             let p = cx.background_executor().spawn(async move { Preview::load(path, &a, FULL_BYTES) }).await;
             this.update(cx, |this, cx| {
                 if this.preview_for == Some(id) {
-                    this.set_preview(Some((id, p)));
+                    this.set_preview(Some((id, p)), cx);
                     this.status = "".into();
                     cx.notify();
                 }
@@ -1018,6 +1093,8 @@ impl Chomp {
     fn step_side(&mut self, by: isize, cx: &mut Context<Self>) {
         if self.sounds.as_ref().is_some_and(|s| s.bank.is_some()) {
             self.step_sound(by, cx);
+        } else if self.tex.is_some() {
+            self.step_texture(by, cx);
         } else if self.grid {
             let cur = self.selected.unwrap_or(0) as isize;
             self.select((cur + by).max(0) as usize, cx);
@@ -2335,6 +2412,7 @@ impl Chomp {
                 )
         });
         let body = match (self.detail_tab, &p.lines) {
+            (0, _) if p.textures.is_some() => self.texture_view(t, p.textures.clone().unwrap(), cx),
             (0, _) if p.picture.is_some() => {
                 let (img, caption) = p.picture.clone().unwrap();
                 frame()
@@ -2381,6 +2459,137 @@ impl Chomp {
             _ => self.hex_view(t, p.bytes.clone(), width, cx),
         };
         div().flex_1().min_h_0().flex().flex_col().children(partial).child(body).into_any_element()
+    }
+
+    /// Writes the shown texture as a PNG where the user picks.
+    fn save_texture_png(&mut self, cx: &mut Context<Self>) {
+        let Some(Ok(img)) = self.tex.as_ref().and_then(|t| t.image.clone()) else { return };
+        let Some(a) = self.current() else { return };
+        let hash = self
+            .shown_preview()
+            .and_then(|p| p.textures.as_ref())
+            .and_then(|ts| ts.get(self.tex.as_ref().map_or(0, |t| t.index)))
+            .and_then(|t| t.hash)
+            .map_or_else(String::new, |h| format!("_{h:08x}"));
+        let base = a.name.rsplit('/').next().unwrap_or(&a.name).to_string();
+        let file = format!("{base}{hash}.png");
+        let _ = std::fs::create_dir_all(&self.extract_dir);
+        let rx = cx.prompt_for_new_path(&self.extract_dir, Some(&file));
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(dest))) = rx.await else { return };
+            let out = dest.clone();
+            let r = cx
+                .background_executor()
+                .spawn(async move {
+                    let sz = img.size(0);
+                    let (w, h) = (i32::from(sz.width) as u32, i32::from(sz.height) as u32);
+                    let mut px = img.as_bytes(0).ok_or("imagem vazia")?.to_vec();
+                    for q in px.chunks_exact_mut(4) {
+                        q.swap(0, 2); // BGRA -> RGBA
+                    }
+                    image::save_buffer(&out, &px, w, h, image::ExtendedColorType::Rgba8).map_err(|e| e.to_string())
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                let msg = match r {
+                    Ok(()) => format!("PNG salvo · {}", dest.display()),
+                    Err(e) => format!("Salvar PNG falhou: {e}"),
+                };
+                this.say(msg, cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// A dictionary's textures one at a time: arrows to step, the picture
+    /// over a checkerboard (for alpha), and what it is.
+    fn texture_view(&self, t: &Theme, texs: Arc<Vec<chomp_vfs::texture::Texture>>, cx: &mut Context<Self>) -> AnyElement {
+        let frame = div().flex_1().min_h(px(160.)).rounded(px(2.)).bg(t.bg_raised).overflow_hidden().flex().flex_col();
+        if texs.is_empty() {
+            return frame.p(px(12.)).text_size(px(12.)).text_color(t.text_faint).child("Dicionário vazio").into_any_element();
+        }
+        let view = self.tex.as_ref();
+        let i = view.map_or(0, |v| v.index).min(texs.len() - 1);
+        let tx = &texs[i];
+        let codec = chomp_vfs::texture::Codec::of(tx.format).map_or_else(|| format!("DXGI {}", tx.format), |c| c.name().to_string());
+        let hash = tx.hash.map_or_else(|| "sem nome".to_string(), |h| format!("{h:08x}"));
+        let mut info = format!("{}×{} · {codec} · {} mips", tx.width, tx.height, tx.mips);
+        if tx.depth > 1 {
+            info += &format!(" · {} camadas (mostrando a 1ª)", tx.depth);
+        }
+        let arrow = |id: &'static str, icon: &'static str, by: isize, on: bool, cx: &mut Context<Self>| {
+            div()
+                .id(id)
+                .size(px(24.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(2.))
+                .when(on, |d| {
+                    d.cursor_pointer().hover(|s| s.bg(t.bg_overlay)).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.step_texture(by, cx)))
+                })
+                .child(ui::icon(icon, 14., if on { t.text } else { t.text_faint }))
+        };
+        let picture: AnyElement = match view.and_then(|v| v.image.clone()) {
+            None => div().flex_1().flex().items_center().justify_center().text_size(px(12.)).text_color(t.text_faint).child("Decodificando…").into_any_element(),
+            Some(Err(e)) => div().flex_1().p(px(12.)).text_size(px(12.)).text_color(t.danger).child(e).into_any_element(),
+            Some(Ok(img)) => {
+                let (light, dark) = (t.bg_overlay, t.bg_raised);
+                canvas(
+                    |_, _, _| (),
+                    move |bounds, _, window, _| {
+                        let sz = img.size(0);
+                        let (iw, ih) = (i32::from(sz.width) as f32, i32::from(sz.height) as f32);
+                        let (bw, bh) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
+                        if iw <= 0. || ih <= 0. {
+                            return;
+                        }
+                        // Fit inside, no larger than 4× the texture.
+                        let k = (bw / iw).min(bh / ih).min(4.);
+                        let (w, h) = (iw * k, ih * k);
+                        let (x0, y0) = (bounds.origin.x + px((bw - w) / 2.), bounds.origin.y + px((bh - h) / 2.));
+                        const SQ: f32 = 12.;
+                        window.paint_quad(gpui::fill(Bounds::new(point(x0, y0), size(px(w), px(h))), dark));
+                        let (nx, ny) = ((w / SQ).ceil() as i32, (h / SQ).ceil() as i32);
+                        for cy in 0..ny {
+                            for cxx in 0..nx {
+                                if (cxx + cy) % 2 == 0 {
+                                    let (qx, qy) = (cxx as f32 * SQ, cy as f32 * SQ);
+                                    let q = Bounds::new(point(x0 + px(qx), y0 + px(qy)), size(px(SQ.min(w - qx)), px(SQ.min(h - qy))));
+                                    window.paint_quad(gpui::fill(q, light));
+                                }
+                            }
+                        }
+                        let _ = window.paint_image(Bounds::new(point(x0, y0), size(px(w), px(h))), Corners::default(), img.clone(), 0, false);
+                    },
+                )
+                .flex_1()
+                .min_h(px(120.))
+                .m(px(8.))
+                .into_any_element()
+            }
+        };
+        frame
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .px(px(8.))
+                    .pt(px(8.))
+                    .child(arrow("tex-prev", "icons/chevron-left.svg", -1, i > 0, cx))
+                    .child(ui::mono(t, format!("{} / {}", i + 1, texs.len())).text_size(px(12.)))
+                    .child(arrow("tex-next", "icons/chevron-right.svg", 1, i + 1 < texs.len(), cx))
+                    .child(ui::mono(t, hash).text_size(px(12.)).text_color(t.text_muted).ml(px(6.)))
+                    .child(ui::spacer())
+                    .child(ui::mono(t, info).text_size(px(11.)).text_color(t.text_faint).overflow_hidden().whitespace_nowrap().text_ellipsis())
+                    .children(matches!(view.and_then(|v| v.image.as_ref()), Some(Ok(_))).then(|| {
+                        ui::button(t, "tex-png", "Salvar PNG…", Variant::Ghost).on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.save_texture_png(cx)))
+                    })),
+            )
+            .child(picture)
+            .into_any_element()
     }
 
     fn line_h(&self) -> f32 {
@@ -2674,6 +2883,13 @@ struct Video {
     bar: Rc<Cell<Bounds<Pixels>>>,
     /// Position, paused and failed as last drawn.
     seen: (u32, bool, bool),
+}
+
+struct TexView {
+    id: u32,
+    index: usize,
+    /// The picture once decoded, or why it was not.
+    image: Option<Result<Arc<RenderImage>, SharedString>>,
 }
 
 struct Sounds {

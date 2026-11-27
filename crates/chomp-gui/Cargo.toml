@@ -17,7 +17,7 @@ chomp-vfs = { path = "../chomp-vfs" }
 bink2 = { git = "https://github.com/codingkoala/bink2-decoder", rev = "2e709c2" }
 cpal = "0.16"
 opus-pure = "0.2.4"
-image = { version = "0.25", default-features = false }
+image = { version = "0.25", default-features = false, features = ["png"] }
 memmap2 = "0.9"
 
 [target.'cfg(windows)'.build-dependencies]

@@ -20,6 +20,7 @@ embedded!(
     "icons/gear.svg",
     "icons/search.svg",
     "icons/chevron-right.svg",
+    "icons/chevron-left.svg",
     "icons/chevron-down.svg",
     "icons/rpf.svg",
     "icons/folder.svg",
