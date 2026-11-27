@@ -20,8 +20,9 @@
 //! meshlets, u16 triangles, ...}.
 //!
 //! Vertex buffer: 0x18 u64 its data (physical). The data starts with 24
-//! u32 stream slots, `offset << 7 | format` (the format's top 3 bits are
-//! its size in u32s), and the streams follow, one value per vertex each:
+//! u32 stream slots, `offset << 7 | format` (offsets are multiples of 4, so
+//! a format can take 9 bits), and the streams follow, one value per vertex
+//! each:
 //! - slot 0: positions. Format 0x63: f32 × 3. Format 0x42: 64 bits each,
 //!   after a 32-byte header {f32 min[3], u32 axis order, f32 scale[3], f32}:
 //!   the header's axes 0 and 1 take 24 bits, axis 2 takes 16, stored as two
@@ -348,7 +349,7 @@ fn geometry(r: &Res, at: usize, shader: u16, mesh: &mut Mesh) -> Result<(), Stri
     let nverts = local.iter().max().map_or(0, |&m| m as usize + 1);
 
     // Streams.
-    let slot = |s: usize| r.u32(vdata + 4 * s).filter(|&v| v >> 7 != 0).map(|v| (vdata + (v >> 7) as usize, v & 0x7f));
+    let slot = |s: usize| r.u32(vdata + 4 * s).and_then(stream_slot).map(|(o, f)| (vdata + o, f));
     let (pos, fmt) = slot(0).ok_or("geometry without positions")?;
     let need = |at: usize, size: usize| if r.b.len() >= at + size * nverts { Ok(()) } else { Err("truncated vertex data".to_string()) };
     let base = mesh.positions.len() as u32;
@@ -409,16 +410,17 @@ fn geometry(r: &Res, at: usize, shader: u16, mesh: &mut Mesh) -> Result<(), Stri
     }
 
     // Skinning: weights in slots 6 and 7 (format 0x26, u8 x 4 each, largest
-    // first), bone numbers in slots 8 and 9 (format 0x25, u8 x 4; or 0x0c,
-    // 16 bytes a vertex, the number in each u32's top byte).
+    // first), bone numbers in slots 8 and 9 (format 0x25, u8 x 4; or 0x8c,
+    // u32 x 4, the number in each one's low 16 bits, the high 16 not
+    // understood).
     let quad = |k: usize, f: u32, i: usize| -> Option<[u8; 4]> {
         let (at, g) = slot(k)?;
         match (g, f) {
             (0x26, 0x26) | (0x25, 0x25) => Some(r.u32(at + 4 * i)?.to_le_bytes()),
-            (0x0c, 0x25) => {
+            (0x8c, 0x25) => {
                 let mut q = [0u8; 4];
                 for (j, x) in q.iter_mut().enumerate() {
-                    *x = (r.u32(at + 16 * i + 4 * j)? >> 24) as u8;
+                    *x = r.u32(at + 16 * i + 4 * j)? as u8;
                 }
                 Some(q)
             }
@@ -594,6 +596,72 @@ pub struct NewGeometry {
     pub normals: Vec<[f32; 3]>,
 }
 
+impl NewGeometry {
+    /// Merges vertices with the same position (to 0.1 mm), texture
+    /// coordinates (to the game's 1/8192), skin, and normals within
+    /// `max_degrees`: editors split vertices whose corners' normals differ
+    /// in the last bits, and the geometry has no room for them. Returns how
+    /// many were merged.
+    pub fn weld(&mut self, max_degrees: f32) -> usize {
+        use std::collections::HashMap;
+        let n = self.positions.len();
+        let cos = max_degrees.to_radians().cos();
+        let q = |x: f32, step: f32| (x / step).round() as i64;
+        let mut seen: HashMap<Vec<i64>, Vec<u32>> = HashMap::new();
+        let mut map = vec![0u32; n];
+        let mut keep: Vec<usize> = Vec::new();
+        for i in 0..n {
+            let mut key: Vec<i64> = self.positions[i].iter().map(|&x| q(x, 1e-4)).collect();
+            for s in &self.uvs {
+                if let Some(u) = s.get(i) {
+                    key.extend(u.iter().map(|&x| q(x, 1. / 8192.)));
+                }
+            }
+            if let (Some(j), Some(w)) = (self.joints.get(i), self.weights.get(i)) {
+                key.extend(j.iter().zip(w).map(|(&j, &w)| (j as i64) << 8 | w as i64));
+            }
+            let bucket = seen.entry(key).or_default();
+            let nrm = self.normals.get(i);
+            let to = bucket.iter().copied().find(|&k| match (nrm, self.normals.get(keep[k as usize])) {
+                (Some(a), Some(b)) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2] >= cos,
+                _ => true,
+            });
+            map[i] = to.unwrap_or_else(|| {
+                keep.push(i);
+                bucket.push(keep.len() as u32 - 1);
+                keep.len() as u32 - 1
+            });
+        }
+        let merged = n - keep.len();
+        if merged > 0 {
+            fn pick<T: Copy>(v: &mut Vec<T>, keep: &[usize]) {
+                if !v.is_empty() {
+                    *v = keep.iter().map(|&i| v[i]).collect();
+                }
+            }
+            pick(&mut self.positions, &keep);
+            for s in &mut self.uvs {
+                pick(s, &keep);
+            }
+            pick(&mut self.joints, &keep);
+            pick(&mut self.weights, &keep);
+            pick(&mut self.normals, &keep);
+            for t in &mut self.triangles {
+                *t = t.map(|v| map[v as usize]);
+            }
+            self.triangles.retain(|t| t[0] != t[1] && t[1] != t[2] && t[0] != t[2]);
+        }
+        merged
+    }
+}
+
+/// A vertex buffer stream slot: its data's offset and its format, or `None`
+/// when unused. A slot is `offset << 7 | format` with the offset a multiple
+/// of 4, so the format takes 9 bits (0x8c, 0x84) and the offset is `>> 9 << 2`.
+fn stream_slot(v: u32) -> Option<(usize, u32)> {
+    (v >> 7 != 0).then(|| ((v >> 9 << 2) as usize, v & 0x1ff))
+}
+
 /// What [`write_geometry`] did.
 #[derive(Debug, Clone)]
 pub struct Written {
@@ -632,7 +700,7 @@ pub fn write_geometry(b: &mut [u8], virtual_size: usize, l: &Layout, new: &NewGe
         // The vertex data's size: u32s, at 8 in the vertex buffer.
         let total = r.u32(l.vertex_buffer + 8).ok_or("invalid vertex buffer")? as usize * 4;
         // Streams in data order: (slot, offset, format).
-        let mut streams: Vec<(usize, usize, u32)> = l.slots.iter().enumerate().filter(|x| *x.1 >> 7 != 0).map(|(k, &v)| (k, (v >> 7) as usize, v & 0x7f)).collect();
+        let mut streams: Vec<(usize, usize, u32)> = l.slots.iter().enumerate().filter_map(|(k, &v)| stream_slot(v).map(|(o, f)| (k, o, f))).collect();
         streams.sort_by_key(|s| s.1);
         let &(_, pos_off, pos_fmt) = streams.iter().find(|s| s.0 == 0).ok_or("geometry without positions")?;
         let pos_size = match pos_fmt {
@@ -645,13 +713,13 @@ pub fn write_geometry(b: &mut [u8], virtual_size: usize, l: &Layout, new: &NewGe
         if n > room {
             return Err(format!("{n} vertices, room for {room}"));
         }
-        // (slot, data offset, bytes per vertex, format); offsets taken to 4 bytes.
+        // (slot, data offset, bytes per vertex, format).
         let sizes: Vec<(usize, usize, usize, u32)> = streams
             .iter()
             .enumerate()
             .map(|(i, s)| {
                 let end = streams.get(i + 1).map_or(total, |t| t.1);
-                (s.0, vd + (s.1 & !3), ((end & !3) - (s.1 & !3)) / room, s.2)
+                (s.0, vd + s.1, (end - s.1) / room, s.2)
             })
             .collect();
         let old = read_positions(&r, vd + pos_off, pos_fmt, room)?;
@@ -668,7 +736,7 @@ pub fn write_geometry(b: &mut [u8], virtual_size: usize, l: &Layout, new: &NewGe
         let grid = Grid::new(&old);
         // At a seam several old vertices share a place: take the one whose
         // texture coordinates and skinning match best.
-        let old_uv: Vec<[f32; 2]> = match (l.slots[3] >> 7 != 0).then(|| (vd + (l.slots[3] >> 7) as usize, l.slots[3] & 0x7f)) {
+        let old_uv: Vec<[f32; 2]> = match stream_slot(l.slots[3]).map(|(o, f)| (vd + o, f)) {
             Some((at, 0x28)) => (0..room).map(|i| [0, 2].map(|o| r.u16(at + 4 * i + o).unwrap_or(0) as i16 as f32 / 8192.)).collect(),
             Some((at, 0x42)) => (0..room).map(|i| [0, 4].map(|o| r.f32(at + 8 * i + o).unwrap_or(0.))).collect(),
             _ => Vec::new(),
@@ -678,7 +746,7 @@ pub fn write_geometry(b: &mut [u8], virtual_size: usize, l: &Layout, new: &NewGe
             o => (0..room).map(|i| r.u32(vd + o as usize + 4 * i).unwrap_or(0)).collect(),
         };
         let old_n: Vec<[f32; 3]> = match l.slots[2] {
-            v if v & 0x7f == 0x21 && v >> 7 != 0 => (0..room).map(|i| oct_decode(r.u32(vd + (v >> 7) as usize + 4 * i).unwrap_or(0))).collect(),
+            v if stream_slot(v).is_some_and(|s| s.1 == 0x21) => (0..room).map(|i| oct_decode(r.u32(vd + (v >> 9 << 2) as usize + 4 * i).unwrap_or(0))).collect(),
             _ => Vec::new(),
         };
         let nearest: Vec<usize> = (0..n)
@@ -704,16 +772,18 @@ pub fn write_geometry(b: &mut [u8], virtual_size: usize, l: &Layout, new: &NewGe
                 })
             })
             .collect();
-        let fmt_of = |slot: usize| l.slots[slot] & 0x7f;
-        let skin = fmt_of(6) == 0x26 && fmt_of(8) == 0x25 && !new.joints.is_empty();
+        let fmt_of = |slot: usize| stream_slot(l.slots[slot]).map_or(0, |s| s.1);
+        let skin = fmt_of(6) == 0x26 && matches!(fmt_of(8), 0x25 | 0x8c) && !new.joints.is_empty();
         let bones = r.u16(l.geometry + 0x2c).unwrap_or(0);
         if skin && new.joints.iter().zip(&new.weights).any(|(j, w)| j.iter().zip(w).any(|(&j, &w)| w > 0 && j as u16 >= bones.max(1))) {
             return Err(format!("bone number past the geometry's {bones}"));
         }
-        // Tangent frames: the normal maps' set (slot 14) gives the stored
-        // tangent and a handedness, the first set (slot 3) a handedness.
+        // Tangent frames: the stored tangent (slot 18 or 19) follows the
+        // texture coordinates four slots before it (14 or 15) and gives a
+        // handedness; the first set (slot 3) gives another.
         let frame = |k: usize| (new.normals.len() == n && new.uvs[k].len() == n).then(|| uv_tangents(&new.positions, &new.normals, &new.uvs[k], &new.triangles));
-        let (frame0, frame2) = (frame(0), frame(2));
+        let tangent_set = if fmt_of(19) == 0x27 && fmt_of(18) != 0x27 { 3 } else { 2 };
+        let (frame0, frame2) = (frame(0), frame(tangent_set));
         for &(slot, at, size, fmt) in &sizes {
             if size == 0 {
                 continue;
@@ -745,8 +815,8 @@ pub fn write_geometry(b: &mut [u8], virtual_size: usize, l: &Layout, new: &NewGe
                     }
                 }
                 // Normal: octahedral in bits 0-19; bit 30 set when slot 3's
-                // tangent frame is right-handed, bit 31 set when slot 14's
-                // is left-handed; bits 20-29 are not understood and stay
+                // tangent frame is right-handed, bit 31 set when the stored
+                // tangent's is left-handed; bits 20-29 are not understood and stay
                 // the nearest old vertex's.
                 (2, 0x21) if new.normals.len() == n && size == 4 => {
                     for i in 0..n {
@@ -761,9 +831,9 @@ pub fn write_geometry(b: &mut [u8], virtual_size: usize, l: &Layout, new: &NewGe
                         put(&mut data, i, &v.to_le_bytes());
                     }
                 }
-                // Tangent of slot 14's frame: 10:10:10 unorm, the top 2 bits
-                // set when it is left-handed.
-                (18, 0x27) if frame2.is_some() && size == 4 => {
+                // Tangent of slot 14's or 15's frame: 10:10:10 unorm, the
+                // top 2 bits set when it is left-handed.
+                (18 | 19, 0x27) if frame2.is_some() && size == 4 => {
                     let q = |c: f32| ((c.clamp(-1., 1.) + 1.) / 2. * 1023.).round() as u32;
                     for (i, t) in frame2.iter().flatten().enumerate() {
                         let left = if t[3] < 0. { 0xc000_0000 } else { 0 };
@@ -784,14 +854,21 @@ pub fn write_geometry(b: &mut [u8], virtual_size: usize, l: &Layout, new: &NewGe
                         }
                     }
                 }
-                (6..=9, _) if skin && size == 4 => {
+                (6..=9, 0x25 | 0x26 | 0x8c) if skin && size == if fmt == 0x8c { 16 } else { 4 } => {
                     let half = if slot == 6 || slot == 8 { 0 } else { 4 };
                     for i in 0..n {
                         // Largest weight first, as the game stores them.
                         let mut pairs: Vec<(u8, u8)> = new.weights[i].iter().copied().zip(new.joints[i].iter().copied()).collect();
                         pairs.sort_by(|a, b| b.0.cmp(&a.0));
                         let q: Vec<u8> = pairs[half..half + 4].iter().map(|p| if slot <= 7 { p.0 } else if p.0 > 0 { p.1 } else { 0 }).collect();
-                        put(&mut data, i, &q);
+                        if fmt == 0x8c {
+                            // The bone number in each u32's low 16 bits.
+                            for (k, &j) in q.iter().enumerate() {
+                                put(&mut data[4 * k..], i, &[j, 0]);
+                            }
+                        } else {
+                            put(&mut data, i, &q);
+                        }
                     }
                 }
                 _ => {}
@@ -1096,6 +1173,23 @@ mod tests {
             assert!(n.iter().zip(&d).map(|(a, b)| a * b).sum::<f32>() > 0.999, "{n:?} -> {d:?}");
             assert_eq!(oct_encode(d), oct_encode(n));
         }
+    }
+
+    #[test]
+    fn weld_merges_split_corners() {
+        // A quad whose shared corners were split with normals 0.5 degrees apart.
+        let tilt = 0.5f32.to_radians();
+        let mut g = NewGeometry {
+            positions: vec![[0., 0., 0.], [1., 0., 0.], [1., 1., 0.], [0., 0., 0.], [1., 1., 0.], [0., 1., 0.]],
+            normals: vec![[0., 0., 1.], [0., 0., 1.], [0., 0., 1.], [tilt.sin(), 0., tilt.cos()], [0., tilt.sin(), tilt.cos()], [0., 0., 1.]],
+            triangles: vec![[0, 1, 2], [3, 4, 5]],
+            ..Default::default()
+        };
+        let mut far = g.clone();
+        assert_eq!(g.weld(1.), 2);
+        assert_eq!(g.positions.len(), 4);
+        assert_eq!(g.triangles, vec![[0, 1, 2], [0, 2, 3]]);
+        assert_eq!(far.weld(0.1), 0);
     }
 
     #[test]

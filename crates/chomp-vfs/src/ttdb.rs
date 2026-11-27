@@ -295,7 +295,7 @@ impl Store {
 
 /// A zlib stream of `b` no longer than `room`: the quick best first,
 /// zopfli (slower, smaller) when that does not fit.
-fn deflate(b: &[u8], room: u64) -> Option<Vec<u8>> {
+pub(crate) fn deflate(b: &[u8], room: u64) -> Option<Vec<u8>> {
     use std::io::Write;
     let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::best());
     z.write_all(b).ok()?;
