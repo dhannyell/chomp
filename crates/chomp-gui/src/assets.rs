@@ -1,4 +1,6 @@
-//! Assets compiled into the binary: the app icon and the UI icon set.
+//! Assets compiled into the binary: the app's mark (transparent, for the
+//! title bar) and the UI icon set. The taskbar icon, on a dark tile, is the
+//! executable's resource (build.rs, chomp-icon.ico).
 
 use std::borrow::Cow;
 
@@ -13,7 +15,7 @@ macro_rules! embedded {
 }
 
 embedded!(
-    "chomp-icon.svg",
+    "chomp-mark.svg",
     "icons/library.svg",
     "icons/layers.svg",
     "icons/live.svg",
