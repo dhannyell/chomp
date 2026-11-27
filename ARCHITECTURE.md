@@ -70,7 +70,7 @@ Each format turns into a neutral representation and back:
 
 | Format | Representation | Read | Write |
 |---|---|---|---|
-| Texture (TTPF) | `Image` (RGBA + mips) | yes | yes (BC1/BC3 for now) |
+| Texture (dictionary, resource 5) | `Image` (RGBA + mips) | mip 0: RDNA2 detiling (SW_4KB_S etc.) + BC1-7, RGBA8, R16 | later |
 | Drawable (`#dr`) | `Mesh` (LODs, geometries, materials) | yes | yes (1 LOD for now) |
 | Meta/XML (`CDataFileMgr__ContentDef` etc.) | typed tree + text | yes | yes |
 | Audio (AWC, `ADAT`) | `Sound` (PCM + metadata) | Opus: waveform and player | later |

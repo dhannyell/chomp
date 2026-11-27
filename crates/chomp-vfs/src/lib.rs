@@ -10,6 +10,7 @@ pub mod pamh;
 pub mod pso;
 pub mod rbf;
 pub mod rpf9;
+pub mod texture;
 
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
