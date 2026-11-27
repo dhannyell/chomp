@@ -90,8 +90,6 @@ struct Layout {
     list: f32,
     col_size: bool,
     col_format: bool,
-    home_side: f32,
-    home_stack: bool,
 }
 
 impl Layout {
@@ -134,8 +132,6 @@ impl Layout {
             list,
             col_size: list >= 470.,
             col_format: list >= 660.,
-            home_side: if w >= 1360. { 420. } else { 320. },
-            home_stack: w < 1080.,
         }
     }
 }
@@ -1428,22 +1424,13 @@ impl Chomp {
                     .child(ui::key(t, "Ctrl K").rounded(px(4.))),
             )
             .child(ui::spacer().id("drag").min_w(px(24.)).h_full().window_control_area(WindowControlArea::Drag))
-            .child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .gap(px(8.))
-                    .mr(px(12.))
-                    .children((l.w >= 1320.).then(|| ui::chip(t, "Ao vivo: desconectado", Some(t.text_faint), None)))
-                    .children((l.w >= 1060.).then(|| ui::chip(t, "Mod: mod-cubo", None, Some(t.accent)))),
-            )
             .child(win_btn("min", "icons/win-min.svg", WindowControlArea::Min, t.bg_raised))
             .child(win_btn("max", "icons/win-max.svg", WindowControlArea::Max, t.bg_raised))
             .child(win_btn("close", "icons/win-close.svg", WindowControlArea::Close, gpui::rgb(0xc42b1c).into()))
     }
 
     fn rail(&self, t: &Theme, cx: &mut Context<Self>) -> Div {
-        let item = |id: &'static str, path: &'static str, screen: Screen, badge: Option<&'static str>, cx: &mut Context<Self>| {
+        let item = |id: &'static str, path: &'static str, screen: Screen, cx: &mut Context<Self>| {
             let on = self.screen == screen;
             div()
                 .id(id)
@@ -1462,24 +1449,6 @@ impl Chomp {
                 }))
                 .child(ui::icon(path, 20., if on { t.text } else { t.text_muted }))
                 .children(on.then(|| div().absolute().left(px(-8.)).top(px(8.)).w(px(3.)).h(px(24.)).rounded(px(2.)).bg(t.accent)))
-                .children(badge.map(|b| {
-                    div()
-                        .absolute()
-                        .top(px(3.))
-                        .right(px(2.))
-                        .min_w(px(16.))
-                        .h(px(16.))
-                        .px(px(4.))
-                        .rounded(px(8.))
-                        .bg(t.accent)
-                        .text_color(t.text_on_light)
-                        .text_size(px(10.))
-                        .font_weight(FontWeight::BOLD)
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(b)
-                }))
         };
         div()
             .flex()
@@ -1492,12 +1461,12 @@ impl Chomp {
             .bg(t.bg_surface)
             .border_r_1()
             .border_color(t.border)
-            .child(item("rail-home", "icons/library.svg", Screen::Home, None, cx))
-            .child(item("rail-browser", "icons/search.svg", Screen::Browser, None, cx))
-            .child(item("rail-mods", "icons/layers.svg", Screen::Mods, Some("2"), cx))
-            .child(item("rail-live", "icons/live.svg", Screen::Live, None, cx))
+            .child(item("rail-home", "icons/library.svg", Screen::Home, cx))
+            .child(item("rail-browser", "icons/search.svg", Screen::Browser, cx))
+            .child(item("rail-mods", "icons/layers.svg", Screen::Mods, cx))
+            .child(item("rail-live", "icons/live.svg", Screen::Live, cx))
             .child(ui::spacer())
-            .child(item("rail-settings", "icons/gear.svg", Screen::Settings, None, cx))
+            .child(item("rail-settings", "icons/gear.svg", Screen::Settings, cx))
     }
 
     fn prompt_bar(&self, t: &Theme, l: Layout, window: &Window) -> Div {
@@ -1566,19 +1535,6 @@ impl Chomp {
 
 impl Chomp {
     fn home(&self, t: &Theme, l: Layout, cx: &mut Context<Self>) -> Stateful<Div> {
-        let task = |icon: &'static str, color, title: &str, body: &str| {
-            div()
-                .flex_1()
-                .min_w(px(180.))
-                .p(px(16.))
-                .bg(t.bg_surface)
-                .border_1()
-                .border_color(t.border)
-                .rounded(px(4.))
-                .child(ui::icon(icon, 22., color))
-                .child(ui::display(t, title, 18.).mt(px(10.)).mb(px(6.)))
-                .child(div().text_size(px(13.)).text_color(t.text_muted).child(body.to_string()))
-        };
         let rule = || div().w(px(56.)).h(px(2.)).bg(t.accent).mt(px(12.)).mb(px(22.));
         let roomy = l.w >= 1280.;
         let (install_title, install_sub, index_line, index_frac): (SharedString, SharedString, SharedString, f32) = match &self.lib {
@@ -1615,15 +1571,14 @@ impl Chomp {
             .flex_1()
             .min_w_0()
             .flex()
-            .when(l.home_stack, |d| d.flex_col())
-            .gap(px(28.))
             .px(px(if roomy { 56. } else { 28. }))
             .py(px(if roomy { 44. } else { 28. }))
             .overflow_y_scroll()
             .child(
                 div()
-                    .when(!l.home_stack, |d| d.flex_1())
+                    .flex_1()
                     .min_w_0()
+                    .max_w(px(1100.))
                     .flex()
                     .flex_col()
                     .child(ui::section(t, "Pasta do jogo"))
@@ -1676,39 +1631,6 @@ impl Chomp {
                             )
                             .child(div().text_size(px(12.)).text_color(t.text_muted).child(index_line))
                             .child(ui::meter(t, "icons/search.svg", index_frac, t.accent, &format!("{:.0}%", index_frac * 100.))),
-                    )
-                    .child(ui::section(t, "Comece por aqui").mt(px(40.)))
-                    .child(rule())
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .gap(px(12.))
-                            .child(task("icons/image.svg", t.mint, "Trocar uma textura", "Ache a textura, arraste um PNG e exporte."))
-                            .child(task("icons/cube.svg", t.lavender, "Trocar um modelo", "Importe um GLB do Blender no lugar de um prop."))
-                            .child(task("icons/live.svg", t.mint, "Achar no jogo", "Clique num objeto do jogo e abra o asset aqui.")),
-                    ),
-            )
-            .child(
-                div()
-                    .flex_none()
-                    .when(!l.home_stack, |d| d.w(px(l.home_side)))
-                    .flex()
-                    .flex_col()
-                    .child(ui::section(t, "Seus mods"))
-                    .child(rule())
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .bg(t.bg_surface)
-                            .border_1()
-                            .border_color(t.border)
-                            .rounded(px(4.))
-                            .p(px(6.))
-                            .child(mod_row(t, "mod-cubo", "2 alterações · editado há 3 min", ui::tag(t, "Ativo", t.text_on_light), true))
-                            .child(mod_row(t, "mesas-novas", "14 alterações · ontem", ui::tag(t, "1 conflito", t.gold), false))
-                            .child(mod_row(t, "hud-velocimetro", "5 alterações · 20/11", ui::tag(t, "Inativo", t.text_faint), false)),
                     ),
             )
     }
@@ -3243,23 +3165,6 @@ impl Chomp {
                     .text_color(t.text_faint),
             )
     }
-}
-
-fn mod_row(t: &Theme, name: &str, sub: &str, tag: Div, sel: bool) -> Div {
-    div()
-        .flex()
-        .items_center()
-        .h(px(56.))
-        .px(px(12.))
-        .rounded(px(2.))
-        .when(sel, |d| d.bg(t.text).text_color(t.text_on_light))
-        .child(
-            div()
-                .flex_1()
-                .child(div().font_weight(FontWeight::SEMIBOLD).child(name.to_string()))
-                .child(div().text_size(px(12.)).text_color(if sel { gpui::rgb(0x4a4d66).into() } else { t.text_faint }).child(sub.to_string())),
-        )
-        .child(tag)
 }
 
 fn empty(t: &Theme, icon: &'static str, title: &str, body: &str) -> Div {
