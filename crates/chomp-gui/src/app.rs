@@ -179,8 +179,9 @@ pub struct Chomp {
     cols: usize,
     /// Results as a grid of cards instead of a list.
     grid: bool,
-    /// The filters list every format family, not just the common ones.
-    formats_all: bool,
+    /// The format menu is open.
+    formats_open: bool,
+    counts: Counts,
     /// The text or hex view fills the space of the list and the detail.
     viewer_full: bool,
     viewer_scroll: UniformListScrollHandle,
@@ -235,7 +236,8 @@ impl Chomp {
             drag: None,
             cols: 1,
             grid: false,
-            formats_all: false,
+            formats_open: false,
+            counts: Counts::default(),
             viewer_full: false,
             viewer_scroll: UniformListScrollHandle::new(),
             hex_sel: None,
@@ -351,18 +353,44 @@ impl Chomp {
             (Some(n), Some(l)) => n..=l.tree.nodes[n as usize].last,
             _ => 0..=u32::MAX,
         };
-        self.hits = self
-            .assets()
-            .iter()
-            .enumerate()
-            .filter(|(_, a)| {
-                range.contains(&a.archive)
-                    && kind.is_none_or(|k| a.kind == k)
-                    && family.is_none_or(|f| f == Some(a.family))
-                    && words.iter().all(|w| a.lower.contains(w.as_str()))
-            })
-            .map(|(i, _)| i as u32)
-            .collect();
+        let (n_fam, n_nodes) = self.lib.as_ref().map_or((0, 0), |l| (l.families.len(), l.tree.nodes.len()));
+        let mut counts = Counts { families: vec![0; n_fam], ..Default::default() };
+        let mut per_node = vec![0u32; n_nodes];
+        let mut hits = Vec::new();
+        for (i, a) in self.assets().iter().enumerate() {
+            if !words.iter().all(|w| a.lower.contains(w.as_str())) {
+                continue;
+            }
+            let kind_ok = kind.is_none_or(|k| a.kind == k);
+            let family_ok = family.is_none_or(|f| f == Some(a.family));
+            let in_scope = range.contains(&a.archive);
+            if in_scope && family_ok {
+                counts.kinds[a.kind as usize] += 1;
+            }
+            if in_scope && kind_ok {
+                if let Some(c) = counts.families.get_mut(a.family as usize) {
+                    *c += 1;
+                }
+            }
+            if kind_ok && family_ok {
+                if let Some(c) = per_node.get_mut(a.archive as usize) {
+                    *c += 1;
+                }
+                if in_scope {
+                    hits.push(i as u32);
+                }
+            }
+        }
+        if kind.is_some() || family.is_some() || !words.is_empty() {
+            let mut run = Vec::with_capacity(n_nodes + 1);
+            run.push(0u32);
+            for c in per_node {
+                run.push(run.last().unwrap() + c);
+            }
+            counts.tree = Some(run);
+        }
+        self.hits = hits;
+        self.counts = counts;
         self.filter_ms = t.elapsed().as_secs_f64() * 1000.;
         self.selected = if self.hits.is_empty() { None } else { Some(0) };
         self.list.scroll_to_item(0, ScrollStrategy::Top);
@@ -574,6 +602,33 @@ struct Preview {
     error: Option<SharedString>,
     /// Formats drawn as a picture (heightmaps), with a caption.
     picture: Option<(Arc<RenderImage>, SharedString)>,
+}
+
+const KINDS: [(AssetKind, &str); 6] = [
+    (AssetKind::Texture, "textura"),
+    (AssetKind::Model, "modelo"),
+    (AssetKind::Audio, "audio"),
+    (AssetKind::Video, "video"),
+    (AssetKind::Data, "dados"),
+    (AssetKind::Archive, "archive"),
+];
+
+/// How many entries each filter choice would show, as of the last filtering.
+#[derive(Default)]
+struct Counts {
+    /// Per type, in the scope, with the other filters.
+    kinds: [u32; 6],
+    /// Per format family, in the scope, with the other filters.
+    families: Vec<u32>,
+    /// Running totals over the archive tree (an archive's subtree is a
+    /// contiguous range), all filters applied; `None` with no filter.
+    tree: Option<Vec<u32>>,
+}
+
+impl Counts {
+    fn subtree(&self, first: u32, last: u32) -> Option<u32> {
+        self.tree.as_ref().map(|t| t[last as usize + 1] - t[first as usize])
+    }
 }
 
 /// Read on selection; the viewers offer to read the rest.
@@ -1579,8 +1634,11 @@ impl Chomp {
         let open = self.expanded.contains(&n);
         let has_children = node.children.iter().any(|&c| lib.tree.nodes[c as usize].indexed);
         let (fg, faint) = if sel { (t.text_on_light, t.text_on_light) } else { (t.text, t.text_faint) };
+        let matching = self.counts.subtree(n, node.last);
         let right: SharedString = if !node.indexed {
             if node.error.is_some() { "erro".into() } else { "sem índice".into() }
+        } else if let Some(m) = matching {
+            group(m as usize).into()
         } else if node.depth == 0 {
             human_size(node.bytes).into()
         } else {
@@ -1597,7 +1655,7 @@ impl Chomp {
             .pr(px(10.))
             .rounded(px(2.))
             .cursor_pointer()
-            .text_color(if node.indexed { fg } else { faint })
+            .text_color(if node.indexed && matching != Some(0) { fg } else { faint })
             .when(sel, |d| d.bg(t.text))
             .when(!sel, |d| d.hover(|s| s.bg(t.bg_raised)))
             .on_click(cx.listener(move |this, e: &ClickEvent, _, cx| {
@@ -1660,7 +1718,13 @@ impl Chomp {
                         cx.notify();
                     }))
                     .child(ui::icon("icons/library.svg", 16., if self.tree_sel.is_none() { t.text_on_light } else { t.text_muted }))
-                    .child("Todos os archives"),
+                    .child(div().flex_1().child("Todos os archives"))
+                    .children(self.counts.tree.as_ref().map(|r| {
+                        ui::mono(t, group(*r.last().unwrap() as usize))
+                            .text_size(px(11.))
+                            .mr(px(4.))
+                            .text_color(if self.tree_sel.is_none() { t.text_on_light } else { t.text_faint })
+                    })),
             )
             .child(
                 uniform_list(
@@ -1676,117 +1740,180 @@ impl Chomp {
                 .flex_1()
                 .px(px(6.)),
             )
-            .child(
-                div()
-                    .px(px(14.))
-                    .py(px(12.))
-                    .border_t_1()
-                    .border_color(t.border)
-                    .child(ui::section(t, "Filtros").mb(px(10.)))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .gap(px(6.))
-                            .children(
-                                [
-                                    (AssetKind::Texture, "textura"),
-                                    (AssetKind::Model, "modelo"),
-                                    (AssetKind::Audio, "audio"),
-                                    (AssetKind::Video, "video"),
-                                    (AssetKind::Data, "dados"),
-                                    (AssetKind::Archive, "archive"),
-                                ]
-                                .into_iter()
-                                .map(|(k, word)| {
-                                    let on = self.query.split_whitespace().any(|w| w.eq_ignore_ascii_case(&format!("tipo:{word}")));
-                                    ui::kind_tag(t, k)
-                                        .when(on, |d| d.bg(t.text).text_color(t.text_on_light))
-                                        .id(word)
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                            // One type at a time: replace any tipo: word.
-                                            this.toggle_query_word("tipo:", word);
-                                            cx.notify();
-                                        }))
-                                }),
-                            ),
-                    )
-                    .child(self.format_filters(t, cx)),
-            )
     }
 
-    /// Format families as tags with counts, for the current type filter;
-    /// the common ones first, the rest behind "mais".
-    fn format_filters(&self, t: &Theme, cx: &mut Context<Self>) -> Div {
-        let Some(lib) = &self.lib else { return div() };
-        let q = self.query.to_lowercase();
-        let kind = q.split_whitespace().find_map(|w| w.strip_prefix("tipo:")).and_then(|k| match k {
-            "textura" => Some(AssetKind::Texture),
-            "modelo" => Some(AssetKind::Model),
-            "audio" | "áudio" => Some(AssetKind::Audio),
-            "video" | "vídeo" => Some(AssetKind::Video),
-            "dados" => Some(AssetKind::Data),
-            "archive" | "rpf" => Some(AssetKind::Archive),
-            _ => None,
-        });
-        let active = q.split_whitespace().find_map(|w| w.strip_prefix("formato:")).map(str::to_string);
-        let fams: Vec<(usize, &crate::data::Family)> = lib.families.iter().enumerate().filter(|(_, f)| kind.is_none_or(|k| f.kind == k)).collect();
-        const FEW: usize = 12;
-        let shown = if self.formats_all { fams.len() } else { fams.len().min(FEW) };
+    fn active_word(&self, prefix: &str) -> Option<String> {
+        self.query.split_whitespace().find_map(|w| w.to_lowercase().strip_prefix(prefix).map(str::to_string))
+    }
+
+    /// Types and formats over the results, each with how many it would show.
+    fn filter_bar(&self, t: &Theme, cx: &mut Context<Self>) -> Div {
+        let kind_word = self.active_word("tipo:");
+        let any = kind_word.is_some() || self.active_word("formato:").is_some();
         div()
-            .mt(px(12.))
-            .child(ui::section(t, "Formatos").mb(px(8.)))
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(6.))
+            .px(px(16.))
+            .pb(px(10.))
+            .children(KINDS.into_iter().map(|(k, word)| {
+                let on = kind_word.as_deref() == Some(word) || (word == "audio" && kind_word.as_deref() == Some("áudio"));
+                let n = self.counts.kinds[k as usize];
+                ui::kind_tag(t, k)
+                    .when(on, |d| d.bg(t.text).text_color(t.text_on_light))
+                    .when(!on && n == 0, |d| d.opacity(0.45))
+                    .when(!on, |d| d.hover(|s| s.text_color(t.text)))
+                    .child(ui::mono(t, short_count(n as usize)).text_size(px(10.)).text_color(if on { t.text_on_light } else { t.text_faint }))
+                    .id(word)
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        // One type at a time; a format of another type would show nothing.
+                        this.toggle_query_word("tipo:", word);
+                        if let Some(f) = this.active_word("formato:") {
+                            let typed = this.active_word("tipo:").is_some();
+                            let fits = this.lib.as_ref().is_some_and(|l| l.families.iter().any(|x| x.slug == f && (!typed || x.kind == k)));
+                            if !fits {
+                                this.toggle_query_word("formato:", &f);
+                            }
+                        }
+                        cx.notify();
+                    }))
+            }))
+            .child(div().w(px(1.)).h(px(16.)).mx(px(4.)).bg(t.border))
+            .child(self.format_menu(t, cx))
+            .when(any, |d| {
+                d.child(
+                    div()
+                        .id("filters-clear")
+                        .px(px(6.))
+                        .h(px(20.))
+                        .flex()
+                        .items_center()
+                        .cursor_pointer()
+                        .text_size(px(11.))
+                        .text_color(t.accent)
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.query = this
+                                .query
+                                .split_whitespace()
+                                .filter(|w| {
+                                    let w = w.to_lowercase();
+                                    !w.starts_with("tipo:") && !w.starts_with("formato:")
+                                })
+                                .collect::<Vec<_>>()
+                                .join(" ");
+                            this.refilter();
+                            cx.notify();
+                        }))
+                        .child("Limpar filtros"),
+                )
+            })
+    }
+
+    /// "Formato ▾": a menu of the format families of the chosen type,
+    /// most entries first.
+    fn format_menu(&self, t: &Theme, cx: &mut Context<Self>) -> Stateful<Div> {
+        let active = self.active_word("formato:");
+        let lib = self.lib.as_ref();
+        let active_name = active.as_deref().and_then(|a| lib?.families.iter().find(|f| f.slug == a)).map(|f| f.name.clone());
+        let on = active_name.is_some();
+        let mut button = div()
+            .id("formats")
+            .relative()
+            .on_mouse_down_out(cx.listener(|this, _: &gpui::MouseDownEvent, _, cx| {
+                if this.formats_open {
+                    this.formats_open = false;
+                    cx.notify();
+                }
+            }))
             .child(
                 div()
-                    .id("format-filters")
-                    .max_h(px(220.))
-                    .overflow_y_scroll()
+                    .id("formats-button")
                     .flex()
-                    .flex_wrap()
-                    .gap(px(6.))
-                    .children(fams[..shown].iter().map(|&(i, f)| {
-                        let on = active.as_deref() == Some(f.slug.as_str());
-                        let slug = f.slug.clone();
-                        div()
-                            .id(("fmt", i))
-                            .flex()
-                            .items_center()
-                            .gap(px(5.))
-                            .px(px(6.))
-                            .h(px(20.))
-                            .rounded(px(2.))
-                            .cursor_pointer()
-                            .text_size(px(11.))
-                            .bg(if on { t.text } else { t.bg_raised })
-                            .text_color(if on { t.text_on_light } else { t.text_muted })
-                            .when(!on, |d| d.hover(|s| s.text_color(t.text)))
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                this.toggle_query_word("formato:", &slug);
-                                cx.notify();
-                            }))
-                            .child(f.name.clone())
-                            .child(ui::mono(t, short_count(f.count)).text_size(px(10.)).text_color(if on { t.text_on_light } else { t.text_faint }))
+                    .items_center()
+                    .gap(px(5.))
+                    .h(px(20.))
+                    .pl(px(7.))
+                    .pr(px(4.))
+                    .rounded(px(2.))
+                    .cursor_pointer()
+                    .text_size(px(11.))
+                    .bg(if on { t.text } else { t.bg_overlay })
+                    .text_color(if on { t.text_on_light } else { t.text_muted })
+                    .when(!on, |d| d.hover(|s| s.text_color(t.text)))
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.formats_open = !this.formats_open;
+                        cx.notify();
                     }))
-                    .when(fams.len() > FEW, |d| {
-                        d.child(
-                            div()
-                                .id("formats-more")
-                                .flex()
-                                .items_center()
-                                .px(px(6.))
-                                .h(px(20.))
-                                .cursor_pointer()
-                                .text_size(px(11.))
-                                .text_color(t.accent)
-                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                    this.formats_all = !this.formats_all;
-                                    cx.notify();
-                                }))
-                                .child(if self.formats_all { "menos".to_string() } else { format!("mais {}", fams.len() - FEW) }),
-                        )
-                    }),
-            )
+                    .child(active_name.clone().unwrap_or_else(|| "Formato".into()))
+                    .child(ui::icon("icons/chevron-down.svg", 12., if on { t.text_on_light } else { t.text_faint })),
+            );
+        if self.formats_open {
+            let kind = self.active_word("tipo:").and_then(|w| KINDS.iter().find(|(_, k)| *k == w || (w == "áudio" && *k == "audio")).map(|(k, _)| *k));
+            let mut fams: Vec<(usize, &crate::data::Family, u32)> = lib
+                .map(|l| {
+                    l.families
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, f)| kind.is_none_or(|k| f.kind == k))
+                        .map(|(i, f)| (i, f, self.counts.families.get(i).copied().unwrap_or(0)))
+                        .collect()
+                })
+                .unwrap_or_default();
+            fams.sort_by(|a, b| b.2.cmp(&a.2).then(b.1.count.cmp(&a.1.count)));
+            let row = |id: (&'static str, usize), label: SharedString, n: Option<u32>, chosen: bool| {
+                div()
+                    .id(id)
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .h(px(26.))
+                    .px(px(10.))
+                    .rounded(px(2.))
+                    .cursor_pointer()
+                    .text_size(px(12.))
+                    .when(chosen, |d| d.bg(t.text).text_color(t.text_on_light))
+                    .when(!chosen, |d| d.text_color(if n == Some(0) { t.text_faint } else { t.text }).hover(|s| s.bg(t.bg_raised)))
+                    .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(label))
+                    .children(n.map(|n| ui::mono(t, group(n as usize)).text_size(px(11.)).text_color(if chosen { t.text_on_light } else { t.text_faint })))
+            };
+            let menu = div()
+                .id("format-menu")
+                .occlude()
+                .absolute()
+                .top(px(24.))
+                .left_0()
+                .w(px(300.))
+                .max_h(px(420.))
+                .overflow_y_scroll()
+                .p(px(4.))
+                .rounded(px(3.))
+                .border_1()
+                .border_color(t.border)
+                .bg(t.bg_surface)
+                .shadow_lg()
+                .child(row(("fmt-all", 0), "Todos os formatos".into(), None, !on).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    if let Some(f) = this.active_word("formato:") {
+                        this.toggle_query_word("formato:", &f);
+                    }
+                    this.formats_open = false;
+                    cx.notify();
+                })))
+                .children(fams.into_iter().map(|(i, f, n)| {
+                    let slug = f.slug.clone();
+                    let chosen = active.as_deref() == Some(f.slug.as_str());
+                    row(("fmt", i), f.name.clone(), Some(n), chosen).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        if this.active_word("formato:").as_deref() != Some(slug.as_str()) {
+                            this.toggle_query_word("formato:", &slug);
+                        }
+                        this.formats_open = false;
+                        cx.notify();
+                    }))
+                }));
+            button = button.child(gpui::deferred(menu).with_priority(1));
+        }
+        button
     }
 
     fn results(&self, t: &Theme, l: Layout, cx: &mut Context<Self>) -> Stateful<Div> {
@@ -1819,6 +1946,7 @@ impl Chomp {
                     .child(ui::spacer())
                     .child(self.view_switch(t, cx)),
             )
+            .child(self.filter_bar(t, cx))
             .when(!self.grid, |d| {
                 d.child(
                     div()
