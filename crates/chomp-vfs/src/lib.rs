@@ -50,7 +50,9 @@ fn read_exact_at(f: &File, buf: &mut [u8], off: u64) -> bool {
 #[derive(Clone, Debug)]
 pub struct Install {
     pub root: PathBuf,
-    pub platform: &'static str,
+    /// The platform the files are for, as the game's own manifest names it
+    /// (see [`Build`]); "PC" when no manifest says otherwise.
+    pub build: Build,
     /// Archive files at any depth, relative to the root.
     pub archives: Vec<PathBuf>,
     pub bytes: u64,
@@ -70,16 +72,94 @@ pub fn open_install(dir: impl AsRef<Path>) -> Result<Install, String> {
     if !looks_like_install(&d) {
         return Err(format!("{} não tem common.rpf e levels.rpf", d.display()));
     }
-    let platform = if d.join("MicrosoftGame.Config").is_file() || d.join("appxmanifest.xml").is_file() {
-        "Xbox Series"
-    } else {
-        "PC"
-    };
+    let build = Build::detect(&d);
     let mut archives = Vec::new();
     let mut bytes = 0;
     collect_rpfs(&d, &d, &mut archives, &mut bytes);
     archives.sort();
-    Ok(Install { root: d, platform, archives, bytes })
+    Ok(Install { root: d, build, archives, bytes })
+}
+
+/// Which platform and version the installation's files are, read from the
+/// package manifest the folder ships with: GDK's `MicrosoftGame.config`
+/// (device family and identity version), PlayStation's `sce_sys/param.json`,
+/// else the executable's version resource.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Build {
+    pub platform: String,
+    pub version: Option<String>,
+}
+
+impl Build {
+    pub fn detect(dir: &Path) -> Build {
+        if let Some(text) = read_ci(dir, "microsoftgame.config") {
+            let family = attr(&text, "Executable", "TargetDeviceFamily");
+            let platform = match family.as_deref().map(str::to_ascii_lowercase).as_deref() {
+                Some("scarlett") => "Xbox Series X|S".to_string(),
+                Some("xboxone") => "Xbox One".to_string(),
+                Some("pc") | None => "PC".to_string(),
+                Some(_) => family.unwrap_or_default(),
+            };
+            return Build { platform, version: attr(&text, "Identity", "Version") };
+        }
+        if let Ok(text) = std::fs::read_to_string(dir.join("sce_sys").join("param.json")) {
+            let version = json_str(&text, "contentVersion").or_else(|| json_str(&text, "masterVersion"));
+            return Build { platform: "PlayStation 5".into(), version };
+        }
+        let version = std::fs::read_dir(dir)
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("exe")))
+            .find_map(|p| exe_version(&p));
+        Build { platform: "PC".into(), version }
+    }
+
+    /// "<platform> · <version>", or the platform alone.
+    pub fn label(&self) -> String {
+        match &self.version {
+            Some(v) => format!("{} · {v}", self.platform),
+            None => self.platform.clone(),
+        }
+    }
+}
+
+/// A file in `dir` by name, any case.
+fn read_ci(dir: &Path, name: &str) -> Option<String> {
+    let rd = std::fs::read_dir(dir).ok()?;
+    let p = rd.flatten().map(|e| e.path()).find(|p| p.file_name().is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(name)))?;
+    let b = std::fs::read(p).ok()?;
+    let b = b.strip_prefix(b"\xef\xbb\xbf".as_slice()).unwrap_or(&b);
+    Some(String::from_utf8_lossy(b).into_owned())
+}
+
+/// `key="value"` inside the first `<tag ...>` of an XML text.
+fn attr(xml: &str, tag: &str, key: &str) -> Option<String> {
+    let start = xml.find(&format!("<{tag} "))?;
+    let el = &xml[start..start + xml[start..].find('>')?];
+    let k = el.find(&format!(" {key}=\""))? + key.len() + 3;
+    let v = &el[k..k + el[k..].find('"')?];
+    (!v.is_empty()).then(|| v.to_string())
+}
+
+/// A top-level `"key": "value"` of a JSON text (enough for param.json).
+fn json_str(json: &str, key: &str) -> Option<String> {
+    let at = json.find(&format!("\"{key}\""))? + key.len() + 2;
+    let rest = json[at..].trim_start().strip_prefix(':')?.trim_start().strip_prefix('"')?;
+    Some(rest[..rest.find('"')?].to_string())
+}
+
+/// The file version in a Windows executable's version resource.
+fn exe_version(p: &Path) -> Option<String> {
+    let b = std::fs::read(p).ok()?;
+    // VS_FIXEDFILEINFO starts with its signature, then the struct version.
+    let sig = 0xfeef_04bdu32.to_le_bytes();
+    let at = b.windows(4).rposition(|w| w == sig)?;
+    let f = b.get(at + 8..at + 16)?;
+    let w = |o: usize| u16::from_le_bytes([f[o], f[o + 1]]);
+    Some(format!("{}.{}.{}.{}", w(2), w(0), w(6), w(4)))
 }
 
 /// The folder in `CHOMP_GAME`, for the examples and development runs.
@@ -839,6 +919,14 @@ impl Index {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn reads_manifests() {
+        let x = r#"<Game><Identity Name="A" Version="1.0.2.1" /><ExecutableList><Executable Name="g.exe" TargetDeviceFamily="Scarlett" /></ExecutableList></Game>"#;
+        assert_eq!(super::attr(x, "Identity", "Version").as_deref(), Some("1.0.2.1"));
+        assert_eq!(super::attr(x, "Executable", "TargetDeviceFamily").as_deref(), Some("Scarlett"));
+        assert_eq!(super::json_str(r#"{ "contentVersion" : "01.002.000" }"#, "contentVersion").as_deref(), Some("01.002.000"));
+    }
+
     use std::io::Write;
 
     fn zlib(data: &[u8]) -> Vec<u8> {

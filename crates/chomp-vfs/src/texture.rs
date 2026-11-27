@@ -3,8 +3,8 @@
 //! middle one:
 //! 1. [`dictionary`] reads the textures' headers from the resource;
 //! 2. [`Layout`] says where mip 0's elements are in the pixel data: on the
-//!    Xbox in the GPU's tiled layout (RDNA2, AMD's addrlib "GFX10" swizzle
-//!    modes), on a PC presumably plain rows;
+//!    the texture's swizzle mode picks the GPU's tiled layout (RDNA2, AMD's
+//!    addrlib "GFX10" swizzle modes); plain rows are the other option;
 //! 3. [`picture`] turns the elements (BC1-BC7 blocks or plain texels) into
 //!    RGBA.
 //!
@@ -193,8 +193,8 @@ impl Layout {
         Layout { cols, rows, element_bytes: c.element_bytes(), base: 0, kind: Kind::Linear { pitch: (cols * c.element_bytes()) as usize } }
     }
 
-    /// The console's layout for `t`.
-    pub fn xbox(t: &Texture, c: Codec) -> Result<Layout, String> {
+    /// The tiled layout `t`'s swizzle mode names.
+    pub fn tiled(t: &Texture, c: Codec) -> Result<Layout, String> {
         let log2 = match t.swizzle {
             0 => 0,
             1 | 2 => 8,
@@ -429,7 +429,7 @@ mod tests {
     fn mip0_follows_the_smaller_mips() {
         // 64×512 BC3, 5 mips, 4 KB blocks: tail 4 KB + mip 2 8 KB + mip 1
         // 16 KB, then mip 0 (32 KB): 60 KB in all, as in the game's data.
-        let l = Layout::xbox(&tex(64, 512, 5, 5), Codec::Bc3).unwrap();
+        let l = Layout::tiled(&tex(64, 512, 5, 5), Codec::Bc3).unwrap();
         assert_eq!(l.base, 0x7000);
         assert_eq!(l.address(0, 0), 0x7000);
         // 16-byte elements: 4×4 in a micro tile, y first.

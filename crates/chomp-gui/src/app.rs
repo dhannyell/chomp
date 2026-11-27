@@ -917,7 +917,7 @@ impl Chomp {
                     use chomp_vfs::texture::{Codec, Layout, picture};
                     let t = &texs[index];
                     let c = Codec::of(t.format).ok_or_else(|| format!("formato DXGI {} ainda não suportado", t.format))?;
-                    let l = Layout::xbox(t, c)?;
+                    let l = Layout::tiled(t, c)?;
                     let mut px = picture(bytes.get(t.data..).unwrap_or_default(), t, c, &l)?;
                     for q in px.chunks_exact_mut(4) {
                         q.swap(0, 2); // RGBA -> BGRA
@@ -1383,7 +1383,7 @@ impl Chomp {
                     .child(img(self.icon.clone()).size(px(24.)))
                     .child(ui::display(t, "Chomp", 20.)),
             )
-            .children((l.w >= 960.).then(|| ui::chip(t, self.lib.as_ref().map_or("Sem instalação", |l| l.install.platform), None, None)))
+            .children((l.w >= 960.).then(|| ui::chip(t, &self.lib.as_ref().map_or("Sem instalação".into(), |l| l.install.build.label()), None, None)))
             .child(
                 div()
                     .id("search")
@@ -1583,7 +1583,7 @@ impl Chomp {
         let roomy = l.w >= 1280.;
         let (install_title, install_sub, index_line, index_frac): (SharedString, SharedString, SharedString, f32) = match &self.lib {
             Some(lib) => (
-                lib.install.platform.into(),
+                lib.install.build.label().into(),
                 format!(
                     "{} · {} archives · {}",
                     lib.install.root.display(),
