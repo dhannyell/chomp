@@ -42,6 +42,9 @@
 //! vertices), then the meshlets' vertices (u16, into the vertex buffer).
 //! Triangles wind counter-clockwise seen from outside.
 
+/// The vertex slots that hold texture coordinates.
+pub const UV_SLOTS: [usize; 4] = [3, 4, 14, 15];
+
 const VIRTUAL: u64 = 0x5000_0000;
 const PHYSICAL: u64 = 0x6000_0000;
 
@@ -53,6 +56,10 @@ pub struct Mesh {
     pub normals: Vec<[f32; 3]>,
     /// One per position, (0, 0) when the geometry has none.
     pub uvs: Vec<[f32; 2]>,
+    /// Every texture coordinate set, by [`UV_SLOTS`], one per position
+    /// ((0, 0) where a geometry lacks the set). The tangents follow the
+    /// third (slot 14), the normal maps' set.
+    pub uv_sets: [Vec<[f32; 2]>; 4],
     /// Three per triangle, into `positions`.
     pub indices: Vec<u32>,
     /// One per geometry, in order.
@@ -188,7 +195,13 @@ pub struct Layout {
     /// The drawable's offset and its u64 at 0x18 (a skeleton, when set).
     pub drawable: usize,
     pub skeleton: u64,
+    /// The geometry, its vertex buffer, its index buffer reference
+    /// ({u64 index buffer, u16 meshlets, u16 triangles, u32 meshlet
+    /// vertices << 8}) and index buffer.
+    pub geometry: usize,
     pub vertex_buffer: usize,
+    pub index_ref: usize,
+    pub index_buffer: usize,
     /// Vertex data (the 24 stream slots, then the streams) and index data.
     pub vertices: usize,
     pub index: usize,
@@ -216,13 +229,14 @@ fn layout_at(r: &Res, d: usize) -> Result<Vec<Layout>, String> {
         for at in r.list(m + 8).ok_or("invalid model")? {
             let vb = r.virt(at + 8).ok_or("geometry without a vertex buffer")?;
             let vertices = r.phys(vb + 0x18).ok_or("vertex data outside the physical part")?;
-            let ib = r.virt(at + 0x40).and_then(|x| r.virt(x)).ok_or("geometry without an index buffer")?;
+            let ibr = r.virt(at + 0x40).ok_or("geometry without an index buffer")?;
+            let ib = r.virt(ibr).ok_or("geometry without an index buffer")?;
             let index = r.phys(ib + 0x18).ok_or("index data outside the physical part")?;
             let mut slots = [0u32; 24];
             for (k, s) in slots.iter_mut().enumerate() {
                 *s = r.u32(vertices + 4 * k).unwrap_or(0);
             }
-            out.push(Layout { drawable: d, skeleton: r.u64(d + 0x18).unwrap_or(0), vertex_buffer: vb, vertices, index, slots });
+            out.push(Layout { drawable: d, skeleton: r.u64(d + 0x18).unwrap_or(0), geometry: at, vertex_buffer: vb, index_ref: ibr, index_buffer: ib, vertices, index, slots });
         }
     }
     Ok(out)
@@ -338,46 +352,19 @@ fn geometry(r: &Res, at: usize, shader: u16, mesh: &mut Mesh) -> Result<(), Stri
     let (pos, fmt) = slot(0).ok_or("geometry without positions")?;
     let need = |at: usize, size: usize| if r.b.len() >= at + size * nverts { Ok(()) } else { Err("truncated vertex data".to_string()) };
     let base = mesh.positions.len() as u32;
-    match fmt {
-        0x42 => {
-            let h = pos.checked_sub(0x20).ok_or("invalid vertex data")?;
-            let f = |o: usize| r.f32(h + o).unwrap_or(0.);
-            let (min, order, scale) = ([f(0), f(4), f(8)], r.u32(h + 12).unwrap_or(2), [f(16), f(20), f(24)]);
-            // Where the header's axes go.
-            let axes: [usize; 3] = match order {
-                0 => [2, 1, 0],
-                1 => [2, 0, 1],
-                2 => [0, 1, 2],
-                o => return Err(format!("position axis order {o} not supported yet")),
-            };
-            need(pos, 8)?;
-            for i in 0..nverts {
-                let v = r.u64(pos + 8 * i).unwrap();
-                // Two u32s: {h1 & 0xff | h0 << 8} and {h1 >> 8 | h2 << 16}.
-                let h1 = (v & 0xff) | ((v >> 24) & 0xff_ff00);
-                let q = [((v >> 8) & 0xff_ffff) as f32, h1 as f32, (v >> 48) as f32];
-                let mut p = [0f32; 3];
-                for k in 0..3 {
-                    p[axes[k]] = q[k] * scale[k] + min[k];
-                }
-                mesh.positions.push(p);
-            }
-        }
-        0x63 => {
-            need(pos, 12)?;
-            for i in 0..nverts {
-                let at = pos + 12 * i;
-                mesh.positions.push([r.f32(at).unwrap(), r.f32(at + 4).unwrap(), r.f32(at + 8).unwrap()]);
-            }
-        }
-        f => return Err(format!("position format {f:#x} not supported yet")),
-    }
+    need(pos, if fmt == 0x63 { 12 } else { 8 })?;
+    mesh.positions.extend(read_positions(r, pos, fmt, nverts)?);
     let start = mesh.indices.len() as u32;
     mesh.indices.extend(local.iter().map(|i| i + base));
     mesh.parts.push(Part { start, count: local.len() as u32, shader, bones: r.u16(at + 0x2c).unwrap_or(0) });
 
-    // Normals: given (10:10:10 unorm or f32 × 3), else from the faces.
+    // Normals: given (octahedral, 10:10:10 unorm or f32 × 3), else from the faces.
     match slot(2) {
+        Some((at, 0x21)) if need(at, 4).is_ok() => {
+            for i in 0..nverts {
+                mesh.normals.push(oct_decode(r.u32(at + 4 * i).unwrap()));
+            }
+        }
         Some((at, 0x27)) if need(at, 4).is_ok() => {
             let un = |x: u32| (x & 0x3ff) as f32 / 1023. * 2. - 1.;
             for i in 0..nverts {
@@ -400,13 +387,25 @@ fn geometry(r: &Res, at: usize, shader: u16, mesh: &mut Mesh) -> Result<(), Stri
         0x28 => need(at, 4).is_ok(),
         _ => false,
     });
+    let read_uv = |uv: Option<(usize, u32)>, i: usize| match uv {
+        Some((at, 0x42)) => [r.f32(at + 8 * i).unwrap(), r.f32(at + 8 * i + 4).unwrap()],
+        // Signed fixed point, 13 fraction bits (-4..4, for tiling).
+        Some((at, _)) => [r.u16(at + 4 * i).unwrap() as i16 as f32 / 8192., r.u16(at + 4 * i + 2).unwrap() as i16 as f32 / 8192.],
+        None => [0., 0.],
+    };
     for i in 0..nverts {
-        mesh.uvs.push(match uv {
-            Some((at, 0x42)) => [r.f32(at + 8 * i).unwrap(), r.f32(at + 8 * i + 4).unwrap()],
-            // Signed fixed point, 13 fraction bits (-4..4, for tiling).
-            Some((at, _)) => [r.u16(at + 4 * i).unwrap() as i16 as f32 / 8192., r.u16(at + 4 * i + 2).unwrap() as i16 as f32 / 8192.],
-            None => [0., 0.],
+        mesh.uvs.push(read_uv(uv, i));
+    }
+    // Every set, for export.
+    for (k, &s) in UV_SLOTS.iter().enumerate() {
+        let set = slot(s).filter(|&(at, f)| match f {
+            0x42 => need(at, 8).is_ok(),
+            0x28 => need(at, 4).is_ok(),
+            _ => false,
         });
+        for i in 0..nverts {
+            mesh.uv_sets[k].push(read_uv(set, i));
+        }
     }
 
     // Skinning: weights in slots 6 and 7 (format 0x26, u8 x 4 each, largest
@@ -441,6 +440,529 @@ fn geometry(r: &Res, at: usize, shader: u16, mesh: &mut Mesh) -> Result<(), Stri
         mesh.weights.push(w);
     }
     Ok(())
+}
+
+/// Index data for `triangles` (vertex buffer numbers), in the layout the
+/// module comment gives: meshlets of at most 128 vertices and 128
+/// triangles, filled in order. The meshlet words the game uses for culling
+/// (not understood yet) are left zero. Returns the data and the counts
+/// {meshlets, triangles, meshlet vertices}.
+pub fn meshlets(triangles: &[[u32; 3]]) -> (Vec<u8>, [u32; 3]) {
+    struct M {
+        verts: Vec<u32>,
+        tris: Vec<u32>,
+    }
+    let mut ms: Vec<M> = Vec::new();
+    for t in triangles {
+        let fits = ms.last().is_some_and(|m| m.tris.len() < 128 && m.verts.len() + t.iter().filter(|v| !m.verts.contains(v)).count() <= 128);
+        if !fits {
+            ms.push(M { verts: Vec::new(), tris: Vec::new() });
+        }
+        let m = ms.last_mut().unwrap();
+        let mut word = 0u32;
+        for (k, v) in t.iter().enumerate() {
+            let c = m.verts.iter().position(|x| x == v).unwrap_or_else(|| {
+                m.verts.push(*v);
+                m.verts.len() - 1
+            });
+            word |= (c as u32) << (7 * k);
+        }
+        m.tris.push(word);
+    }
+    let (tris, verts) = (ms.iter().map(|m| m.tris.len()).sum::<usize>(), ms.iter().map(|m| m.verts.len()).sum::<usize>());
+    let mut out = Vec::with_capacity(12 + 16 * ms.len() + 4 * tris + 2 * verts);
+    out.extend_from_slice(&(0x8000_0000 | ms.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(tris as u32).to_le_bytes());
+    out.extend_from_slice(&(verts as u32).to_le_bytes());
+    let (mut v0, mut t0) = (0usize, 0usize);
+    for m in &ms {
+        let w = (m.verts.len() as u32 - 1) | (m.tris.len() as u32 - 1) << 7;
+        out.extend_from_slice(&w.to_le_bytes());
+        out.extend_from_slice(&(v0 as u16).to_le_bytes());
+        out.extend_from_slice(&(t0 as u16).to_le_bytes());
+        out.extend_from_slice(&[0; 8]);
+        v0 += m.verts.len();
+        t0 += m.tris.len();
+    }
+    for m in &ms {
+        for w in &m.tris {
+            out.extend_from_slice(&w.to_le_bytes());
+        }
+    }
+    for m in &ms {
+        for v in &m.verts {
+            out.extend_from_slice(&(*v as u16).to_le_bytes());
+        }
+    }
+    (out, [ms.len() as u32, tris as u32, verts as u32])
+}
+
+/// `n` positions of format `fmt` (0x42 quantized, 0x63 f32 x 3) at `pos`.
+fn read_positions(r: &Res, pos: usize, fmt: u32, n: usize) -> Result<Vec<[f32; 3]>, String> {
+    let mut out = Vec::with_capacity(n);
+    match fmt {
+        0x42 => {
+            let q = Quantized::at(r, pos)?;
+            for i in 0..n {
+                out.push(q.decode(r.u64(pos + 8 * i).ok_or("truncated vertex data")?));
+            }
+        }
+        0x63 => {
+            for i in 0..n {
+                let at = pos + 12 * i;
+                out.push([r.f32(at).ok_or("truncated vertex data")?, r.f32(at + 4).unwrap_or(0.), r.f32(at + 8).unwrap_or(0.)]);
+            }
+        }
+        f => return Err(format!("position format {f:#x} not supported yet")),
+    }
+    Ok(out)
+}
+
+/// The header before quantized positions (format 0x42): {f32 min[3], u32
+/// axis order, f32 scale[3], f32}. Header axes 0 and 1 take 24 bits, axis
+/// 2 takes 16; `axes[k]` is the coordinate header axis k holds.
+struct Quantized {
+    min: [f32; 3],
+    scale: [f32; 3],
+    axes: [usize; 3],
+}
+
+impl Quantized {
+    const BITS: [u32; 3] = [24, 24, 16];
+
+    fn at(r: &Res, pos: usize) -> Result<Quantized, String> {
+        let h = pos.checked_sub(0x20).ok_or("invalid vertex data")?;
+        let f = |o: usize| r.f32(h + o).unwrap_or(0.);
+        let axes = match r.u32(h + 12).unwrap_or(2) {
+            0 => [2, 1, 0],
+            1 => [2, 0, 1],
+            2 => [0, 1, 2],
+            o => return Err(format!("position axis order {o} not supported yet")),
+        };
+        Ok(Quantized { min: [f(0), f(4), f(8)], scale: [f(16), f(20), f(24)], axes })
+    }
+
+    fn decode(&self, v: u64) -> [f32; 3] {
+        // Two u32s: {h1 & 0xff | h0 << 8} and {h1 >> 8 | h2 << 16}.
+        let h1 = (v & 0xff) | ((v >> 24) & 0xff_ff00);
+        let q = [((v >> 8) & 0xff_ffff) as f32, h1 as f32, (v >> 48) as f32];
+        let mut p = [0f32; 3];
+        for k in 0..3 {
+            p[self.axes[k]] = q[k] * self.scale[k] + self.min[k];
+        }
+        p
+    }
+
+    fn encode(&self, p: [f32; 3]) -> u64 {
+        let mut q = [0u64; 3];
+        for k in 0..3 {
+            let top = ((1u64 << Self::BITS[k]) - 1) as f32;
+            let x = if self.scale[k] != 0. { (p[self.axes[k]] - self.min[k]) / self.scale[k] } else { 0. };
+            q[k] = x.round().clamp(0., top) as u64;
+        }
+        (q[1] & 0xff) | q[0] << 8 | (q[1] >> 8) << 32 | q[2] << 48
+    }
+
+    /// The same axis order, its range fitted to `points`.
+    fn fitted(&self, points: &[[f32; 3]]) -> Quantized {
+        let mut out = Quantized { min: [0.; 3], scale: [0.; 3], axes: self.axes };
+        for k in 0..3 {
+            let c = self.axes[k];
+            let lo = points.iter().map(|p| p[c]).fold(f32::MAX, f32::min);
+            let hi = points.iter().map(|p| p[c]).fold(f32::MIN, f32::max);
+            let top = ((1u64 << Self::BITS[k]) - 1) as f32;
+            out.min[k] = lo;
+            out.scale[k] = if hi > lo { (hi - lo) / top } else { self.scale[k] };
+        }
+        out
+    }
+}
+
+/// A geometry's new content for [`write_geometry`], in game coordinates
+/// (Z up). Any of the vertex attributes but the positions may be empty:
+/// the nearest old vertex's are kept. Weights add up to 255 per vertex.
+#[derive(Default, Debug, Clone)]
+pub struct NewGeometry {
+    pub positions: Vec<[f32; 3]>,
+    /// Texture coordinate sets, by [`UV_SLOTS`].
+    pub uvs: [Vec<[f32; 2]>; 4],
+    pub joints: Vec<[u8; 8]>,
+    pub weights: Vec<[u8; 8]>,
+    pub triangles: Vec<[u32; 3]>,
+    /// Normals. The tangents are made from them and the texture
+    /// coordinates.
+    pub normals: Vec<[f32; 3]>,
+}
+
+/// What [`write_geometry`] did.
+#[derive(Debug, Clone)]
+pub struct Written {
+    /// Vertices written and the room there was.
+    pub vertices: usize,
+    pub room: usize,
+    /// Index data bytes written and the room there was.
+    pub index_bytes: usize,
+    pub index_room: usize,
+    /// The new geometry's bounds and the old one's (the drawable's bounds
+    /// are not rewritten: a much bigger mesh may get culled).
+    pub bounds: ([f32; 3], [f32; 3]),
+    pub old_bounds: ([f32; 3], [f32; 3]),
+}
+
+/// Rewrites the geometry at `l` (one of [`layout_in`]) in place with `new`.
+/// The vertex streams keep their places, so `new` can have at most as many
+/// vertices as the old geometry has room for. Positions, the first texture
+/// coordinates, normals, tangents and the skinning are written; every
+/// other stream (colors and others not understood yet) gets the value of
+/// the nearest old vertex. The meshlets are built
+/// anew ([`meshlets`]) and must fit in the old index data.
+pub fn write_geometry(b: &mut [u8], virtual_size: usize, l: &Layout, new: &NewGeometry) -> Result<Written, String> {
+    let n = new.positions.len();
+    if new.uvs.iter().any(|u| !u.is_empty() && u.len() != n) || (!new.normals.is_empty() && new.normals.len() != n) || new.joints.len() != new.weights.len() || (!new.joints.is_empty() && new.joints.len() != n) {
+        return Err("vertex attributes of different lengths".into());
+    }
+    if let Some(t) = new.triangles.iter().flatten().find(|&&i| i as usize >= n) {
+        return Err(format!("triangle vertex {t} out of range"));
+    }
+    let mut writes: Vec<(usize, Vec<u8>)> = Vec::new();
+    let written;
+    {
+        let r = Res { b, virt_end: virtual_size.min(b.len()), phys: virtual_size & !0xf };
+        let vd = l.vertices;
+        // The vertex data's size: u32s, at 8 in the vertex buffer.
+        let total = r.u32(l.vertex_buffer + 8).ok_or("invalid vertex buffer")? as usize * 4;
+        // Streams in data order: (slot, offset, format).
+        let mut streams: Vec<(usize, usize, u32)> = l.slots.iter().enumerate().filter(|x| *x.1 >> 7 != 0).map(|(k, &v)| (k, (v >> 7) as usize, v & 0x7f)).collect();
+        streams.sort_by_key(|s| s.1);
+        let &(_, pos_off, pos_fmt) = streams.iter().find(|s| s.0 == 0).ok_or("geometry without positions")?;
+        let pos_size = match pos_fmt {
+            0x42 => 8,
+            0x63 => 12,
+            f => return Err(format!("position format {f:#x} not supported yet")),
+        };
+        let next = streams.iter().map(|s| s.1).find(|&o| o > pos_off).unwrap_or(total);
+        let room = (next - pos_off) / pos_size;
+        if n > room {
+            return Err(format!("{n} vertices, room for {room}"));
+        }
+        // (slot, data offset, bytes per vertex, format); offsets taken to 4 bytes.
+        let sizes: Vec<(usize, usize, usize, u32)> = streams
+            .iter()
+            .enumerate()
+            .map(|(i, s)| {
+                let end = streams.get(i + 1).map_or(total, |t| t.1);
+                (s.0, vd + (s.1 & !3), ((end & !3) - (s.1 & !3)) / room, s.2)
+            })
+            .collect();
+        let old = read_positions(&r, vd + pos_off, pos_fmt, room)?;
+        let bounds_of = |ps: &[[f32; 3]]| {
+            ps.iter().fold(([f32::MAX; 3], [f32::MIN; 3]), |(mut lo, mut hi), p| {
+                for k in 0..3 {
+                    lo[k] = lo[k].min(p[k]);
+                    hi[k] = hi[k].max(p[k]);
+                }
+                (lo, hi)
+            })
+        };
+        // The nearest old vertex of each new one.
+        let grid = Grid::new(&old);
+        // At a seam several old vertices share a place: take the one whose
+        // texture coordinates and skinning match best.
+        let old_uv: Vec<[f32; 2]> = match (l.slots[3] >> 7 != 0).then(|| (vd + (l.slots[3] >> 7) as usize, l.slots[3] & 0x7f)) {
+            Some((at, 0x28)) => (0..room).map(|i| [0, 2].map(|o| r.u16(at + 4 * i + o).unwrap_or(0) as i16 as f32 / 8192.)).collect(),
+            Some((at, 0x42)) => (0..room).map(|i| [0, 4].map(|o| r.f32(at + 8 * i + o).unwrap_or(0.))).collect(),
+            _ => Vec::new(),
+        };
+        let old_w: Vec<u32> = match l.slots[6] >> 7 {
+            0 => Vec::new(),
+            o => (0..room).map(|i| r.u32(vd + o as usize + 4 * i).unwrap_or(0)).collect(),
+        };
+        let old_n: Vec<[f32; 3]> = match l.slots[2] {
+            v if v & 0x7f == 0x21 && v >> 7 != 0 => (0..room).map(|i| oct_decode(r.u32(vd + (v >> 7) as usize + 4 * i).unwrap_or(0))).collect(),
+            _ => Vec::new(),
+        };
+        let nearest: Vec<usize> = (0..n)
+            .map(|i| {
+                grid.nearest(&old, new.positions[i], |o| {
+                    let nd = match (new.normals.get(i), old_n.get(o)) {
+                        (Some(a), Some(b)) => 1. - (a[0] * b[0] + a[1] * b[1] + a[2] * b[2]),
+                        _ => 0.,
+                    };
+                    let uv = match (new.uvs[0].get(i), old_uv.get(o)) {
+                        (Some(a), Some(b)) => (a[0] - b[0]).abs() + (a[1] - b[1]).abs(),
+                        _ => 0.,
+                    };
+                    let w = match (new.weights.get(i), old_w.get(o)) {
+                        (Some(a), Some(&b)) => {
+                            let mut a = *a;
+                            a.sort_by(|x, y| y.cmp(x));
+                            (a[..4] != b.to_le_bytes()) as u8 as f32
+                        }
+                        _ => 0.,
+                    };
+                    uv + w + nd
+                })
+            })
+            .collect();
+        let fmt_of = |slot: usize| l.slots[slot] & 0x7f;
+        let skin = fmt_of(6) == 0x26 && fmt_of(8) == 0x25 && !new.joints.is_empty();
+        let bones = r.u16(l.geometry + 0x2c).unwrap_or(0);
+        if skin && new.joints.iter().zip(&new.weights).any(|(j, w)| j.iter().zip(w).any(|(&j, &w)| w > 0 && j as u16 >= bones.max(1))) {
+            return Err(format!("bone number past the geometry's {bones}"));
+        }
+        // Tangent frames: the normal maps' set (slot 14) gives the stored
+        // tangent and a handedness, the first set (slot 3) a handedness.
+        let frame = |k: usize| (new.normals.len() == n && new.uvs[k].len() == n).then(|| uv_tangents(&new.positions, &new.normals, &new.uvs[k], &new.triangles));
+        let (frame0, frame2) = (frame(0), frame(2));
+        for &(slot, at, size, fmt) in &sizes {
+            if size == 0 {
+                continue;
+            }
+            let mut data = vec![0u8; size * n];
+            for i in 0..n {
+                let src = at + size * nearest[i];
+                data[size * i..size * (i + 1)].copy_from_slice(r.b.get(src..src + size).ok_or("truncated vertex data")?);
+            }
+            let put = |data: &mut [u8], i: usize, v: &[u8]| data[size * i..size * i + v.len()].copy_from_slice(v);
+            match (slot, fmt) {
+                (0, 0x42) => {
+                    let q = Quantized::at(&r, vd + pos_off)?.fitted(&new.positions);
+                    let h = vd + pos_off - 0x20;
+                    let mut head = r.b[h..h + 0x20].to_vec();
+                    for k in 0..3 {
+                        head[4 * k..4 * k + 4].copy_from_slice(&q.min[k].to_le_bytes());
+                        head[16 + 4 * k..20 + 4 * k].copy_from_slice(&q.scale[k].to_le_bytes());
+                    }
+                    writes.push((h, head));
+                    for (i, p) in new.positions.iter().enumerate() {
+                        put(&mut data, i, &q.encode(*p).to_le_bytes());
+                    }
+                }
+                (0, _) => {
+                    for (i, p) in new.positions.iter().enumerate() {
+                        let v: Vec<u8> = p.iter().flat_map(|x| x.to_le_bytes()).collect();
+                        put(&mut data, i, &v);
+                    }
+                }
+                // Normal: octahedral in bits 0-19; bit 30 set when slot 3's
+                // tangent frame is right-handed, bit 31 set when slot 14's
+                // is left-handed; bits 20-29 are not understood and stay
+                // the nearest old vertex's.
+                (2, 0x21) if new.normals.len() == n && size == 4 => {
+                    for i in 0..n {
+                        let old = u32::from_le_bytes(data[4 * i..4 * i + 4].try_into().unwrap());
+                        let mut v = old & !0x000f_ffff | oct_encode(new.normals[i]);
+                        if let Some(f) = &frame0 {
+                            v = v & !(1 << 30) | ((f[i][3] > 0.) as u32) << 30;
+                        }
+                        if let Some(f) = &frame2 {
+                            v = v & !(1 << 31) | ((f[i][3] < 0.) as u32) << 31;
+                        }
+                        put(&mut data, i, &v.to_le_bytes());
+                    }
+                }
+                // Tangent of slot 14's frame: 10:10:10 unorm, the top 2 bits
+                // set when it is left-handed.
+                (18, 0x27) if frame2.is_some() && size == 4 => {
+                    let q = |c: f32| ((c.clamp(-1., 1.) + 1.) / 2. * 1023.).round() as u32;
+                    for (i, t) in frame2.iter().flatten().enumerate() {
+                        let left = if t[3] < 0. { 0xc000_0000 } else { 0 };
+                        put(&mut data, i, &(left | q(t[0]) | q(t[1]) << 10 | q(t[2]) << 20).to_le_bytes());
+                    }
+                }
+                (s, f) if UV_SLOTS.iter().position(|&u| u == s).is_some_and(|k| new.uvs[k].len() == n) => {
+                    let k = UV_SLOTS.iter().position(|&u| u == s).unwrap();
+                    for (i, uv) in new.uvs[k].iter().enumerate() {
+                        match f {
+                            0x42 => put(&mut data, i, &[uv[0].to_le_bytes(), uv[1].to_le_bytes()].concat()),
+                            0x28 => {
+                                // Signed fixed point, 13 fraction bits.
+                                let fix = |x: f32| ((x * 8192.).round().clamp(-32768., 32767.) as i16).to_le_bytes();
+                                put(&mut data, i, &[fix(uv[0]), fix(uv[1])].concat());
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                (6..=9, _) if skin && size == 4 => {
+                    let half = if slot == 6 || slot == 8 { 0 } else { 4 };
+                    for i in 0..n {
+                        // Largest weight first, as the game stores them.
+                        let mut pairs: Vec<(u8, u8)> = new.weights[i].iter().copied().zip(new.joints[i].iter().copied()).collect();
+                        pairs.sort_by(|a, b| b.0.cmp(&a.0));
+                        let q: Vec<u8> = pairs[half..half + 4].iter().map(|p| if slot <= 7 { p.0 } else if p.0 > 0 { p.1 } else { 0 }).collect();
+                        put(&mut data, i, &q);
+                    }
+                }
+                _ => {}
+            }
+            writes.push((at, data));
+        }
+
+        // Meshlets.
+        let (idata, [nm, nt, nv]) = meshlets(&new.triangles);
+        let count = (r.u32(l.index).ok_or("invalid meshlets")? & 0xffff) as usize;
+        let old_len = 12 + 16 * count + 4 * r.u32(l.index + 4).unwrap_or(0) as usize + 2 * r.u32(l.index + 8).unwrap_or(0) as usize;
+        let index_room = old_len.max(4 * r.u32(l.index_buffer + 8).unwrap_or(0) as usize);
+        if idata.len() > index_room {
+            return Err(format!("index data {} bytes, room for {index_room}", idata.len()));
+        }
+        if nm > 0xffff || nt > 0xffff || nv >= 1 << 24 {
+            return Err("too many triangles".into());
+        }
+        let mut padded = idata.clone();
+        padded.resize(old_len.max(idata.len()), 0);
+        writes.push((l.index, padded));
+        let ri = l.index_ref;
+        let low = r.u32(ri + 12).unwrap_or(0) & 0xff;
+        writes.push((ri + 8, (nm as u16).to_le_bytes().to_vec()));
+        writes.push((ri + 10, (nt as u16).to_le_bytes().to_vec()));
+        writes.push((ri + 12, (nv << 8 | low).to_le_bytes().to_vec()));
+        writes.push((l.index_buffer + 8, ((idata.len().div_ceil(16) * 16 / 4) as u32).to_le_bytes().to_vec()));
+        written = Written { vertices: n, room, index_bytes: idata.len(), index_room, bounds: bounds_of(&new.positions), old_bounds: bounds_of(&old) };
+    }
+    for (at, data) in writes {
+        b.get_mut(at..at + data.len()).ok_or("write past the resource")?.copy_from_slice(&data);
+    }
+    Ok(written)
+}
+
+/// A uniform grid over points, for nearest-point queries.
+struct Grid {
+    lo: [f32; 3],
+    cell: f32,
+    dim: [usize; 3],
+    cells: Vec<Vec<u32>>,
+}
+
+impl Grid {
+    fn new(points: &[[f32; 3]]) -> Grid {
+        let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
+        for p in points {
+            for k in 0..3 {
+                lo[k] = lo[k].min(p[k]);
+                hi[k] = hi[k].max(p[k]);
+            }
+        }
+        if points.is_empty() {
+            (lo, hi) = ([0.; 3], [0.; 3]);
+        }
+        let ext = [0, 1, 2].map(|k| (hi[k] - lo[k]).max(1e-6));
+        let largest = ext.iter().copied().fold(0., f32::max);
+        let cell = ((ext[0] * ext[1] * ext[2]) / points.len().max(1) as f32).cbrt().max(largest / 128.).max(1e-6);
+        let dim = [0, 1, 2].map(|k| (ext[k] / cell) as usize + 1);
+        let mut g = Grid { lo, cell, dim, cells: vec![Vec::new(); dim[0] * dim[1] * dim[2]] };
+        for (i, p) in points.iter().enumerate() {
+            let c = g.cell_of(*p);
+            g.cells[(c[2] * dim[1] + c[1]) * dim[0] + c[0]].push(i as u32);
+        }
+        g
+    }
+
+    fn cell_of(&self, p: [f32; 3]) -> [usize; 3] {
+        [0, 1, 2].map(|k| (((p[k] - self.lo[k]) / self.cell).max(0.) as usize).min(self.dim[k] - 1))
+    }
+
+    /// The nearest point: rings of cells around `p`'s until one holds a
+    /// point, then one more ring (a nearer point can sit just past it).
+    /// Points at the same place (seams) are told apart by `tie`, lowest
+    /// first.
+    fn nearest(&self, points: &[[f32; 3]], p: [f32; 3], tie: impl Fn(usize) -> f32) -> usize {
+        let c = self.cell_of(p);
+        let d2 = |q: &[f32; 3]| (0..3).map(|k| (q[k] - p[k]) * (q[k] - p[k])).sum::<f32>();
+        let (mut best, mut bd, mut bt) = (0usize, f32::MAX, f32::MAX);
+        let mut found = None;
+        for ring in 0..=self.dim.iter().copied().max().unwrap_or(1) {
+            for z in c[2].saturating_sub(ring)..=(c[2] + ring).min(self.dim[2] - 1) {
+                for y in c[1].saturating_sub(ring)..=(c[1] + ring).min(self.dim[1] - 1) {
+                    for x in c[0].saturating_sub(ring)..=(c[0] + ring).min(self.dim[0] - 1) {
+                        if [x.abs_diff(c[0]), y.abs_diff(c[1]), z.abs_diff(c[2])].into_iter().max() != Some(ring) {
+                            continue;
+                        }
+                        for &i in &self.cells[(z * self.dim[1] + y) * self.dim[0] + x] {
+                            let d = d2(&points[i as usize]);
+                            let same = (d - bd).abs() <= 1e-12 + bd * 1e-6;
+                            if d < bd && !same {
+                                (best, bd, bt) = (i as usize, d, tie(i as usize));
+                            } else if same {
+                                let t = tie(i as usize);
+                                if t < bt {
+                                    (best, bd, bt) = (i as usize, d.min(bd), t);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if bd < f32::MAX && found.is_none() {
+                found = Some(ring);
+            }
+            if found.is_some_and(|f| ring > f) {
+                break;
+            }
+        }
+        best
+    }
+}
+
+/// A normal in format 0x21's low 20 bits: octahedral, x and y 10-bit unorm.
+fn oct_decode(v: u32) -> [f32; 3] {
+    let (x, y) = ((v & 0x3ff) as f32 / 1023. * 2. - 1., ((v >> 10) & 0x3ff) as f32 / 1023. * 2. - 1.);
+    let z = 1. - x.abs() - y.abs();
+    if z < 0. {
+        normalize([(1. - y.abs()) * x.signum(), (1. - x.abs()) * y.signum(), z])
+    } else {
+        normalize([x, y, z])
+    }
+}
+
+/// The low 20 bits of [`oct_decode`]'s format for `n`.
+fn oct_encode(n: [f32; 3]) -> u32 {
+    let s = n[0].abs() + n[1].abs() + n[2].abs();
+    let (mut x, mut y) = if s > 1e-12 { (n[0] / s, n[1] / s) } else { (0., 0.) };
+    if n[2] < 0. {
+        (x, y) = ((1. - y.abs()) * x.signum(), (1. - x.abs()) * y.signum());
+    }
+    let q = |c: f32| ((c.clamp(-1., 1.) + 1.) / 2. * 1023.).round() as u32;
+    q(x) | q(y) << 10
+}
+
+/// Per-vertex tangents from texture coordinates, made perpendicular to the
+/// normals; w is 1 when (normal × tangent) points along the V direction,
+/// else -1 (glTF's convention).
+fn uv_tangents(positions: &[[f32; 3]], normals: &[[f32; 3]], uvs: &[[f32; 2]], triangles: &[[u32; 3]]) -> Vec<[f32; 4]> {
+    let n = positions.len();
+    let (mut tan, mut bit) = (vec![[0f32; 3]; n], vec![[0f32; 3]; n]);
+    for t in triangles {
+        let [i0, i1, i2] = t.map(|i| i as usize);
+        let (p0, p1, p2) = (positions[i0], positions[i1], positions[i2]);
+        let (t0, t1, t2) = (uvs[i0], uvs[i1], uvs[i2]);
+        let e1 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
+        let e2 = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
+        let (du1, dv1, du2, dv2) = (t1[0] - t0[0], t1[1] - t0[1], t2[0] - t0[0], t2[1] - t0[1]);
+        let det = du1 * dv2 - du2 * dv1;
+        if det.abs() < 1e-12 {
+            continue;
+        }
+        let r = 1. / det;
+        for i in [i0, i1, i2] {
+            for k in 0..3 {
+                tan[i][k] += (e1[k] * dv2 - e2[k] * dv1) * r;
+                bit[i][k] += (e2[k] * du1 - e1[k] * du2) * r;
+            }
+        }
+    }
+    (0..n)
+        .map(|i| {
+            let nn = normals[i];
+            let t = tan[i];
+            let d = t[0] * nn[0] + t[1] * nn[1] + t[2] * nn[2];
+            let t = normalize([t[0] - nn[0] * d, t[1] - nn[1] * d, t[2] - nn[2] * d]);
+            let c = [nn[1] * t[2] - nn[2] * t[1], nn[2] * t[0] - nn[0] * t[2], nn[0] * t[1] - nn[1] * t[0]];
+            let w = if c[0] * bit[i][0] + c[1] * bit[i][1] + c[2] * bit[i][2] < 0. { -1. } else { 1. };
+            [t[0], t[1], t[2], w]
+        })
+        .collect()
 }
 
 fn normalize(v: [f32; 3]) -> [f32; 3] {
@@ -536,5 +1058,55 @@ mod tests {
     fn rejects_junk() {
         assert!(drawable(&[0u8; 0x100], 0x100).is_err());
         assert!(fragment(&[0u8; 0x100], 0x100).is_err());
+    }
+    #[test]
+    fn meshlets_round_trip() {
+        // A strip of 300 triangles over 302 vertices: needs several meshlets.
+        let tris: Vec<[u32; 3]> = (0..300u32).map(|i| [i, i + 1, i + 2]).collect();
+        let (d, [n, t, v]) = meshlets(&tris);
+        assert_eq!(t, 300);
+        assert!(n >= 3);
+        let u32_at = |o: usize| u32::from_le_bytes(d[o..o + 4].try_into().unwrap());
+        assert_eq!(u32_at(0), 0x8000_0000 | n);
+        let (tri_at, vert_at) = (12 + 16 * n as usize, 12 + 16 * n as usize + 4 * t as usize);
+        assert_eq!(d.len(), vert_at + 2 * v as usize);
+        let mut back = Vec::new();
+        for k in 0..n as usize {
+            let w = u32_at(12 + 16 * k);
+            let (nv, nt) = ((w & 0x7f) as usize + 1, ((w >> 7) & 0x7f) as usize + 1);
+            let v0 = u16::from_le_bytes(d[16 + 16 * k..18 + 16 * k].try_into().unwrap()) as usize;
+            let t0 = u16::from_le_bytes(d[18 + 16 * k..20 + 16 * k].try_into().unwrap()) as usize;
+            for t in t0..t0 + nt {
+                let p = u32_at(tri_at + 4 * t);
+                let c = [p & 0x7f, (p >> 7) & 0x7f, (p >> 14) & 0x7f].map(|c| {
+                    assert!((c as usize) < nv);
+                    u16::from_le_bytes(d[vert_at + 2 * (v0 + c as usize)..vert_at + 2 * (v0 + c as usize) + 2].try_into().unwrap()) as u32
+                });
+                back.push(c);
+            }
+        }
+        assert_eq!(back, tris);
+    }
+
+    #[test]
+    fn normals_round_trip() {
+        for n in [[0., 0., 1.], [0., 0., -1.], [0.6, -0.8, 0.], [0.3, 0.5, -0.81], [-0.7, -0.1, 0.7]] {
+            let n = normalize(n);
+            let d = oct_decode(oct_encode(n));
+            assert!(n.iter().zip(&d).map(|(a, b)| a * b).sum::<f32>() > 0.999, "{n:?} -> {d:?}");
+            assert_eq!(oct_encode(d), oct_encode(n));
+        }
+    }
+
+    #[test]
+    fn positions_round_trip() {
+        let pts = [[-1.5, 0.25, 3.], [2., -0.75, 0.5], [0.1, 0.2, 1.7]];
+        for axes in [[0, 1, 2], [2, 1, 0], [2, 0, 1]] {
+            let q = Quantized { min: [0.; 3], scale: [1.; 3], axes }.fitted(&pts);
+            for p in pts {
+                let d = q.decode(q.encode(p));
+                assert!((0..3).all(|k| (d[k] - p[k]).abs() < 1e-3), "{p:?} -> {d:?}");
+            }
+        }
     }
 }
