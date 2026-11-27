@@ -15,11 +15,15 @@ use gpui::{
 use crate::assets::app_icon;
 use crate::data::{Asset, Library, human_size, slug};
 use crate::i18n::{self, dec, group, tr, tr_error, tr_label, trf};
+use crate::mods;
 use crate::player::{Player, Source};
 use crate::sound::{self, Clip, Voice};
 use crate::settings;
 use crate::theme::{ActiveTheme, AssetKind, Theme};
 use crate::ui::{self, Variant};
+use crate::mods::Mod;
+
+mod mods_ui;
 
 actions!(chomp, [SelectPrev, SelectNext, PageUp, PageDown, FocusSearch, Escape, Open, Replace, Extract, FindInGame, TogglePlay, ToggleFullscreen, PrevSound, NextSound]);
 
@@ -198,6 +202,10 @@ pub struct Chomp {
     /// Extraction: ask for a path each time, else write under the folder.
     extract_asks: bool,
     extract_dir: std::path::PathBuf,
+    /// The mod being made, and its last build: folder and spec.
+    modpack: Mod,
+    built: Option<(std::path::PathBuf, String)>,
+    building: bool,
 }
 
 impl Chomp {
@@ -255,6 +263,9 @@ impl Chomp {
             view_font: 12.,
             extract_asks: settings::extract_asks(),
             extract_dir: settings::extract_dir(),
+            modpack: Mod::load(),
+            built: None,
+            building: false,
         };
         if let Some(dir) = start {
             me.open_folder(dir, false, cx);
@@ -304,6 +315,7 @@ impl Chomp {
                 match lib {
                     Ok((lib, job)) => {
                         this.lib = Some(Arc::new(lib));
+                        this.sync_mod_pictures();
                         this.refs = None;
                         this.start_refs(job, cx);
                         this.selected = None;
@@ -1310,7 +1322,7 @@ impl Render for Chomp {
         let body: AnyElement = match self.screen {
             Screen::Home => self.home(&t, l, cx).into_any_element(),
             Screen::Browser => self.browser(&t, l, cx).into_any_element(),
-            Screen::Mods => empty(&t, "icons/layers.svg", tr("No mods yet"), tr("Replace an asset in the Browser to make the first one.")).into_any_element(),
+            Screen::Mods => self.mods_screen(&t, cx),
             Screen::Live => empty(&t, "icons/live.svg", tr("Game not connected"), tr("The live bridge comes in a later phase.")).into_any_element(),
             Screen::Settings => self.settings(&t, cx).into_any_element(),
         };
@@ -1375,7 +1387,7 @@ impl Render for Chomp {
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &Replace, _, cx| {
-                this.say(tr("Replace: the file picker comes with the mod project."), cx)
+                this.replace_selected(cx)
             }))
             .on_action(cx.listener(|this, _: &Extract, _, cx| this.extract(cx)))
             .on_action(cx.listener(|this, _: &TogglePlay, _, cx| this.toggle_play(cx)))
@@ -2282,7 +2294,7 @@ impl Chomp {
                     .child(self.extract_button(t, cx))
                     .children(a.modified.then(|| ui::button(t, "revert", tr("Revert"), Variant::Ghost)))
                     .child(ui::spacer())
-                    .child(ui::button(t, "replace", tr("Replace…"), Variant::Primary))
+                    .child(ui::button(t, "replace", tr("Replace…"), Variant::Primary).on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.replace_selected(cx))))
             } else {
                 // Narrow: the main action gets its own full-width row.
                 div()
@@ -2293,7 +2305,7 @@ impl Chomp {
                     .py(px(14.))
                     .border_t_1()
                     .border_color(t.border)
-                    .child(ui::button(t, "replace", tr("Replace…"), Variant::Primary).w_full())
+                    .child(ui::button(t, "replace", tr("Replace…"), Variant::Primary).w_full().on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.replace_selected(cx))))
                     .child(
                         div()
                             .flex()
@@ -3032,6 +3044,22 @@ struct ModelView {
     area: Rc<Cell<Area>>,
     /// The mouse's last position while dragging.
     drag: Option<gpui::Point<Pixels>>,
+    /// The textures its materials use, and the one picked in the list.
+    textures: Vec<ModelTex>,
+    tex_sel: usize,
+}
+
+/// A texture a model's materials use, from the texture database.
+#[derive(Clone)]
+struct ModelTex {
+    hash: u64,
+    width: u32,
+    height: u32,
+    format: &'static str,
+    /// Stored in sRGB: a color texture (the others are normals and masks).
+    color: bool,
+    /// Its data can be read (and so replaced).
+    readable: bool,
 }
 
 /// Bounds, scale and background (sRGB).
@@ -3043,12 +3071,29 @@ fn is_model(a: &Asset) -> bool {
 
 /// Reads and decodes a whole drawable or fragment, with its materials'
 /// color textures.
-fn load_model(lib: &Library, a: &Asset) -> Result<chomp_render::Model, String> {
+fn load_model(lib: &Library, a: &Asset) -> Result<(chomp_render::Model, Vec<ModelTex>), String> {
     let raw = chomp_vfs::read_stored(&lib.file_path(a), a.offset, a.stored).map_err(|e| e.to_string())?;
     let b = chomp_vfs::decode(&raw, a.size).map_err(|e| tr_error(&e.0))?;
     let m = if a.format.contains("fragment") { chomp_vfs::mesh::fragment(&b, a.size as usize) } else { chomp_vfs::mesh::drawable(&b, a.size as usize) }.map_err(|e| tr_error(&e))?;
     let textures = m.materials.iter().map(|mat| color_texture(lib, &mat.textures)).collect();
-    Ok(chomp_render::Model { positions: m.positions, normals: m.normals, uvs: m.uvs, indices: m.indices, parts: m.parts.iter().map(|p| (p.start, p.count, p.shader)).collect(), textures })
+    let mut used: Vec<ModelTex> = Vec::new();
+    for &h in m.materials.iter().flat_map(|mat| mat.textures.iter()) {
+        if h == 0 || used.iter().any(|t| t.hash == h) {
+            continue;
+        }
+        let Some((store, i)) = lib.ttdb.find(h) else { continue };
+        let t = store.texture(i);
+        let format = chomp_vfs::texture::Codec::of(t.format).map_or("?", |c| c.name());
+        used.push(ModelTex { hash: h, width: t.width, height: t.height, format, color: is_srgb(t.format), readable: store.readable(i) });
+    }
+    // Color textures first, the biggest first.
+    used.sort_by_key(|t| (!t.color, std::cmp::Reverse(t.width as u64 * t.height as u64)));
+    let model = chomp_render::Model { positions: m.positions, normals: m.normals, uvs: m.uvs, indices: m.indices, parts: m.parts.iter().map(|p| (p.start, p.count, p.shader)).collect(), textures };
+    Ok((model, used))
+}
+
+fn is_srgb(format: u32) -> bool {
+    matches!(format, 29 | 72 | 78 | 99)
 }
 
 /// Largest side a model's texture is kept at.
@@ -3059,12 +3104,17 @@ const MODEL_TEXTURE_SIDE: u32 = 2048;
 /// one takes its color from elsewhere (its parameters).
 fn color_texture(lib: &Library, slots: &[u64]) -> Option<Arc<chomp_render::Image>> {
     let found: Vec<(u64, &chomp_vfs::ttdb::Store, usize)> = slots.iter().filter(|&&h| h != 0).filter_map(|&h| lib.ttdb.find(h).map(|(s, i)| (h, s, i))).collect();
-    let srgb = |f: u32| matches!(f, 29 | 72 | 78 | 99);
-    let &(hash, store, i) = found.iter().find(|(_, s, i)| srgb(s.texture(*i).format))?;
+    let &(hash, store, i) = found.iter().find(|(_, s, i)| is_srgb(s.texture(*i).format))?;
     if let Some(img) = lib.model_textures.lock().unwrap().get(&hash) {
         return img.clone();
     }
-    let img = decode_model_texture(store, i).map(Arc::new);
+    let picture = lib.mod_pictures.lock().unwrap().get(&hash).cloned();
+    let t = store.texture(i);
+    let img = match picture.and_then(|p| mods::picture(&p, t.width, t.height).ok()) {
+        Some((rgba, _)) => Some(shrink(rgba, t.width, t.height)),
+        None => decode_model_texture(store, i),
+    }
+    .map(Arc::new);
     lib.model_textures.lock().unwrap().insert(hash, img.clone());
     img
 }
@@ -3075,23 +3125,16 @@ fn decode_model_texture(store: &chomp_vfs::ttdb::Store, i: usize) -> Option<chom
     let codec = texture::Codec::of(t.format)?;
     let layout = texture::Layout::tiled(&t, codec).ok()?;
     let pixels = store.pixels(i, 256 << 20).ok()?;
-    let mut rgba = texture::picture(&pixels, &t, codec, &layout).ok()?;
-    let (mut w, mut h) = (t.width, t.height);
-    // Halve big ones (box filter) to bound memory.
+    let rgba = texture::picture(&pixels, &t, codec, &layout).ok()?;
+    Some(shrink(rgba, t.width, t.height))
+}
+
+/// Halves a picture (box filter) until it fits [`MODEL_TEXTURE_SIDE`], to bound memory.
+fn shrink(mut rgba: Vec<u8>, mut w: u32, mut h: u32) -> chomp_render::Image {
     while w.max(h) > MODEL_TEXTURE_SIDE && w > 1 && h > 1 {
-        let (nw, nh) = (w / 2, h / 2);
-        let mut next = vec![0u8; (nw * nh * 4) as usize];
-        for y in 0..nh {
-            for x in 0..nw {
-                for c in 0..4 {
-                    let at = |xx: u32, yy: u32| rgba[((yy * w + xx) * 4 + c) as usize] as u32;
-                    next[((y * nw + x) * 4 + c) as usize] = ((at(2 * x, 2 * y) + at(2 * x + 1, 2 * y) + at(2 * x, 2 * y + 1) + at(2 * x + 1, 2 * y + 1)) / 4) as u8;
-                }
-            }
-        }
-        (rgba, w, h) = (next, nw, nh);
+        (rgba, w, h) = chomp_vfs::texture::halve(&rgba, w, h);
     }
-    Some(chomp_render::Image { width: w, height: h, rgba })
+    chomp_render::Image { width: w, height: h, rgba }
 }
 
 impl Chomp {
@@ -3118,6 +3161,8 @@ impl Chomp {
             error: None,
             area: Default::default(),
             drag: None,
+            textures: Vec::new(),
+            tex_sel: 0,
         });
         cx.spawn(async move |this, cx| {
             let a = lib.assets[id as usize].clone();
@@ -3127,7 +3172,8 @@ impl Chomp {
                     let Some(m) = this.model.as_mut().filter(|m| m.id == id) else { return false };
                     let ok = decoded.is_ok();
                     match decoded {
-                        Ok(model) => {
+                        Ok((model, used)) => {
+                            m.textures = used;
                             m.info = Some(Ok((model.positions.len(), model.indices.len() / 3, model.parts.len())));
                             m.shown = this.renderer.get_or_insert_with(chomp_render::Viewer::new).show(Arc::new(model));
                         }
@@ -3314,6 +3360,7 @@ impl Chomp {
                     .text_size(px(11.))
                     .text_color(t.text_faint),
             )
+            .child(self.model_textures(t, m, cx))
             .into_any_element()
     }
 }

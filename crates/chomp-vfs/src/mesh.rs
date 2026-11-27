@@ -59,6 +59,11 @@ pub struct Mesh {
     pub parts: Vec<Part>,
     /// The drawable's shaders, by [`Part::shader`].
     pub materials: Vec<Material>,
+    /// Skinning, one per position (all zero for a geometry without it): up
+    /// to 8 bone numbers, into the geometry's own range of
+    /// [`Part::bones`], and their weights, which add up to 255.
+    pub joints: Vec<[u8; 8]>,
+    pub weights: Vec<[u8; 8]>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -74,6 +79,8 @@ pub struct Part {
     pub count: u32,
     /// The drawable's shader the geometry is drawn with.
     pub shader: u16,
+    /// How many bone numbers the geometry's skinning uses (0 when unskinned).
+    pub bones: u16,
 }
 
 impl Mesh {
@@ -173,6 +180,75 @@ pub fn fragment(b: &[u8], virtual_size: usize) -> Result<Mesh, String> {
     let r = Res { b, virt_end: virtual_size.min(b.len()), phys: virtual_size & !0xf };
     let d = r.virt(0x18).ok_or("fragment without a drawable")?;
     drawable_at(&r, d)
+}
+
+/// Where a geometry's data sits in the decoded resource.
+#[derive(Debug, Clone)]
+pub struct Layout {
+    /// The drawable's offset and its u64 at 0x18 (a skeleton, when set).
+    pub drawable: usize,
+    pub skeleton: u64,
+    pub vertex_buffer: usize,
+    /// Vertex data (the 24 stream slots, then the streams) and index data.
+    pub vertices: usize,
+    pub index: usize,
+    /// The slots' words, `offset << 7 | format`.
+    pub slots: [u32; 24],
+}
+
+/// Every high detail geometry's [`Layout`], for a drawable or a fragment.
+pub fn layout(b: &[u8], virtual_size: usize, fragment: bool) -> Result<Vec<Layout>, String> {
+    let r = Res { b, virt_end: virtual_size.min(b.len()), phys: virtual_size & !0xf };
+    let d = if fragment { r.virt(0x18).ok_or("fragment without a drawable")? } else { 0 };
+    layout_at(&r, d)
+}
+
+/// [`layout`] of the drawable at `at` (one of [`find_drawables`]).
+pub fn layout_in(b: &[u8], virtual_size: usize, at: usize) -> Result<Vec<Layout>, String> {
+    let r = Res { b, virt_end: virtual_size.min(b.len()), phys: virtual_size & !0xf };
+    layout_at(&r, at)
+}
+
+fn layout_at(r: &Res, d: usize) -> Result<Vec<Layout>, String> {
+    let models = r.virt(d + 0x50).and_then(|l| r.list(l)).ok_or("drawable without models")?;
+    let mut out = Vec::new();
+    for m in models {
+        for at in r.list(m + 8).ok_or("invalid model")? {
+            let vb = r.virt(at + 8).ok_or("geometry without a vertex buffer")?;
+            let vertices = r.phys(vb + 0x18).ok_or("vertex data outside the physical part")?;
+            let ib = r.virt(at + 0x40).and_then(|x| r.virt(x)).ok_or("geometry without an index buffer")?;
+            let index = r.phys(ib + 0x18).ok_or("index data outside the physical part")?;
+            let mut slots = [0u32; 24];
+            for (k, s) in slots.iter_mut().enumerate() {
+                *s = r.u32(vertices + 4 * k).unwrap_or(0);
+            }
+            out.push(Layout { drawable: d, skeleton: r.u64(d + 0x18).unwrap_or(0), vertex_buffer: vb, vertices, index, slots });
+        }
+    }
+    Ok(out)
+}
+
+/// Offsets in the virtual part that something points at and that read as a
+/// drawable with geometry: the drawables inside other resources
+/// (dictionaries, peds), found by trying.
+pub fn find_drawables(b: &[u8], virtual_size: usize) -> Vec<(usize, usize)> {
+    let r = Res { b, virt_end: virtual_size.min(b.len()), phys: virtual_size & !0xf };
+    let mut targets: Vec<usize> = (0..r.virt_end.saturating_sub(8)).step_by(8).filter_map(|o| r.virt(o)).filter(|t| t % 16 == 0).collect();
+    targets.sort();
+    targets.dedup();
+    targets
+        .into_iter()
+        .filter_map(|t| {
+            let m = std::panic::catch_unwind(|| drawable_at(&r, t)).ok()?.ok()?;
+            (m.indices.len() >= 3).then_some((t, m.indices.len() / 3))
+        })
+        .collect()
+}
+
+/// The drawable at `at` of a decoded resource, as [`drawable`] does.
+pub fn drawable_in(b: &[u8], virtual_size: usize, at: usize) -> Result<Mesh, String> {
+    let r = Res { b, virt_end: virtual_size.min(b.len()), phys: virtual_size & !0xf };
+    drawable_at(&r, at)
 }
 
 fn drawable_at(r: &Res, at: usize) -> Result<Mesh, String> {
@@ -298,7 +374,7 @@ fn geometry(r: &Res, at: usize, shader: u16, mesh: &mut Mesh) -> Result<(), Stri
     }
     let start = mesh.indices.len() as u32;
     mesh.indices.extend(local.iter().map(|i| i + base));
-    mesh.parts.push(Part { start, count: local.len() as u32, shader });
+    mesh.parts.push(Part { start, count: local.len() as u32, shader, bones: r.u16(at + 0x2c).unwrap_or(0) });
 
     // Normals: given (10:10:10 unorm or f32 × 3), else from the faces.
     match slot(2) {
@@ -331,6 +407,38 @@ fn geometry(r: &Res, at: usize, shader: u16, mesh: &mut Mesh) -> Result<(), Stri
             Some((at, _)) => [r.u16(at + 4 * i).unwrap() as i16 as f32 / 8192., r.u16(at + 4 * i + 2).unwrap() as i16 as f32 / 8192.],
             None => [0., 0.],
         });
+    }
+
+    // Skinning: weights in slots 6 and 7 (format 0x26, u8 x 4 each, largest
+    // first), bone numbers in slots 8 and 9 (format 0x25, u8 x 4; or 0x0c,
+    // 16 bytes a vertex, the number in each u32's top byte).
+    let quad = |k: usize, f: u32, i: usize| -> Option<[u8; 4]> {
+        let (at, g) = slot(k)?;
+        match (g, f) {
+            (0x26, 0x26) | (0x25, 0x25) => Some(r.u32(at + 4 * i)?.to_le_bytes()),
+            (0x0c, 0x25) => {
+                let mut q = [0u8; 4];
+                for (j, x) in q.iter_mut().enumerate() {
+                    *x = (r.u32(at + 16 * i + 4 * j)? >> 24) as u8;
+                }
+                Some(q)
+            }
+            _ => None,
+        }
+    };
+    let skinned = quad(6, 0x26, 0).is_some() && quad(8, 0x25, 0).is_some();
+    for i in 0..nverts {
+        let (mut j, mut w) = ([0u8; 8], [0u8; 8]);
+        if skinned {
+            for (half, (wk, jk)) in [(6, 8), (7, 9)].into_iter().enumerate() {
+                if let (Some(wq), Some(jq)) = (quad(wk, 0x26, i), quad(jk, 0x25, i)) {
+                    w[4 * half..4 * half + 4].copy_from_slice(&wq);
+                    j[4 * half..4 * half + 4].copy_from_slice(&jq);
+                }
+            }
+        }
+        mesh.joints.push(j);
+        mesh.weights.push(w);
     }
     Ok(())
 }

@@ -9,3 +9,4 @@ repository.workspace = true
 bcdec_rs = "0.2.1"
 flate2 = "1"
 rayon = "1"
+zopfli = "0.8"

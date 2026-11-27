@@ -6,6 +6,7 @@ mod app;
 mod assets;
 mod data;
 mod i18n;
+mod mods;
 mod player;
 mod settings;
 mod sound;

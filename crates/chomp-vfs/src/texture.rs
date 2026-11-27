@@ -407,6 +407,65 @@ pub fn picture(pixels: &[u8], t: &Texture, c: Codec, layout: &Layout) -> Result<
     Ok(out)
 }
 
+/// Writes `rgba` (`width` × `height` of mip 0, 8 bits a channel) into
+/// `pixels` as mip 0 of `t`, the other way from [`picture`].
+pub fn write(pixels: &mut [u8], t: &Texture, c: Codec, layout: &Layout, rgba: &[u8]) -> Result<(), String> {
+    let (w, h) = (t.width as usize, t.height as usize);
+    if rgba.len() != w * h * 4 {
+        return Err("picture size does not match the texture".into());
+    }
+    let eb = layout.element_bytes as usize;
+    let mut put = |x: u32, y: u32, e: &[u8]| -> Result<(), String> {
+        let a = layout.address(x, y);
+        pixels.get_mut(a..a + eb).ok_or_else(|| "truncated pixel data".to_string())?.copy_from_slice(e);
+        Ok(())
+    };
+    let n = c.block() as usize;
+    for by in 0..layout.rows as usize {
+        for bx in 0..layout.cols as usize {
+            // Texels past the edge repeat the last row and column.
+            let mut block: crate::encode::Block = [[0; 4]; 16];
+            for (i, px) in block.iter_mut().enumerate().take(n * n) {
+                let (x, y) = ((bx * n + i % n).min(w - 1), (by * n + i / n).min(h - 1));
+                px.copy_from_slice(&rgba[(y * w + x) * 4..][..4]);
+            }
+            put(bx as u32, by as u32, &crate::encode::element(c, &block)?)?;
+        }
+    }
+    Ok(())
+}
+
+/// Halves a picture (box filter), for the next mip.
+pub fn halve(rgba: &[u8], w: u32, h: u32) -> (Vec<u8>, u32, u32) {
+    let (nw, nh) = ((w / 2).max(1), (h / 2).max(1));
+    let mut out = vec![0u8; (nw * nh * 4) as usize];
+    for y in 0..nh {
+        for x in 0..nw {
+            for c in 0..4 {
+                let at = |xx: u32, yy: u32| rgba[((yy.min(h - 1) * w + xx.min(w - 1)) * 4 + c) as usize] as u32;
+                let sum = at(2 * x, 2 * y) + at(2 * x + 1, 2 * y) + at(2 * x, 2 * y + 1) + at(2 * x + 1, 2 * y + 1);
+                out[((y * nw + x) * 4 + c) as usize] = ((sum + 2) / 4) as u8;
+            }
+        }
+    }
+    (out, nw, nh)
+}
+
+/// Mip `level` of `t` described as a texture of its own: in the tiled
+/// layouts the mips from `level` on are laid out as such a texture's.
+pub fn mip(t: &Texture, level: u32) -> Texture {
+    Texture {
+        hash: t.hash,
+        width: (t.width >> level).max(1),
+        height: (t.height >> level).max(1),
+        depth: t.depth,
+        mips: t.mips - level,
+        format: t.format,
+        swizzle: t.swizzle,
+        data: t.data,
+    }
+}
+
 fn f16_to_f32(h: u16) -> f32 {
     let (s, e, m) = ((h >> 15) as u32, ((h >> 10) & 0x1f) as u32, (h & 0x3ff) as u32);
     let v = match e {
