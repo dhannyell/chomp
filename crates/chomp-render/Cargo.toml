@@ -1,0 +1,17 @@
+[package]
+name = "chomp-render"
+description = "Chomp: offscreen 3D preview of meshes (wgpu), read back as pictures"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+wgpu = "30"
+glam = "0.34"
+bytemuck = { version = "1.25", features = ["derive"] }
+pollster = "1.0"
+
+[dev-dependencies]
+chomp-vfs = { path = "../chomp-vfs" }
+image = { version = "0.25", default-features = false, features = ["png"] }

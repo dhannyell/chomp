@@ -181,7 +181,7 @@ fn tree(ix: &Index) -> Tree {
             bytes: a.bytes,
             indexed: matches!(a.status, Status::Ok),
             error: match &a.status {
-                Status::Error(e) => Some(e.clone().into()),
+                Status::Error(e) => Some(crate::i18n::tr_error(e).into()),
                 _ => None,
             },
             last: 0,

@@ -2,7 +2,7 @@
 //! the picture in step with the audio actually played (or the wall clock when
 //! there is none) and leaves the latest picture, as BGRA, for the UI.
 
-use crate::i18n::{tr, trf};
+use crate::i18n::{tr, tr_error, trf};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
@@ -28,8 +28,8 @@ impl Source {
                 return Ok(Self::Mapped { map, start, len });
             }
         }
-        let raw = chomp_vfs::read_stored(file, offset, stored).map_err(|e| e.to_string())?;
-        chomp_vfs::decode(&raw, size).map(Self::Owned).map_err(|e| e.0)
+        let raw = chomp_vfs::read_stored(file, offset, stored).map_err(|e| tr_error(&e.to_string()))?;
+        chomp_vfs::decode(&raw, size).map(Self::Owned).map_err(|e| tr_error(&e.0))
     }
 
     fn bytes(&self) -> &[u8] {

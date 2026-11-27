@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/chomp-gui", "crates/chomp-vfs"]
+members = ["crates/chomp-gui", "crates/chomp-render", "crates/chomp-vfs"]
 # Spikes are standalone experiments with their own lockfiles.
 exclude = ["spikes"]
 

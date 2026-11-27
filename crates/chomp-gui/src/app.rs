@@ -14,7 +14,7 @@ use gpui::{
 
 use crate::assets::app_icon;
 use crate::data::{Asset, Library, human_size, slug};
-use crate::i18n::{self, dec, group, tr, tr_label, trf};
+use crate::i18n::{self, dec, group, tr, tr_error, tr_label, trf};
 use crate::player::{Player, Source};
 use crate::sound::{self, Clip, Voice};
 use crate::settings;
@@ -161,6 +161,10 @@ pub struct Chomp {
     video: Option<Video>,
     /// The selected sound bank and the sound being shown.
     sounds: Option<Sounds>,
+    /// The selected model's 3D view, and the GPU thread that draws it
+    /// (started on the first model, kept for the next ones).
+    model: Option<ModelView>,
+    renderer: Option<chomp_render::Viewer>,
     /// Pictures to take out of the window's atlas on the next frame.
     stale: Vec<Arc<RenderImage>>,
     extracting: usize,
@@ -227,6 +231,8 @@ impl Chomp {
             preview_for: None,
             video: None,
             sounds: None,
+            model: None,
+            renderer: None,
             fullscreen: false,
             stale: Vec::new(),
             extracting: 0,
@@ -306,7 +312,7 @@ impl Chomp {
                         this.set_preview(None, cx);
                         this.preview_for = None;
                     }
-                    Err(e) => this.folder_error = Some(e.into()),
+                    Err(e) => this.folder_error = Some(tr_error(&e).into()),
                 }
                 this.refilter();
                 // CHOMP_EXTRACT=1 extracts the first result once loaded (development).
@@ -725,7 +731,7 @@ impl Preview {
         let raw_len = if whole { a.stored } else { a.stored.min(want + want / 4 + 64) };
         let decoded = chomp_vfs::read_stored(&path, a.offset, raw_len)
             .map_err(|e| e.to_string())
-            .and_then(|raw| chomp_vfs::decode(&raw, want).map_err(|e| e.0));
+            .and_then(|raw| chomp_vfs::decode(&raw, want).map_err(|e| tr_error(&e.0)));
         match decoded {
             Ok(b) => {
                 let (lines, note) = if chomp_vfs::rbf::is_rbf(&b) {
@@ -748,7 +754,7 @@ impl Preview {
                 let (textures, lines, note) = if a.kind == AssetKind::Texture && whole {
                     match chomp_vfs::texture::dictionary(&b, a.size as usize) {
                         Ok(t) => (Some(Arc::new(t)), None, None),
-                        Err(e) => (None, None, Some(trf("Texture dictionary unreadable: {}", &[&e]).into())),
+                        Err(e) => (None, None, Some(trf("Texture dictionary unreadable: {}", &[&tr_error(&e)]).into())),
                     }
                 } else {
                     (None, lines, note)
@@ -900,7 +906,11 @@ impl Chomp {
         }
         self.sounds = None;
         self.drop_texture();
+        self.drop_model();
         let (Some(id), Some(lib)) = (id, self.lib.clone()) else { return };
+        if is_model(&lib.assets[id as usize]) {
+            self.start_model(id, lib.clone(), cx);
+        }
         if lib.assets[id as usize].format.as_ref() == "Bink 2" {
             self.start_video(id, lib.clone(), cx);
         }
@@ -965,7 +975,7 @@ impl Chomp {
                 .await;
             this.update(cx, |this, cx| {
                 match this.tex.as_mut().filter(|t| t.id == id && t.index == index) {
-                    Some(t) => t.image = Some(img.map_err(SharedString::from)),
+                    Some(t) => t.image = Some(img.map_err(|e| SharedString::from(tr_error(&e)))),
                     None => {
                         if let Ok(img) = img {
                             this.stale.push(img);
@@ -1223,8 +1233,8 @@ impl Chomp {
             let r = cx
                 .background_executor()
                 .spawn(async move {
-                    let raw = chomp_vfs::read_stored(&path, a.offset, a.stored).map_err(|e| e.to_string())?;
-                    let data = chomp_vfs::decode(&raw, a.size).map_err(|e| e.0)?;
+                    let raw = chomp_vfs::read_stored(&path, a.offset, a.stored).map_err(|e| tr_error(&e.to_string()))?;
+                    let data = chomp_vfs::decode(&raw, a.size).map_err(|e| tr_error(&e.0))?;
                     if let Some(d) = out.parent() {
                         std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
                     }
@@ -2393,6 +2403,11 @@ impl Chomp {
                 return note(tr("Opening video…").into(), t.text_faint);
             }
         }
+        if self.detail_tab == 0 {
+            if let Some(m) = self.model.as_ref().filter(|m| Some(m.id) == id) {
+                return self.model_view(t, m, cx);
+            }
+        }
         let Some(p) = self.shown_preview() else { return note(tr("Reading…").into(), t.text_faint) };
         if let Some(e) = p.error.clone() {
             return note(e, t.danger);
@@ -2995,6 +3010,258 @@ struct Video {
     bar: Rc<Cell<Bounds<Pixels>>>,
     /// Position, paused and failed as last drawn.
     seen: (u32, bool, bool),
+}
+
+/// A model shown in 3D: decoded off the UI thread, drawn by the renderer's
+/// thread whenever the view changes.
+struct ModelView {
+    id: u32,
+    /// Vertices, triangles and parts once decoded, or why it was not.
+    info: Option<Result<(usize, usize, usize), SharedString>>,
+    /// The renderer's number for it.
+    shown: u64,
+    view: chomp_render::View,
+    /// What the renderer was last asked to draw.
+    sent: Option<chomp_render::View>,
+    image: Option<Arc<RenderImage>>,
+    /// GPU time of the shown picture.
+    ms: f32,
+    /// Why nothing can be drawn.
+    error: Option<SharedString>,
+    /// Where the picture was laid out, the window's scale and the background.
+    area: Rc<Cell<Area>>,
+    /// The mouse's last position while dragging.
+    drag: Option<gpui::Point<Pixels>>,
+}
+
+/// Bounds, scale and background (sRGB).
+type Area = (Bounds<Pixels>, f32, [f32; 3]);
+
+fn is_model(a: &Asset) -> bool {
+    a.format.contains("drawable") || a.format.contains("fragment")
+}
+
+/// Reads and decodes a whole drawable or fragment.
+fn load_model(path: &std::path::Path, a: &Asset) -> Result<chomp_render::Model, String> {
+    let raw = chomp_vfs::read_stored(path, a.offset, a.stored).map_err(|e| e.to_string())?;
+    let b = chomp_vfs::decode(&raw, a.size).map_err(|e| tr_error(&e.0))?;
+    let m = if a.format.contains("fragment") { chomp_vfs::mesh::fragment(&b, a.size as usize) } else { chomp_vfs::mesh::drawable(&b, a.size as usize) }.map_err(|e| tr_error(&e))?;
+    Ok(chomp_render::Model { positions: m.positions, normals: m.normals, indices: m.indices, parts: m.parts.iter().map(|p| (p.start, p.count, p.shader)).collect() })
+}
+
+impl Chomp {
+    fn drop_model(&mut self) {
+        if let Some(m) = self.model.take() {
+            self.stale.extend(m.image);
+        }
+        if let Some(r) = self.renderer.as_ref() {
+            r.clear();
+        }
+    }
+
+    /// Decodes the model off the UI thread, hands it to the renderer, then
+    /// keeps the renderer told of the view and takes its pictures.
+    fn start_model(&mut self, id: u32, lib: Arc<Library>, cx: &mut Context<Self>) {
+        self.model = Some(ModelView {
+            id,
+            info: None,
+            shown: 0,
+            view: Default::default(),
+            sent: None,
+            image: None,
+            ms: 0.,
+            error: None,
+            area: Default::default(),
+            drag: None,
+        });
+        cx.spawn(async move |this, cx| {
+            let a = lib.assets[id as usize].clone();
+            let path = lib.file_path(&a);
+            let decoded = cx.background_executor().spawn(async move { load_model(&path, &a) }).await;
+            let ok = this
+                .update(cx, |this, cx| {
+                    let Some(m) = this.model.as_mut().filter(|m| m.id == id) else { return false };
+                    let ok = decoded.is_ok();
+                    match decoded {
+                        Ok(model) => {
+                            m.info = Some(Ok((model.positions.len(), model.indices.len() / 3, model.parts.len())));
+                            m.shown = this.renderer.get_or_insert_with(chomp_render::Viewer::new).show(Arc::new(model));
+                        }
+                        Err(e) => m.info = Some(Err(e.into())),
+                    }
+                    cx.notify();
+                    ok
+                })
+                .unwrap_or(false);
+            if !ok {
+                return;
+            }
+            loop {
+                cx.background_executor().timer(std::time::Duration::from_millis(8)).await;
+                if !this.update(cx, |this, cx| this.poll_model(id, cx)).unwrap_or(false) {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Sends the view if it changed and takes a new picture; false once the
+    /// model is no longer shown.
+    fn poll_model(&mut self, id: u32, cx: &mut Context<Self>) -> bool {
+        let Some(m) = self.model.as_mut().filter(|m| m.id == id) else { return false };
+        let Some(r) = self.renderer.as_ref() else { return false };
+        let (b, scale, bg) = m.area.get();
+        let mut v = m.view;
+        v.width = ((f32::from(b.size.width) * scale).round() as u32).min(4096);
+        v.height = ((f32::from(b.size.height) * scale).round() as u32).min(4096);
+        v.background = bg;
+        if m.sent != Some(v) {
+            r.view(v);
+            m.sent = Some(v);
+        }
+        let mut changed = false;
+        if let Some(f) = r.take_frame().filter(|f| f.model == m.shown)
+            && let Some(img) = image::RgbaImage::from_raw(f.width, f.height, f.bgra)
+        {
+            if let Some(old) = m.image.replace(Arc::new(RenderImage::new(vec![image::Frame::new(img)]))) {
+                self.stale.push(old);
+            }
+            m.ms = f.ms;
+            changed = true;
+        }
+        if m.error.is_none()
+            && let Some(e) = r.error()
+        {
+            m.error = Some(e.into());
+            changed = true;
+        }
+        if changed {
+            cx.notify();
+        }
+        true
+    }
+
+    fn model_view(&self, t: &Theme, m: &ModelView, cx: &mut Context<Self>) -> AnyElement {
+        let frame = || div().flex_1().min_h(px(160.)).rounded(px(2.)).bg(t.bg_raised).overflow_hidden();
+        let note = |text: SharedString, color| frame().p(px(12.)).child(div().text_color(color).text_size(px(12.)).child(text)).into_any_element();
+        let (verts, tris, parts) = match &m.info {
+            None => return note(tr("Reading model…").into(), t.text_faint),
+            Some(Err(e)) => return note(e.clone(), t.danger),
+            Some(Ok(n)) => *n,
+        };
+        if let Some(e) = m.error.clone() {
+            return note(trf("3D preview unavailable: {}", &[&e]).into(), t.danger);
+        }
+        let img = m.image.clone();
+        let area = m.area.clone();
+        let bg = gpui::Rgba::from(t.bg_raised);
+        let bg = [bg.r, bg.g, bg.b];
+        let picture = canvas(
+            move |b, window, _| area.set((b, window.scale_factor(), bg)),
+            move |bounds, _, window, _| {
+                let Some(img) = img else { return };
+                let sz = img.size(0);
+                let (iw, ih) = (i32::from(sz.width) as f32, i32::from(sz.height) as f32);
+                let (bw, bh) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
+                if iw <= 0. || ih <= 0. {
+                    return;
+                }
+                // While resizing the picture lags a frame: fit it, centered.
+                let k = (bw / iw).min(bh / ih);
+                let (w, h) = (iw * k, ih * k);
+                let origin = point(bounds.origin.x + px((bw - w) / 2.), bounds.origin.y + px((bh - h) / 2.));
+                let _ = window.paint_image(Bounds::new(origin, size(px(w), px(h))), Corners::default(), img, 0, false);
+            },
+        )
+        .size_full();
+        let grab = |this: &mut Self, e: &gpui::MouseDownEvent, _: &mut Window, _: &mut Context<Self>| {
+            if let Some(m) = this.model.as_mut() {
+                m.drag = Some(e.position);
+            }
+        };
+        let release = |this: &mut Self, _: &gpui::MouseUpEvent, _: &mut Window, _: &mut Context<Self>| {
+            if let Some(m) = this.model.as_mut() {
+                m.drag = None;
+            }
+        };
+        let materials = m.view.materials;
+        div()
+            .flex_1()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .min_h(px(200.))
+            .child(
+                frame()
+                    .id("model")
+                    .child(picture)
+                    .on_mouse_down(gpui::MouseButton::Left, cx.listener(grab))
+                    .on_mouse_down(gpui::MouseButton::Right, cx.listener(grab))
+                    .on_mouse_up(gpui::MouseButton::Left, cx.listener(release))
+                    .on_mouse_up(gpui::MouseButton::Right, cx.listener(release))
+                    .on_mouse_move(cx.listener(|this, e: &gpui::MouseMoveEvent, _, cx| {
+                        let Some(m) = this.model.as_mut() else { return };
+                        let (Some(last), Some(button)) = (m.drag, e.pressed_button) else {
+                            m.drag = None;
+                            return;
+                        };
+                        m.drag = Some(e.position);
+                        let (dx, dy) = (f32::from(e.position.x - last.x), f32::from(e.position.y - last.y));
+                        match button {
+                            gpui::MouseButton::Left => {
+                                m.view.yaw -= dx * 0.01;
+                                m.view.pitch = (m.view.pitch + dy * 0.01).clamp(-1.55, 1.55);
+                            }
+                            gpui::MouseButton::Right => {
+                                // Radii per pixel at the point looked at (40° field of view).
+                                let k = 2.13 * m.view.zoom / f32::from(m.area.get().0.size.height).max(1.);
+                                m.view.pan[0] -= dx * k;
+                                m.view.pan[1] += dy * k;
+                            }
+                            _ => return,
+                        }
+                        let id = m.id;
+                        this.poll_model(id, cx);
+                    }))
+                    .on_scroll_wheel(cx.listener(|this, e: &gpui::ScrollWheelEvent, _, cx| {
+                        let Some(m) = this.model.as_mut() else { return };
+                        let dy = f32::from(e.delta.pixel_delta(px(20.)).y);
+                        m.view.zoom = (m.view.zoom * (-dy * 0.002).exp()).clamp(0.02, 20.);
+                        let id = m.id;
+                        this.poll_model(id, cx);
+                    })),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .child(ui::button(t, "model-reset", tr("Reset view"), Variant::Secondary).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        if let Some(m) = this.model.as_mut() {
+                            m.view = chomp_render::View { materials: m.view.materials, ..Default::default() };
+                            let id = m.id;
+                            this.poll_model(id, cx);
+                        }
+                    })))
+                    .child(
+                        ui::button(t, "model-materials", if materials { tr("Plain") } else { tr("Color by material") }, Variant::Ghost).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            if let Some(m) = this.model.as_mut() {
+                                m.view.materials = !m.view.materials;
+                                let id = m.id;
+                                this.poll_model(id, cx);
+                            }
+                        })),
+                    )
+                    .child(div().flex_1().text_size(px(11.)).text_color(t.text_faint).child(tr("Drag to turn · right-drag to move · wheel to zoom"))),
+            )
+            .child(
+                ui::mono(t, trf("{} vertices · {} triangles · {} parts · {} ms", &[&group(verts), &group(tris), &group(parts), &dec(m.ms as f64, 1)]))
+                    .text_size(px(11.))
+                    .text_color(t.text_faint),
+            )
+            .into_any_element()
+    }
 }
 
 struct TexView {

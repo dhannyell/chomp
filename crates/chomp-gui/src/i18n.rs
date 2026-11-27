@@ -127,6 +127,109 @@ pub fn tr_label_in(l: Lang, s: &str) -> String {
         .join(" · ")
 }
 
+/// An error message from chomp-vfs in the active language: its English
+/// template is found in [`ERRORS`] and the parts that vary are kept.
+pub fn tr_error(s: &str) -> String {
+    if lang() == Lang::En {
+        return s.to_string();
+    }
+    // Longer templates first, so "block +{}: zlib stream does not end" wins over "block +{}: {}".
+    let mut by_len: Vec<&(&str, &str)> = ERRORS.iter().collect();
+    by_len.sort_by_key(|(en, _)| std::cmp::Reverse(en.len()));
+    for (en, pt) in by_len {
+        if let Some(args) = matches(en, s) {
+            let mut out = String::new();
+            let mut args = args.into_iter();
+            let mut rest = *pt;
+            while let Some(i) = rest.find("{}") {
+                out.push_str(&rest[..i]);
+                out.push_str(args.next().unwrap_or_default());
+                rest = &rest[i + 2..];
+            }
+            out.push_str(rest);
+            return out;
+        }
+    }
+    s.to_string()
+}
+
+/// The parts of `s` that fill `template`'s `{}`s, when `s` follows it.
+fn matches<'a>(template: &str, s: &'a str) -> Option<Vec<&'a str>> {
+    let pieces: Vec<&str> = template.split("{}").collect();
+    let mut rest = s.strip_prefix(pieces[0])?;
+    let mut args = Vec::new();
+    for (k, piece) in pieces.iter().enumerate().skip(1) {
+        let at = if k == pieces.len() - 1 {
+            if !rest.ends_with(piece) {
+                return None;
+            }
+            rest.len() - piece.len()
+        } else {
+            rest.find(piece)?
+        };
+        args.push(&rest[..at]);
+        rest = &rest[at + piece.len()..];
+    }
+    (pieces.len() > 1 || rest.is_empty()).then_some(args)
+}
+
+/// chomp-vfs's error messages, `{}` where they vary.
+static ERRORS: &[(&str, &str)] = &[
+    ("fragment without a drawable", "fragmento sem drawable"),
+    ("drawable without models", "drawable sem modelos"),
+    ("invalid model", "modelo inválido"),
+    ("geometry without a vertex buffer", "geometria sem buffer de vértices"),
+    ("geometry without an index buffer", "geometria sem buffer de índices"),
+    ("vertex data outside the physical part", "dados de vértices fora da parte física"),
+    ("index data outside the physical part", "dados de índices fora da parte física"),
+    ("geometry without positions", "geometria sem posições"),
+    ("invalid vertex data", "dados de vértices inválidos"),
+    ("truncated vertex data", "dados de vértices truncados"),
+    ("position axis order {} not supported yet", "ordem de eixos {} das posições ainda não suportada"),
+    ("position format {} not supported yet", "formato de posição {} ainda não suportado"),
+    ("invalid meshlets", "meshlets inválidos"),
+    ("unexpected end at {}", "fim inesperado em {}"),
+    ("not AWC", "não é AWC"),
+    ("invalid stream count", "contagem de streams inválida"),
+    ("chunk {} outside the file", "chunk {} fora do arquivo"),
+    ("invalid multichannel format", "formato multicanal inválido"),
+    ("pages past the block", "páginas além do bloco"),
+    ("{} is not a folder", "{} não é uma pasta"),
+    ("{} has no common.rpf and levels.rpf", "{} não tem common.rpf e levels.rpf"),
+    ("not RPF9", "não é RPF9"),
+    ("payload past the end of the file", "payload além do fim do arquivo"),
+    ("end at +{}: {} bytes expanded, {} expected", "fim em +{}: {} bytes expandidos, {} esperados"),
+    ("block +{}: zlib stream does not end", "bloco +{}: fluxo zlib não termina"),
+    ("block +{}: {} bytes expanded", "bloco +{}: {} bytes expandidos"),
+    ("block +{}: {}", "bloco +{}: {}"),
+    ("literal block at the start", "bloco literal no início"),
+    ("{} bytes expanded, {} expected", "{} bytes expandidos, {} esperados"),
+    ("no zlib stream", "nenhum fluxo zlib"),
+    ("not PAMH", "não é PAMH"),
+    ("PAMH {}×{} truncated", "PAMH {}×{} cortado"),
+    ("unknown name {} at {}", "nome {} desconhecido em {}"),
+    ("value type {} at {}", "tipo de valor {} em {}"),
+    ("not RBF0", "não é RBF0"),
+    ("closing tag without an element at {}", "fechamento sem elemento em {}"),
+    ("{} elements not closed", "{} elementos sem fechamento"),
+    ("missing RPF9 header", "cabeçalho RPF9 ausente"),
+    ("unknown index layout", "layout de índice desconhecido"),
+    ("directory out of bounds", "diretório fora dos limites"),
+    ("invalid descriptor", "descritor inválido"),
+    ("invalid reference width", "largura de referência inválida"),
+    ("invalid entry matrix", "matriz de entradas inválida"),
+    ("column exceeds the index", "coluna excede o índice"),
+    ("entry {}: reference outside the column", "entrada {}: referência fora da coluna"),
+    ("dictionary without a texture list", "dicionário sem lista de texturas"),
+    ("truncated dictionary", "dicionário cortado"),
+    ("invalid texture pointer", "ponteiro de textura inválido"),
+    ("truncated texture", "textura cortada"),
+    ("texture data outside the physical part", "textura com dados fora da parte física"),
+    ("tiling mode {} not supported yet", "modo de tiling {} ainda não suportado"),
+    ("invalid size", "tamanho inválido"),
+    ("truncated pixel data", "dados de pixel cortados"),
+];
+
 /// 34402 -> "34,402" / "34.402".
 pub fn group(n: usize) -> String {
     let sep = if lang() == Lang::Pt { '.' } else { ',' };
@@ -149,6 +252,13 @@ pub fn dec(x: f64, places: usize) -> String {
 
 /// Brazilian Portuguese, by the English string.
 static PT: &[(&str, &str)] = &[
+    ("Reading model…", "Lendo modelo…"),
+    ("Reset view", "Redefinir vista"),
+    ("Plain", "Liso"),
+    ("Color by material", "Colorir por material"),
+    ("Drag to turn · right-drag to move · wheel to zoom", "Arraste para girar · botão direito para mover · roda para zoom"),
+    ("3D preview unavailable: {}", "Prévia 3D indisponível: {}"),
+    ("{} vertices · {} triangles · {} parts · {} ms", "{} vértices · {} triângulos · {} partes · {} ms"),
     // Kinds and query words
     ("MODEL", "MODELO"),
     ("TEXTURE", "TEXTURA"),
@@ -346,6 +456,51 @@ mod tests {
         }
     }
 
+    /// Every error message in chomp-vfs's sources has a template in ERRORS.
+    #[test]
+    fn errors_cover_chomp_vfs() {
+        let srcs = [
+            include_str!("../../chomp-vfs/src/awc.rs"),
+            include_str!("../../chomp-vfs/src/lib.rs"),
+            include_str!("../../chomp-vfs/src/pamh.rs"),
+            include_str!("../../chomp-vfs/src/pso.rs"),
+            include_str!("../../chomp-vfs/src/rbf.rs"),
+            include_str!("../../chomp-vfs/src/rpf9.rs"),
+            include_str!("../../chomp-vfs/src/texture.rs"),
+            include_str!("../../chomp-vfs/src/refs.rs"),
+            include_str!("../../chomp-vfs/src/mesh.rs"),
+        ];
+        let calls = ["err(\"", "err(format!(\"", "Error(\"", "Error(format!(\"", "fail(\"", "fail(format!(\"", "ok_or(\"", "Err(\"", "Err(format!(\"", "UnexpectedEof, \""];
+        let mut missing = Vec::new();
+        for src in srcs {
+            for call in calls {
+                let mut rest = src;
+                while let Some(i) = rest.find(call) {
+                    rest = &rest[i + call.len()..];
+                    let msg = &rest[..rest.find('"').unwrap()];
+                    // "{at:#x}" -> "{}"
+                    let mut t = String::new();
+                    let mut inside = false;
+                    for c in msg.chars() {
+                        match (c, inside) {
+                            ('{', false) => inside = true,
+                            ('}', true) => {
+                                inside = false;
+                                t.push_str("{}");
+                            }
+                            (_, true) => {}
+                            _ => t.push(c),
+                        }
+                    }
+                    if !ERRORS.iter().any(|(en, _)| *en == t) && !missing.contains(&t) {
+                        missing.push(t);
+                    }
+                }
+            }
+        }
+        assert!(missing.is_empty(), "no template for: {missing:#?}");
+    }
+
     #[test]
     fn formats() {
         set_lang(Lang::Pt);
@@ -354,6 +509,11 @@ mod tests {
         assert_eq!(trf("{} of {} entries · filter {} ms", &[&1, &"2", &dec(0.5, 1)]), "1 de 2 entradas · filtro 0,5 ms");
         assert_eq!(tr_label("zlib · resource · clip dictionary v1"), "zlib · recurso · dicionário de clips v1");
         assert_eq!(tr_label("resource 0x49 v3"), "recurso 0x49 v3");
+        assert_eq!(tr_error("block +0x40: zlib stream does not end"), "bloco +0x40: fluxo zlib não termina");
+        assert_eq!(tr_error("block +0x40: corrupt deflate stream"), "bloco +0x40: corrupt deflate stream");
+        assert_eq!(tr_error("end at +0x10: 5 bytes expanded, 6 expected"), "fim em +0x10: 5 bytes expandidos, 6 esperados");
+        assert_eq!(tr_error("not RPF9"), "não é RPF9");
+        assert_eq!(tr_error("not RPF9 at all"), "not RPF9 at all");
         set_lang(Lang::En);
         assert_eq!(group(34402), "34,402");
         assert_eq!(tr_label("resource 0x49"), "resource 0x49");

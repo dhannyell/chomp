@@ -1,6 +1,6 @@
 //! The game's sound banks (AWC): decoding a sound to PCM and playing it.
 
-use crate::i18n::{tr, trf};
+use crate::i18n::{tr, tr_error, trf};
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering::Relaxed;
@@ -22,9 +22,9 @@ impl Bank {
         if size > MAX_BANK {
             return Err(trf("sound bank too big to open ({} MB)", &[&(size >> 20)]));
         }
-        let raw = chomp_vfs::read_stored(file, offset, stored).map_err(|e| e.to_string())?;
-        let bytes = chomp_vfs::decode(&raw, size).map_err(|e| e.0)?;
-        let bank = awc::parse(&bytes).map_err(|e| e.0)?;
+        let raw = chomp_vfs::read_stored(file, offset, stored).map_err(|e| tr_error(&e.to_string()))?;
+        let bytes = chomp_vfs::decode(&raw, size).map_err(|e| tr_error(&e.0))?;
+        let bank = awc::parse(&bytes).map_err(|e| tr_error(&e.0))?;
         if bank.sounds.is_empty() {
             return Err(trf("bank without sounds ({} streams)", &[&bank.streams.len()]));
         }

@@ -6,6 +6,7 @@
 //! plaintext copy of the index the user provides (see [`Captures`]); it does
 //! not decrypt archives itself.
 pub mod awc;
+pub mod mesh;
 pub mod pamh;
 pub mod pso;
 pub mod rbf;
