@@ -6,6 +6,8 @@
 //! plaintext copy of the index the user provides (see [`Captures`]); it does
 //! not decrypt archives itself.
 pub mod awc;
+pub mod pamh;
+pub mod pso;
 pub mod rbf;
 pub mod rpf9;
 
@@ -511,6 +513,12 @@ fn inner(b: &[u8]) -> (Kind, String) {
     if starts(b"GFX") || starts(b"CFX") {
         return (Kind::Data, tag("Scaleform GFX"));
     }
+    if starts(b"PSIN") {
+        return (Kind::Data, tag("metadados PSO"));
+    }
+    if starts(b"PAMH") {
+        return (Kind::Data, tag("heightmap"));
+    }
     if starts(b"RBF0") {
         return (Kind::Data, tag("RBF0"));
     }
@@ -649,6 +657,7 @@ pub fn extension(format: &str) -> &'static str {
         "RBF0" => "rbf",
         "SGD5" => "sgd",
         "áudio" => "awc",
+        "metadados PSO" => "pso",
         _ if f.starts_with("RDS5") || f == "TTPF" || f == "ETPF" => "rsc",
         _ => "bin",
     }

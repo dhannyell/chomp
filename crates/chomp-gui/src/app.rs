@@ -293,7 +293,7 @@ impl Chomp {
                         this.selected = None;
                         this.tree_sel = None;
                         this.expanded.clear();
-                        this.preview = None;
+                        this.set_preview(None);
                         this.preview_for = None;
                     }
                     Err(e) => this.folder_error = Some(e.into()),
@@ -572,6 +572,8 @@ struct Preview {
     /// What the text is, when it is not the file as is.
     note: Option<SharedString>,
     error: Option<SharedString>,
+    /// Formats drawn as a picture (heightmaps), with a caption.
+    picture: Option<(Arc<RenderImage>, SharedString)>,
 }
 
 /// Read on selection; the viewers offer to read the rest.
@@ -595,6 +597,8 @@ impl Preview {
                         Err(e) if whole => (None, Some(format!("XML binário (RBF0) ilegível: {e}").into())),
                         Err(_) => (None, Some("XML binário (RBF0): carregue tudo para converter".into())),
                     }
+                } else if chomp_vfs::pso::is_pso(&b) {
+                    (Some(pso_lines(&b)), Some("Metadados PSO: seções do arquivo · campos por hash, veja Hex".into()))
                 } else if let Some(l) = text_lines(&b) {
                     (Some(l), None)
                 } else {
@@ -603,11 +607,42 @@ impl Preview {
                         None => (None, None),
                     }
                 };
-                Self { bytes: Arc::new(b), whole, lines: lines.map(Arc::new), note, error: None }
+                let picture = heightmap_picture(&b);
+                Self { bytes: Arc::new(b), whole, lines: lines.map(Arc::new), note, error: None, picture }
             }
-            Err(e) => Self { bytes: Default::default(), whole: false, lines: None, note: None, error: Some(e.into()) },
+            Err(e) => Self { bytes: Default::default(), whole: false, lines: None, note: None, error: Some(e.into()), picture: None },
         }
     }
+}
+
+/// A PSO file's sections, one per line.
+fn pso_lines(b: &[u8]) -> Vec<SharedString> {
+    let mut out = vec!["Metadados PSO (formato binário do parser do RAGE)".into()];
+    if let Some(r) = chomp_vfs::pso::root(b) {
+        out.push(format!("Estrutura raiz: {r:#010x}").into());
+    }
+    out.push("".into());
+    for s in chomp_vfs::pso::sections(b) {
+        out.push(format!("{}  {:#08x}  {:>10}  {}", s.tag, s.offset, human_size(s.size as u64), chomp_vfs::pso::describe(&s.tag)).into());
+    }
+    out
+}
+
+/// A heightmap drawn at least ~512 px across, and what it covers.
+fn heightmap_picture(b: &[u8]) -> Option<(Arc<RenderImage>, SharedString)> {
+    let m = chomp_vfs::pamh::parse(b).ok()?;
+    let scale = (512 / m.width.max(m.height)).max(1);
+    let (w, h, mut px) = m.picture(scale);
+    for p in px.chunks_exact_mut(4) {
+        p.swap(0, 2); // RGBA -> BGRA
+    }
+    let img = image::RgbaImage::from_raw(w as u32, h as u32, px)?;
+    let (lo, hi) = m.range();
+    let caption = format!(
+        "Heightmap {}×{} · x {:.0}…{:.0} · y {:.0}…{:.0} · altura {:.0}…{:.0} m",
+        m.width, m.height, m.min[0], m.max[0], m.min[1], m.max[1], lo, hi
+    );
+    Some((Arc::new(RenderImage::new(vec![image::Frame::new(img)])), caption.into()))
 }
 
 /// Longest line kept, and most lines.
@@ -732,13 +767,19 @@ impl Chomp {
             let p = cx.background_executor().spawn(async move { Preview::load(path, &a, PREVIEW_BYTES) }).await;
             this.update(cx, |this, cx| {
                 if this.preview_for == Some(id) {
-                    this.preview = Some((id, p));
+                    this.set_preview(Some((id, p)));
                     cx.notify();
                 }
             })
             .ok();
         })
         .detach();
+    }
+
+    fn set_preview(&mut self, p: Option<(u32, Preview)>) {
+        if let Some((_, old)) = std::mem::replace(&mut self.preview, p) {
+            self.stale.extend(old.picture.map(|(img, _)| img));
+        }
     }
 
     /// Reads the whole selected entry into the viewers.
@@ -751,7 +792,7 @@ impl Chomp {
             let p = cx.background_executor().spawn(async move { Preview::load(path, &a, FULL_BYTES) }).await;
             this.update(cx, |this, cx| {
                 if this.preview_for == Some(id) {
-                    this.preview = Some((id, p));
+                    this.set_preview(Some((id, p)));
                     this.status = "".into();
                     cx.notify();
                 }
@@ -2166,6 +2207,34 @@ impl Chomp {
                 )
         });
         let body = match (self.detail_tab, &p.lines) {
+            (0, _) if p.picture.is_some() => {
+                let (img, caption) = p.picture.clone().unwrap();
+                frame()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        canvas(
+                            |_, _, _| (),
+                            move |bounds, _, window, _| {
+                                let sz = img.size(0);
+                                let (iw, ih) = (i32::from(sz.width) as f32, i32::from(sz.height) as f32);
+                                let (bw, bh) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
+                                if iw <= 0. || ih <= 0. {
+                                    return;
+                                }
+                                let k = (bw / iw).min(bh / ih);
+                                let (w, h) = (iw * k, ih * k);
+                                let origin = point(bounds.origin.x + px((bw - w) / 2.), bounds.origin.y + px((bh - h) / 2.));
+                                let _ = window.paint_image(Bounds::new(origin, size(px(w), px(h))), Corners::default(), img.clone(), 0, false);
+                            },
+                        )
+                        .flex_1()
+                        .min_h(px(160.))
+                        .m(px(8.)),
+                    )
+                    .child(ui::mono(t, caption).text_size(px(11.)).text_color(t.text_faint).px(px(10.)).pb(px(8.)))
+                    .into_any_element()
+            }
             (0, Some(lines)) => self.text_view(t, lines.clone(), p.note.clone(), cx),
             (0, None) => frame()
                 .flex()
