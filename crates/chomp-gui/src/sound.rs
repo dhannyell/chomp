@@ -1,5 +1,6 @@
 //! The game's sound banks (AWC): decoding a sound to PCM and playing it.
 
+use crate::i18n::{tr, trf};
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering::Relaxed;
@@ -19,13 +20,13 @@ pub struct Bank {
 impl Bank {
     pub fn open(file: &std::path::Path, offset: u64, stored: u64, size: u64) -> Result<Self, String> {
         if size > MAX_BANK {
-            return Err(format!("banco de som grande demais para abrir ({} MB)", size >> 20));
+            return Err(trf("sound bank too big to open ({} MB)", &[&(size >> 20)]));
         }
         let raw = chomp_vfs::read_stored(file, offset, stored).map_err(|e| e.to_string())?;
         let bytes = chomp_vfs::decode(&raw, size).map_err(|e| e.0)?;
         let bank = awc::parse(&bytes).map_err(|e| e.0)?;
         if bank.sounds.is_empty() {
-            return Err(format!("banco sem sons ({} streams)", bank.streams.len()));
+            return Err(trf("bank without sounds ({} streams)", &[&bank.streams.len()]));
         }
         Ok(Self { sounds: bank.sounds, bytes })
     }
@@ -69,7 +70,7 @@ pub fn decode(b: &[u8], s: &awc::Sound) -> Result<Clip, String> {
     match s.codec {
         awc::OPUS => {
             let packets = awc::packets(b, s);
-            let first = packets.first().ok_or("sem pacotes")?;
+            let first = packets.first().ok_or(tr("no packets"))?;
             // The packet says mono or stereo; the bank counts both channels' samples.
             let channels = if first[0] & 4 != 0 { 2 } else { 1 };
             let mut dec = opus_pure::OpusDecoder::new(48000, channels).map_err(|e| e.to_string())?;
@@ -85,7 +86,7 @@ pub fn decode(b: &[u8], s: &awc::Sound) -> Result<Clip, String> {
             }
             Ok(Clip { rate: 48000, channels, pcm })
         }
-        c => Err(format!("{} ainda não é decodificado", codec_name(c))),
+        c => Err(trf("{} is not decoded yet", &[&codec_name(c)])),
     }
 }
 
@@ -100,7 +101,7 @@ pub struct Voice {
 
 impl Voice {
     pub fn start(clip: Arc<Clip>) -> Result<Self, String> {
-        let device = cpal::default_host().default_output_device().ok_or("sem saída de áudio")?;
+        let device = cpal::default_host().default_output_device().ok_or(tr("no audio output"))?;
         let cfg = device.default_output_config().map_err(|e| e.to_string())?;
         let at = Arc::new(AtomicU64::new(0));
         let paused = Arc::new(AtomicBool::new(false));
@@ -134,7 +135,7 @@ impl Voice {
             }
         };
         let config: cpal::StreamConfig = cfg.config();
-        let err = |e| eprintln!("áudio: {e}");
+        let err = |e| eprintln!("audio: {e}");
         let stream = match cfg.sample_format() {
             cpal::SampleFormat::F32 => device.build_output_stream(&config, move |d: &mut [f32], _: &cpal::OutputCallbackInfo| fill(d), err, None),
             cpal::SampleFormat::I16 => {
@@ -152,7 +153,7 @@ impl Voice {
                     None,
                 )
             }
-            f => return Err(format!("formato de áudio {f:?} não suportado")),
+            f => return Err(trf("audio format {} not supported", &[&format!("{f:?}")])),
         }
         .map_err(|e| e.to_string())?;
         stream.play().map_err(|e| e.to_string())?;

@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 
 fn main() {
-    let inst = &chomp_vfs::install_from_env().expect("pasta do jogo");
+    let inst = &chomp_vfs::install_from_env().expect("game folder");
     let caps = chomp_vfs::Captures::load(&chomp_vfs::Captures::default_dirs());
     println!("{} · {} archives · {} GB · {} capturas", inst.root.display(), inst.archives.len(), inst.bytes >> 30, caps.len());
     let ix = chomp_vfs::index(inst, &caps);

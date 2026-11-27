@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 
 fn main() {
-    let inst = &chomp_vfs::install_from_env().expect("pasta do jogo");
+    let inst = &chomp_vfs::install_from_env().expect("game folder");
     let caps = chomp_vfs::Captures::load(&chomp_vfs::Captures::default_dirs());
     let ix = chomp_vfs::index(inst, &caps);
     let mut revs: BTreeMap<u8, (usize, u64)> = BTreeMap::new();
@@ -26,7 +26,7 @@ fn main() {
         if shown < 12 {
             shown += 1;
             println!(
-                "KB2{} {:>9} B  {}x{}  {} quadros  {}/{} fps  áudio {}  {}/{}",
+                "KB2{} {:>9} B  {}x{}  {} frames  {}/{} fps  audio {}  {}/{}",
                 h[3] as char, u(4) + 8, u(20), u(24), u(8), u(28), u(32), u(40),
                 ix.archives[i.archive as usize].path, i.name
             );
@@ -68,7 +68,7 @@ fn main() {
             let path = inst.root.join(&inst.archives[i.file as usize]);
             let raw = chomp_vfs::read_stored(&path, i.offset, i.stored).unwrap();
             let data = chomp_vfs::decode(&raw, i.size).unwrap();
-            let name = format!("{out}/KB2{}_{}_{}.bk2", r as char, if audio { "audio" } else { "mudo" }, i.name);
+            let name = format!("{out}/KB2{}_{}_{}.bk2", r as char, if audio { "audio" } else { "mute" }, i.name);
             std::fs::write(&name, &data).unwrap();
             println!("escrito {name} ({} KB)", data.len() >> 10);
         }
@@ -82,15 +82,15 @@ fn main() {
             let Ok(h) = chomp_vfs::read_stored(&path, i.offset, 64) else { continue };
             let u = |o: usize| u32::from_le_bytes(h[o..o + 4].try_into().unwrap());
             println!(
-                "{:>6} MB  {}x{}  {:>6.1} s  áudio {}  alfa {}  {}/{}",
+                "{:>6} MB  {}x{}  {:>6.1} s  audio {}  alpha {}  {}/{}",
                 i.size >> 20, u(20), u(24), u(8) as f64 * u(32) as f64 / u(28) as f64, u(40),
                 u(36) & 0x100000 != 0, ix.archives[i.archive as usize].path, i.name
             );
         }
     }
-    println!("--- com alfa: {alpha}");
-    println!("--- revisões");
+    println!("--- with alpha: {alpha}");
+    println!("--- revisions");
     for (r, (n, b)) in revs {
-        println!("KB2{} ({:#04x}): {n} vídeos, {} MB", r as char, r, b >> 20);
+        println!("KB2{} ({:#04x}): {n} videos, {} MB", r as char, r, b >> 20);
     }
 }

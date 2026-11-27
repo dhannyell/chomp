@@ -51,7 +51,7 @@ Everything Chomp generates lives in `%LOCALAPPDATA%\chomp`, never in the game fo
 
 | File | What it is |
 |---|---|
-| `settings.txt` | the game folder, the extraction folder and the panel widths |
+| `settings.txt` | the game folder, the extraction folder, the panel widths and the interface language |
 | `toc\` | plain indexes you provide |
 | `names\` | names recovered from the game's text |
 | `refs.bin` | cache of the relations between files |

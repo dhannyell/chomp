@@ -1,6 +1,6 @@
 //! `peek <format substring> [n]`: hex of the first decoded bytes of matching entries, and marker counts.
 fn main() {
-    let inst = chomp_vfs::install_from_env().expect("pasta do jogo");
+    let inst = chomp_vfs::install_from_env().expect("game folder");
     let caps = chomp_vfs::Captures::load(&chomp_vfs::Captures::default_dirs());
     let ix = chomp_vfs::index(&inst, &caps);
     let want = std::env::args().nth(1).unwrap();

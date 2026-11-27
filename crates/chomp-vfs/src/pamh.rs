@@ -24,7 +24,7 @@ pub fn is_pamh(b: &[u8]) -> bool {
 
 pub fn parse(b: &[u8]) -> Result<Heightmap, String> {
     if !is_pamh(b) || b.len() < 0x2c {
-        return Err("não é PAMH".into());
+        return Err("not PAMH".into());
     }
     let u16_at = |o: usize| u16::from_le_bytes([b[o], b[o + 1]]) as usize;
     let f32_at = |o: usize| f32::from_le_bytes(b[o..o + 4].try_into().unwrap());
@@ -32,7 +32,7 @@ pub fn parse(b: &[u8]) -> Result<Heightmap, String> {
     let cells = width * height;
     let base = 0x2c + 8 * height;
     if cells == 0 || b.len() < base + 2 * cells {
-        return Err(format!("PAMH {width}×{height} cortado"));
+        return Err(format!("PAMH {width}×{height} truncated"));
     }
     Ok(Heightmap {
         width,

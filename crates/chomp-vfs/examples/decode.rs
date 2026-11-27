@@ -4,7 +4,7 @@
 use std::time::Instant;
 
 fn main() {
-    let inst = chomp_vfs::install_from_env().expect("pasta do jogo");
+    let inst = chomp_vfs::install_from_env().expect("game folder");
     let caps = chomp_vfs::Captures::load(&chomp_vfs::Captures::default_dirs());
     let ix = chomp_vfs::index(&inst, &caps);
     let limit: u64 = std::env::args().nth(1).and_then(|s| s.parse().ok()).unwrap_or(64 << 20);
@@ -27,5 +27,5 @@ fn main() {
         }
     }
     let s = t.elapsed().as_secs_f64();
-    println!("{ok} ok, {bad} falhas, {} MB em {s:.1} s ({:.0} MB/s)", bytes >> 20, bytes as f64 / 1048576. / s);
+    println!("{ok} ok, {bad} failures, {} MB in {s:.1} s ({:.0} MB/s)", bytes >> 20, bytes as f64 / 1048576. / s);
 }

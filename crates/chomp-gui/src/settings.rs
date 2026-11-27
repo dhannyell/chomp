@@ -1,6 +1,6 @@
 //! What the app remembers between runs, in `%LOCALAPPDATA%\chomp\settings.txt`
-//! (`key=value` lines): the game folder, where extracted files go and the
-//! panels' widths.
+//! (`key=value` lines): the game folder, where extracted files go, the
+//! panels' widths and the interface's language.
 
 use std::path::PathBuf;
 
@@ -35,12 +35,12 @@ pub fn set_game_dir(dir: &std::path::Path) -> std::io::Result<()> {
     set("game", &dir.display().to_string())
 }
 
-/// Where "Extrair" writes when it does not ask: the chosen folder, or
-/// Documents\Chomp\Extraídos.
+/// Where Extract writes when it does not ask: the chosen folder, or
+/// Documents\Chomp\Extracted.
 pub fn extract_dir() -> PathBuf {
     get("extract_dir").map(PathBuf::from).unwrap_or_else(|| {
         let home = std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_default();
-        home.join("Documents").join("Chomp").join("Extraídos")
+        home.join("Documents").join("Chomp").join("Extracted")
     })
 }
 
@@ -48,13 +48,22 @@ pub fn set_extract_dir(dir: &std::path::Path) -> std::io::Result<()> {
     set("extract_dir", &dir.display().to_string())
 }
 
-/// Whether "Extrair" asks where to save each file (the default).
+/// Whether Extract asks where to save each file (the default).
 pub fn extract_asks() -> bool {
     get("extract_mode").is_none_or(|m| m != "folder")
 }
 
 pub fn set_extract_asks(ask: bool) -> std::io::Result<()> {
     set("extract_mode", if ask { "ask" } else { "folder" })
+}
+
+/// The interface's language as the user chose it.
+pub fn lang() -> Option<crate::i18n::Lang> {
+    get("lang").and_then(|l| crate::i18n::Lang::from_code(&l))
+}
+
+pub fn set_lang(l: crate::i18n::Lang) -> std::io::Result<()> {
+    set("lang", l.code())
 }
 
 /// A panel's width as the user left it.

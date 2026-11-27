@@ -2,6 +2,7 @@
 //! the picture in step with the audio actually played (or the wall clock when
 //! there is none) and leaves the latest picture, as BGRA, for the UI.
 
+use crate::i18n::{tr, trf};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
@@ -197,7 +198,7 @@ struct Audio {
 
 impl Audio {
     fn open(rate: u32, channels: u16, paused: Arc<AtomicBool>) -> Result<Self, String> {
-        let device = cpal::default_host().default_output_device().ok_or("sem saída de áudio")?;
+        let device = cpal::default_host().default_output_device().ok_or(tr("no audio output"))?;
         let cfg = device.default_output_config().map_err(|e| e.to_string())?;
         let ring = Arc::new(Mutex::new(Ring::default()));
         let mut mixer = Mixer {
@@ -209,7 +210,7 @@ impl Audio {
             frac: 0.,
         };
         let config: cpal::StreamConfig = cfg.config();
-        let err = |e| eprintln!("áudio: {e}");
+        let err = |e| eprintln!("audio: {e}");
         let stream = match cfg.sample_format() {
             cpal::SampleFormat::F32 => device.build_output_stream(&config, move |d: &mut [f32], _: &cpal::OutputCallbackInfo| mixer.fill(d), err, None),
             cpal::SampleFormat::I16 => {
@@ -227,7 +228,7 @@ impl Audio {
                     None,
                 )
             }
-            f => return Err(format!("formato de áudio {f:?} não suportado")),
+            f => return Err(trf("audio format {} not supported", &[&format!("{f:?}")])),
         }
         .map_err(|e| e.to_string())?;
         stream.play().map_err(|e| e.to_string())?;

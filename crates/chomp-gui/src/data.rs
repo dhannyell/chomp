@@ -4,6 +4,7 @@ use gpui::SharedString;
 
 use chomp_vfs::{Index, Install, Kind, Status};
 
+use crate::i18n::dec;
 use crate::theme::AssetKind;
 
 #[derive(Clone)]
@@ -27,30 +28,31 @@ pub struct Asset {
 }
 
 /// A short name for what a format is, for tags and filters: "XML",
-/// "drawable", "recurso 0x49", "binário".
+/// "drawable", "resource 0x49", "binary". In English; the screens show it
+/// in the interface's language.
 pub fn family(format: &str) -> String {
     let f = format.strip_prefix("zlib · ").unwrap_or(format);
-    // Resources drop their version: "recurso · drawable v1" -> "drawable".
+    // Resources drop their version: "resource · drawable v1" -> "drawable".
     let unversioned = |s: &str| match s.rsplit_once(" v") {
         Some((head, v)) if !v.is_empty() && v.chars().all(|c| c.is_ascii_digit()) => head.to_string(),
         _ => s.to_string(),
     };
-    if let Some(r) = f.strip_prefix("recurso · ") {
+    if let Some(r) = f.strip_prefix("resource · ") {
         return unversioned(r);
     }
-    if f.starts_with("recurso ") {
+    if f.starts_with("resource ") {
         return unversioned(f);
     }
     match f {
-        "áudio" => "áudio AWC".into(),
-        "RBF0" => "XML binário".into(),
-        "?" => "binário".into(),
-        _ if f.len() == 8 && f.chars().all(|c| c.is_ascii_hexdigit()) => "binário".into(),
+        "audio" => "AWC audio".into(),
+        "RBF0" => "binary XML".into(),
+        "?" => "binary".into(),
+        _ if f.len() == 8 && f.chars().all(|c| c.is_ascii_hexdigit()) => "binary".into(),
         _ => f.into(),
     }
 }
 
-/// The word a family goes by in the search ("formato:dicionário-de-clips").
+/// The word a family goes by in the search ("format:clip-dictionary").
 pub fn slug(family: &str) -> String {
     family.to_lowercase().replace(' ', "-")
 }
@@ -105,7 +107,7 @@ impl Library {
             .iter()
             .map(|i| {
                 let dir = ix.archives[i.archive as usize].path.clone();
-                let lower = format!("{} {} {}", i.name, dir, i.format).to_lowercase();
+                let lower = format!("{} {} {} {}", i.name, dir, i.format, crate::i18n::tr_label_in(crate::i18n::Lang::Pt, &i.format)).to_lowercase();
                 Asset {
                     name: i.name.clone().into(),
                     lower,
@@ -201,9 +203,9 @@ fn tree(ix: &Index) -> Tree {
 pub fn human_size(b: u64) -> String {
     const K: u64 = 1024;
     if b >= K * K * K {
-        format!("{:.1} GB", b as f64 / (K * K * K) as f64).replace('.', ",")
+        format!("{} GB", dec(b as f64 / (K * K * K) as f64, 1))
     } else if b >= K * K {
-        format!("{:.1} MB", b as f64 / (K * K) as f64).replace('.', ",")
+        format!("{} MB", dec(b as f64 / (K * K) as f64, 1))
     } else {
         format!("{} KB", b.div_ceil(K))
     }
@@ -214,17 +216,17 @@ mod tests {
     #[test]
     fn families() {
         for (f, want) in [
-            ("recurso · dicionário de clips v1", "dicionário de clips"),
-            ("recurso 0x49 v3", "recurso 0x49"),
+            ("resource · clip dictionary v1", "clip dictionary"),
+            ("resource 0x49 v3", "resource 0x49"),
             ("zlib · XML", "XML"),
-            ("zlib · RBF0", "XML binário"),
-            ("zlib · 01000102", "binário"),
-            ("áudio", "áudio AWC"),
+            ("zlib · RBF0", "binary XML"),
+            ("zlib · 01000102", "binary"),
+            ("audio", "AWC audio"),
             ("RPF9", "RPF9"),
             ("zlib · PSIN", "PSIN"),
         ] {
             assert_eq!(super::family(f), want);
         }
-        assert_eq!(super::slug("XML binário"), "xml-binário");
+        assert_eq!(super::slug("binary XML"), "binary-xml");
     }
 }

@@ -3,6 +3,8 @@
 
 use gpui::{App, Global, Hsla, SharedString, rgb, rgba};
 
+use crate::i18n::tr;
+
 #[derive(Clone)]
 pub struct Theme {
     // Surfaces (the game's menu base is #20212c).
@@ -97,11 +99,11 @@ pub enum AssetKind {
 impl AssetKind {
     pub fn label(self) -> &'static str {
         match self {
-            AssetKind::Model => "MODELO",
-            AssetKind::Texture => "TEXTURA",
-            AssetKind::Audio => "ÁUDIO",
-            AssetKind::Video => "VÍDEO",
-            AssetKind::Data => "DADOS",
+            AssetKind::Model => tr("MODEL"),
+            AssetKind::Texture => tr("TEXTURE"),
+            AssetKind::Audio => tr("AUDIO"),
+            AssetKind::Video => tr("VIDEO"),
+            AssetKind::Data => tr("DATA"),
             AssetKind::Archive => "ARCHIVE",
         }
     }

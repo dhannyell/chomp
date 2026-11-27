@@ -13,7 +13,8 @@ use gpui::{
 };
 
 use crate::assets::app_icon;
-use crate::data::{Asset, Library, human_size};
+use crate::data::{Asset, Library, human_size, slug};
+use crate::i18n::{self, dec, group, tr, tr_label, trf};
 use crate::player::{Player, Source};
 use crate::sound::{self, Clip, Voice};
 use crate::settings;
@@ -263,7 +264,7 @@ impl Chomp {
             files: false,
             directories: true,
             multiple: false,
-            prompt: Some("Escolher pasta do jogo".into()),
+            prompt: Some(tr("Choose the game folder").into()),
         });
         cx.spawn(async move |this, cx| {
             let Ok(Ok(Some(paths))) = rx.await else { return };
@@ -333,7 +334,7 @@ impl Chomp {
                 this.refs_busy = false;
                 let n = refs.len();
                 this.refs = Some(Arc::new(refs));
-                this.say(format!("Relações entre arquivos: {} · {:.1} s", group(n), t.elapsed().as_secs_f64()), cx);
+                this.say(trf("File relations: {} · {} s", &[&group(n), &dec(t.elapsed().as_secs_f64(), 1)]), cx);
             })
             .ok();
         })
@@ -358,7 +359,7 @@ impl Chomp {
     fn scope_name(&self) -> SharedString {
         match (self.tree_sel, &self.lib) {
             (Some(n), Some(l)) => l.tree.nodes[n as usize].name.clone(),
-            _ => "Todos os archives".into(),
+            _ => tr("All archives").into(),
         }
     }
 
@@ -371,19 +372,11 @@ impl Chomp {
         let mut words = Vec::new();
         for w in self.query.split_whitespace() {
             let w = w.to_lowercase();
-            if let Some(f) = w.strip_prefix("formato:") {
+            if let Some(f) = Word::Format.value(&w) {
                 // An unknown family matches nothing.
-                family = Some(self.lib.as_ref().and_then(|l| l.families.iter().position(|x| x.slug == f)).map(|i| i as u16));
-            } else if let Some(k) = w.strip_prefix("tipo:") {
-                kind = match k {
-                    "textura" => Some(AssetKind::Texture),
-                    "modelo" => Some(AssetKind::Model),
-                    "audio" | "áudio" => Some(AssetKind::Audio),
-                    "video" | "vídeo" => Some(AssetKind::Video),
-                    "dados" => Some(AssetKind::Data),
-                    "archive" | "rpf" => Some(AssetKind::Archive),
-                    _ => None,
-                };
+                family = Some(self.family_of(f).map(|i| i as u16));
+            } else if let Some(k) = Word::Type.value(&w) {
+                kind = kind_of_word(k);
             } else {
                 words.push(w);
             }
@@ -435,11 +428,16 @@ impl Chomp {
         self.list.scroll_to_item(0, ScrollStrategy::Top);
     }
 
-    /// Sets the query's `prefix` word to `value`, or removes it when it already is.
-    fn toggle_query_word(&mut self, prefix: &str, value: &str) {
-        let tag = format!("{prefix}{value}");
-        let had = self.query.split_whitespace().any(|w| w.eq_ignore_ascii_case(&tag));
-        let mut words: Vec<String> = self.query.split_whitespace().filter(|w| !w.to_lowercase().starts_with(prefix)).map(String::from).collect();
+    /// The family a query word names, in either language.
+    fn family_of(&self, word: &str) -> Option<usize> {
+        self.lib.as_ref()?.families.iter().position(|x| x.slug == word || slug(&tr_label(&x.name)) == word)
+    }
+
+    /// Sets the query's `word` to `value`, or removes it when it already is.
+    fn toggle_query_word(&mut self, word: Word, value: &str) {
+        let tag = format!("{}{value}", word.prefix());
+        let had = self.query.split_whitespace().any(|w| w.to_lowercase() == tag.to_lowercase());
+        let mut words: Vec<String> = self.query.split_whitespace().filter(|w| word.value(&w.to_lowercase()).is_none()).map(String::from).collect();
         if !had {
             words.push(tag);
         }
@@ -645,14 +643,57 @@ struct Preview {
     textures: Option<Arc<Vec<chomp_vfs::texture::Texture>>>,
 }
 
-const KINDS: [(AssetKind, &str); 6] = [
-    (AssetKind::Texture, "textura"),
-    (AssetKind::Model, "modelo"),
-    (AssetKind::Audio, "audio"),
-    (AssetKind::Video, "video"),
-    (AssetKind::Data, "dados"),
-    (AssetKind::Archive, "archive"),
-];
+const KINDS: [AssetKind; 6] = [AssetKind::Texture, AssetKind::Model, AssetKind::Audio, AssetKind::Video, AssetKind::Data, AssetKind::Archive];
+
+/// The query's filter words, "type:texture" and "format:clip-dictionary",
+/// read in either language and written in the interface's.
+#[derive(Clone, Copy)]
+enum Word {
+    Type,
+    Format,
+}
+
+impl Word {
+    fn prefixes(self) -> [&'static str; 2] {
+        match self {
+            Word::Type => ["type:", "tipo:"],
+            Word::Format => ["format:", "formato:"],
+        }
+    }
+
+    fn prefix(self) -> &'static str {
+        tr(self.prefixes()[0])
+    }
+
+    /// What follows the prefix, when `w` (lowercased) is this word.
+    fn value(self, w: &str) -> Option<&str> {
+        self.prefixes().into_iter().find_map(|p| w.strip_prefix(p))
+    }
+}
+
+/// The word a type goes by in the query.
+fn kind_word(k: AssetKind) -> &'static str {
+    match k {
+        AssetKind::Texture => tr("texture"),
+        AssetKind::Model => tr("model"),
+        AssetKind::Audio => tr("audio"),
+        AssetKind::Video => tr("video"),
+        AssetKind::Data => tr("data"),
+        AssetKind::Archive => "archive",
+    }
+}
+
+fn kind_of_word(w: &str) -> Option<AssetKind> {
+    Some(match w {
+        "texture" | "textura" => AssetKind::Texture,
+        "model" | "modelo" => AssetKind::Model,
+        "audio" | "áudio" => AssetKind::Audio,
+        "video" | "vídeo" => AssetKind::Video,
+        "data" | "dados" => AssetKind::Data,
+        "archive" | "rpf" => AssetKind::Archive,
+        _ => return None,
+    })
+}
 
 /// How many entries each filter choice would show, as of the last filtering.
 #[derive(Default)]
@@ -674,7 +715,7 @@ impl Counts {
 
 /// Read on selection; the viewers offer to read the rest.
 const PREVIEW_BYTES: u64 = 8 << 20;
-/// "Carregar tudo" stops here.
+/// tr("Load all") stops here.
 const FULL_BYTES: u64 = 1 << 30;
 
 impl Preview {
@@ -689,17 +730,17 @@ impl Preview {
             Ok(b) => {
                 let (lines, note) = if chomp_vfs::rbf::is_rbf(&b) {
                     match chomp_vfs::rbf::to_xml(&b) {
-                        Ok(x) => (text_lines(x.as_bytes()), Some("XML binário (RBF0) convertido".into())),
-                        Err(e) if whole => (None, Some(format!("XML binário (RBF0) ilegível: {e}").into())),
-                        Err(_) => (None, Some("XML binário (RBF0): carregue tudo para converter".into())),
+                        Ok(x) => (text_lines(x.as_bytes()), Some(tr("Binary XML (RBF0), converted").into())),
+                        Err(e) if whole => (None, Some(trf("Binary XML (RBF0) unreadable: {}", &[&e]).into())),
+                        Err(_) => (None, Some(tr("Binary XML (RBF0): load all to convert").into())),
                     }
                 } else if chomp_vfs::pso::is_pso(&b) {
-                    (Some(pso_lines(&b)), Some("Metadados PSO: seções do arquivo · campos por hash, veja Hex".into()))
+                    (Some(pso_lines(&b)), Some(tr("PSO metadata: the file's sections · fields by hash, see Hex").into()))
                 } else if let Some(l) = text_lines(&b) {
                     (Some(l), None)
                 } else {
                     match strings_of(&b) {
-                        Some(l) => (Some(l), Some("Texto encontrado no binário".into())),
+                        Some(l) => (Some(l), Some(tr("Text found in the binary").into())),
                         None => (None, None),
                     }
                 };
@@ -707,7 +748,7 @@ impl Preview {
                 let (textures, lines, note) = if a.kind == AssetKind::Texture && whole {
                     match chomp_vfs::texture::dictionary(&b, a.size as usize) {
                         Ok(t) => (Some(Arc::new(t)), None, None),
-                        Err(e) => (None, None, Some(format!("Dicionário de texturas ilegível: {e}").into())),
+                        Err(e) => (None, None, Some(trf("Texture dictionary unreadable: {}", &[&e]).into())),
                     }
                 } else {
                     (None, lines, note)
@@ -721,13 +762,13 @@ impl Preview {
 
 /// A PSO file's sections, one per line.
 fn pso_lines(b: &[u8]) -> Vec<SharedString> {
-    let mut out = vec!["Metadados PSO (formato binário do parser do RAGE)".into()];
+    let mut out = vec![tr("PSO metadata (the RAGE parser's binary format)").into()];
     if let Some(r) = chomp_vfs::pso::root(b) {
-        out.push(format!("Estrutura raiz: {r:#010x}").into());
+        out.push(trf("Root structure: {}", &[&format!("{r:#010x}")]).into());
     }
     out.push("".into());
     for s in chomp_vfs::pso::sections(b) {
-        out.push(format!("{}  {:#08x}  {:>10}  {}", s.tag, s.offset, human_size(s.size as u64), chomp_vfs::pso::describe(&s.tag)).into());
+        out.push(format!("{}  {:#08x}  {:>10}  {}", s.tag, s.offset, human_size(s.size as u64), tr_label(chomp_vfs::pso::describe(&s.tag))).into());
     }
     out
 }
@@ -742,9 +783,9 @@ fn heightmap_picture(b: &[u8]) -> Option<(Arc<RenderImage>, SharedString)> {
     }
     let img = image::RgbaImage::from_raw(w as u32, h as u32, px)?;
     let (lo, hi) = m.range();
-    let caption = format!(
-        "Heightmap {}×{} · x {:.0}…{:.0} · y {:.0}…{:.0} · altura {:.0}…{:.0} m",
-        m.width, m.height, m.min[0], m.max[0], m.min[1], m.max[1], lo, hi
+    let caption = trf(
+        "Heightmap {}×{} · x {}…{} · y {}…{} · height {}…{} m",
+        &[&m.width, &m.height, &dec(m.min[0] as f64, 0), &dec(m.max[0] as f64, 0), &dec(m.min[1] as f64, 0), &dec(m.max[1] as f64, 0), &dec(lo as f64, 0), &dec(hi as f64, 0)],
     );
     Some((Arc::new(RenderImage::new(vec![image::Frame::new(img)])), caption.into()))
 }
@@ -836,7 +877,7 @@ fn inspect(b: &[u8], at: usize) -> Vec<(&'static str, String)> {
         out.push(("double", format!("{} (LE)", f64::from_le_bytes(a))));
     }
     let text: String = b[at..b.len().min(at + 32)].iter().map(|&c| if (0x20..0x7f).contains(&c) { c as char } else { '·' }).collect();
-    out.push(("Texto", text));
+    out.push((tr("Text"), text));
     out
 }
 
@@ -863,7 +904,7 @@ impl Chomp {
         if lib.assets[id as usize].format.as_ref() == "Bink 2" {
             self.start_video(id, lib.clone(), cx);
         }
-        if lib.assets[id as usize].format.ends_with("áudio") {
+        if lib.assets[id as usize].format.ends_with("audio") {
             self.start_sounds(id, lib.clone(), cx);
         }
         cx.spawn(async move |this, cx| {
@@ -912,13 +953,13 @@ impl Chomp {
                 .spawn(async move {
                     use chomp_vfs::texture::{Codec, Layout, picture};
                     let t = &texs[index];
-                    let c = Codec::of(t.format).ok_or_else(|| format!("formato DXGI {} ainda não suportado", t.format))?;
+                    let c = Codec::of(t.format).ok_or_else(|| trf("DXGI format {} not supported yet", &[&t.format]))?;
                     let l = Layout::tiled(t, c)?;
                     let mut px = picture(bytes.get(t.data..).unwrap_or_default(), t, c, &l)?;
                     for q in px.chunks_exact_mut(4) {
                         q.swap(0, 2); // RGBA -> BGRA
                     }
-                    let img = image::RgbaImage::from_raw(t.width, t.height, px).ok_or("tamanho inválido")?;
+                    let img = image::RgbaImage::from_raw(t.width, t.height, px).ok_or(tr("invalid size"))?;
                     Ok::<_, String>(Arc::new(RenderImage::new(vec![image::Frame::new(img)])))
                 })
                 .await;
@@ -951,7 +992,7 @@ impl Chomp {
     /// Reads the whole selected entry into the viewers.
     fn load_all(&mut self, cx: &mut Context<Self>) {
         let (Some(id), Some(lib)) = (self.current_id(), self.lib.clone()) else { return };
-        self.say("Carregando o arquivo inteiro…", cx);
+        self.say(tr("Loading the whole file…"), cx);
         cx.spawn(async move |this, cx| {
             let a = lib.assets[id as usize].clone();
             let path = lib.file_path(&a);
@@ -1112,7 +1153,7 @@ impl Chomp {
                                 v.paused.store(!playing, std::sync::atomic::Ordering::Relaxed);
                                 s.voice = Some(v);
                             }
-                            Err(e) => s.error = Some(format!("áudio: {e}").into()),
+                            Err(e) => s.error = Some(trf("audio: {}", &[&e]).into()),
                         }
                         s.clip = Some(Ok(c));
                     }
@@ -1175,7 +1216,7 @@ impl Chomp {
     fn write_entry(&mut self, lib: Arc<Library>, id: u32, dest: std::path::PathBuf, cx: &mut Context<Self>) {
         let a = lib.assets[id as usize].clone();
         self.extracting += 1;
-        self.say(format!("Extraindo {}…", a.name), cx);
+        self.say(trf("Extracting {}…", &[&a.name]), cx);
         cx.spawn(async move |this, cx| {
             let path = lib.file_path(&a);
             let out = dest.clone();
@@ -1194,8 +1235,8 @@ impl Chomp {
             this.update(cx, |this, cx| {
                 this.extracting -= 1;
                 let msg = match r {
-                    Ok(n) => format!("Extraído · {} · {}", human_size(n as u64), dest.display()),
-                    Err(e) => format!("Extrair falhou: {e}"),
+                    Ok(n) => trf("Extracted · {} · {}", &[&human_size(n as u64), &dest.display()]),
+                    Err(e) => trf("Extract failed: {}", &[&e]),
                 };
                 this.say(msg, cx);
             })
@@ -1209,7 +1250,7 @@ impl Chomp {
             files: false,
             directories: true,
             multiple: false,
-            prompt: Some("Escolher pasta de saída".into()),
+            prompt: Some(tr("Choose the output folder").into()),
         });
         cx.spawn(async move |this, cx| {
             let Ok(Ok(Some(paths))) = rx.await else { return };
@@ -1259,8 +1300,8 @@ impl Render for Chomp {
         let body: AnyElement = match self.screen {
             Screen::Home => self.home(&t, l, cx).into_any_element(),
             Screen::Browser => self.browser(&t, l, cx).into_any_element(),
-            Screen::Mods => empty(&t, "icons/layers.svg", "Nenhum mod ainda", "Substitua um asset no Navegador para criar o primeiro.").into_any_element(),
-            Screen::Live => empty(&t, "icons/live.svg", "Jogo não conectado", "A ponte ao vivo chega numa fase seguinte.").into_any_element(),
+            Screen::Mods => empty(&t, "icons/layers.svg", tr("No mods yet"), tr("Replace an asset in the Browser to make the first one.")).into_any_element(),
+            Screen::Live => empty(&t, "icons/live.svg", tr("Game not connected"), tr("The live bridge comes in a later phase.")).into_any_element(),
             Screen::Settings => self.settings(&t, cx).into_any_element(),
         };
         self.cols = self.grid_cols(l);
@@ -1318,20 +1359,20 @@ impl Render for Chomp {
                 } else if this.search_focus.is_focused(window) {
                     window.focus(&this.list_focus);
                 } else if let Some(a) = this.current() {
-                    let s = format!("Abrir {}: o visualizador chega com o leitor de archives.", a.name);
+                    let s = trf("Open {}: the viewer comes with the archive reader.", &[&a.name]);
                     this.say(s, cx);
                 }
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &Replace, _, cx| {
-                this.say("Substituir: o seletor de arquivo chega com o projeto de mod.", cx)
+                this.say(tr("Replace: the file picker comes with the mod project."), cx)
             }))
             .on_action(cx.listener(|this, _: &Extract, _, cx| this.extract(cx)))
             .on_action(cx.listener(|this, _: &TogglePlay, _, cx| this.toggle_play(cx)))
             .on_action(cx.listener(|this, _: &ToggleFullscreen, window, cx| this.toggle_fullscreen(window, cx)))
             .on_action(cx.listener(|this, _: &PrevSound, _, cx| this.step_side(-1, cx)))
             .on_action(cx.listener(|this, _: &NextSound, _, cx| this.step_side(1, cx)))
-            .on_action(cx.listener(|this, _: &FindInGame, _, cx| this.say("Achar no jogo: precisa da ponte ao vivo.", cx)))
+            .on_action(cx.listener(|this, _: &FindInGame, _, cx| this.say(tr("Find in game: needs the live bridge."), cx)))
             .child(self.titlebar(&t, l, window, cx))
             .child(div().flex().flex_1().min_h_0().child(self.rail(&t, cx)).child(div().flex_1().min_w_0().flex().child(body)))
             .child(self.prompt_bar(&t, l, window))
@@ -1379,7 +1420,7 @@ impl Chomp {
                     .child(img(self.icon.clone()).size(px(24.)))
                     .child(ui::display(t, "Chomp", 20.)),
             )
-            .children((l.w >= 960.).then(|| ui::chip(t, &self.lib.as_ref().map_or("Sem instalação".into(), |l| l.install.build.label()), None, None)))
+            .children((l.w >= 960.).then(|| ui::chip(t, &self.lib.as_ref().map_or(tr("No installation").into(), |l| l.install.build.label()), None, None)))
             .child(
                 div()
                     .id("search")
@@ -1415,7 +1456,7 @@ impl Chomp {
                             .overflow_hidden()
                             .whitespace_nowrap()
                             .children(if self.query.is_empty() && !focused {
-                                Some(div().text_color(t.text_faint).child("Buscar assets, comandos e mods"))
+                                Some(div().text_color(t.text_faint).child(tr("Search assets, commands and mods")))
                             } else {
                                 Some(div().child(SharedString::from(self.query.clone())))
                             })
@@ -1483,26 +1524,21 @@ impl Chomp {
         let left: SharedString = if !self.status.is_empty() {
             self.status.clone()
         } else if self.screen == Screen::Browser {
-            format!(
-                "{} de {} entradas · filtro {:.1} ms",
-                group(self.hits.len()),
-                group(self.assets().len()),
-                self.filter_ms
+            trf(
+                "{} of {} entries · filter {} ms",
+                &[&group(self.hits.len()), &group(self.assets().len()), &dec(self.filter_ms, 1)],
             )
             .into()
         } else if self.loading {
-            "Lendo os archives da pasta escolhida…".into()
+            tr("Reading the chosen folder's archives…").into()
         } else if let Some(lib) = &self.lib {
-            format!(
-                "{} archives com índice de {} · {} entradas · lido em {:.0} ms",
-                group(lib.indexed),
-                group(lib.tree.nodes.len()),
-                group(lib.assets.len()),
-                lib.index_ms
+            trf(
+                "{} indexed archives of {} · {} entries · read in {} ms",
+                &[&group(lib.indexed), &group(lib.tree.nodes.len()), &group(lib.assets.len()), &dec(lib.index_ms, 0)],
             )
             .into()
         } else {
-            "Nenhuma pasta do jogo escolhida".into()
+            tr("No game folder chosen").into()
         };
         bar = bar.child(
             div()
@@ -1516,10 +1552,10 @@ impl Chomp {
                 .child(left),
         );
         let prompts: &[(&str, &str)] = match self.screen {
-            Screen::Home => &[("Buscar", "Ctrl K"), ("Abrir", "⏎")],
-            Screen::Browser if self.search_focus.is_focused(window) => &[("Resultados", "⏎"), ("Limpar", "Esc")],
-            Screen::Browser => &[("Substituir", "R"), ("Extrair", "X"), ("Achar no jogo", "G"), ("Abrir", "⏎")],
-            _ => &[("Voltar", "Esc")],
+            Screen::Home => &[(tr("Search"), "Ctrl K"), (tr("Open"), "⏎")],
+            Screen::Browser if self.search_focus.is_focused(window) => &[(tr("Results"), "⏎"), (tr("Clear"), "Esc")],
+            Screen::Browser => &[(tr("Replace"), "R"), (tr("Extract"), "X"), (tr("Find in game"), "G"), (tr("Open"), "⏎")],
+            _ => &[(tr("Back"), "Esc")],
         };
         // Narrow: keys only, the labels come back when there is room.
         let labels = l.w >= 1180.;
@@ -1547,21 +1583,18 @@ impl Chomp {
                     human_size(lib.install.bytes)
                 )
                 .into(),
-                format!(
-                    "Índice · {} de {} archives legíveis · {} entradas · {} índices em claro",
-                    group(lib.indexed),
-                    group(lib.tree.nodes.len()),
-                    group(lib.assets.len()),
-                    group(lib.captures)
+                trf(
+                    "Index · {} of {} archives readable · {} entries · {} plain indexes",
+                    &[&group(lib.indexed), &group(lib.tree.nodes.len()), &group(lib.assets.len()), &group(lib.captures)],
                 )
                 .into(),
                 lib.indexed as f32 / lib.tree.nodes.len().max(1) as f32,
             ),
-            None if self.loading => ("Abrindo…".into(), "Lendo os archives da pasta escolhida".into(), "Índice · lendo".into(), 0.),
+            None if self.loading => (tr("Opening…").into(), tr("Reading the chosen folder's archives").into(), tr("Index · reading").into(), 0.),
             None => (
-                "Nenhuma pasta escolhida".into(),
-                self.folder_error.clone().unwrap_or_else(|| "Escolha a pasta onde estão common.rpf e levels.rpf".into()),
-                "Índice · vazio".into(),
+                tr("No folder chosen").into(),
+                self.folder_error.clone().unwrap_or_else(|| tr("Choose the folder with common.rpf and levels.rpf").into()),
+                tr("Index · empty").into(),
                 0.,
             ),
         };
@@ -1581,7 +1614,7 @@ impl Chomp {
                     .max_w(px(1100.))
                     .flex()
                     .flex_col()
-                    .child(ui::section(t, "Pasta do jogo"))
+                    .child(ui::section(t, tr("Game folder")))
                     .child(rule())
                     .child(
                         div()
@@ -1613,18 +1646,18 @@ impl Chomp {
                                             ),
                                     )
                                     .children(has_lib.then(|| {
-                                        ui::button(t, "change", "Trocar pasta", Variant::Secondary)
+                                        ui::button(t, "change", tr("Change folder"), Variant::Secondary)
                                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.choose_folder(cx)))
                                     }))
                                     .child(if has_lib {
-                                        ui::button(t, "open", "Abrir", Variant::Primary)
+                                        ui::button(t, "open", tr("Open"), Variant::Primary)
                                             .child(ui::key(t, "⏎").bg(t.text_on_light).text_color(t.accent))
                                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                                 this.screen = Screen::Browser;
                                                 cx.notify();
                                             }))
                                     } else {
-                                        ui::button(t, "choose", "Escolher pasta…", Variant::Primary)
+                                        ui::button(t, "choose", tr("Choose folder…"), Variant::Primary)
                                             .child(ui::key(t, "⏎").bg(t.text_on_light).text_color(t.accent))
                                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.choose_folder(cx)))
                                     }),
@@ -1675,7 +1708,7 @@ impl Chomp {
         let (fg, faint) = if sel { (t.text_on_light, t.text_on_light) } else { (t.text, t.text_faint) };
         let matching = self.counts.subtree(n, node.last);
         let right: SharedString = if !node.indexed {
-            if node.error.is_some() { "erro".into() } else { "sem índice".into() }
+            if node.error.is_some() { tr("error").into() } else { tr("no index").into() }
         } else if let Some(m) = matching {
             group(m as usize).into()
         } else if node.depth == 0 {
@@ -1757,7 +1790,7 @@ impl Chomp {
                         cx.notify();
                     }))
                     .child(ui::icon("icons/library.svg", 16., if self.tree_sel.is_none() { t.text_on_light } else { t.text_muted }))
-                    .child(div().flex_1().child("Todos os archives"))
+                    .child(div().flex_1().child(tr("All archives")))
                     .children(self.counts.tree.as_ref().map(|r| {
                         ui::mono(t, group(*r.last().unwrap() as usize))
                             .text_size(px(11.))
@@ -1781,14 +1814,18 @@ impl Chomp {
             )
     }
 
-    fn active_word(&self, prefix: &str) -> Option<String> {
-        self.query.split_whitespace().find_map(|w| w.to_lowercase().strip_prefix(prefix).map(str::to_string))
+    fn active_word(&self, word: Word) -> Option<String> {
+        self.query.split_whitespace().find_map(|w| word.value(&w.to_lowercase()).map(str::to_string))
+    }
+
+    fn active_kind(&self) -> Option<AssetKind> {
+        self.active_word(Word::Type).and_then(|w| kind_of_word(&w))
     }
 
     /// Types and formats over the results, each with how many it would show.
     fn filter_bar(&self, t: &Theme, cx: &mut Context<Self>) -> Div {
-        let kind_word = self.active_word("tipo:");
-        let any = kind_word.is_some() || self.active_word("formato:").is_some();
+        let active_kind = self.active_kind();
+        let any = self.active_word(Word::Type).is_some() || self.active_word(Word::Format).is_some();
         div()
             .flex()
             .flex_wrap()
@@ -1796,24 +1833,24 @@ impl Chomp {
             .gap(px(6.))
             .px(px(16.))
             .pb(px(10.))
-            .children(KINDS.into_iter().map(|(k, word)| {
-                let on = kind_word.as_deref() == Some(word) || (word == "audio" && kind_word.as_deref() == Some("áudio"));
+            .children(KINDS.into_iter().map(|k| {
+                let on = active_kind == Some(k);
                 let n = self.counts.kinds[k as usize];
                 ui::kind_tag(t, k)
                     .when(on, |d| d.bg(t.text).text_color(t.text_on_light))
                     .when(!on && n == 0, |d| d.opacity(0.45))
                     .when(!on, |d| d.hover(|s| s.text_color(t.text)))
                     .child(ui::mono(t, short_count(n as usize)).text_size(px(10.)).text_color(if on { t.text_on_light } else { t.text_faint }))
-                    .id(word)
+                    .id(("kind", k as usize))
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         // One type at a time; a format of another type would show nothing.
-                        this.toggle_query_word("tipo:", word);
-                        if let Some(f) = this.active_word("formato:") {
-                            let typed = this.active_word("tipo:").is_some();
-                            let fits = this.lib.as_ref().is_some_and(|l| l.families.iter().any(|x| x.slug == f && (!typed || x.kind == k)));
+                        this.toggle_query_word(Word::Type, kind_word(k));
+                        if let Some(f) = this.active_word(Word::Format) {
+                            let typed = this.active_word(Word::Type).is_some();
+                            let fits = this.family_of(&f).is_some_and(|i| !typed || this.lib.as_ref().is_some_and(|l| l.families[i].kind == k));
                             if !fits {
-                                this.toggle_query_word("formato:", &f);
+                                this.toggle_query_word(Word::Format, &f);
                             }
                         }
                         cx.notify();
@@ -1838,24 +1875,24 @@ impl Chomp {
                                 .split_whitespace()
                                 .filter(|w| {
                                     let w = w.to_lowercase();
-                                    !w.starts_with("tipo:") && !w.starts_with("formato:")
+                                    Word::Type.value(&w).is_none() && Word::Format.value(&w).is_none()
                                 })
                                 .collect::<Vec<_>>()
                                 .join(" ");
                             this.refilter();
                             cx.notify();
                         }))
-                        .child("Limpar filtros"),
+                        .child(tr("Clear filters")),
                 )
             })
     }
 
-    /// "Formato ▾": a menu of the format families of the chosen type,
+    /// "Format ▾": a menu of the format families of the chosen type,
     /// most entries first.
     fn format_menu(&self, t: &Theme, cx: &mut Context<Self>) -> Stateful<Div> {
-        let active = self.active_word("formato:");
+        let active = self.active_word(Word::Format).and_then(|f| self.family_of(&f));
         let lib = self.lib.as_ref();
-        let active_name = active.as_deref().and_then(|a| lib?.families.iter().find(|f| f.slug == a)).map(|f| f.name.clone());
+        let active_name = active.and_then(|i| lib?.families.get(i)).map(|f| SharedString::from(tr_label(&f.name)));
         let on = active_name.is_some();
         let mut button = div()
             .id("formats")
@@ -1885,11 +1922,11 @@ impl Chomp {
                         this.formats_open = !this.formats_open;
                         cx.notify();
                     }))
-                    .child(active_name.clone().unwrap_or_else(|| "Formato".into()))
+                    .child(active_name.clone().unwrap_or_else(|| tr("Format").into()))
                     .child(ui::icon("icons/chevron-down.svg", 12., if on { t.text_on_light } else { t.text_faint })),
             );
         if self.formats_open {
-            let kind = self.active_word("tipo:").and_then(|w| KINDS.iter().find(|(_, k)| *k == w || (w == "áudio" && *k == "audio")).map(|(k, _)| *k));
+            let kind = self.active_kind();
             let mut fams: Vec<(usize, &crate::data::Family, u32)> = lib
                 .map(|l| {
                     l.families
@@ -1932,19 +1969,20 @@ impl Chomp {
                 .border_color(t.border)
                 .bg(t.bg_surface)
                 .shadow_lg()
-                .child(row(("fmt-all", 0), "Todos os formatos".into(), None, !on).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                    if let Some(f) = this.active_word("formato:") {
-                        this.toggle_query_word("formato:", &f);
+                .child(row(("fmt-all", 0), tr("All formats").into(), None, !on).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    if let Some(f) = this.active_word(Word::Format) {
+                        this.toggle_query_word(Word::Format, &f);
                     }
                     this.formats_open = false;
                     cx.notify();
                 })))
                 .children(fams.into_iter().map(|(i, f, n)| {
-                    let slug = f.slug.clone();
-                    let chosen = active.as_deref() == Some(f.slug.as_str());
-                    row(("fmt", i), f.name.clone(), Some(n), chosen).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        if this.active_word("formato:").as_deref() != Some(slug.as_str()) {
-                            this.toggle_query_word("formato:", &slug);
+                    let name = tr_label(&f.name);
+                    let word = slug(&name);
+                    let chosen = active == Some(i);
+                    row(("fmt", i), name.into(), Some(n), chosen).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        if this.active_word(Word::Format).and_then(|f| this.family_of(&f)) != Some(i) {
+                            this.toggle_query_word(Word::Format, &word);
                         }
                         this.formats_open = false;
                         cx.notify();
@@ -1980,7 +2018,7 @@ impl Chomp {
                             .whitespace_nowrap()
                             .text_ellipsis()
                             .text_color(t.text_faint)
-                            .child(format!("· {} resultados", group(self.hits.len()))),
+                            .child(trf("· {} results", &[&group(self.hits.len())])),
                     )
                     .child(ui::spacer())
                     .child(self.view_switch(t, cx)),
@@ -1998,10 +2036,10 @@ impl Chomp {
                         .border_b_1()
                         .border_color(t.border)
                         .child(div().w(px(18.)))
-                        .child(header("Nome").flex_1())
-                        .child(header("Tipo").w(px(96.)).flex_none())
-                        .children(l.col_size.then(|| header("Tamanho").w(px(82.)).flex_none()))
-                        .children(l.col_format.then(|| header("Formato").w(px(150.)).flex_none())),
+                        .child(header(tr("Name")).flex_1())
+                        .child(header(tr("Type")).w(px(96.)).flex_none())
+                        .children(l.col_size.then(|| header(tr("Size")).w(px(82.)).flex_none()))
+                        .children(l.col_format.then(|| header(tr("Format")).w(px(150.)).flex_none())),
                 )
             })
             .child(
@@ -2050,7 +2088,7 @@ impl Chomp {
 
     /// Lista / Grade.
     fn view_switch(&self, t: &Theme, cx: &mut Context<Self>) -> Div {
-        div().flex().flex_none().h(px(26.)).rounded(px(2.)).overflow_hidden().bg(t.bg_app).children(["Lista", "Grade"].into_iter().enumerate().map(|(i, label)| {
+        div().flex().flex_none().h(px(26.)).rounded(px(2.)).overflow_hidden().bg(t.bg_app).children([tr("List"), tr("Grid")].into_iter().enumerate().map(|(i, label)| {
             let on = (i == 1) == self.grid;
             div()
                 .id(label)
@@ -2079,7 +2117,7 @@ impl Chomp {
         let a = &self.assets()[self.hits[ix] as usize];
         let sel = self.selected == Some(ix);
         let faint = if sel { gpui::rgb(0x4a4d66).into() } else { t.text_faint };
-        let family_name = self.lib.as_ref().and_then(|l| l.families.get(a.family as usize)).map(|f| f.name.clone()).unwrap_or_default();
+        let family_name = self.lib.as_ref().and_then(|l| l.families.get(a.family as usize)).map(|f| SharedString::from(tr_label(&f.name))).unwrap_or_default();
         div()
             .id(("card", ix))
             .w(px(CELL_W - 8.))
@@ -2159,7 +2197,7 @@ impl Chomp {
                     .child(ui::mono(t, a.dir.clone()).text_size(px(11.)).text_color(faint).whitespace_nowrap().text_ellipsis()),
             )
             .child(div().w(px(96.)).flex_none().flex().child(if a.modified {
-                ui::tag(t, "Modificado", if sel { t.text_on_light } else { t.accent })
+                ui::tag(t, tr("Modified"), if sel { t.text_on_light } else { t.accent })
             } else if sel {
                 ui::kind_tag(t, a.kind).bg(t.text_on_light.opacity(0.1)).text_color(t.text_on_light)
             } else {
@@ -2167,7 +2205,7 @@ impl Chomp {
             }))
             .children(l.col_size.then(|| ui::mono(t, human_size(a.size)).w(px(82.)).flex_none().text_color(if sel { fg } else { t.text_muted })))
             .children(l.col_format.then(|| {
-                ui::mono(t, a.format.clone()).w(px(150.)).flex_none().overflow_hidden().whitespace_nowrap().text_ellipsis().text_color(faint)
+                ui::mono(t, tr_label(&a.format)).w(px(150.)).flex_none().overflow_hidden().whitespace_nowrap().text_ellipsis().text_color(faint)
             }))
     }
 
@@ -2182,7 +2220,7 @@ impl Chomp {
             .border_l_1()
             .border_color(t.border);
         let Some(a) = self.current() else {
-            return panel.child(empty(t, "icons/search.svg", "Nada encontrado", "Tente outro termo ou tire o filtro de tipo."));
+            return panel.child(empty(t, "icons/search.svg", tr("Nothing found"), tr("Try another term or remove the type filter.")));
         };
         let wide = l.detail >= 460.;
         panel
@@ -2196,10 +2234,10 @@ impl Chomp {
                             .items_center()
                             .gap(px(10.))
                             .child(ui::display(t, a.name.clone(), 19.).flex_1().min_w_0().overflow_hidden())
-                            .children(a.modified.then(|| ui::tag(t, "Modificado", t.accent))),
+                            .children(a.modified.then(|| ui::tag(t, tr("Modified"), t.accent))),
                     )
                     .child(
-                        ui::mono(t, format!("{} · {}", a.dir, a.format))
+                        ui::mono(t, format!("{} · {}", a.dir, tr_label(&a.format)))
                             .text_color(t.text_faint)
                             .mt(px(4.))
                             .overflow_hidden()
@@ -2214,7 +2252,7 @@ impl Chomp {
                     .px(px(16.))
                     .pb(px(8.))
                     .child(
-                        ui::mono(t, format!("{} · {} no archive · offset {:#x}", human_size(a.size), human_size(a.stored), a.offset))
+                        ui::mono(t, trf("{} · {} in archive · offset {}", &[&human_size(a.size), &human_size(a.stored), &format!("{:#x}", a.offset)]))
                             .text_size(px(11.))
                             .text_color(t.text_faint)
                             .overflow_hidden()
@@ -2232,9 +2270,9 @@ impl Chomp {
                     .border_t_1()
                     .border_color(t.border)
                     .child(self.extract_button(t, cx))
-                    .children(a.modified.then(|| ui::button(t, "revert", "Reverter", Variant::Ghost)))
+                    .children(a.modified.then(|| ui::button(t, "revert", tr("Revert"), Variant::Ghost)))
                     .child(ui::spacer())
-                    .child(ui::button(t, "replace", "Substituir…", Variant::Primary))
+                    .child(ui::button(t, "replace", tr("Replace…"), Variant::Primary))
             } else {
                 // Narrow: the main action gets its own full-width row.
                 div()
@@ -2245,19 +2283,19 @@ impl Chomp {
                     .py(px(14.))
                     .border_t_1()
                     .border_color(t.border)
-                    .child(ui::button(t, "replace", "Substituir…", Variant::Primary).w_full())
+                    .child(ui::button(t, "replace", tr("Replace…"), Variant::Primary).w_full())
                     .child(
                         div()
                             .flex()
                             .gap(px(8.))
                             .child(self.extract_button(t, cx).flex_1())
-                            .children(a.modified.then(|| ui::button(t, "revert", "Reverter", Variant::Ghost).flex_1())),
+                            .children(a.modified.then(|| ui::button(t, "revert", tr("Revert"), Variant::Ghost).flex_1())),
                     )
             })
     }
 
     fn extract_button(&self, t: &Theme, cx: &mut Context<Self>) -> Stateful<Div> {
-        ui::button(t, "extract", if self.extract_asks { "Extrair…" } else { "Extrair" }, Variant::Secondary)
+        ui::button(t, "extract", if self.extract_asks { tr("Extract…") } else { tr("Extract") }, Variant::Secondary)
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.extract(cx)))
     }
 
@@ -2305,7 +2343,7 @@ impl Chomp {
             .items_center()
             .border_b_1()
             .border_color(t.border)
-            .child(tab(0, "Visualizar".into(), cx))
+            .child(tab(0, tr("View").into(), cx))
             .child(tab(1, "Hex".into(), cx))
             .child(tab(2, self.relations_label(), cx))
             .child(ui::spacer())
@@ -2324,7 +2362,7 @@ impl Chomp {
                             this.viewer_full = !this.viewer_full;
                             cx.notify();
                         }))
-                        .child(ui::display(t, if full { "Recolher" } else { "Expandir" }, 13.)),
+                        .child(ui::display(t, if full { tr("Collapse") } else { tr("Expand") }, 13.)),
                 )
             })
     }
@@ -2352,10 +2390,10 @@ impl Chomp {
                 return self.sound_view(t, s, box_h.min(260.), cx).into_any_element();
             }
             if a.format.as_ref() == "Bink 2" {
-                return note("Abrindo vídeo…".into(), t.text_faint);
+                return note(tr("Opening video…").into(), t.text_faint);
             }
         }
-        let Some(p) = self.shown_preview() else { return note("Lendo…".into(), t.text_faint) };
+        let Some(p) = self.shown_preview() else { return note(tr("Reading…").into(), t.text_faint) };
         if let Some(e) = p.error.clone() {
             return note(e, t.danger);
         }
@@ -2370,10 +2408,10 @@ impl Chomp {
                         .flex_1()
                         .text_size(px(11.))
                         .text_color(t.text_faint)
-                        .child(format!("Mostrando os primeiros {} de {}", human_size(p.bytes.len() as u64), human_size(a.size))),
+                        .child(trf("Showing the first {} of {}", &[&human_size(p.bytes.len() as u64), &human_size(a.size)])),
                 )
                 .child(
-                    ui::button(t, "load-all", "Carregar tudo", Variant::Ghost)
+                    ui::button(t, "load-all", tr("Load all"), Variant::Ghost)
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.load_all(cx))),
                 )
         });
@@ -2419,7 +2457,7 @@ impl Chomp {
                     div()
                         .text_color(t.text_faint)
                         .text_size(px(12.))
-                        .child(p.note.clone().unwrap_or_else(|| "Sem visualizador para este formato ainda · veja Hex".into())),
+                        .child(p.note.clone().unwrap_or_else(|| tr("No viewer for this format yet · see Hex").into())),
                 )
                 .into_any_element(),
             _ => self.hex_view(t, p.bytes.clone(), width, cx),
@@ -2431,9 +2469,9 @@ impl Chomp {
         match (&self.refs, self.current_id()) {
             (Some(r), Some(id)) => {
                 let n = r.used_by(id).len() + r.uses(id).len();
-                if n > 0 { format!("Relações {}", short_count(n)).into() } else { "Relações".into() }
+                if n > 0 { trf("Relations {}", &[&short_count(n)]).into() } else { tr("Relations").into() }
             }
-            _ => "Relações".into(),
+            _ => tr("Relations").into(),
         }
     }
 
@@ -2443,7 +2481,7 @@ impl Chomp {
         let frame = div().flex_1().min_h(px(160.)).rounded(px(2.)).bg(t.bg_raised).overflow_hidden();
         let (Some(id), Some(lib)) = (self.current_id(), self.lib.as_ref()) else { return frame.into_any_element() };
         let Some(refs) = &self.refs else {
-            let msg = if self.refs_busy { "Procurando relações entre os arquivos… (só a primeira vez demora)" } else { "Relações indisponíveis" };
+            let msg = if self.refs_busy { tr("Finding the relations between files… (only the first time is slow)") } else { tr("Relations unavailable") };
             return frame.p(px(12.)).text_size(px(12.)).text_color(t.text_faint).child(msg).into_any_element();
         };
         const MAX: usize = 300;
@@ -2453,10 +2491,10 @@ impl Chomp {
                 .flex_col()
                 .gap(px(2.))
                 .child(ui::section(t, &format!("{title} · {}", group(items.len()))).mt(px(10.)).mb(px(4.)).mx(px(10.)))
-                .when(items.is_empty(), |d| d.child(div().mx(px(10.)).text_size(px(12.)).text_color(t.text_faint).child("nenhum")))
+                .when(items.is_empty(), |d| d.child(div().mx(px(10.)).text_size(px(12.)).text_color(t.text_faint).child(tr("none"))))
                 .children(items.iter().take(MAX).enumerate().map(|(k, &other)| {
                     let a = &lib.assets[other as usize];
-                    let fam = lib.families.get(a.family as usize).map(|f| f.name.clone()).unwrap_or_default();
+                    let fam = lib.families.get(a.family as usize).map(|f| SharedString::from(tr_label(&f.name))).unwrap_or_default();
                     div()
                         .id((key, k))
                         .flex()
@@ -2474,7 +2512,7 @@ impl Chomp {
                         .child(div().flex_none().px(px(5.)).h(px(18.)).flex().items_center().rounded(px(2.)).bg(t.bg_overlay).text_size(px(10.)).text_color(t.text_muted).child(fam))
                         .child(ui::mono(t, a.dir.clone()).flex_1().min_w_0().text_size(px(11.)).text_color(t.text_faint).overflow_hidden().whitespace_nowrap().text_ellipsis())
                 }))
-                .when(items.len() > MAX, |d| d.child(div().mx(px(10.)).text_size(px(11.)).text_color(t.text_faint).child(format!("e mais {}", group(items.len() - MAX)))))
+                .when(items.len() > MAX, |d| d.child(div().mx(px(10.)).text_size(px(11.)).text_color(t.text_faint).child(trf("and {} more", &[&group(items.len() - MAX)]))))
         };
         frame
             .child(
@@ -2483,8 +2521,8 @@ impl Chomp {
                     .size_full()
                     .overflow_y_scroll()
                     .pb(px(10.))
-                    .child(section("Usado em", refs.used_by(id), "used-by", cx))
-                    .child(section("Usa", refs.uses(id), "uses", cx)),
+                    .child(section(tr("Used by"), refs.used_by(id), "used-by", cx))
+                    .child(section(tr("Uses"), refs.uses(id), "uses", cx)),
             )
             .into_any_element()
     }
@@ -2511,7 +2549,7 @@ impl Chomp {
                 .spawn(async move {
                     let sz = img.size(0);
                     let (w, h) = (i32::from(sz.width) as u32, i32::from(sz.height) as u32);
-                    let mut px = img.as_bytes(0).ok_or("imagem vazia")?.to_vec();
+                    let mut px = img.as_bytes(0).ok_or(tr("empty image"))?.to_vec();
                     for q in px.chunks_exact_mut(4) {
                         q.swap(0, 2); // BGRA -> RGBA
                     }
@@ -2520,8 +2558,8 @@ impl Chomp {
                 .await;
             this.update(cx, |this, cx| {
                 let msg = match r {
-                    Ok(()) => format!("PNG salvo · {}", dest.display()),
-                    Err(e) => format!("Salvar PNG falhou: {e}"),
+                    Ok(()) => trf("PNG saved · {}", &[&dest.display()]),
+                    Err(e) => trf("Save PNG failed: {}", &[&e]),
                 };
                 this.say(msg, cx);
             })
@@ -2535,16 +2573,16 @@ impl Chomp {
     fn texture_view(&self, t: &Theme, texs: Arc<Vec<chomp_vfs::texture::Texture>>, cx: &mut Context<Self>) -> AnyElement {
         let frame = div().flex_1().min_h(px(160.)).rounded(px(2.)).bg(t.bg_raised).overflow_hidden().flex().flex_col();
         if texs.is_empty() {
-            return frame.p(px(12.)).text_size(px(12.)).text_color(t.text_faint).child("Dicionário vazio").into_any_element();
+            return frame.p(px(12.)).text_size(px(12.)).text_color(t.text_faint).child(tr("Empty dictionary")).into_any_element();
         }
         let view = self.tex.as_ref();
         let i = view.map_or(0, |v| v.index).min(texs.len() - 1);
         let tx = &texs[i];
         let codec = chomp_vfs::texture::Codec::of(tx.format).map_or_else(|| format!("DXGI {}", tx.format), |c| c.name().to_string());
-        let hash = tx.hash.map_or_else(|| "sem nome".to_string(), |h| format!("{h:08x}"));
+        let hash = tx.hash.map_or_else(|| tr("unnamed").to_string(), |h| format!("{h:08x}"));
         let mut info = format!("{}×{} · {codec} · {} mips", tx.width, tx.height, tx.mips);
         if tx.depth > 1 {
-            info += &format!(" · {} camadas (mostrando a 1ª)", tx.depth);
+            info += &trf(" · {} layers (showing the 1st)", &[&tx.depth]);
         }
         let arrow = |id: &'static str, icon: &'static str, by: isize, on: bool, cx: &mut Context<Self>| {
             div()
@@ -2560,7 +2598,7 @@ impl Chomp {
                 .child(ui::icon(icon, 14., if on { t.text } else { t.text_faint }))
         };
         let picture: AnyElement = match view.and_then(|v| v.image.clone()) {
-            None => div().flex_1().flex().items_center().justify_center().text_size(px(12.)).text_color(t.text_faint).child("Decodificando…").into_any_element(),
+            None => div().flex_1().flex().items_center().justify_center().text_size(px(12.)).text_color(t.text_faint).child(tr("Decoding…")).into_any_element(),
             Some(Err(e)) => div().flex_1().p(px(12.)).text_size(px(12.)).text_color(t.danger).child(e).into_any_element(),
             Some(Ok(img)) => {
                 let (light, dark) = (t.bg_overlay, t.bg_raised);
@@ -2613,7 +2651,7 @@ impl Chomp {
                     .child(ui::spacer())
                     .child(ui::mono(t, info).text_size(px(11.)).text_color(t.text_faint).overflow_hidden().whitespace_nowrap().text_ellipsis())
                     .children(matches!(view.and_then(|v| v.image.as_ref()), Some(Ok(_))).then(|| {
-                        ui::button(t, "tex-png", "Salvar PNG…", Variant::Ghost).on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.save_texture_png(cx)))
+                        ui::button(t, "tex-png", tr("Save PNG…"), Variant::Ghost).on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.save_texture_png(cx)))
                     })),
             )
             .child(picture)
@@ -2757,7 +2795,7 @@ impl Chomp {
                             .child(ui::mono(t, v).text_color(t.text_muted).overflow_hidden().whitespace_nowrap().text_ellipsis())
                     })
                     .collect::<Vec<_>>(),
-                None => vec![div().text_color(t.text_faint).child("Clique num byte para ver o que ele representa.")],
+                None => vec![div().text_color(t.text_faint).child(tr("Click a byte to see what it stands for."))],
             });
         div()
             .flex_1()
@@ -2787,7 +2825,7 @@ impl Chomp {
                     .px(px(16.))
                     .pt(px(14.))
                     .child(ui::display(t, a.name.clone(), 19.).min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis())
-                    .child(ui::mono(t, format!("{} · {}", a.dir, a.format)).text_color(t.text_faint).overflow_hidden().whitespace_nowrap().text_ellipsis())
+                    .child(ui::mono(t, format!("{} · {}", a.dir, tr_label(&a.format))).text_color(t.text_faint).overflow_hidden().whitespace_nowrap().text_ellipsis())
                     .child(ui::spacer())
                     .child(ui::key(t, "Esc")),
             )
@@ -2797,11 +2835,28 @@ impl Chomp {
 }
 
 impl Chomp {
+    /// Switches the interface's language and remembers it. Filter words in the
+    /// query are rewritten in the new language.
+    fn set_lang(&mut self, l: i18n::Lang, cx: &mut Context<Self>) {
+        let kind = self.active_kind();
+        let family = self.active_word(Word::Format).and_then(|f| self.family_of(&f));
+        i18n::set_lang(l);
+        let _ = settings::set_lang(l);
+        self.query = self.query.split_whitespace().filter(|w| Word::Type.value(&w.to_lowercase()).is_none() && Word::Format.value(&w.to_lowercase()).is_none()).collect::<Vec<_>>().join(" ");
+        if let Some(k) = kind {
+            self.toggle_query_word(Word::Type, kind_word(k));
+        }
+        if let Some(name) = family.and_then(|i| self.lib.as_ref().map(|lib| lib.families[i].name.clone())) {
+            self.toggle_query_word(Word::Format, &slug(&tr_label(&name)));
+        }
+        cx.notify();
+    }
+
     fn settings(&self, t: &Theme, cx: &mut Context<Self>) -> Div {
         let folder: SharedString = match (&self.lib, &self.folder_error) {
             (Some(lib), _) => lib.install.root.display().to_string().into(),
             (None, Some(e)) => e.clone(),
-            (None, None) => "Nenhuma".into(),
+            (None, None) => tr("None").into(),
         };
         div()
             .flex_1()
@@ -2809,7 +2864,7 @@ impl Chomp {
             .flex_col()
             .px(px(56.))
             .py(px(44.))
-            .child(ui::section(t, "Configurações"))
+            .child(ui::section(t, tr("Settings")))
             .child(div().w(px(56.)).h(px(2.)).bg(t.accent).mt(px(12.)).mb(px(22.)))
             .child(
                 div()
@@ -2826,17 +2881,46 @@ impl Chomp {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .child(ui::display(t, "Pasta do jogo", 18.))
+                            .child(ui::display(t, tr("Game folder"), 18.))
                             .child(ui::mono(t, folder).text_color(t.text_faint).mt(px(6.)).overflow_hidden().whitespace_nowrap().text_ellipsis()),
                     )
                     .child(
-                        ui::button(t, "settings-choose", "Escolher pasta…", Variant::Secondary)
+                        ui::button(t, "settings-choose", tr("Choose folder…"), Variant::Secondary)
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.choose_folder(cx))),
                     ),
             )
             .child(div().mt(px(14.)).max_w(px(820.)).text_size(px(12.)).text_color(t.text_faint).child(
-                "O Chomp só lê a pasta escolhida. Índices em claro de archives assinados podem ser postos em %LOCALAPPDATA%\\chomp\\toc.",
+                tr("Chomp only reads the chosen folder. Plain indexes of signed archives can go in %LOCALAPPDATA%\\chomp\\toc."),
             ))
+            .child(
+                div()
+                    .mt(px(22.))
+                    .max_w(px(820.))
+                    .p(px(16.))
+                    .bg(t.bg_surface)
+                    .rounded(px(4.))
+                    .border_1()
+                    .border_color(t.border)
+                    .flex()
+                    .items_center()
+                    .gap(px(12.))
+                    .child(div().flex_1().child(ui::display(t, tr("Language"), 18.)).child(
+                        div().mt(px(6.)).text_size(px(12.)).text_color(t.text_faint).child(tr("The interface's language. Names and file contents stay as the game has them.")),
+                    ))
+                    .child(div().flex().flex_none().h(px(26.)).rounded(px(2.)).overflow_hidden().bg(t.bg_app).children(i18n::Lang::ALL.into_iter().map(|l| {
+                        let on = i18n::lang() == l;
+                        div()
+                            .id(l.code())
+                            .flex()
+                            .items_center()
+                            .px(px(12.))
+                            .cursor_pointer()
+                            .bg(if on { t.text } else { gpui::transparent_black() })
+                            .text_color(if on { t.text_on_light } else { t.text_muted })
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.set_lang(l, cx)))
+                            .child(ui::display(t, l.name(), 13.))
+                    }))),
+            )
             .child(
                 div()
                     .mt(px(22.))
@@ -2854,15 +2938,15 @@ impl Chomp {
                             .flex()
                             .items_center()
                             .gap(px(12.))
-                            .child(div().flex_1().child(ui::display(t, "Ao extrair", 18.)).child(
+                            .child(div().flex_1().child(ui::display(t, tr("When extracting"), 18.)).child(
                                 div().mt(px(6.)).text_size(px(12.)).text_color(t.text_faint).child(if self.extract_asks {
-                                    "Cada arquivo pergunta onde salvar, começando na pasta de saída."
+                                    tr("Each file asks where to save, starting in the output folder.")
                                 } else {
-                                    "Os arquivos vão para a pasta de saída, em pastas com o caminho do archive."
+                                    tr("Files go to the output folder, in folders named after the archive's path.")
                                 }),
                             ))
                             .child(div().flex().flex_none().h(px(26.)).rounded(px(2.)).overflow_hidden().bg(t.bg_app).children(
-                                [("Perguntar onde salvar", true), ("Usar a pasta de saída", false)].into_iter().map(|(label, ask)| {
+                                [(tr("Ask where to save"), true), (tr("Use the output folder"), false)].into_iter().map(|(label, ask)| {
                                     let on = self.extract_asks == ask;
                                     div()
                                         .id(label)
@@ -2890,11 +2974,11 @@ impl Chomp {
                                 div()
                                     .flex_1()
                                     .min_w_0()
-                                    .child(ui::display(t, "Pasta de saída", 18.))
+                                    .child(ui::display(t, tr("Output folder"), 18.))
                                     .child(ui::mono(t, self.extract_dir.display().to_string()).text_color(t.text_faint).mt(px(6.)).overflow_hidden().whitespace_nowrap().text_ellipsis()),
                             )
                             .child(
-                                ui::button(t, "extract-choose", "Escolher pasta…", Variant::Secondary)
+                                ui::button(t, "extract-choose", tr("Choose folder…"), Variant::Secondary)
                                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.choose_extract_dir(cx))),
                             ),
                     ),
@@ -2985,7 +3069,7 @@ impl Chomp {
         let bar = v.bar.clone();
         let frames = info.frames;
         let playing = !p.paused();
-        let label = if p.ended() { "Repetir" } else if playing { "Pausar" } else { "Reproduzir" };
+        let label = if p.ended() { tr("Replay") } else if playing { tr("Pause") } else { tr("Play") };
         div()
             .flex()
             .flex_col()
@@ -2998,11 +3082,11 @@ impl Chomp {
                     .gap(px(10.))
                     .child(
                         ui::button(t, "play", label, Variant::Secondary)
-                            .child(ui::key(t, "Espaço"))
+                            .child(ui::key(t, tr("Space")))
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_play(cx))),
                     )
                     .child(
-                        ui::button(t, "fullscreen", if full { "Sair da tela cheia" } else { "Tela cheia" }, Variant::Ghost)
+                        ui::button(t, "fullscreen", if full { tr("Exit full screen") } else { tr("Full screen") }, Variant::Ghost)
                             .child(ui::key(t, "F"))
                             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.toggle_fullscreen(window, cx))),
                     )
@@ -3045,16 +3129,18 @@ impl Chomp {
             .child(
                 ui::mono(
                     t,
-                    format!(
-                        "{}×{} · {:.2} fps · {} quadros · {}",
-                        info.width,
-                        info.height,
-                        fps,
-                        group(frames as usize),
-                        match info.audio {
-                            Some((rate, ch)) => format!("áudio {} Hz, {} canais", rate, ch),
-                            None => "sem áudio".into(),
-                        }
+                    trf(
+                        "{}×{} · {} fps · {} frames · {}",
+                        &[
+                            &info.width,
+                            &info.height,
+                            &dec(fps as f64, 2),
+                            &group(frames as usize),
+                            &match info.audio {
+                                Some((rate, ch)) => trf("audio {} Hz, {} channels", &[&rate, &ch]),
+                                None => tr("no audio").into(),
+                            },
+                        ],
                     ),
                 )
                 .text_size(px(11.))
@@ -3070,11 +3156,11 @@ impl Chomp {
         if let Some(e) = s.error.clone() {
             return div().child(note(e, t.danger));
         }
-        let Some(bank) = s.bank.as_ref() else { return div().child(note("Abrindo banco de som…".into(), t.text_faint)) };
+        let Some(bank) = s.bank.as_ref() else { return div().child(note(tr("Opening sound bank…").into(), t.text_faint)) };
         let n = bank.sounds.len();
         let snd = &bank.sounds[s.index];
         let wave: AnyElement = match &s.clip {
-            None => note("Decodificando…".into(), t.text_faint).into_any_element(),
+            None => note(tr("Decoding…").into(), t.text_faint).into_any_element(),
             Some(Err(e)) => note(e.clone(), t.danger).into_any_element(),
             Some(Ok(_)) => {
                 let peaks = s.peaks.clone();
@@ -3124,11 +3210,11 @@ impl Chomp {
             }
         };
         let (pos, len, label) = match s.voice.as_ref() {
-            Some(v) => (v.secs(), v.clip.secs(), if v.ended() { "Repetir" } else if v.paused.load(std::sync::atomic::Ordering::Relaxed) { "Reproduzir" } else { "Pausar" }),
-            None => (0., 0., "Reproduzir"),
+            Some(v) => (v.secs(), v.clip.secs(), if v.ended() { tr("Replay") } else if v.paused.load(std::sync::atomic::Ordering::Relaxed) { tr("Play") } else { tr("Pause") }),
+            None => (0., 0., tr("Play")),
         };
         let info = match &s.clip {
-            Some(Ok(c)) => format!("{} · {} Hz · {} · {:.1} s", sound::codec_name(snd.codec), c.rate, if c.channels == 2 { "estéreo" } else { "mono" }, c.secs()),
+            Some(Ok(c)) => format!("{} · {} Hz · {} · {} s", sound::codec_name(snd.codec), c.rate, if c.channels == 2 { tr("stereo") } else { "mono" }, dec(c.secs() as f64, 1)),
             _ => format!("{} · {} Hz", sound::codec_name(snd.codec), snd.rate),
         };
         div()
@@ -3143,16 +3229,16 @@ impl Chomp {
                     .gap(px(10.))
                     .child(
                         ui::button(t, "play", label, Variant::Secondary)
-                            .child(ui::key(t, "Espaço"))
+                            .child(ui::key(t, tr("Space")))
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_play(cx))),
                     )
                     .child(
-                        ui::button(t, "prev-sound", "Anterior", Variant::Ghost)
+                        ui::button(t, "prev-sound", tr("Previous"), Variant::Ghost)
                             .child(ui::key(t, "←"))
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.step_sound(-1, cx))),
                     )
                     .child(
-                        ui::button(t, "next-sound", "Próximo", Variant::Ghost)
+                        ui::button(t, "next-sound", tr("Next"), Variant::Ghost)
                             .child(ui::key(t, "→"))
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.step_sound(1, cx))),
                     )
@@ -3160,7 +3246,7 @@ impl Chomp {
                     .child(ui::mono(t, format!("{} / {}", clock(pos), clock(len))).text_size(px(11.)).text_color(t.text_faint)),
             )
             .child(
-                ui::mono(t, format!("som {} de {} · id {:08x} · {info}", group(s.index + 1), group(n), snd.id))
+                ui::mono(t, trf("sound {} of {} · id {} · {}", &[&group(s.index + 1), &group(n), &format!("{:08x}", snd.id), &info]))
                     .text_size(px(11.))
                     .text_color(t.text_faint),
             )
@@ -3190,18 +3276,6 @@ fn empty(t: &Theme, icon: &'static str, title: &str, body: &str) -> Div {
         .child(div().text_color(t.text_muted).text_size(px(13.)).child(body.to_string()))
 }
 
-/// 34402 -> "34.402"
-fn group(n: usize) -> String {
-    let s = n.to_string();
-    let mut out = String::new();
-    for (i, c) in s.chars().enumerate() {
-        if i > 0 && (s.len() - i) % 3 == 0 {
-            out.push('.');
-        }
-        out.push(c);
-    }
-    out
-}
 
 
 #[cfg(test)]

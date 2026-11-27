@@ -35,7 +35,7 @@ struct Reader<'a> {
 
 impl Reader<'_> {
     fn take(&mut self, n: usize) -> Result<&[u8], Error> {
-        let end = self.at.checked_add(n).filter(|&e| e <= self.b.len()).ok_or_else(|| Error(format!("fim inesperado em {:#x}", self.at)))?;
+        let end = self.at.checked_add(n).filter(|&e| e <= self.b.len()).ok_or_else(|| Error(format!("unexpected end at {:#x}", self.at)))?;
         let s = &self.b[self.at..end];
         self.at = end;
         Ok(s)
@@ -56,7 +56,7 @@ impl Reader<'_> {
             let s = String::from_utf8_lossy(self.take(n)?).into_owned();
             self.names.push(s);
         }
-        self.names.get(idx).cloned().ok_or_else(|| Error(format!("nome {idx} desconhecido em {:#x}", self.at)))
+        self.names.get(idx).cloned().ok_or_else(|| Error(format!("unknown name {idx} at {:#x}", self.at)))
     }
 
     fn value(&mut self, ty: u16) -> Result<String, Error> {
@@ -75,7 +75,7 @@ impl Reader<'_> {
                 let n = self.u16()? as usize;
                 String::from_utf8_lossy(self.take(n)?).into_owned()
             }
-            _ => return Err(Error(format!("tipo de valor {ty} em {:#x}", self.at))),
+            _ => return Err(Error(format!("value type {ty} at {:#x}", self.at))),
         })
     }
 }
@@ -87,7 +87,7 @@ fn escape(s: &str) -> String {
 /// The document as indented XML.
 pub fn to_xml(b: &[u8]) -> Result<String, Error> {
     if !is_rbf(b) {
-        return Err(Error("não é RBF0".into()));
+        return Err(Error("not RBF0".into()));
     }
     let mut r = Reader { b, at: 4, wide: false, names: Vec::new() };
     if b.get(4..6) == Some(&[0xfb, 0xff]) {
@@ -102,7 +102,7 @@ pub fn to_xml(b: &[u8]) -> Result<String, Error> {
         let t = r.u16()?;
         match t {
             0xffff => {
-                let (name, children) = stack.pop().ok_or_else(|| Error(format!("fechamento sem elemento em {:#x}", r.at)))?;
+                let (name, children) = stack.pop().ok_or_else(|| Error(format!("closing tag without an element at {:#x}", r.at)))?;
                 if children {
                     let _ = writeln!(out, "{}</{name}>", indent(stack.len()));
                 } else {
@@ -144,7 +144,7 @@ pub fn to_xml(b: &[u8]) -> Result<String, Error> {
         }
     }
     if !stack.is_empty() {
-        return Err(Error(format!("{} elementos sem fechamento", stack.len())));
+        return Err(Error(format!("{} elements not closed", stack.len())));
     }
     Ok(out)
 }

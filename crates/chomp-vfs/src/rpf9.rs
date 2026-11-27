@@ -98,14 +98,14 @@ pub struct Row {
 /// Parses a plaintext index (`toc` starts with the 64-byte header).
 pub fn parse(toc: &[u8]) -> Result<Vec<Row>, Error> {
     if toc.len() < HEADER || !is_rpf9(toc) {
-        return err("cabeçalho RPF9 ausente");
+        return err("missing RPF9 header");
     }
     let h: &Header = toc[..HEADER].try_into().unwrap();
     let unsigned = is_unsigned(h);
     let directory = if unsigned {
         HEADER
     } else {
-        signed_directory(h).ok_or_else(|| Error("layout de índice desconhecido".into()))?
+        signed_directory(h).ok_or_else(|| Error("unknown index layout".into()))?
     };
     const STRIDE: usize = 24;
     let sections = u16_at(h, 32) as usize;
@@ -113,7 +113,7 @@ pub fn parse(toc: &[u8]) -> Result<Vec<Row>, Error> {
     let limit = (u32_at(h, 8) as usize).min(toc.len());
     let start = directory + sections * STRIDE;
     if sections == 0 || start > limit {
-        return err("diretório fora dos limites");
+        return err("directory out of bounds");
     }
     struct Col {
         id: u64,
@@ -127,7 +127,7 @@ pub fn parse(toc: &[u8]) -> Result<Vec<Row>, Error> {
         let group = u16_at(d, 18);
         let stride = u16_at(d, 16) as usize;
         if group > 1 || stride == 0 {
-            return err("descritor inválido");
+            return err("invalid descriptor");
         }
         if group == 0 {
             cols.push(Col { id: u64_at(d, 0), count: u32_at(d, 8), displacement: u32_at(d, 12) as usize, stride });
@@ -135,16 +135,16 @@ pub fn parse(toc: &[u8]) -> Result<Vec<Row>, Error> {
     }
     let width = match h[44] {
         1 | 2 => h[44] as usize,
-        _ => return err("largura de referência inválida"),
+        _ => return err("invalid reference width"),
     };
     let row_bytes = cols.len() * width;
     if row_bytes == 0 || rows > 65535 || start + rows * row_bytes > limit {
-        return err("matriz de entradas inválida");
+        return err("invalid entry matrix");
     }
     let base = (start + rows * row_bytes + 7) & !7;
     for c in &cols {
         if base + c.displacement + c.count as usize * c.stride > limit {
-            return err("coluna excede o índice");
+            return err("column exceeds the index");
         }
     }
     let mut out = Vec::with_capacity(rows);
@@ -161,7 +161,7 @@ pub fn parse(toc: &[u8]) -> Result<Vec<Row>, Error> {
                 continue;
             }
             if v >= c.count {
-                return err(format!("entrada {i}: referência fora da coluna"));
+                return err(format!("entry {i}: reference outside the column"));
             }
             let rec = &toc[base + c.displacement + v as usize * c.stride..];
             match c.id {

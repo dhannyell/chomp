@@ -41,13 +41,13 @@ pub fn root(b: &[u8]) -> Option<u32> {
 
 pub fn describe(tag: &str) -> &'static str {
     match tag {
-        "PSIN" => "dados da instância",
-        "LSCH" => "estruturas (layout dos campos)",
+        "PSIN" => "instance data",
+        "LSCH" => "structures (field layout)",
         "LENM" => "enums",
-        "LSNS" => "nomes",
+        "LSNS" => "names",
         "LGID" => "ids",
-        "LRSC" => "recursos",
-        "CHKS" => "tamanho e checksum",
+        "LRSC" => "resources",
+        "CHKS" => "size and checksum",
         _ => "",
     }
 }

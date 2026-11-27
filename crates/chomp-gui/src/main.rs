@@ -5,6 +5,7 @@
 mod app;
 mod assets;
 mod data;
+mod i18n;
 mod player;
 mod settings;
 mod sound;
@@ -17,6 +18,7 @@ use gpui::{App, Application, Bounds, TitlebarOptions, WindowBounds, WindowOption
 
 fn main() {
     Application::new().with_assets(assets::Assets).run(|cx: &mut App| {
+        i18n::set_lang(settings::lang().unwrap_or_else(i18n::Lang::system));
         cx.set_global(theme::Theme::dark());
         app::bind_keys(cx);
         let bounds = Bounds::centered(None, size(px(1440.), px(900.)), cx);

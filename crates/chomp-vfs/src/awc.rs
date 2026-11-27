@@ -70,10 +70,10 @@ pub struct Bank {
 }
 
 fn u16_at(b: &[u8], o: usize) -> Result<u16, Error> {
-    b.get(o..o + 2).map(|s| u16::from_le_bytes([s[0], s[1]])).ok_or_else(|| Error(format!("fim inesperado em {o:#x}")))
+    b.get(o..o + 2).map(|s| u16::from_le_bytes([s[0], s[1]])).ok_or_else(|| Error(format!("unexpected end at {o:#x}")))
 }
 fn u32_at(b: &[u8], o: usize) -> Result<u32, Error> {
-    b.get(o..o + 4).map(|s| u32::from_le_bytes(s.try_into().unwrap())).ok_or_else(|| Error(format!("fim inesperado em {o:#x}")))
+    b.get(o..o + 4).map(|s| u32::from_le_bytes(s.try_into().unwrap())).ok_or_else(|| Error(format!("unexpected end at {o:#x}")))
 }
 
 fn pages(start: usize, len: usize) -> Vec<(usize, usize)> {
@@ -82,12 +82,12 @@ fn pages(start: usize, len: usize) -> Vec<(usize, usize)> {
 
 pub fn parse(b: &[u8]) -> Result<Bank, Error> {
     if !is_awc(b) {
-        return err("não é AWC");
+        return err("not AWC");
     }
     let flags = u16_at(b, 6)?;
     let n = u32_at(b, 8)? as usize;
     if n > 0x10_0000 {
-        return err("contagem de streams inválida");
+        return err("invalid stream count");
     }
     let mut o = 16;
     if flags & 0x40 != 0 {
@@ -114,7 +114,7 @@ pub fn parse(b: &[u8]) -> Result<Bank, Error> {
             o += 8;
             let c = Chunk { kind: (r >> 56) as u8, offset: (r & 0xfff_ffff) as usize, size: (r >> 28 & 0xfff_ffff) as usize };
             if c.offset + c.size > b.len() {
-                return err(format!("chunk {:02x} fora do arquivo", c.kind));
+                return err(format!("chunk {:02x} outside the file", c.kind));
             }
             chunks.push(c);
         }
@@ -150,7 +150,7 @@ fn multichannel(b: &[u8], d: Chunk, f: Chunk) -> Result<Vec<Sound>, Error> {
     let block_size = u32_at(b, f.offset + 4)? as usize;
     let ch = u32_at(b, f.offset + 8)? as usize;
     if ch == 0 || ch > 64 || block_size == 0 || f.size < 12 + 16 * ch {
-        return err("formato multicanal inválido");
+        return err("invalid multichannel format");
     }
     let mut out: Vec<Sound> = (0..ch)
         .map(|c| {
@@ -170,7 +170,7 @@ fn multichannel(b: &[u8], d: Chunk, f: Chunk) -> Result<Vec<Sound>, Error> {
         for (s, n) in out.iter_mut().zip(&counts) {
             for _ in 0..*n {
                 if at + PAGE > end {
-                    return err("páginas além do bloco");
+                    return err("pages past the block");
                 }
                 s.pages.push((at, PAGE));
                 at += PAGE;

@@ -67,10 +67,10 @@ fn looks_like_install(dir: &Path) -> bool {
 pub fn open_install(dir: impl AsRef<Path>) -> Result<Install, String> {
     let d = dir.as_ref().to_path_buf();
     if !d.is_dir() {
-        return Err(format!("{} não é uma pasta", d.display()));
+        return Err(format!("{} is not a folder", d.display()));
     }
     if !looks_like_install(&d) {
-        return Err(format!("{} não tem common.rpf e levels.rpf", d.display()));
+        return Err(format!("{} has no common.rpf and levels.rpf", d.display()));
     }
     let build = Build::detect(&d);
     let mut archives = Vec::new();
@@ -164,7 +164,7 @@ fn exe_version(p: &Path) -> Option<String> {
 
 /// The folder in `CHOMP_GAME`, for the examples and development runs.
 pub fn install_from_env() -> Result<Install, String> {
-    let d = std::env::var("CHOMP_GAME").map_err(|_| "defina CHOMP_GAME com a pasta do jogo".to_string())?;
+    let d = std::env::var("CHOMP_GAME").map_err(|_| "set CHOMP_GAME to the game folder".to_string())?;
     open_install(d)
 }
 
@@ -453,7 +453,7 @@ impl Walker<'_> {
         self.archives.push(ArchiveNode { name, path: path.clone(), parent, depth, bytes, entries: 0, status: Status::Ok, hash: None, hash64: None });
         let mut h = [0u8; HEADER];
         if !read_exact_at(f, &mut h, base) || !rpf9::is_rpf9(&h) {
-            self.archives[me as usize].status = Status::Error("não é RPF9".into());
+            self.archives[me as usize].status = Status::Error("not RPF9".into());
             return;
         }
         let toc = if rpf9::is_unsigned(&h) {
@@ -518,23 +518,23 @@ fn resource(tag: u32, flags: u32) -> (Kind, String) {
     let (kind, what) = match tag {
         0x02 => (Kind::Model, "drawable"),
         0x03 => (Kind::Model, "fragment"),
-        0x05 => (Kind::Texture, "dicionário de texturas"),
+        0x05 => (Kind::Texture, "texture dictionary"),
         0x0f..=0x11 => (Kind::Data, "BVH"),
-        0x43 => (Kind::Data, "dicionário de clips"),
+        0x43 => (Kind::Data, "clip dictionary"),
         0x46 => (Kind::Data, "motion"),
         0x4f | 0x64 | 0x73 => (Kind::Data, "navmesh"),
         0x57 => (Kind::Data, "animscene"),
         0x59 => (Kind::Data, "script"),
         0x66 => (Kind::Data, "motion matcher"),
         0x6d => (Kind::Data, "rig"),
-        0x6f => (Kind::Data, "texto localizado"),
+        0x6f => (Kind::Data, "localized text"),
         _ => (Kind::Data, ""),
     };
     let v = flags & 0xf;
     if what.is_empty() {
-        (kind, format!("recurso {tag:#x} v{v}"))
+        (kind, format!("resource {tag:#x} v{v}"))
     } else {
-        (kind, format!("recurso · {what} v{v}"))
+        (kind, format!("resource · {what} v{v}"))
     }
 }
 
@@ -556,7 +556,7 @@ fn sniff(f: &File, at: u64, stored: u64) -> (Kind, String, bool) {
     let mut buf = [0u8; 512];
     let n = (stored as usize).min(buf.len());
     if n < 4 || !read_exact_at(f, &mut buf[..n], at) {
-        return (Kind::Data, "vazio".into(), false);
+        return (Kind::Data, "empty".into(), false);
     }
     let b = &buf[..n];
     let b = &b[payload_start(b)..];
@@ -587,7 +587,7 @@ fn inner(b: &[u8]) -> (Kind, String) {
     if starts(b"RDS5") {
         // Resource store; the texture marker follows the store header.
         let tex = b.windows(4).any(|w| w == b"ETPF" || w == b"TTPF");
-        return if tex { (Kind::Texture, tag("RDS5 textura")) } else { (Kind::Model, tag("RDS5")) };
+        return if tex { (Kind::Texture, tag("RDS5 texture")) } else { (Kind::Model, tag("RDS5")) };
     }
     if starts(b"TTPF") || starts(b"ETPF") {
         return (Kind::Texture, String::from_utf8_lossy(&b[..4]).into_owned());
@@ -596,7 +596,7 @@ fn inner(b: &[u8]) -> (Kind, String) {
         return (Kind::Data, tag("Scaleform GFX"));
     }
     if starts(b"PSIN") {
-        return (Kind::Data, tag("metadados PSO"));
+        return (Kind::Data, tag("PSO metadata"));
     }
     if starts(b"PAMH") {
         return (Kind::Data, tag("heightmap"));
@@ -610,11 +610,11 @@ fn inner(b: &[u8]) -> (Kind, String) {
         return (Kind::Data, tag("XML"));
     }
     if starts(b"ADAT") || starts(b"TADA") {
-        return (Kind::Audio, tag("áudio"));
+        return (Kind::Audio, tag("audio"));
     }
     // Plain text that is not XML (the 4-letter rule below would take its first word for a magic).
     if texty() {
-        return (Kind::Data, tag(if starts(b"{") || starts(b"[") { "JSON" } else { "texto" }));
+        return (Kind::Data, tag(if starts(b"{") || starts(b"[") { "JSON" } else { "text" }));
     }
     if b.len() >= 4 && b[..4].iter().all(|c| c.is_ascii_alphanumeric()) {
         return (Kind::Data, String::from_utf8_lossy(&b[..4]).into_owned());
@@ -632,7 +632,7 @@ pub fn read_stored(file: &Path, offset: u64, stored: u64) -> std::io::Result<Vec
     let f = File::open(file)?;
     let mut buf = vec![0u8; stored as usize];
     if !read_exact_at(&f, &mut buf, offset) {
-        return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "payload além do fim do arquivo"));
+        return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "payload past the end of the file"));
     }
     Ok(buf)
 }
@@ -656,7 +656,7 @@ pub fn decode(raw: &[u8], size: u64) -> Result<Vec<u8>, rpf9::Error> {
     let mut at = 0usize;
     while out.len() < size {
         if at >= raw.len() {
-            return fail(format!("fim em +{at:#x}: expandidos {}, esperados {size}", out.len()));
+            return fail(format!("end at +{at:#x}: {} bytes expanded, {size} expected", out.len()));
         }
         let before = out.len();
         let used = if zlib_at(&raw[at..]) {
@@ -669,16 +669,16 @@ pub fn decode(raw: &[u8], size: u64) -> Result<Vec<u8>, rpf9::Error> {
                 match st {
                     Ok(flate2::Status::StreamEnd) => break,
                     Ok(_) if out.len() - before > CHUNK || out.len() >= room && z.total_in() as usize + at >= raw.len() => {
-                        return fail(format!("bloco +{at:#x}: fluxo zlib não termina"));
+                        return fail(format!("block +{at:#x}: zlib stream does not end"));
                     }
                     Ok(_) => out.reserve(CHUNK),
-                    Err(e) => return fail(format!("bloco +{at:#x}: {e}")),
+                    Err(e) => return fail(format!("block +{at:#x}: {e}")),
                 }
             }
             z.total_in() as usize
         } else {
             if at == 0 {
-                return fail("bloco literal no início".into());
+                return fail("literal block at the start".into());
             }
             let n = CHUNK.min(size - out.len()).min(raw.len() - at);
             out.extend_from_slice(&raw[at..at + n]);
@@ -686,12 +686,12 @@ pub fn decode(raw: &[u8], size: u64) -> Result<Vec<u8>, rpf9::Error> {
         };
         let n = out.len() - before;
         if n == 0 || n > CHUNK || (out.len() < size && n != CHUNK) {
-            return fail(format!("bloco +{at:#x}: {n} bytes expandidos"));
+            return fail(format!("block +{at:#x}: {n} bytes expanded"));
         }
         at += (used + 15) & !15;
     }
     if out.len() != size {
-        return fail(format!("expandidos {}, esperados {size}", out.len()));
+        return fail(format!("{} bytes expanded, {size} expected", out.len()));
     }
     Ok(out)
 }
@@ -712,18 +712,18 @@ fn decode_streams(raw: &[u8], size: u64) -> Result<Vec<u8>, rpf9::Error> {
                 // Out of input mid-stream: a preview reads only the start.
                 Ok(_) if z.total_in() == i0 && z.total_out() == o0 => {
                     if out.is_empty() {
-                        return Err(rpf9::Error(format!("bloco +{at:#x}: fluxo zlib não termina")));
+                        return Err(rpf9::Error(format!("block +{at:#x}: zlib stream does not end")));
                     }
                     return Ok(out);
                 }
                 Ok(_) => {}
-                Err(e) => return Err(rpf9::Error(format!("bloco +{at:#x}: {e}"))),
+                Err(e) => return Err(rpf9::Error(format!("block +{at:#x}: {e}"))),
             }
         }
         at += (z.total_in() as usize + 15) & !15;
     }
     if out.is_empty() {
-        return Err(rpf9::Error("nenhum fluxo zlib".into()));
+        return Err(rpf9::Error("no zlib stream".into()));
     }
     Ok(out)
 }
@@ -738,8 +738,8 @@ pub fn extension(format: &str) -> &'static str {
         "Scaleform GFX" => "gfx",
         "RBF0" => "rbf",
         "SGD5" => "sgd",
-        "áudio" => "awc",
-        "metadados PSO" => "pso",
+        "audio" => "awc",
+        "PSO metadata" => "pso",
         _ if f.starts_with("RDS5") || f == "TTPF" || f == "ETPF" => "rsc",
         _ => "bin",
     }

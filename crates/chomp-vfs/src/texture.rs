@@ -49,18 +49,18 @@ fn u64_at(b: &[u8], o: usize) -> Option<u64> {
 pub fn dictionary(b: &[u8], virtual_size: usize) -> Result<Vec<Texture>, String> {
     let end = virtual_size.min(b.len());
     let virt = |p: u64| (p & 0xf000_0000 == VIRTUAL).then(|| (p - VIRTUAL) as usize).filter(|&o| o < end);
-    let list = u64_at(b, 0x30).and_then(virt).ok_or("dicionário sem lista de texturas")?;
-    let count = u16_at(b, 0x38).ok_or("dicionário cortado")? as usize;
+    let list = u64_at(b, 0x30).and_then(virt).ok_or("dictionary without a texture list")?;
+    let count = u16_at(b, 0x38).ok_or("truncated dictionary")? as usize;
     let hashes = u64_at(b, 0x20).and_then(virt).filter(|_| u16_at(b, 0x28) == Some(count as u16));
     let mut out = Vec::with_capacity(count);
     for i in 0..count {
-        let t = u64_at(b, list + 8 * i).and_then(virt).ok_or("ponteiro de textura inválido")?;
-        let h = b.get(t..t + 0x48).ok_or("textura cortada")?;
+        let t = u64_at(b, list + 8 * i).and_then(virt).ok_or("invalid texture pointer")?;
+        let h = b.get(t..t + 0x48).ok_or("truncated texture")?;
         // Names are not kept, only their hashes, in a list beside.
         let hash = hashes.and_then(|o| b.get(o + 4 * i..o + 4 * i + 4)).map(|h| u32::from_le_bytes(h.try_into().unwrap()));
         let data = u64_at(h, 0x18).unwrap();
         if data & 0xf000_0000 != PHYSICAL {
-            return Err("textura com dados fora da parte física".into());
+            return Err("texture data outside the physical part".into());
         }
         out.push(Texture {
             hash,
@@ -200,13 +200,13 @@ impl Layout {
             1 | 2 => 8,
             5 | 6 => 12,
             9 | 10 => 16,
-            s => return Err(format!("modo de tiling {s} ainda não suportado")),
+            s => return Err(format!("tiling mode {s} not supported yet")),
         };
         let display = matches!(t.swizzle, 2 | 6 | 10);
         let (eb, b) = (c.element_bytes(), c.block());
         let (cols, rows) = (t.width.div_ceil(b), t.height.div_ceil(b));
         if cols == 0 || rows == 0 || t.width > 16384 || t.height > 16384 || t.mips > 16 {
-            return Err("tamanho inválido".into());
+            return Err("invalid size".into());
         }
         if log2 == 0 {
             // HwlComputeSurfaceInfoLinear: rows aligned to 256 bytes, mips
@@ -314,7 +314,7 @@ pub fn picture(pixels: &[u8], t: &Texture, c: Codec, layout: &Layout) -> Result<
     let eb = layout.element_bytes as usize;
     let elem = |x: u32, y: u32| -> Result<&[u8], String> {
         let a = layout.address(x, y);
-        pixels.get(a..a + eb).ok_or_else(|| "dados de pixel cortados".to_string())
+        pixels.get(a..a + eb).ok_or_else(|| "truncated pixel data".to_string())
     };
     if c.block() == 1 {
         for y in 0..h {
