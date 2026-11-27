@@ -6,7 +6,14 @@
 //! 0x6xxxxxxx), which starts at the entry's size rounded down to 16.
 //!
 //! Fragment: 0x18 u64 its drawable.
-//! Drawable: 0x50 u64 the high detail models, {u64 list, u16 count}.
+//! Drawable: 0x10 u64 shader group, 0x50 u64 the high detail models,
+//! {u64 list, u16 count}.
+//! Shader group: 0x10 {u64 list of shaders, u16 count}.
+//! Shader: 0x10 u64 its texture slots (u64 each, null when unused), 0x20
+//! u64 its parameter table, whose byte 1 is the number of texture slots.
+//! A slot points at a texture reference, whose 0x30 u64 points at {u64 ?,
+//! u64 the texture's hash}: textures live in the texture database
+//! ([`crate::ttdb`]), not in the drawable.
 //! Model: 0x08 {u64 list of geometries, u16 count}, 0x18 u64 bounds,
 //! 0x20 u64 the geometries' shader numbers (u16 each).
 //! Geometry: 0x08 u64 vertex buffer, 0x40 u64 {u64 index buffer, u16
@@ -50,6 +57,14 @@ pub struct Mesh {
     pub indices: Vec<u32>,
     /// One per geometry, in order.
     pub parts: Vec<Part>,
+    /// The drawable's shaders, by [`Part::shader`].
+    pub materials: Vec<Material>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Material {
+    /// The textures' hashes, one per slot, 0 for an unused slot.
+    pub textures: Vec<u64>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -162,7 +177,7 @@ pub fn fragment(b: &[u8], virtual_size: usize) -> Result<Mesh, String> {
 
 fn drawable_at(r: &Res, at: usize) -> Result<Mesh, String> {
     let models = r.virt(at + 0x50).and_then(|l| r.list(l)).ok_or("drawable without models")?;
-    let mut mesh = Mesh::default();
+    let mut mesh = Mesh { materials: materials(r, at), ..Default::default() };
     for m in models {
         let geoms = r.list(m + 8).ok_or("invalid model")?;
         let shaders = r.virt(m + 0x20);
@@ -172,6 +187,27 @@ fn drawable_at(r: &Res, at: usize) -> Result<Mesh, String> {
         }
     }
     Ok(mesh)
+}
+
+/// The shaders' texture hashes; empty when the drawable has none.
+fn materials(r: &Res, at: usize) -> Vec<Material> {
+    let Some(group) = r.virt(at + 0x10) else { return Vec::new() };
+    let Some(shaders) = r.list(group + 0x10) else { return Vec::new() };
+    shaders
+        .into_iter()
+        .map(|s| {
+            let n = r.virt(s + 0x20).and_then(|t| r.b.get(t + 1)).copied().unwrap_or(0) as usize;
+            let slots = r.virt(s + 0x10);
+            let textures = (0..n)
+                .map(|i| {
+                    let slot = slots.and_then(|b| r.virt(b + 8 * i));
+                    let name = slot.and_then(|t| r.virt(t + 0x30));
+                    name.and_then(|n| r.u64(n + 8)).unwrap_or(0)
+                })
+                .collect();
+            Material { textures }
+        })
+        .collect()
 }
 
 fn geometry(r: &Res, at: usize, shader: u16, mesh: &mut Mesh) -> Result<(), String> {
@@ -291,7 +327,8 @@ fn geometry(r: &Res, at: usize, shader: u16, mesh: &mut Mesh) -> Result<(), Stri
     for i in 0..nverts {
         mesh.uvs.push(match uv {
             Some((at, 0x42)) => [r.f32(at + 8 * i).unwrap(), r.f32(at + 8 * i + 4).unwrap()],
-            Some((at, _)) => [r.u16(at + 4 * i).unwrap() as f32 / 65535., r.u16(at + 4 * i + 2).unwrap() as f32 / 65535.],
+            // Signed fixed point, 13 fraction bits (-4..4, for tiling).
+            Some((at, _)) => [r.u16(at + 4 * i).unwrap() as i16 as f32 / 8192., r.u16(at + 4 * i + 2).unwrap() as i16 as f32 / 8192.],
             None => [0., 0.],
         });
     }
@@ -362,7 +399,7 @@ mod tests {
         put(p + 0x90, &(0x04u64 | 0x01 << 32 | 8 << 48).to_le_bytes());
         for i in 0..3 {
             put(p + 0x98 + 4 * i, &0x3ff8_0200u32.to_le_bytes()); // +z
-            put(p + 0xa4 + 4 * i, &(0xffffu32 << 16).to_le_bytes()); // (0, 1)
+            put(p + 0xa4 + 4 * i, &(0x2000u32 << 16).to_le_bytes()); // (0, 1)
         }
         let q = p + 0x100;
         put(q, &0x8000_0001u32.to_le_bytes());

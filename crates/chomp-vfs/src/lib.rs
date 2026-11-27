@@ -7,6 +7,7 @@
 //! not decrypt archives itself.
 pub mod awc;
 pub mod mesh;
+pub mod ttdb;
 pub mod pamh;
 pub mod pso;
 pub mod rbf;

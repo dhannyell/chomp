@@ -19,11 +19,15 @@ fn main() {
     let raw = chomp_vfs::read_stored(&ix.root.join(&ix.files[i.file as usize]), i.offset, i.stored).unwrap();
     let d = chomp_vfs::decode(&raw, i.size).map_err(|e| e.0).unwrap();
     let m = if i.format.contains("fragment") { chomp_vfs::mesh::fragment(&d, i.size as usize) } else { chomp_vfs::mesh::drawable(&d, i.size as usize) }.unwrap();
+    let db = chomp_vfs::ttdb::Database::new(&ix.root);
+    let textures = m.materials.iter().map(|mat| color_texture(&db, &mat.textures)).collect();
     let model = chomp_render::Model {
         positions: m.positions,
         normals: m.normals,
+        uvs: m.uvs,
         indices: m.indices,
         parts: m.parts.iter().map(|p| (p.start, p.count, p.shader)).collect(),
+        textures,
     };
     let mut v = chomp_render::Viewer::new();
     v.show(Arc::new(model));
@@ -43,4 +47,17 @@ fn main() {
     }
     image::RgbaImage::from_raw(f.width, f.height, rgba).unwrap().save(out).unwrap();
     println!("{} -> {out} in {:.1} ms", i.name, f.ms);
+}
+
+/// The first sRGB texture of a material (the others are normals and masks).
+fn color_texture(db: &chomp_vfs::ttdb::Database, slots: &[u64]) -> Option<Arc<chomp_render::Image>> {
+    use chomp_vfs::texture;
+    let found: Vec<_> = slots.iter().filter(|&&h| h != 0).filter_map(|&h| db.find(h)).collect();
+    let &(store, i) = found.iter().find(|(s, i)| matches!(s.texture(*i).format, 29 | 72 | 78 | 99))?;
+    let t = store.texture(i);
+    let c = texture::Codec::of(t.format)?;
+    let l = texture::Layout::tiled(&t, c).ok()?;
+    let px = store.pixels(i, 256 << 20).ok()?;
+    let rgba = texture::picture(&px, &t, c, &l).ok()?;
+    Some(Arc::new(chomp_render::Image { width: t.width, height: t.height, rgba }))
 }

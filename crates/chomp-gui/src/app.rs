@@ -3041,12 +3041,57 @@ fn is_model(a: &Asset) -> bool {
     a.format.contains("drawable") || a.format.contains("fragment")
 }
 
-/// Reads and decodes a whole drawable or fragment.
-fn load_model(path: &std::path::Path, a: &Asset) -> Result<chomp_render::Model, String> {
-    let raw = chomp_vfs::read_stored(path, a.offset, a.stored).map_err(|e| e.to_string())?;
+/// Reads and decodes a whole drawable or fragment, with its materials'
+/// color textures.
+fn load_model(lib: &Library, a: &Asset) -> Result<chomp_render::Model, String> {
+    let raw = chomp_vfs::read_stored(&lib.file_path(a), a.offset, a.stored).map_err(|e| e.to_string())?;
     let b = chomp_vfs::decode(&raw, a.size).map_err(|e| tr_error(&e.0))?;
     let m = if a.format.contains("fragment") { chomp_vfs::mesh::fragment(&b, a.size as usize) } else { chomp_vfs::mesh::drawable(&b, a.size as usize) }.map_err(|e| tr_error(&e))?;
-    Ok(chomp_render::Model { positions: m.positions, normals: m.normals, indices: m.indices, parts: m.parts.iter().map(|p| (p.start, p.count, p.shader)).collect() })
+    let textures = m.materials.iter().map(|mat| color_texture(lib, &mat.textures)).collect();
+    Ok(chomp_render::Model { positions: m.positions, normals: m.normals, uvs: m.uvs, indices: m.indices, parts: m.parts.iter().map(|p| (p.start, p.count, p.shader)).collect(), textures })
+}
+
+/// Largest side a model's texture is kept at.
+const MODEL_TEXTURE_SIDE: u32 = 2048;
+
+/// A material's color texture: the first of its textures stored in sRGB.
+/// The others are normals and packed masks, not color; a material without
+/// one takes its color from elsewhere (its parameters).
+fn color_texture(lib: &Library, slots: &[u64]) -> Option<Arc<chomp_render::Image>> {
+    let found: Vec<(u64, &chomp_vfs::ttdb::Store, usize)> = slots.iter().filter(|&&h| h != 0).filter_map(|&h| lib.ttdb.find(h).map(|(s, i)| (h, s, i))).collect();
+    let srgb = |f: u32| matches!(f, 29 | 72 | 78 | 99);
+    let &(hash, store, i) = found.iter().find(|(_, s, i)| srgb(s.texture(*i).format))?;
+    if let Some(img) = lib.model_textures.lock().unwrap().get(&hash) {
+        return img.clone();
+    }
+    let img = decode_model_texture(store, i).map(Arc::new);
+    lib.model_textures.lock().unwrap().insert(hash, img.clone());
+    img
+}
+
+fn decode_model_texture(store: &chomp_vfs::ttdb::Store, i: usize) -> Option<chomp_render::Image> {
+    use chomp_vfs::texture;
+    let t = store.texture(i);
+    let codec = texture::Codec::of(t.format)?;
+    let layout = texture::Layout::tiled(&t, codec).ok()?;
+    let pixels = store.pixels(i, 256 << 20).ok()?;
+    let mut rgba = texture::picture(&pixels, &t, codec, &layout).ok()?;
+    let (mut w, mut h) = (t.width, t.height);
+    // Halve big ones (box filter) to bound memory.
+    while w.max(h) > MODEL_TEXTURE_SIDE && w > 1 && h > 1 {
+        let (nw, nh) = (w / 2, h / 2);
+        let mut next = vec![0u8; (nw * nh * 4) as usize];
+        for y in 0..nh {
+            for x in 0..nw {
+                for c in 0..4 {
+                    let at = |xx: u32, yy: u32| rgba[((yy * w + xx) * 4 + c) as usize] as u32;
+                    next[((y * nw + x) * 4 + c) as usize] = ((at(2 * x, 2 * y) + at(2 * x + 1, 2 * y) + at(2 * x, 2 * y + 1) + at(2 * x + 1, 2 * y + 1)) / 4) as u8;
+                }
+            }
+        }
+        (rgba, w, h) = (next, nw, nh);
+    }
+    Some(chomp_render::Image { width: w, height: h, rgba })
 }
 
 impl Chomp {
@@ -3076,8 +3121,7 @@ impl Chomp {
         });
         cx.spawn(async move |this, cx| {
             let a = lib.assets[id as usize].clone();
-            let path = lib.file_path(&a);
-            let decoded = cx.background_executor().spawn(async move { load_model(&path, &a) }).await;
+            let decoded = cx.background_executor().spawn(async move { load_model(&lib, &a) }).await;
             let ok = this
                 .update(cx, |this, cx| {
                     let Some(m) = this.model.as_mut().filter(|m| m.id == id) else { return false };
@@ -3185,7 +3229,17 @@ impl Chomp {
                 m.drag = None;
             }
         };
-        let materials = m.view.materials;
+        use chomp_render::Shading;
+        let next = match m.view.shading {
+            Shading::Textured => Shading::Materials,
+            Shading::Materials => Shading::Clay,
+            Shading::Clay => Shading::Textured,
+        };
+        let label = match next {
+            Shading::Textured => tr("Textures"),
+            Shading::Materials => tr("Color by material"),
+            Shading::Clay => tr("Plain"),
+        };
         div()
             .flex_1()
             .flex()
@@ -3239,15 +3293,15 @@ impl Chomp {
                     .gap(px(10.))
                     .child(ui::button(t, "model-reset", tr("Reset view"), Variant::Secondary).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         if let Some(m) = this.model.as_mut() {
-                            m.view = chomp_render::View { materials: m.view.materials, ..Default::default() };
+                            m.view = chomp_render::View { shading: m.view.shading, ..Default::default() };
                             let id = m.id;
                             this.poll_model(id, cx);
                         }
                     })))
                     .child(
-                        ui::button(t, "model-materials", if materials { tr("Plain") } else { tr("Color by material") }, Variant::Ghost).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        ui::button(t, "model-materials", label, Variant::Ghost).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                             if let Some(m) = this.model.as_mut() {
-                                m.view.materials = !m.view.materials;
+                                m.view.shading = next;
                                 let id = m.id;
                                 this.poll_model(id, cx);
                             }

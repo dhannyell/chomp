@@ -14,14 +14,38 @@ use std::sync::{Arc, Mutex};
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
 
-/// What to draw: triangles over positions, with a normal per position.
+/// What to draw: triangles over positions, with a normal and a texture
+/// coordinate per position.
 pub struct Model {
     pub positions: Vec<[f32; 3]>,
     pub normals: Vec<[f32; 3]>,
+    /// Origin at the texture's top left; may be empty.
+    pub uvs: Vec<[f32; 2]>,
     /// Three per triangle.
     pub indices: Vec<u32>,
     /// Ranges of `indices` drawn with one material each: (start, count, material).
     pub parts: Vec<(u32, u32, u16)>,
+    /// Each material's color texture, by material number, when known.
+    pub textures: Vec<Option<Arc<Image>>>,
+}
+
+/// A picture to put on the model: sRGB RGBA rows, tightly packed.
+pub struct Image {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+/// How the model is colored.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Shading {
+    /// The materials' textures; plain where there is none.
+    #[default]
+    Textured,
+    /// A tint per material.
+    Materials,
+    /// One color.
+    Clay,
 }
 
 impl Model {
@@ -56,13 +80,12 @@ pub struct View {
     pub pan: [f32; 2],
     /// sRGB, 0..1.
     pub background: [f32; 3],
-    /// Tint each material differently.
-    pub materials: bool,
+    pub shading: Shading,
 }
 
 impl Default for View {
     fn default() -> Self {
-        Self { width: 0, height: 0, yaw: -2.2, pitch: 0.35, zoom: 1., pan: [0., 0.], background: [0.1, 0.1, 0.1], materials: true }
+        Self { width: 0, height: 0, yaw: -2.2, pitch: 0.35, zoom: 1., pan: [0., 0.], background: [0.1, 0.1, 0.1], shading: Shading::Textured }
     }
 }
 
@@ -190,6 +213,7 @@ fn run(rx: Receiver<Cmd>, shared: Arc<Mutex<Shared>>) {
 struct Vertex {
     pos: [f32; 3],
     normal: [f32; 3],
+    uv: [f32; 2],
 }
 
 #[repr(C)]
@@ -205,6 +229,7 @@ struct Uniforms {
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct PartColor {
+    /// rgb, and w = 1 to multiply by the texture.
     color: [f32; 4],
 }
 
@@ -212,11 +237,14 @@ const SHADER: &str = r#"
 struct U { mvp: mat4x4<f32>, light: vec4<f32>, eye: vec4<f32> };
 @group(0) @binding(0) var<uniform> u: U;
 @group(1) @binding(0) var<uniform> tint: vec4<f32>;
-struct VOut { @builtin(position) pos: vec4<f32>, @location(0) n: vec3<f32> };
-@vertex fn vs(@location(0) p: vec3<f32>, @location(1) n: vec3<f32>) -> VOut {
+@group(1) @binding(1) var tex: texture_2d<f32>;
+@group(1) @binding(2) var smp: sampler;
+struct VOut { @builtin(position) pos: vec4<f32>, @location(0) n: vec3<f32>, @location(1) uv: vec2<f32> };
+@vertex fn vs(@location(0) p: vec3<f32>, @location(1) n: vec3<f32>, @location(2) uv: vec2<f32>) -> VOut {
     var o: VOut;
     o.pos = u.mvp * vec4<f32>(p, 1.0);
     o.n = n;
+    o.uv = uv;
     return o;
 }
 @fragment fn fs(i: VOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
@@ -227,7 +255,14 @@ struct VOut { @builtin(position) pos: vec4<f32>, @location(0) n: vec3<f32> };
     let fill = max(dot(n, u.eye.xyz), 0.0);
     // Sky above, ground below.
     let hemi = mix(vec3<f32>(0.10, 0.09, 0.08), vec3<f32>(0.20, 0.22, 0.26), n.z * 0.5 + 0.5);
-    let c = tint.rgb * (hemi + key * 0.75 + fill * 0.25);
+    var albedo = tint.rgb;
+    if (tint.w > 0.5) {
+        let t = textureSample(tex, smp, i.uv);
+        // Cut-out transparency (leaves, fences, decals).
+        if (t.a < 0.35) { discard; }
+        albedo = t.rgb;
+    }
+    let c = albedo * (hemi + key * 0.75 + fill * 0.25);
     return vec4<f32>(c, 1.0);
 }
 "#;
@@ -250,8 +285,8 @@ struct Target {
 struct Mesh {
     vbuf: wgpu::Buffer,
     ibuf: wgpu::Buffer,
-    /// (start, count, bind group of the tint)
-    parts: Vec<(u32, u32, wgpu::BindGroup)>,
+    /// (start, count, its tint, its texture if it has one)
+    parts: Vec<(u32, u32, wgpu::BindGroup, Option<wgpu::BindGroup>)>,
     plain: wgpu::BindGroup,
     sphere: (Vec3, f32),
 }
@@ -263,6 +298,9 @@ struct Gpu {
     uniform: wgpu::Buffer,
     globals: wgpu::BindGroup,
     tint_layout: wgpu::BindGroupLayout,
+    sampler: wgpu::Sampler,
+    /// 1×1 white, for parts drawn without a texture.
+    white: wgpu::TextureView,
     target: Option<Target>,
     mesh: Option<(u64, Mesh)>,
 }
@@ -294,7 +332,24 @@ impl Gpu {
             })
         };
         let global_layout = uniform_layout(wgpu::ShaderStages::VERTEX_FRAGMENT);
-        let tint_layout = uniform_layout(wgpu::ShaderStages::FRAGMENT);
+        let tint_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: None,
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry { binding: 2, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering), count: None },
+            ],
+        });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: None,
             bind_group_layouts: &[Some(&global_layout), Some(&tint_layout)],
@@ -310,7 +365,7 @@ impl Gpu {
                 buffers: &[Some(wgpu::VertexBufferLayout {
                     array_stride: std::mem::size_of::<Vertex>() as u64,
                     step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3],
+                    attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2],
                 })],
             },
             fragment: Some(wgpu::FragmentState {
@@ -342,32 +397,48 @@ impl Gpu {
             layout: &global_layout,
             entries: &[wgpu::BindGroupEntry { binding: 0, resource: uniform.as_entire_binding() }],
         });
-        Ok(Self { device, queue, pipeline, uniform, globals, tint_layout, target: None, mesh: None })
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("textures"),
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::Repeat,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            anisotropy_clamp: 8,
+            ..Default::default()
+        });
+        let white = upload_image(&device, &queue, &Image { width: 1, height: 1, rgba: vec![255; 4] });
+        Ok(Self { device, queue, pipeline, uniform, globals, tint_layout, sampler, white, target: None, mesh: None })
     }
 
-    fn tint(&self, color: [f32; 3]) -> wgpu::BindGroup {
+    /// A part's look: a color, times the texture when one is given.
+    fn tint(&self, color: [f32; 3], texture: Option<&wgpu::TextureView>) -> wgpu::BindGroup {
         use wgpu::util::DeviceExt;
         let buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("tint"),
-            contents: bytemuck::bytes_of(&PartColor { color: [color[0], color[1], color[2], 1.] }),
+            contents: bytemuck::bytes_of(&PartColor { color: [color[0], color[1], color[2], if texture.is_some() { 1. } else { 0. }] }),
             usage: wgpu::BufferUsages::UNIFORM,
         });
         self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: None,
             layout: &self.tint_layout,
-            entries: &[wgpu::BindGroupEntry { binding: 0, resource: buf.as_entire_binding() }],
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(texture.unwrap_or(&self.white)) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&self.sampler) },
+            ],
         })
     }
 
     fn upload(&mut self, id: u64, m: &Model) {
-        const EMPTY: [Vertex; 1] = [Vertex { pos: [0.; 3], normal: [0.; 3] }];
+        const EMPTY: [Vertex; 1] = [Vertex { pos: [0.; 3], normal: [0.; 3], uv: [0.; 2] }];
         use wgpu::util::DeviceExt;
         self.mesh = None; // free the previous buffers first
         let verts: Vec<Vertex> = m
             .positions
             .iter()
             .enumerate()
-            .map(|(i, p)| Vertex { pos: *p, normal: m.normals.get(i).copied().unwrap_or([0., 0., 1.]) })
+            .map(|(i, p)| Vertex { pos: *p, normal: m.normals.get(i).copied().unwrap_or([0., 0., 1.]), uv: m.uvs.get(i).copied().unwrap_or_default() })
             .collect();
         let vbuf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("vertices"),
@@ -379,8 +450,26 @@ impl Gpu {
             contents: bytemuck::cast_slice(if m.indices.is_empty() { &[0u32; 3] } else { &m.indices[..] }),
             usage: wgpu::BufferUsages::INDEX,
         });
-        let parts = m.parts.iter().map(|&(s, c, mat)| (s, c, self.tint(material_color(mat)))).collect();
-        let plain = self.tint(CLAY);
+        // One GPU texture per distinct picture.
+        let mut uploaded: Vec<(*const Image, wgpu::TextureView)> = Vec::new();
+        let mut view_of = |img: &Arc<Image>| -> wgpu::TextureView {
+            if let Some((_, v)) = uploaded.iter().find(|(p, _)| *p == Arc::as_ptr(img)) {
+                return v.clone();
+            }
+            let v = upload_image(&self.device, &self.queue, img);
+            uploaded.push((Arc::as_ptr(img), v.clone()));
+            v
+        };
+        let parts = m
+            .parts
+            .iter()
+            .map(|&(s, c, mat)| {
+                let tex = m.textures.get(mat as usize).cloned().flatten().filter(|i| i.width > 0 && i.height > 0);
+                let textured = tex.map(|img| self.tint([1., 1., 1.], Some(&view_of(&img))));
+                (s, c, self.tint(material_color(mat), None), textured)
+            })
+            .collect();
+        let plain = self.tint(CLAY, None);
         self.mesh = Some((id, Mesh { vbuf, ibuf, parts, plain, sphere: m.sphere() }));
     }
 
@@ -448,8 +537,13 @@ impl Gpu {
             pass.set_bind_group(0, &self.globals, &[]);
             pass.set_vertex_buffer(0, mesh.vbuf.slice(..));
             pass.set_index_buffer(mesh.ibuf.slice(..), wgpu::IndexFormat::Uint32);
-            for (start, count, tint) in &mesh.parts {
-                pass.set_bind_group(1, if v.materials { tint } else { &mesh.plain }, &[]);
+            for (start, count, tint, textured) in &mesh.parts {
+                let look = match (v.shading, textured) {
+                    (Shading::Textured, Some(t)) => t,
+                    (Shading::Materials, _) => tint,
+                    (Shading::Textured | Shading::Clay, _) => &mesh.plain,
+                };
+                pass.set_bind_group(1, look, &[]);
                 pass.draw_indexed(*start..start + count, 0, 0..1);
             }
         }
@@ -478,6 +572,50 @@ impl Gpu {
 }
 
 const CLAY: [f32; 3] = [0.62, 0.60, 0.57];
+
+/// An sRGB texture with its mip chain (box-filtered on the CPU).
+fn upload_image(device: &wgpu::Device, queue: &wgpu::Queue, img: &Image) -> wgpu::TextureView {
+    let (w, h) = (img.width.max(1), img.height.max(1));
+    let levels = 32 - w.max(h).leading_zeros();
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("texture"),
+        size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        mip_level_count: levels,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let mut level = img.rgba.clone();
+    level.resize((w * h * 4) as usize, 255);
+    let (mut lw, mut lh) = (w, h);
+    for mip in 0..levels {
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo { texture: &tex, mip_level: mip, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+            &level,
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(lw * 4), rows_per_image: Some(lh) },
+            wgpu::Extent3d { width: lw, height: lh, depth_or_array_layers: 1 },
+        );
+        if mip + 1 == levels {
+            break;
+        }
+        let (nw, nh) = ((lw / 2).max(1), (lh / 2).max(1));
+        let mut next = vec![0u8; (nw * nh * 4) as usize];
+        for y in 0..nh {
+            for x in 0..nw {
+                for c in 0..4 {
+                    let at = |xx: u32, yy: u32| level[((yy.min(lh - 1) * lw + xx.min(lw - 1)) * 4 + c) as usize] as u32;
+                    let sum = at(2 * x, 2 * y) + at(2 * x + 1, 2 * y) + at(2 * x, 2 * y + 1) + at(2 * x + 1, 2 * y + 1);
+                    next[((y * nw + x) * 4 + c) as usize] = (sum / 4) as u8;
+                }
+            }
+        }
+        level = next;
+        (lw, lh) = (nw, nh);
+    }
+    tex.create_view(&Default::default())
+}
 
 /// A soft color per material number, clay-like.
 fn material_color(m: u16) -> [f32; 3] {
@@ -544,8 +682,10 @@ mod tests {
         let id = v.show(Arc::new(Model {
             positions: vec![[-1., 0., -1.], [1., 0., -1.], [0., 0., 1.]],
             normals: vec![[0., -1., 0.]; 3],
+            uvs: Vec::new(),
             indices: vec![0, 1, 2],
             parts: vec![(0, 3, 0)],
+            textures: Vec::new(),
         }));
         v.view(View { width: 64, height: 48, yaw: -std::f32::consts::FRAC_PI_2, pitch: 0., background: [0., 0., 0.], ..Default::default() });
         let t = std::time::Instant::now();

@@ -105,7 +105,7 @@ impl Codec {
             97..=99 => Codec::Bc7,
             27..=32 => Codec::Rgba8,
             87 | 88 | 90..=93 => Codec::Bgra8,
-            60..=64 => Codec::R8,
+            60..=65 => Codec::R8,
             48..=52 => Codec::Rg8,
             53..=59 => Codec::R16,
             _ => return None,
@@ -130,14 +130,14 @@ impl Codec {
     }
 
     /// Texels per element side.
-    fn block(self) -> u32 {
+    pub(crate) fn block(self) -> u32 {
         match self {
             Codec::Rgba8 | Codec::Bgra8 | Codec::R8 | Codec::Rg8 | Codec::R16 => 1,
             _ => 4,
         }
     }
 
-    fn element_bytes(self) -> u32 {
+    pub(crate) fn element_bytes(self) -> u32 {
         match self {
             Codec::Bc1 | Codec::Bc4 => 8,
             Codec::Rgba8 | Codec::Bgra8 => 4,

@@ -188,6 +188,11 @@ static ERRORS: &[(&str, &str)] = &[
     ("position axis order {} not supported yet", "ordem de eixos {} das posições ainda não suportada"),
     ("position format {} not supported yet", "formato de posição {} ainda não suportado"),
     ("invalid meshlets", "meshlets inválidos"),
+    ("not a texture store", "não é um arquivo de texturas"),
+    ("invalid texture store", "arquivo de texturas inválido"),
+    ("truncated texture store", "arquivo de texturas truncado"),
+    ("texture outside the store", "textura fora do arquivo"),
+    ("corrupt texture chunk", "bloco de texturas corrompido"),
     ("unexpected end at {}", "fim inesperado em {}"),
     ("not AWC", "não é AWC"),
     ("invalid stream count", "contagem de streams inválida"),
@@ -255,6 +260,7 @@ static PT: &[(&str, &str)] = &[
     ("Reading model…", "Lendo modelo…"),
     ("Reset view", "Redefinir vista"),
     ("Plain", "Liso"),
+    ("Textures", "Texturas"),
     ("Color by material", "Colorir por material"),
     ("Drag to turn · right-drag to move · wheel to zoom", "Arraste para girar · botão direito para mover · roda para zoom"),
     ("3D preview unavailable: {}", "Prévia 3D indisponível: {}"),
@@ -469,6 +475,7 @@ mod tests {
             include_str!("../../chomp-vfs/src/texture.rs"),
             include_str!("../../chomp-vfs/src/refs.rs"),
             include_str!("../../chomp-vfs/src/mesh.rs"),
+            include_str!("../../chomp-vfs/src/ttdb.rs"),
         ];
         let calls = ["err(\"", "err(format!(\"", "Error(\"", "Error(format!(\"", "fail(\"", "fail(format!(\"", "ok_or(\"", "Err(\"", "Err(format!(\"", "UnexpectedEof, \""];
         let mut missing = Vec::new();

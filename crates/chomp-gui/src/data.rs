@@ -92,6 +92,11 @@ pub struct Library {
     pub indexed: usize,
     /// Format families, most common first.
     pub families: Vec<Family>,
+    /// The models' textures, outside the archives.
+    pub ttdb: chomp_vfs::ttdb::Database,
+    /// Textures already decoded for models, by hash (None: not found or
+    /// not decodable).
+    pub model_textures: std::sync::Mutex<std::collections::HashMap<u64, Option<std::sync::Arc<chomp_render::Image>>>>,
 }
 
 impl Library {
@@ -152,7 +157,8 @@ impl Library {
         }
         let mut slots: Vec<Option<Family>> = families.into_iter().map(Some).collect();
         let families = order.iter().map(|&f| slots[f].take().unwrap()).collect();
-        Self { install, assets, tree, captures: ix.captures, index_ms: ix.millis, indexed, families }
+        let ttdb = chomp_vfs::ttdb::Database::new(&install.root);
+        Self { install, assets, tree, captures: ix.captures, index_ms: ix.millis, indexed, families, ttdb, model_textures: Default::default() }
     }
 }
 
