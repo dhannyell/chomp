@@ -387,6 +387,16 @@ impl Index {
 /// archives included. Top-level files are read in parallel.
 pub fn index(install: &Install, captures: &Captures) -> Index {
     let t = Instant::now();
+    let mut ix = index_with_saved_names(install, captures);
+    ix.harvested_names();
+    ix.millis = t.elapsed().as_secs_f64() * 1000.;
+    ix
+}
+
+/// Opens the installation using available name dictionaries. Suitable for
+/// interactive loading, where generating a dictionary would delay browsing.
+pub fn index_with_saved_names(install: &Install, captures: &Captures) -> Index {
+    let t = Instant::now();
     let names = Names::load(&Names::default_dirs());
     let parts: Vec<(Vec<ArchiveNode>, Vec<Item>)> = install
         .archives
@@ -428,17 +438,14 @@ pub fn index(install: &Install, captures: &Captures) -> Index {
         }
         items.append(&mut it);
     }
-    let mut ix = Index {
+    Index {
         root: install.root.clone(),
         files: install.archives.clone(),
         archives,
         items,
         captures: captures.len(),
-        millis: 0.,
-    };
-    ix.harvested_names();
-    ix.millis = t.elapsed().as_secs_f64() * 1000.;
-    ix
+        millis: t.elapsed().as_secs_f64() * 1000.,
+    }
 }
 
 struct Walker<'a> {

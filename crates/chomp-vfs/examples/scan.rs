@@ -7,7 +7,7 @@ fn main() {
     let inst = &chomp_vfs::install_from_env().expect("game folder");
     let caps = chomp_vfs::Captures::load(&chomp_vfs::Captures::default_dirs());
     println!("{} · {} archives · {} GB · {} capturas", inst.root.display(), inst.archives.len(), inst.bytes >> 30, caps.len());
-    let ix = chomp_vfs::index(inst, &caps);
+    let ix = chomp_vfs::index_with_saved_names(inst, &caps);
     println!("{:.0} ms · {} archives ({} indexados) · {} entradas", ix.millis, ix.archives.len(), ix.indexed_archives(), ix.items.len());
     let mut formats: HashMap<&str, usize> = HashMap::new();
     for i in &ix.items {

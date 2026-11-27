@@ -302,7 +302,7 @@ impl Chomp {
                 .spawn(async move {
                     let install = chomp_vfs::open_install(&dir)?;
                     let caps = chomp_vfs::Captures::load(&chomp_vfs::Captures::default_dirs());
-                    let ix = chomp_vfs::index(&install, &caps);
+                    let ix = chomp_vfs::index_with_saved_names(&install, &caps);
                     if remember {
                         let _ = settings::set_game_dir(&install.root);
                     }
