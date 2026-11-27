@@ -6,6 +6,10 @@ A desktop tool to explore RPF9 archives, the asset format of games built on Rock
 
 > An independent project, not affiliated with Rockstar Games or Take-Two. No game files are distributed here: Chomp only reads the game folder you choose.
 
+<p align="center">
+  <img src="docs/screenshot.png" alt="Chomp's asset browser: archive tree, filtered results and a texture preview">
+</p>
+
 ## What it does today
 
 - **RPF9 archives:** reads the index of plain archives and of nested ones (up to 6 levels), on demand, without loading files tens of GB in size.
