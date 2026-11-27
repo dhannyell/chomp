@@ -183,6 +183,9 @@ pub struct Chomp {
     formats_open: bool,
     /// The texture shown from the selected dictionary.
     tex: Option<TexView>,
+    /// Which entries cite which, once found.
+    refs: Option<Arc<chomp_vfs::refs::Refs>>,
+    refs_busy: bool,
     counts: Counts,
     /// The text or hex view fills the space of the list and the detail.
     viewer_full: bool,
@@ -240,6 +243,8 @@ impl Chomp {
             grid: false,
             formats_open: false,
             tex: None,
+            refs: None,
+            refs_busy: false,
             counts: Counts::default(),
             viewer_full: false,
             viewer_scroll: UniformListScrollHandle::new(),
@@ -287,14 +292,17 @@ impl Chomp {
                     if remember {
                         let _ = settings::set_game_dir(&install.root);
                     }
-                    Ok::<_, String>(Library::build(install, ix))
+                    let job = chomp_vfs::refs::Job::new(&ix);
+                    Ok::<_, String>((Library::build(install, ix), job))
                 })
                 .await;
             this.update(cx, |this, cx| {
                 this.loading = false;
                 match lib {
-                    Ok(lib) => {
+                    Ok((lib, job)) => {
                         this.lib = Some(Arc::new(lib));
+                        this.refs = None;
+                        this.start_refs(job, cx);
                         this.selected = None;
                         this.tree_sel = None;
                         this.expanded.clear();
@@ -313,6 +321,38 @@ impl Chomp {
             .ok();
         })
         .detach();
+    }
+
+    /// Finds which entries cite which, off the UI thread (cached after the first time).
+    fn start_refs(&mut self, job: chomp_vfs::refs::Job, cx: &mut Context<Self>) {
+        let lib = self.lib.clone();
+        self.refs_busy = true;
+        cx.spawn(async move |this, cx| {
+            let t = Instant::now();
+            let refs = cx.background_executor().spawn(async move { job.run() }).await;
+            this.update(cx, |this, cx| {
+                if this.lib.as_ref().map(Arc::as_ptr) != lib.as_ref().map(Arc::as_ptr) {
+                    return;
+                }
+                this.refs_busy = false;
+                let n = refs.len();
+                this.refs = Some(Arc::new(refs));
+                this.say(format!("Relações entre arquivos: {} · {:.1} s", group(n), t.elapsed().as_secs_f64()), cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Shows entry `id` in the results: no filters, no scope.
+    fn reveal(&mut self, id: u32, cx: &mut Context<Self>) {
+        self.query.clear();
+        self.tree_sel = None;
+        self.refilter();
+        if let Ok(ix) = self.hits.binary_search(&id) {
+            self.select(ix, cx);
+        }
+        cx.notify();
     }
 
     fn assets(&self) -> &[Asset] {
@@ -2301,10 +2341,10 @@ impl Chomp {
 
     /// Visualizar / Hex, the font size and the expand button.
     fn viewer_tabs(&self, t: &Theme, full: bool, cx: &mut Context<Self>) -> Div {
-        let tab = |i: usize, label: &'static str, cx: &mut Context<Self>| {
+        let tab = |i: usize, label: SharedString, cx: &mut Context<Self>| {
             let on = self.detail_tab == i;
             div()
-                .id(label)
+                .id(("tab", i))
                 .px(px(12.))
                 .pt(px(10.))
                 .pb(px(8.))
@@ -2343,8 +2383,9 @@ impl Chomp {
             .items_center()
             .border_b_1()
             .border_color(t.border)
-            .child(tab(0, "Visualizar", cx))
-            .child(tab(1, "Hex", cx))
+            .child(tab(0, "Visualizar".into(), cx))
+            .child(tab(1, "Hex".into(), cx))
+            .child(tab(2, self.relations_label(), cx))
             .child(ui::spacer())
             .when(textual, |d| {
                 d.child(small("font-down", "A−", -1., cx)).child(small("font-up", "A+", 1., cx)).child(
@@ -2375,6 +2416,9 @@ impl Chomp {
     fn viewer(&self, t: &Theme, width: f32, full: bool, cx: &mut Context<Self>) -> AnyElement {
         let Some(a) = self.current() else { return div().into_any_element() };
         let id = self.current_id();
+        if self.detail_tab == 2 {
+            return self.relations_view(t, cx);
+        }
         let box_h = (width * 9. / 16.).clamp(180., 640.);
         let frame = || div().flex_1().min_h(px(160.)).rounded(px(2.)).bg(t.bg_raised).overflow_hidden();
         let note = |text: SharedString, color| frame().p(px(12.)).child(div().text_color(color).text_size(px(12.)).child(text)).into_any_element();
@@ -2459,6 +2503,68 @@ impl Chomp {
             _ => self.hex_view(t, p.bytes.clone(), width, cx),
         };
         div().flex_1().min_h_0().flex().flex_col().children(partial).child(body).into_any_element()
+    }
+
+    fn relations_label(&self) -> SharedString {
+        match (&self.refs, self.current_id()) {
+            (Some(r), Some(id)) => {
+                let n = r.used_by(id).len() + r.uses(id).len();
+                if n > 0 { format!("Relações {}", short_count(n)).into() } else { "Relações".into() }
+            }
+            _ => "Relações".into(),
+        }
+    }
+
+    /// Where the entry is used and what it uses, from the hashes the game's
+    /// data cites; a click shows the other entry.
+    fn relations_view(&self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let frame = div().flex_1().min_h(px(160.)).rounded(px(2.)).bg(t.bg_raised).overflow_hidden();
+        let (Some(id), Some(lib)) = (self.current_id(), self.lib.as_ref()) else { return frame.into_any_element() };
+        let Some(refs) = &self.refs else {
+            let msg = if self.refs_busy { "Procurando relações entre os arquivos… (só a primeira vez demora)" } else { "Relações indisponíveis" };
+            return frame.p(px(12.)).text_size(px(12.)).text_color(t.text_faint).child(msg).into_any_element();
+        };
+        const MAX: usize = 300;
+        let section = |title: &str, items: &[u32], key: &'static str, cx: &mut Context<Self>| {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .child(ui::section(t, &format!("{title} · {}", group(items.len()))).mt(px(10.)).mb(px(4.)).mx(px(10.)))
+                .when(items.is_empty(), |d| d.child(div().mx(px(10.)).text_size(px(12.)).text_color(t.text_faint).child("nenhum")))
+                .children(items.iter().take(MAX).enumerate().map(|(k, &other)| {
+                    let a = &lib.assets[other as usize];
+                    let fam = lib.families.get(a.family as usize).map(|f| f.name.clone()).unwrap_or_default();
+                    div()
+                        .id((key, k))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .h(px(26.))
+                        .mx(px(4.))
+                        .px(px(6.))
+                        .rounded(px(2.))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(t.bg_overlay))
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.reveal(other, cx)))
+                        .child(ui::icon(a.kind.icon(), 14., t.kind_color(a.kind)))
+                        .child(div().flex_none().max_w(px(260.)).overflow_hidden().whitespace_nowrap().text_ellipsis().text_size(px(12.)).child(a.name.clone()))
+                        .child(div().flex_none().px(px(5.)).h(px(18.)).flex().items_center().rounded(px(2.)).bg(t.bg_overlay).text_size(px(10.)).text_color(t.text_muted).child(fam))
+                        .child(ui::mono(t, a.dir.clone()).flex_1().min_w_0().text_size(px(11.)).text_color(t.text_faint).overflow_hidden().whitespace_nowrap().text_ellipsis())
+                }))
+                .when(items.len() > MAX, |d| d.child(div().mx(px(10.)).text_size(px(11.)).text_color(t.text_faint).child(format!("e mais {}", group(items.len() - MAX)))))
+        };
+        frame
+            .child(
+                div()
+                    .id("relations")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .pb(px(10.))
+                    .child(section("Usado em", refs.used_by(id), "used-by", cx))
+                    .child(section("Usa", refs.uses(id), "uses", cx)),
+            )
+            .into_any_element()
     }
 
     /// Writes the shown texture as a PNG where the user picks.
