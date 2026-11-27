@@ -1,5 +1,7 @@
 //! What the screens show, built from the installation's index (chomp-vfs).
 
+use std::collections::HashMap;
+
 use gpui::SharedString;
 
 use chomp_vfs::{Index, Install, Kind, Status};
@@ -10,8 +12,9 @@ use crate::theme::AssetKind;
 #[derive(Clone)]
 pub struct Asset {
     pub name: SharedString,
-    /// Name, archive path and format, lowercased: what the search matches.
-    pub lower: String,
+    /// Present when lowercasing changes the display name.
+    lower_name: Option<Box<str>>,
+    format_id: u32,
     /// Archive path the entry sits in ("levels.rpf/1a2b3c4d").
     pub dir: SharedString,
     pub archive: u32,
@@ -92,6 +95,8 @@ pub struct Library {
     pub indexed: usize,
     /// Format families, most common first.
     pub families: Vec<Family>,
+    archive_search: Vec<Box<str>>,
+    format_search: Vec<Box<str>>,
     /// The models' textures, outside the archives.
     pub ttdb: chomp_vfs::ttdb::Database,
     /// Textures already decoded for models, by hash (None: not found or
@@ -106,32 +111,52 @@ impl Library {
         self.install.root.join(&self.install.archives[a.file as usize])
     }
 
+    pub fn matches_words(&self, asset: &Asset, words: &[String]) -> bool {
+        let name = asset.lower_name.as_deref().unwrap_or(&asset.name);
+        let archive = &self.archive_search[asset.archive as usize];
+        let format = &self.format_search[asset.format_id as usize];
+        words.iter().all(|word| {
+            let word = word.as_str();
+            name.contains(word) || archive.contains(word) || format.contains(word)
+        })
+    }
+
     pub fn build(install: Install, ix: Index) -> Self {
         let tree = tree(&ix);
         let indexed = ix.indexed_archives();
-        let assets = ix
+        let archive_labels: Vec<SharedString> = ix.archives.iter().map(|a| a.path.clone().into()).collect();
+        let archive_search = archive_labels.iter().map(|path| path.to_lowercase().into_boxed_str()).collect();
+        let mut formats = HashMap::new();
+        let mut format_search = Vec::new();
+        let mut assets = ix
             .items
-            .iter()
+            .into_iter()
             .map(|i| {
-                let dir = ix.archives[i.archive as usize].path.clone();
-                let lower = format!("{} {} {} {}", i.name, dir, i.format, crate::i18n::tr_label_in(crate::i18n::Lang::Pt, &i.format)).to_lowercase();
+                let (format, format_id) = formats.entry(i.format).or_insert_with_key(|label| {
+                    let translated = crate::i18n::tr_label_in(crate::i18n::Lang::Pt, label);
+                    let id = format_search.len() as u32;
+                    format_search.push(format!("{label} {translated}").to_lowercase().into_boxed_str());
+                    (SharedString::from(label.clone()), id)
+                });
+                let lower = i.name.to_lowercase();
+                let lower_name = (lower != i.name).then(|| lower.into_boxed_str());
                 Asset {
-                    name: i.name.clone().into(),
-                    lower,
-                    dir: dir.into(),
+                    name: i.name.into(),
+                    lower_name,
+                    format_id: *format_id,
+                    dir: archive_labels[i.archive as usize].clone(),
                     archive: i.archive,
                     kind: kind(i.kind),
                     size: i.size,
                     stored: i.stored,
                     offset: i.offset,
                     file: i.file,
-                    format: i.format.clone().into(),
+                    format: format.clone(),
                     family: 0,
                     modified: false,
                 }
             })
             .collect::<Vec<_>>();
-        let mut assets = assets;
         // Families: one name per distinct format, counted, most common first.
         let mut by_format: std::collections::HashMap<SharedString, usize> = Default::default();
         let mut by_name: std::collections::HashMap<String, usize> = Default::default();
@@ -160,7 +185,7 @@ impl Library {
         let mut slots: Vec<Option<Family>> = families.into_iter().map(Some).collect();
         let families = order.iter().map(|&f| slots[f].take().unwrap()).collect();
         let ttdb = chomp_vfs::ttdb::Database::new(&install.root);
-        Self { install, assets, tree, captures: ix.captures, index_ms: ix.millis, indexed, families, ttdb, model_textures: Default::default(), mod_pictures: Default::default() }
+        Self { install, assets, tree, captures: ix.captures, index_ms: ix.millis, indexed, families, archive_search, format_search, ttdb, model_textures: Default::default(), mod_pictures: Default::default() }
     }
 }
 

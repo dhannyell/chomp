@@ -408,7 +408,7 @@ impl Chomp {
         let mut per_node = vec![0u32; n_nodes];
         let mut hits = Vec::new();
         for (i, a) in self.assets().iter().enumerate() {
-            if !words.iter().all(|w| a.lower.contains(w.as_str())) {
+            if !words.is_empty() && self.lib.as_ref().is_some_and(|lib| !lib.matches_words(a, &words)) {
                 continue;
             }
             let kind_ok = kind.is_none_or(|k| a.kind == k);
