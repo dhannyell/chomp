@@ -1,0 +1,2805 @@
+//! The window: titlebar, rail, current screen and the prompt bar.
+
+use std::cell::Cell;
+use std::collections::HashSet;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::Instant;
+
+use gpui::{
+    AnyElement, App, Bounds, ClickEvent, Corners, Pixels, RenderImage, canvas, point, relative, size, Context, Div, FocusHandle, FontWeight, Image, ImageFormat, KeyBinding, KeyDownEvent,
+    ScrollStrategy, SharedString, Stateful, UniformListScrollHandle, Window, WindowControlArea, actions, div, img,
+    prelude::*, px, uniform_list,
+};
+
+use crate::assets::app_icon;
+use crate::data::{Asset, Library, human_size};
+use crate::player::{Player, Source};
+use crate::sound::{self, Clip, Voice};
+use crate::settings;
+use crate::theme::{ActiveTheme, AssetKind, Theme};
+use crate::ui::{self, Variant};
+
+actions!(chomp, [SelectPrev, SelectNext, PageUp, PageDown, FocusSearch, Escape, Open, Replace, Extract, FindInGame, TogglePlay, ToggleFullscreen, PrevSound, NextSound]);
+
+pub fn bind_keys(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("up", SelectPrev, Some("Chomp")),
+        KeyBinding::new("down", SelectNext, Some("Chomp")),
+        KeyBinding::new("pageup", PageUp, Some("Chomp")),
+        KeyBinding::new("pagedown", PageDown, Some("Chomp")),
+        KeyBinding::new("ctrl-k", FocusSearch, Some("Chomp")),
+        KeyBinding::new("escape", Escape, Some("Chomp")),
+        KeyBinding::new("enter", Open, Some("Chomp")),
+        // Single-letter actions only where typing does not go to the search.
+        KeyBinding::new("r", Replace, Some("Results")),
+        KeyBinding::new("x", Extract, Some("Results")),
+        KeyBinding::new("g", FindInGame, Some("Results")),
+        KeyBinding::new("space", TogglePlay, Some("Results")),
+        KeyBinding::new("f", ToggleFullscreen, Some("Results")),
+        KeyBinding::new("left", PrevSound, Some("Results")),
+        KeyBinding::new("right", NextSound, Some("Results")),
+        KeyBinding::new("space", TogglePlay, Some("Fullscreen")),
+        KeyBinding::new("f", ToggleFullscreen, Some("Fullscreen")),
+        KeyBinding::new("escape", ToggleFullscreen, Some("Fullscreen")),
+    ]);
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Screen {
+    Home,
+    Browser,
+    Mods,
+    Live,
+    Settings,
+}
+
+const ROW_H: f32 = 44.;
+/// The grid's cells.
+const CELL_W: f32 = 168.;
+const CELL_H: f32 = 158.;
+/// The handles between panels.
+const SPLIT: f32 = 5.;
+const RAIL: f32 = 56.;
+/// The results list keeps at least this much when panels are dragged.
+const MIN_LIST: f32 = 340.;
+
+/// What is being dragged with the mouse held.
+#[derive(Clone, Copy, PartialEq)]
+enum Drag {
+    Tree,
+    Detail,
+    /// A scrollbar's thumb: which list, the pointer's y and the list's offset when grabbed.
+    Thumb(Bar, f32, f32),
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Bar {
+    Results,
+    Viewer,
+}
+
+/// Panel widths and what fits, from the window width. Panels shrink in steps
+/// and drop what does not fit instead of being cut at the window edge.
+#[derive(Clone, Copy)]
+struct Layout {
+    w: f32,
+    tree: Option<f32>,
+    detail: f32,
+    /// The results list's width.
+    list: f32,
+    col_size: bool,
+    col_format: bool,
+    home_side: f32,
+    home_stack: bool,
+}
+
+impl Layout {
+    /// `tree` and `detail` are the widths the user dragged the panels to.
+    fn of(window: &Window, tree_pref: Option<f32>, detail_pref: Option<f32>) -> Self {
+        let w = f32::from(window.viewport_size().width);
+        let tree = if w >= 1500. {
+            Some(280.)
+        } else if w >= 1240. {
+            Some(236.)
+        } else if w >= 1040. {
+            Some(200.)
+        } else {
+            None
+        };
+        let detail = if w >= 1560. {
+            460.
+        } else if w >= 1300. {
+            380.
+        } else {
+            320.
+        };
+        let mut tree = tree.map(|d| tree_pref.unwrap_or(d).clamp(160., 600.));
+        let mut detail = detail_pref.unwrap_or(detail).clamp(300., 1400.);
+        // What is left for the results list, past the rail and the handles.
+        let room = |tree: Option<f32>, detail: f32| w - RAIL - tree.unwrap_or(0.) - detail - 2. * SPLIT;
+        let short = MIN_LIST - room(tree, detail);
+        if short > 0. {
+            detail = (detail - short).max(300.);
+        }
+        let short = MIN_LIST - room(tree, detail);
+        if let (true, Some(t)) = (short > 0., tree.as_mut()) {
+            *t = (*t - short).max(160.);
+        }
+        let list = room(tree, detail);
+        Self {
+            w,
+            tree,
+            detail,
+            list,
+            col_size: list >= 470.,
+            col_format: list >= 660.,
+            home_side: if w >= 1360. { 420. } else { 320. },
+            home_stack: w < 1080.,
+        }
+    }
+}
+
+pub struct Chomp {
+    screen: Screen,
+    icon: Arc<Image>,
+    lib: Option<Arc<Library>>,
+    loading: bool,
+    query: String,
+    hits: Vec<u32>,
+    selected: Option<usize>,
+    list: UniformListScrollHandle,
+    search_focus: FocusHandle,
+    list_focus: FocusHandle,
+    tree_sel: Option<u32>,
+    expanded: HashSet<u32>,
+    tree_scroll: UniformListScrollHandle,
+    detail_tab: usize,
+    /// Decoded start of the selected entry, by asset index.
+    preview: Option<(u32, Preview)>,
+    preview_for: Option<u32>,
+    /// The selected video's player and its latest picture.
+    /// The video fills the window (and the screen).
+    fullscreen: bool,
+    video: Option<Video>,
+    /// The selected sound bank and the sound being shown.
+    sounds: Option<Sounds>,
+    /// Pictures to take out of the window's atlas on the next frame.
+    stale: Vec<Arc<RenderImage>>,
+    extracting: usize,
+    filter_ms: f64,
+    status: SharedString,
+    /// Why the chosen folder could not be opened.
+    folder_error: Option<SharedString>,
+    /// Panel widths the user dragged to.
+    tree_w: Option<f32>,
+    detail_w: Option<f32>,
+    drag: Option<Drag>,
+    /// The grid's columns as last drawn.
+    cols: usize,
+    /// Results as a grid of cards instead of a list.
+    grid: bool,
+    /// The filters list every format family, not just the common ones.
+    formats_all: bool,
+    /// The text or hex view fills the space of the list and the detail.
+    viewer_full: bool,
+    viewer_scroll: UniformListScrollHandle,
+    /// The byte picked in the hex view.
+    hex_sel: Option<usize>,
+    /// The viewers' font size.
+    view_font: f32,
+    /// Extraction: ask for a path each time, else write under the folder.
+    extract_asks: bool,
+    extract_dir: std::path::PathBuf,
+}
+
+impl Chomp {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let list_focus = cx.focus_handle();
+        window.focus(&list_focus);
+        // CHOMP_SCREEN=browser opens straight on the browser (development).
+        let screen = match std::env::var("CHOMP_SCREEN").as_deref() {
+            Ok("browser") => Screen::Browser,
+            _ => Screen::Home,
+        };
+        // The folder the user chose last time (CHOMP_GAME overrides it, for development).
+        let start = std::env::var_os("CHOMP_GAME").map(std::path::PathBuf::from).or_else(settings::game_dir);
+        let mut me = Self {
+            screen,
+            icon: Arc::new(Image::from_bytes(ImageFormat::Svg, app_icon().to_vec())),
+            lib: None,
+            loading: true,
+            // CHOMP_QUERY starts with a search (development).
+            query: std::env::var("CHOMP_QUERY").unwrap_or_default(),
+            hits: Vec::new(),
+            selected: None,
+            list: UniformListScrollHandle::new(),
+            search_focus: cx.focus_handle(),
+            list_focus,
+            tree_sel: None,
+            expanded: HashSet::new(),
+            tree_scroll: UniformListScrollHandle::new(),
+            detail_tab: 0,
+            preview: None,
+            preview_for: None,
+            video: None,
+            sounds: None,
+            fullscreen: false,
+            stale: Vec::new(),
+            extracting: 0,
+            filter_ms: 0.,
+            status: "".into(),
+            folder_error: None,
+            tree_w: settings::width("tree"),
+            detail_w: settings::width("detail"),
+            drag: None,
+            cols: 1,
+            grid: false,
+            formats_all: false,
+            viewer_full: false,
+            viewer_scroll: UniformListScrollHandle::new(),
+            hex_sel: None,
+            view_font: 12.,
+            extract_asks: settings::extract_asks(),
+            extract_dir: settings::extract_dir(),
+        };
+        if let Some(dir) = start {
+            me.open_folder(dir, false, cx);
+        } else {
+            me.loading = false;
+        }
+        me
+    }
+
+    /// Asks the user for the game folder.
+    fn choose_folder(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Escolher pasta do jogo".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = rx.await else { return };
+            let Some(dir) = paths.into_iter().next() else { return };
+            this.update(cx, |this, cx| this.open_folder(dir, true, cx)).ok();
+        })
+        .detach();
+    }
+
+    /// Indexes `dir` off the UI thread; `remember` saves it for the next run.
+    fn open_folder(&mut self, dir: std::path::PathBuf, remember: bool, cx: &mut Context<Self>) {
+        self.loading = true;
+        self.folder_error = None;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let lib = cx
+                .background_executor()
+                .spawn(async move {
+                    let install = chomp_vfs::open_install(&dir)?;
+                    let caps = chomp_vfs::Captures::load(&chomp_vfs::Captures::default_dirs());
+                    let ix = chomp_vfs::index(&install, &caps);
+                    if remember {
+                        let _ = settings::set_game_dir(&install.root);
+                    }
+                    Ok::<_, String>(Library::build(install, ix))
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                this.loading = false;
+                match lib {
+                    Ok(lib) => {
+                        this.lib = Some(Arc::new(lib));
+                        this.selected = None;
+                        this.tree_sel = None;
+                        this.expanded.clear();
+                        this.preview = None;
+                        this.preview_for = None;
+                    }
+                    Err(e) => this.folder_error = Some(e.into()),
+                }
+                this.refilter();
+                // CHOMP_EXTRACT=1 extracts the first result once loaded (development).
+                if std::env::var("CHOMP_EXTRACT").is_ok_and(|v| v == "1") {
+                    this.extract(cx);
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn assets(&self) -> &[Asset] {
+        self.lib.as_ref().map_or(&[], |l| &l.assets)
+    }
+
+    fn scope_name(&self) -> SharedString {
+        match (self.tree_sel, &self.lib) {
+            (Some(n), Some(l)) => l.tree.nodes[n as usize].name.clone(),
+            _ => "Todos os archives".into(),
+        }
+    }
+
+    /// Plain substring search plus `tipo:` filters, over every row. The time
+    /// is shown in the prompt bar: this is the budget the real index has to beat.
+    fn refilter(&mut self) {
+        let t = Instant::now();
+        let mut kind = None;
+        let mut family: Option<Option<u16>> = None;
+        let mut words = Vec::new();
+        for w in self.query.split_whitespace() {
+            let w = w.to_lowercase();
+            if let Some(f) = w.strip_prefix("formato:") {
+                // An unknown family matches nothing.
+                family = Some(self.lib.as_ref().and_then(|l| l.families.iter().position(|x| x.slug == f)).map(|i| i as u16));
+            } else if let Some(k) = w.strip_prefix("tipo:") {
+                kind = match k {
+                    "textura" => Some(AssetKind::Texture),
+                    "modelo" => Some(AssetKind::Model),
+                    "audio" | "áudio" => Some(AssetKind::Audio),
+                    "video" | "vídeo" => Some(AssetKind::Video),
+                    "dados" => Some(AssetKind::Data),
+                    "archive" | "rpf" => Some(AssetKind::Archive),
+                    _ => None,
+                };
+            } else {
+                words.push(w);
+            }
+        }
+        let range = match (self.tree_sel, &self.lib) {
+            (Some(n), Some(l)) => n..=l.tree.nodes[n as usize].last,
+            _ => 0..=u32::MAX,
+        };
+        self.hits = self
+            .assets()
+            .iter()
+            .enumerate()
+            .filter(|(_, a)| {
+                range.contains(&a.archive)
+                    && kind.is_none_or(|k| a.kind == k)
+                    && family.is_none_or(|f| f == Some(a.family))
+                    && words.iter().all(|w| a.lower.contains(w.as_str()))
+            })
+            .map(|(i, _)| i as u32)
+            .collect();
+        self.filter_ms = t.elapsed().as_secs_f64() * 1000.;
+        self.selected = if self.hits.is_empty() { None } else { Some(0) };
+        self.list.scroll_to_item(0, ScrollStrategy::Top);
+    }
+
+    /// Sets the query's `prefix` word to `value`, or removes it when it already is.
+    fn toggle_query_word(&mut self, prefix: &str, value: &str) {
+        let tag = format!("{prefix}{value}");
+        let had = self.query.split_whitespace().any(|w| w.eq_ignore_ascii_case(&tag));
+        let mut words: Vec<String> = self.query.split_whitespace().filter(|w| !w.to_lowercase().starts_with(prefix)).map(String::from).collect();
+        if !had {
+            words.push(tag);
+        }
+        self.query = words.join(" ");
+        self.refilter();
+    }
+
+    fn layout(&self, window: &Window) -> Layout {
+        Layout::of(window, self.tree_w, self.detail_w)
+    }
+
+    /// Cards a grid row holds at the list's width.
+    fn grid_cols(&self, l: Layout) -> usize {
+        (((l.list - 16.) / CELL_W).floor() as usize).max(1)
+    }
+
+    /// Follows the mouse while a panel edge or a scrollbar is held.
+    fn drag_to(&mut self, e: &gpui::MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(d) = self.drag else { return };
+        if e.pressed_button != Some(gpui::MouseButton::Left) {
+            self.end_drag();
+            cx.notify();
+            return;
+        }
+        let x = f32::from(e.position.x);
+        let w = f32::from(window.viewport_size().width);
+        match d {
+            Drag::Tree => self.tree_w = Some((x - RAIL - SPLIT / 2.).clamp(160., 600.)),
+            Drag::Detail => self.detail_w = Some((w - x - SPLIT / 2.).clamp(300., 1400.)),
+            Drag::Thumb(bar, grab, start) => {
+                let h = self.bar_handle(bar).0.borrow().base_handle.clone();
+                let (view, max) = (f32::from(h.bounds().size.height), f32::from(h.max_offset().height));
+                if view > 0. && max > 0. {
+                    let thumb = (view * view / (view + max)).max(24.);
+                    let k = max / (view - thumb).max(1.);
+                    let y = (start + (f32::from(e.position.y) - grab) * k).clamp(0., max);
+                    h.set_offset(point(h.offset().x, px(-y)));
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn end_drag(&mut self) {
+        match self.drag.take() {
+            Some(Drag::Tree) => {
+                let _ = self.tree_w.map(|w| settings::set_width("tree", w));
+            }
+            Some(Drag::Detail) => {
+                let _ = self.detail_w.map(|w| settings::set_width("detail", w));
+            }
+            _ => {}
+        }
+    }
+
+    fn bar_handle(&self, bar: Bar) -> &UniformListScrollHandle {
+        match bar {
+            Bar::Results => &self.list,
+            Bar::Viewer => &self.viewer_scroll,
+        }
+    }
+
+    /// The handle between two panels.
+    fn splitter(&self, t: &Theme, which: Drag, cx: &mut Context<Self>) -> Stateful<Div> {
+        let on = self.drag == Some(which);
+        div()
+            .id(if which == Drag::Tree { "split-tree" } else { "split-detail" })
+            .w(px(SPLIT))
+            .h_full()
+            .flex_none()
+            .cursor_col_resize()
+            .when(on, |d| d.bg(t.accent))
+            .when(!on, |d| d.hover(|s| s.bg(t.border)))
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(move |this, _: &gpui::MouseDownEvent, _, cx| {
+                    this.drag = Some(which);
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            )
+    }
+
+    /// A vertical scrollbar over the right edge of a list: shows where the
+    /// view is, and its thumb or track can be dragged or clicked.
+    fn scrollbar(&self, t: &Theme, bar: Bar, cx: &mut Context<Self>) -> AnyElement {
+        let h = self.bar_handle(bar).0.borrow().base_handle.clone();
+        let (view, max, off) = (f32::from(h.bounds().size.height), f32::from(h.max_offset().height), -f32::from(h.offset().y));
+        if view <= 0. || max <= 0. {
+            return div().into_any_element();
+        }
+        let thumb = (view * view / (view + max)).max(24.);
+        let top = off / max * (view - thumb);
+        let held = matches!(self.drag, Some(Drag::Thumb(b, ..)) if b == bar);
+        div()
+            .id(if bar == Bar::Results { "bar-results" } else { "bar-viewer" })
+            .absolute()
+            .top_0()
+            .right_0()
+            .w(px(10.))
+            .h_full()
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(move |this, e: &gpui::MouseDownEvent, _, cx| {
+                    let h = this.bar_handle(bar).0.borrow().base_handle.clone();
+                    let b = h.bounds();
+                    let (view, max) = (f32::from(b.size.height), f32::from(h.max_offset().height));
+                    let thumb = (view * view / (view + max)).max(24.);
+                    let off = -f32::from(h.offset().y);
+                    let top = off / max.max(1.) * (view - thumb);
+                    let y = f32::from(e.position.y - b.origin.y);
+                    // On the track: jump so the thumb centers there, then drag.
+                    let start = if y < top || y > top + thumb {
+                        let o = ((y - thumb / 2.) / (view - thumb).max(1.) * max).clamp(0., max);
+                        h.set_offset(point(h.offset().x, px(-o)));
+                        o
+                    } else {
+                        off
+                    };
+                    this.drag = Some(Drag::Thumb(bar, f32::from(e.position.y), start));
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .right(px(2.))
+                    .top(px(top))
+                    .w(px(6.))
+                    .h(px(thumb))
+                    .rounded(px(3.))
+                    .bg(if held { t.text_muted } else { t.text_faint.opacity(0.6) }),
+            )
+            .into_any_element()
+    }
+
+    fn current(&self) -> Option<&Asset> {
+        self.selected.and_then(|s| self.hits.get(s)).map(|&i| &self.assets()[i as usize])
+    }
+
+    fn select(&mut self, ix: usize, cx: &mut Context<Self>) {
+        if self.hits.is_empty() {
+            return;
+        }
+        let ix = ix.min(self.hits.len() - 1);
+        self.selected = Some(ix);
+        let row = if self.grid { ix / self.cols.max(1) } else { ix };
+        self.list.scroll_to_item(row, ScrollStrategy::Top);
+        cx.notify();
+    }
+
+    /// Up and down move a row: in the grid, a row of cards.
+    fn move_by(&mut self, d: isize, cx: &mut Context<Self>) {
+        let cur = self.selected.unwrap_or(0) as isize;
+        let d = if self.grid { d * self.cols.max(1) as isize } else { d };
+        self.select((cur + d).max(0) as usize, cx);
+    }
+
+    fn on_search_key(&mut self, e: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let k = &e.keystroke;
+        if k.modifiers.control || k.modifiers.alt || k.modifiers.platform {
+            return;
+        }
+        let changed = match k.key.as_str() {
+            "backspace" => self.query.pop().is_some(),
+            "enter" | "escape" | "tab" | "up" | "down" | "pageup" | "pagedown" => false,
+            _ => match &k.key_char {
+                Some(c) if !c.chars().any(char::is_control) => {
+                    self.query.push_str(c);
+                    true
+                }
+                _ => false,
+            },
+        };
+        if changed {
+            self.refilter();
+            cx.stop_propagation();
+            cx.notify();
+        }
+    }
+
+    fn say(&mut self, s: impl Into<SharedString>, cx: &mut Context<Self>) {
+        self.status = s.into();
+        cx.notify();
+    }
+}
+
+/// What the viewers show of an entry: its decoded bytes (the start of big
+/// ones) and, when they read as text, the text line by line.
+#[derive(Clone)]
+struct Preview {
+    bytes: Arc<Vec<u8>>,
+    /// Whether `bytes` is the whole entry.
+    whole: bool,
+    lines: Option<Arc<Vec<SharedString>>>,
+    /// What the text is, when it is not the file as is.
+    note: Option<SharedString>,
+    error: Option<SharedString>,
+}
+
+/// Read on selection; the viewers offer to read the rest.
+const PREVIEW_BYTES: u64 = 8 << 20;
+/// "Carregar tudo" stops here.
+const FULL_BYTES: u64 = 1 << 30;
+
+impl Preview {
+    fn load(path: std::path::PathBuf, a: &Asset, limit: u64) -> Self {
+        let want = a.size.min(limit);
+        let whole = want == a.size;
+        let raw_len = if whole { a.stored } else { a.stored.min(want + want / 4 + 64) };
+        let decoded = chomp_vfs::read_stored(&path, a.offset, raw_len)
+            .map_err(|e| e.to_string())
+            .and_then(|raw| chomp_vfs::decode(&raw, want).map_err(|e| e.0));
+        match decoded {
+            Ok(b) => {
+                let (lines, note) = if chomp_vfs::rbf::is_rbf(&b) {
+                    match chomp_vfs::rbf::to_xml(&b) {
+                        Ok(x) => (text_lines(x.as_bytes()), Some("XML binário (RBF0) convertido".into())),
+                        Err(e) if whole => (None, Some(format!("XML binário (RBF0) ilegível: {e}").into())),
+                        Err(_) => (None, Some("XML binário (RBF0): carregue tudo para converter".into())),
+                    }
+                } else if let Some(l) = text_lines(&b) {
+                    (Some(l), None)
+                } else {
+                    match strings_of(&b) {
+                        Some(l) => (Some(l), Some("Texto encontrado no binário".into())),
+                        None => (None, None),
+                    }
+                };
+                Self { bytes: Arc::new(b), whole, lines: lines.map(Arc::new), note, error: None }
+            }
+            Err(e) => Self { bytes: Default::default(), whole: false, lines: None, note: None, error: Some(e.into()) },
+        }
+    }
+}
+
+/// Longest line kept, and most lines.
+const LINE_CHARS: usize = 4000;
+const MAX_LINES: usize = 1_000_000;
+
+fn clip_line(l: &str) -> SharedString {
+    let l = l.replace('\t', "    ");
+    if l.chars().count() > LINE_CHARS { (l.chars().take(LINE_CHARS).collect::<String>() + "…").into() } else { l.into() }
+}
+
+/// The lines, when the bytes read as text.
+fn text_lines(b: &[u8]) -> Option<Vec<SharedString>> {
+    let b = b.strip_prefix(b"\xef\xbb\xbf").unwrap_or(b);
+    let head = &b[..b.len().min(4096)];
+    let printable = head.iter().filter(|&&c| c >= 0x20 || c == b'\n' || c == b'\r' || c == b'\t').count();
+    if head.is_empty() || printable * 100 < head.len() * 97 {
+        return None;
+    }
+    Some(String::from_utf8_lossy(b).lines().take(MAX_LINES).map(clip_line).collect())
+}
+
+/// Binaries that carry a lot of text (localized strings, names, paths):
+/// their readable runs, when they make up a good part of the bytes.
+fn strings_of(b: &[u8]) -> Option<Vec<SharedString>> {
+    let mut runs: Vec<SharedString> = Vec::new();
+    let mut covered = 0;
+    let s = String::from_utf8_lossy(b);
+    for run in s.split(|c: char| c.is_control() || c == '\u{fffd}') {
+        let run = run.trim();
+        if !wordy(run) {
+            continue;
+        }
+        covered += run.len();
+        if runs.len() < MAX_LINES {
+            runs.push(clip_line(run));
+        }
+    }
+    if b.is_empty() || covered * 100 < b.len() * 10 || runs.len() < 3 {
+        return None;
+    }
+    Some(runs)
+}
+
+/// Reads like words or a name, not like bytes that happen to be printable.
+fn wordy(run: &str) -> bool {
+    let n = run.chars().count();
+    let letters: Vec<char> = run.chars().filter(|c| c.is_alphabetic()).collect();
+    let mut distinct: Vec<char> = run.chars().collect();
+    distinct.sort_unstable();
+    distinct.dedup();
+    if n < 4 || distinct.len() < 3 || letters.len() * 2 < n {
+        return false;
+    }
+    let vowels = letters.iter().filter(|c| "aeiouyáéíóúâêôãõàAEIOUYÁÉÍÓÚÂÊÔÃÕÀ".contains(**c)).count();
+    let plausible = (20..=70).contains(&(vowels * 100 / letters.len().max(1)));
+    // Mixed case after the first letter ("HmHFjn") is how noise looks.
+    let tail: Vec<char> = letters.iter().skip(1).copied().collect();
+    let one_case = tail.iter().all(|c| c.is_lowercase()) || tail.iter().all(|c| c.is_uppercase());
+    let separated = run.contains(|c: char| c.is_whitespace() || "_/.@:-".contains(c));
+    plausible && (separated || (one_case && n >= 5))
+}
+
+/// What the bytes at `at` read as, for the hex view's inspector.
+fn inspect(b: &[u8], at: usize) -> Vec<(&'static str, String)> {
+    let get = |n: usize| -> Option<Vec<u8>> { b.get(at..at + n).map(<[u8]>::to_vec) };
+    let mut out = vec![("Offset", format!("{at:#x} · {at}"))];
+    if let Some(v) = get(1) {
+        let c = v[0];
+        let ch = if (0x20..0x7f).contains(&c) { format!("'{}'", c as char) } else { "·".into() };
+        out.push(("Byte", format!("{c:#04x} · {c} · {} · {ch} · {c:08b}", c as i8)));
+    }
+    if let Some(v) = get(2) {
+        let (le, be) = (u16::from_le_bytes([v[0], v[1]]), u16::from_be_bytes([v[0], v[1]]));
+        out.push(("16 bits", format!("{le} · {} (LE) · {be} (BE)", le as i16)));
+    }
+    if let Some(v) = get(4) {
+        let a: [u8; 4] = v.try_into().unwrap();
+        let (le, be) = (u32::from_le_bytes(a), u32::from_be_bytes(a));
+        out.push(("32 bits", format!("{le} · {} · {le:#010x} (LE) · {be} (BE)", le as i32)));
+        out.push(("float", format!("{} (LE) · {} (BE)", f32::from_le_bytes(a), f32::from_be_bytes(a))));
+    }
+    if let Some(v) = get(8) {
+        let a: [u8; 8] = v.try_into().unwrap();
+        let le = u64::from_le_bytes(a);
+        out.push(("64 bits", format!("{le} · {le:#018x} (LE)")));
+        out.push(("double", format!("{} (LE)", f64::from_le_bytes(a))));
+    }
+    let text: String = b[at..b.len().min(at + 32)].iter().map(|&c| if (0x20..0x7f).contains(&c) { c as char } else { '·' }).collect();
+    out.push(("Texto", text));
+    out
+}
+
+impl Chomp {
+    fn current_id(&self) -> Option<u32> {
+        self.selected.and_then(|s| self.hits.get(s)).copied()
+    }
+
+    /// Loads the selected entry's preview off the UI thread, once per selection.
+    fn ensure_preview(&mut self, cx: &mut Context<Self>) {
+        let id = self.current_id();
+        if id == self.preview_for {
+            return;
+        }
+        self.preview_for = id;
+        self.hex_sel = None;
+        self.viewer_scroll.0.borrow().base_handle.set_offset(point(px(0.), px(0.)));
+        if let Some(old) = self.video.take() {
+            self.stale.extend(old.image);
+        }
+        self.sounds = None;
+        let (Some(id), Some(lib)) = (id, self.lib.clone()) else { return };
+        if lib.assets[id as usize].format.as_ref() == "Bink 2" {
+            self.start_video(id, lib.clone(), cx);
+        }
+        if lib.assets[id as usize].format.ends_with("áudio") {
+            self.start_sounds(id, lib.clone(), cx);
+        }
+        cx.spawn(async move |this, cx| {
+            let a = lib.assets[id as usize].clone();
+            let path = lib.file_path(&a);
+            let p = cx.background_executor().spawn(async move { Preview::load(path, &a, PREVIEW_BYTES) }).await;
+            this.update(cx, |this, cx| {
+                if this.preview_for == Some(id) {
+                    this.preview = Some((id, p));
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Reads the whole selected entry into the viewers.
+    fn load_all(&mut self, cx: &mut Context<Self>) {
+        let (Some(id), Some(lib)) = (self.current_id(), self.lib.clone()) else { return };
+        self.say("Carregando o arquivo inteiro…", cx);
+        cx.spawn(async move |this, cx| {
+            let a = lib.assets[id as usize].clone();
+            let path = lib.file_path(&a);
+            let p = cx.background_executor().spawn(async move { Preview::load(path, &a, FULL_BYTES) }).await;
+            this.update(cx, |this, cx| {
+                if this.preview_for == Some(id) {
+                    this.preview = Some((id, p));
+                    this.status = "".into();
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Opens the video off the UI thread, then repaints whenever a new picture is ready.
+    fn start_video(&mut self, id: u32, lib: Arc<Library>, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let a = lib.assets[id as usize].clone();
+            let path = lib.file_path(&a);
+            let source = cx.background_executor().spawn(async move { Source::open(&path, a.offset, a.stored, a.size) }).await;
+            let ok = this
+                .update(cx, |this, cx| {
+                    if this.preview_for != Some(id) {
+                        return false;
+                    }
+                    this.video = Some(match source {
+                        Ok(s) => Video { id, player: Some(Player::start(s)), image: None, error: None, bar: Default::default(), seen: Default::default() },
+                        Err(e) => Video { id, player: None, image: None, error: Some(e.into()), bar: Default::default(), seen: Default::default() },
+                    });
+                    cx.notify();
+                    true
+                })
+                .unwrap_or(false);
+            if !ok {
+                return;
+            }
+            loop {
+                cx.background_executor().timer(std::time::Duration::from_millis(8)).await;
+                let alive = this
+                    .update(cx, |this, cx| {
+                        let Some(v) = this.video.as_mut().filter(|v| v.id == id) else { return false };
+                        let Some(p) = v.player.as_mut() else { return false };
+                        let mut changed = false;
+                        if let Some(pic) = p.take_new() {
+                            if let Some(img) = image::RgbaImage::from_raw(pic.width, pic.height, pic.bgra) {
+                                let new = Arc::new(RenderImage::new(vec![image::Frame::new(img)]));
+                                if let Some(old) = v.image.replace(new) {
+                                    this.stale.push(old);
+                                }
+                                changed = true;
+                            }
+                        }
+                        let p = v.player.as_ref().unwrap();
+                        let state = (p.position(), p.paused(), p.error().is_some());
+                        if state != v.seen {
+                            v.seen = state;
+                            changed = true;
+                        }
+                        if changed {
+                            cx.notify();
+                        }
+                        true
+                    })
+                    .unwrap_or(false);
+                if !alive {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn toggle_play(&mut self, cx: &mut Context<Self>) {
+        if let Some(p) = self.video.as_ref().and_then(|v| v.player.as_ref()) {
+            p.toggle();
+            cx.notify();
+        } else if let Some(v) = self.sounds.as_ref().and_then(|s| s.voice.as_ref()) {
+            v.toggle();
+            cx.notify();
+        }
+    }
+
+    /// Opens the selected sound bank off the UI thread, then shows its first sound.
+    fn start_sounds(&mut self, id: u32, lib: Arc<Library>, cx: &mut Context<Self>) {
+        self.sounds = Some(Sounds { id, bank: None, error: None, index: 0, clip: None, peaks: Vec::new(), voice: None, wave: Default::default(), seen: (0, true) });
+        cx.spawn(async move |this, cx| {
+            let a = lib.assets[id as usize].clone();
+            let path = lib.file_path(&a);
+            let bank = cx.background_executor().spawn(async move { sound::Bank::open(&path, a.offset, a.stored, a.size) }).await;
+            this.update(cx, |this, cx| {
+                let Some(s) = this.sounds.as_mut().filter(|s| s.id == id) else { return };
+                match bank {
+                    Ok(b) => {
+                        s.bank = Some(Arc::new(b));
+                        this.pick_sound(0, cx);
+                    }
+                    Err(e) => s.error = Some(e.into()),
+                }
+                cx.notify();
+            })
+            .ok();
+            // Repaints while a sound plays.
+            loop {
+                cx.background_executor().timer(std::time::Duration::from_millis(33)).await;
+                let alive = this
+                    .update(cx, |this, cx| {
+                        let Some(s) = this.sounds.as_mut().filter(|s| s.id == id) else { return false };
+                        if let Some(v) = s.voice.as_ref() {
+                            let state = ((v.secs() * 30.) as u64, v.paused.load(std::sync::atomic::Ordering::Relaxed));
+                            if state != s.seen {
+                                s.seen = state;
+                                cx.notify();
+                            }
+                        }
+                        true
+                    })
+                    .unwrap_or(false);
+                if !alive {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Shows the bank's sound `i`, decoding it off the UI thread.
+    fn pick_sound(&mut self, i: usize, cx: &mut Context<Self>) {
+        let Some(s) = self.sounds.as_mut() else { return };
+        let Some(bank) = s.bank.clone() else { return };
+        if i >= bank.sounds.len() {
+            return;
+        }
+        let (id, playing) = (s.id, s.voice.as_ref().is_some_and(|v| !v.paused.load(std::sync::atomic::Ordering::Relaxed)));
+        s.index = i;
+        s.clip = None;
+        s.voice = None;
+        s.peaks.clear();
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let clip = cx
+                .background_executor()
+                .spawn(async move {
+                    let c = sound::decode(&bank.bytes, &bank.sounds[i])?;
+                    let peaks = c.peaks(720);
+                    Ok::<_, String>((Arc::new(c), peaks))
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                let Some(s) = this.sounds.as_mut().filter(|s| s.id == id && s.index == i) else { return };
+                match clip {
+                    Ok((c, peaks)) => {
+                        s.peaks = peaks;
+                        match Voice::start(c.clone()) {
+                            Ok(v) => {
+                                // Keeps playing when moving through the bank.
+                                v.paused.store(!playing, std::sync::atomic::Ordering::Relaxed);
+                                s.voice = Some(v);
+                            }
+                            Err(e) => s.error = Some(format!("áudio: {e}").into()),
+                        }
+                        s.clip = Some(Ok(c));
+                    }
+                    Err(e) => s.clip = Some(Err(e.into())),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Left and right: through a sound bank, else across the grid.
+    fn step_side(&mut self, by: isize, cx: &mut Context<Self>) {
+        if self.sounds.as_ref().is_some_and(|s| s.bank.is_some()) {
+            self.step_sound(by, cx);
+        } else if self.grid {
+            let cur = self.selected.unwrap_or(0) as isize;
+            self.select((cur + by).max(0) as usize, cx);
+        }
+    }
+
+    fn step_sound(&mut self, by: isize, cx: &mut Context<Self>) {
+        let Some(s) = self.sounds.as_ref() else { return };
+        let Some(n) = s.bank.as_ref().map(|b| b.sounds.len()) else { return };
+        let i = (s.index as isize + by).clamp(0, n as isize - 1) as usize;
+        if i != s.index {
+            self.pick_sound(i, cx);
+        }
+    }
+
+    /// Writes the selected entry, decoded: where the user picks, or under the
+    /// output folder in folders named after the archive path.
+    fn extract(&mut self, cx: &mut Context<Self>) {
+        let (Some(id), Some(lib)) = (self.current_id(), self.lib.clone()) else { return };
+        let a = lib.assets[id as usize].clone();
+        let ext = chomp_vfs::extension(&a.format);
+        let base = a.name.rsplit('/').next().unwrap_or(&a.name).to_string();
+        // Names that carry their own extension keep it.
+        let file = if base.contains('.') || ext.is_empty() { base } else { format!("{base}.{ext}") };
+        if self.extract_asks {
+            let _ = std::fs::create_dir_all(&self.extract_dir);
+            let rx = cx.prompt_for_new_path(&self.extract_dir, Some(&file));
+            cx.spawn(async move |this, cx| {
+                let Ok(Ok(Some(dest))) = rx.await else { return };
+                this.update(cx, |this, cx| this.write_entry(lib, id, dest, cx)).ok();
+            })
+            .detach();
+        } else {
+            let mut dest = self.extract_dir.clone();
+            dest.extend(a.dir.split('/'));
+            dest.extend(a.name.split('/').take(a.name.matches('/').count()));
+            dest.push(file);
+            self.write_entry(lib, id, dest, cx);
+        }
+    }
+
+    fn write_entry(&mut self, lib: Arc<Library>, id: u32, dest: std::path::PathBuf, cx: &mut Context<Self>) {
+        let a = lib.assets[id as usize].clone();
+        self.extracting += 1;
+        self.say(format!("Extraindo {}…", a.name), cx);
+        cx.spawn(async move |this, cx| {
+            let path = lib.file_path(&a);
+            let out = dest.clone();
+            let r = cx
+                .background_executor()
+                .spawn(async move {
+                    let raw = chomp_vfs::read_stored(&path, a.offset, a.stored).map_err(|e| e.to_string())?;
+                    let data = chomp_vfs::decode(&raw, a.size).map_err(|e| e.0)?;
+                    if let Some(d) = out.parent() {
+                        std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
+                    }
+                    std::fs::write(&out, &data).map_err(|e| e.to_string())?;
+                    Ok::<usize, String>(data.len())
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                this.extracting -= 1;
+                let msg = match r {
+                    Ok(n) => format!("Extraído · {} · {}", human_size(n as u64), dest.display()),
+                    Err(e) => format!("Extrair falhou: {e}"),
+                };
+                this.say(msg, cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn choose_extract_dir(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Escolher pasta de saída".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = rx.await else { return };
+            let Some(dir) = paths.into_iter().next() else { return };
+            this.update(cx, |this, cx| {
+                let _ = settings::set_extract_dir(&dir);
+                this.extract_dir = dir;
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+}
+
+impl Render for Chomp {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = cx.theme().clone();
+        let l = self.layout(window);
+        self.ensure_preview(cx);
+        for img in self.stale.drain(..) {
+            let _ = window.drop_image(img);
+        }
+        if self.fullscreen {
+            if let Some(v) = self.video.as_ref().filter(|v| Some(v.id) == self.current_id()) {
+                let h = f32::from(window.viewport_size().height);
+                return div()
+                    .track_focus(&self.list_focus)
+                    .key_context("Fullscreen")
+                    .size_full()
+                    .bg(gpui::black())
+                    .text_color(t.text)
+                    .font_family(t.font_ui.clone())
+                    .text_size(px(14.))
+                    .p(px(16.))
+                    .on_action(cx.listener(|this, _: &TogglePlay, _, cx| this.toggle_play(cx)))
+                    .on_action(cx.listener(|this, _: &ToggleFullscreen, window, cx| this.toggle_fullscreen(window, cx)))
+                    .child(self.video_view(&t, v, (h - 92.).max(120.), true, cx))
+                    .into_any_element();
+            }
+            // The video went away: back to the window.
+            self.fullscreen = false;
+            if window.is_fullscreen() {
+                window.toggle_fullscreen();
+            }
+        }
+        let body: AnyElement = match self.screen {
+            Screen::Home => self.home(&t, l, cx).into_any_element(),
+            Screen::Browser => self.browser(&t, l, cx).into_any_element(),
+            Screen::Mods => empty(&t, "icons/layers.svg", "Nenhum mod ainda", "Substitua um asset no Navegador para criar o primeiro.").into_any_element(),
+            Screen::Live => empty(&t, "icons/live.svg", "Jogo não conectado", "A ponte ao vivo chega numa fase seguinte.").into_any_element(),
+            Screen::Settings => self.settings(&t, cx).into_any_element(),
+        };
+        self.cols = self.grid_cols(l);
+        div()
+            .key_context("Chomp")
+            .size_full()
+            .when(matches!(self.drag, Some(Drag::Tree | Drag::Detail)), |d| d.cursor_col_resize())
+            .on_mouse_move(cx.listener(|this, e: &gpui::MouseMoveEvent, window, cx| this.drag_to(e, window, cx)))
+            .on_mouse_up(
+                gpui::MouseButton::Left,
+                cx.listener(|this, _: &gpui::MouseUpEvent, _, cx| {
+                    if this.drag.is_some() {
+                        this.end_drag();
+                        cx.notify();
+                    }
+                }),
+            )
+            .flex()
+            .flex_col()
+            .bg(t.bg_app)
+            .text_color(t.text)
+            .font_family(t.font_ui.clone())
+            .text_size(px(14.))
+            .on_action(cx.listener(|this, _: &SelectPrev, _, cx| this.move_by(-1, cx)))
+            .on_action(cx.listener(|this, _: &SelectNext, _, cx| this.move_by(1, cx)))
+            .on_action(cx.listener(|this, _: &PageUp, _, cx| this.move_by(-15, cx)))
+            .on_action(cx.listener(|this, _: &PageDown, _, cx| this.move_by(15, cx)))
+            .on_action(cx.listener(|this, _: &FocusSearch, window, cx| {
+                this.screen = Screen::Browser;
+                window.focus(&this.search_focus);
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &Escape, window, cx| {
+                if this.viewer_full {
+                    this.viewer_full = false;
+                } else if this.search_focus.is_focused(window) {
+                    if this.query.is_empty() {
+                        window.focus(&this.list_focus);
+                    } else {
+                        this.query.clear();
+                        this.refilter();
+                    }
+                } else if this.screen != Screen::Home {
+                    this.screen = Screen::Home;
+                }
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &Open, window, cx| {
+                if this.screen == Screen::Home && this.lib.is_none() {
+                    if !this.loading {
+                        this.choose_folder(cx);
+                    }
+                } else if this.screen == Screen::Home {
+                    this.screen = Screen::Browser;
+                } else if this.search_focus.is_focused(window) {
+                    window.focus(&this.list_focus);
+                } else if let Some(a) = this.current() {
+                    let s = format!("Abrir {}: o visualizador chega com o leitor de archives.", a.name);
+                    this.say(s, cx);
+                }
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &Replace, _, cx| {
+                this.say("Substituir: o seletor de arquivo chega com o projeto de mod.", cx)
+            }))
+            .on_action(cx.listener(|this, _: &Extract, _, cx| this.extract(cx)))
+            .on_action(cx.listener(|this, _: &TogglePlay, _, cx| this.toggle_play(cx)))
+            .on_action(cx.listener(|this, _: &ToggleFullscreen, window, cx| this.toggle_fullscreen(window, cx)))
+            .on_action(cx.listener(|this, _: &PrevSound, _, cx| this.step_side(-1, cx)))
+            .on_action(cx.listener(|this, _: &NextSound, _, cx| this.step_side(1, cx)))
+            .on_action(cx.listener(|this, _: &FindInGame, _, cx| this.say("Achar no jogo: precisa da ponte ao vivo.", cx)))
+            .child(self.titlebar(&t, l, window, cx))
+            .child(div().flex().flex_1().min_h_0().child(self.rail(&t, cx)).child(div().flex_1().min_w_0().flex().child(body)))
+            .child(self.prompt_bar(&t, l, window))
+            .into_any_element()
+    }
+}
+
+// ---------------------------------------------------------------- chrome
+
+impl Chomp {
+    fn titlebar(&self, t: &Theme, l: Layout, window: &Window, cx: &mut Context<Self>) -> Div {
+        let focused = self.search_focus.is_focused(window);
+        let win_btn = |id: &'static str, path: &'static str, area: WindowControlArea, hover: gpui::Hsla| {
+            div()
+                .id(id)
+                .flex()
+                .items_center()
+                .justify_center()
+                .flex_none()
+                .w(px(46.))
+                .h_full()
+                .window_control_area(area)
+                .hover(move |s| s.bg(hover))
+                .child(ui::icon(path, 16., t.text_muted))
+        };
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .h(px(44.))
+            .bg(t.bg_surface)
+            .border_b_1()
+            .border_color(t.border)
+            .child(
+                div()
+                    .id("brand")
+                    .flex()
+                    .items_center()
+                    .flex_none()
+                    .gap(px(10.))
+                    .h_full()
+                    .pl(px(14.))
+                    .pr(px(16.))
+                    .window_control_area(WindowControlArea::Drag)
+                    .child(img(self.icon.clone()).size(px(24.)))
+                    .child(ui::display(t, "Chomp", 20.)),
+            )
+            .children((l.w >= 960.).then(|| ui::chip(t, self.lib.as_ref().map_or("Sem instalação", |l| l.install.platform), None, None)))
+            .child(
+                div()
+                    .id("search")
+                    .key_context("Search")
+                    .track_focus(&self.search_focus)
+                    .on_key_down(cx.listener(Self::on_search_key))
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.screen = Screen::Browser;
+                        window.focus(&this.search_focus);
+                        cx.notify();
+                    }))
+                    .ml(px(if l.w >= 1200. { 24. } else { 12. }))
+                    .flex_1()
+                    .min_w(px(150.))
+                    .max_w(px(520.))
+                    .h(px(30.))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .px(px(10.))
+                    .rounded(px(2.))
+                    .bg(t.bg_app)
+                    .border_1()
+                    .border_color(if focused { t.text } else { t.border })
+                    .cursor_text()
+                    .child(ui::icon("icons/search.svg", 15., t.text_faint))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .children(if self.query.is_empty() && !focused {
+                                Some(div().text_color(t.text_faint).child("Buscar assets, comandos e mods"))
+                            } else {
+                                Some(div().child(SharedString::from(self.query.clone())))
+                            })
+                            .children(focused.then(|| div().ml(px(1.)).w(px(2.)).h(px(18.)).bg(t.text))),
+                    )
+                    .child(ui::key(t, "Ctrl K").rounded(px(4.))),
+            )
+            .child(ui::spacer().id("drag").min_w(px(24.)).h_full().window_control_area(WindowControlArea::Drag))
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .gap(px(8.))
+                    .mr(px(12.))
+                    .children((l.w >= 1320.).then(|| ui::chip(t, "Ao vivo: desconectado", Some(t.text_faint), None)))
+                    .children((l.w >= 1060.).then(|| ui::chip(t, "Mod: mod-cubo", None, Some(t.accent)))),
+            )
+            .child(win_btn("min", "icons/win-min.svg", WindowControlArea::Min, t.bg_raised))
+            .child(win_btn("max", "icons/win-max.svg", WindowControlArea::Max, t.bg_raised))
+            .child(win_btn("close", "icons/win-close.svg", WindowControlArea::Close, gpui::rgb(0xc42b1c).into()))
+    }
+
+    fn rail(&self, t: &Theme, cx: &mut Context<Self>) -> Div {
+        let item = |id: &'static str, path: &'static str, screen: Screen, badge: Option<&'static str>, cx: &mut Context<Self>| {
+            let on = self.screen == screen;
+            div()
+                .id(id)
+                .relative()
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(px(40.))
+                .rounded(px(4.))
+                .cursor_pointer()
+                .when(on, |d| d.bg(t.bg_raised))
+                .hover(|s| s.bg(t.bg_raised))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.screen = screen;
+                    cx.notify();
+                }))
+                .child(ui::icon(path, 20., if on { t.text } else { t.text_muted }))
+                .children(on.then(|| div().absolute().left(px(-8.)).top(px(8.)).w(px(3.)).h(px(24.)).rounded(px(2.)).bg(t.accent)))
+                .children(badge.map(|b| {
+                    div()
+                        .absolute()
+                        .top(px(3.))
+                        .right(px(2.))
+                        .min_w(px(16.))
+                        .h(px(16.))
+                        .px(px(4.))
+                        .rounded(px(8.))
+                        .bg(t.accent)
+                        .text_color(t.text_on_light)
+                        .text_size(px(10.))
+                        .font_weight(FontWeight::BOLD)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(b)
+                }))
+        };
+        div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .items_center()
+            .gap(px(4.))
+            .w(px(56.))
+            .py(px(10.))
+            .bg(t.bg_surface)
+            .border_r_1()
+            .border_color(t.border)
+            .child(item("rail-home", "icons/library.svg", Screen::Home, None, cx))
+            .child(item("rail-browser", "icons/search.svg", Screen::Browser, None, cx))
+            .child(item("rail-mods", "icons/layers.svg", Screen::Mods, Some("2"), cx))
+            .child(item("rail-live", "icons/live.svg", Screen::Live, None, cx))
+            .child(ui::spacer())
+            .child(item("rail-settings", "icons/gear.svg", Screen::Settings, None, cx))
+    }
+
+    fn prompt_bar(&self, t: &Theme, l: Layout, window: &Window) -> Div {
+        let mut bar = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(22.))
+            .h(px(44.))
+            .px(px(18.))
+            .bg(t.bg_surface)
+            .border_t_1()
+            .border_color(t.border);
+        let left: SharedString = if !self.status.is_empty() {
+            self.status.clone()
+        } else if self.screen == Screen::Browser {
+            format!(
+                "{} de {} entradas · filtro {:.1} ms",
+                group(self.hits.len()),
+                group(self.assets().len()),
+                self.filter_ms
+            )
+            .into()
+        } else if self.loading {
+            "Lendo os archives da pasta escolhida…".into()
+        } else if let Some(lib) = &self.lib {
+            format!(
+                "{} archives com índice de {} · {} entradas · lido em {:.0} ms",
+                group(lib.indexed),
+                group(lib.tree.nodes.len()),
+                group(lib.assets.len()),
+                lib.index_ms
+            )
+            .into()
+        } else {
+            "Nenhuma pasta do jogo escolhida".into()
+        };
+        bar = bar.child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .text_size(px(12.))
+                .text_color(t.text_faint)
+                .child(left),
+        );
+        let prompts: &[(&str, &str)] = match self.screen {
+            Screen::Home => &[("Buscar", "Ctrl K"), ("Abrir", "⏎")],
+            Screen::Browser if self.search_focus.is_focused(window) => &[("Resultados", "⏎"), ("Limpar", "Esc")],
+            Screen::Browser => &[("Substituir", "R"), ("Extrair", "X"), ("Achar no jogo", "G"), ("Abrir", "⏎")],
+            _ => &[("Voltar", "Esc")],
+        };
+        // Narrow: keys only, the labels come back when there is room.
+        let labels = l.w >= 1180.;
+        bar.child(div().flex().flex_none().items_center().gap(px(if labels { 22. } else { 10. })).children(prompts.iter().map(
+            |(label, k)| {
+                if labels { ui::prompt(t, label, k) } else { ui::key(t, k.to_string()) }
+            },
+        )))
+    }
+}
+
+// ---------------------------------------------------------------- screens
+
+impl Chomp {
+    fn home(&self, t: &Theme, l: Layout, cx: &mut Context<Self>) -> Stateful<Div> {
+        let task = |icon: &'static str, color, title: &str, body: &str| {
+            div()
+                .flex_1()
+                .min_w(px(180.))
+                .p(px(16.))
+                .bg(t.bg_surface)
+                .border_1()
+                .border_color(t.border)
+                .rounded(px(4.))
+                .child(ui::icon(icon, 22., color))
+                .child(ui::display(t, title, 18.).mt(px(10.)).mb(px(6.)))
+                .child(div().text_size(px(13.)).text_color(t.text_muted).child(body.to_string()))
+        };
+        let rule = || div().w(px(56.)).h(px(2.)).bg(t.accent).mt(px(12.)).mb(px(22.));
+        let roomy = l.w >= 1280.;
+        let (install_title, install_sub, index_line, index_frac): (SharedString, SharedString, SharedString, f32) = match &self.lib {
+            Some(lib) => (
+                lib.install.platform.into(),
+                format!(
+                    "{} · {} archives · {}",
+                    lib.install.root.display(),
+                    group(lib.install.archives.len()),
+                    human_size(lib.install.bytes)
+                )
+                .into(),
+                format!(
+                    "Índice · {} de {} archives legíveis · {} entradas · {} índices em claro",
+                    group(lib.indexed),
+                    group(lib.tree.nodes.len()),
+                    group(lib.assets.len()),
+                    group(lib.captures)
+                )
+                .into(),
+                lib.indexed as f32 / lib.tree.nodes.len().max(1) as f32,
+            ),
+            None if self.loading => ("Abrindo…".into(), "Lendo os archives da pasta escolhida".into(), "Índice · lendo".into(), 0.),
+            None => (
+                "Nenhuma pasta escolhida".into(),
+                self.folder_error.clone().unwrap_or_else(|| "Escolha a pasta onde estão common.rpf e levels.rpf".into()),
+                "Índice · vazio".into(),
+                0.,
+            ),
+        };
+        let has_lib = self.lib.is_some();
+        div()
+            .id("home")
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .when(l.home_stack, |d| d.flex_col())
+            .gap(px(28.))
+            .px(px(if roomy { 56. } else { 28. }))
+            .py(px(if roomy { 44. } else { 28. }))
+            .overflow_y_scroll()
+            .child(
+                div()
+                    .when(!l.home_stack, |d| d.flex_1())
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .child(ui::section(t, "Pasta do jogo"))
+                    .child(rule())
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(14.))
+                            .p(px(16.))
+                            .bg(t.bg_surface)
+                            .rounded(px(4.))
+                            .border_1()
+                            .border_color(t.text)
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(12.))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .child(ui::display(t, install_title, 22.))
+                                            .child(
+                                                ui::mono(t, install_sub)
+                                                    .text_color(t.text_faint)
+                                                    .mt(px(6.))
+                                                    .overflow_hidden()
+                                                    .whitespace_nowrap()
+                                                    .text_ellipsis(),
+                                            ),
+                                    )
+                                    .children(has_lib.then(|| {
+                                        ui::button(t, "change", "Trocar pasta", Variant::Secondary)
+                                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.choose_folder(cx)))
+                                    }))
+                                    .child(if has_lib {
+                                        ui::button(t, "open", "Abrir", Variant::Primary)
+                                            .child(ui::key(t, "⏎").bg(t.text_on_light).text_color(t.accent))
+                                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                                this.screen = Screen::Browser;
+                                                cx.notify();
+                                            }))
+                                    } else {
+                                        ui::button(t, "choose", "Escolher pasta…", Variant::Primary)
+                                            .child(ui::key(t, "⏎").bg(t.text_on_light).text_color(t.accent))
+                                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.choose_folder(cx)))
+                                    }),
+                            )
+                            .child(div().text_size(px(12.)).text_color(t.text_muted).child(index_line))
+                            .child(ui::meter(t, "icons/search.svg", index_frac, t.accent, &format!("{:.0}%", index_frac * 100.))),
+                    )
+                    .child(ui::section(t, "Comece por aqui").mt(px(40.)))
+                    .child(rule())
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap(px(12.))
+                            .child(task("icons/image.svg", t.mint, "Trocar uma textura", "Ache a textura, arraste um PNG e exporte."))
+                            .child(task("icons/cube.svg", t.lavender, "Trocar um modelo", "Importe um GLB do Blender no lugar de um prop."))
+                            .child(task("icons/live.svg", t.mint, "Achar no jogo", "Clique num objeto do jogo e abra o asset aqui.")),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .when(!l.home_stack, |d| d.w(px(l.home_side)))
+                    .flex()
+                    .flex_col()
+                    .child(ui::section(t, "Seus mods"))
+                    .child(rule())
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .bg(t.bg_surface)
+                            .border_1()
+                            .border_color(t.border)
+                            .rounded(px(4.))
+                            .p(px(6.))
+                            .child(mod_row(t, "mod-cubo", "2 alterações · editado há 3 min", ui::tag(t, "Ativo", t.text_on_light), true))
+                            .child(mod_row(t, "mesas-novas", "14 alterações · ontem", ui::tag(t, "1 conflito", t.gold), false))
+                            .child(mod_row(t, "hud-velocimetro", "5 alterações · 20/11", ui::tag(t, "Inativo", t.text_faint), false)),
+                    ),
+            )
+    }
+
+    fn browser(&self, t: &Theme, l: Layout, cx: &mut Context<Self>) -> Div {
+        div()
+            .flex_1()
+            .flex()
+            .min_w_0()
+            .overflow_hidden()
+            .children(l.tree.map(|w| self.tree(t, w, cx)))
+            .children(l.tree.map(|_| self.splitter(t, Drag::Tree, cx)))
+            .when(self.viewer_full && self.current().is_some(), |d| d.child(self.viewer_page(t, l, cx)))
+            .when(!(self.viewer_full && self.current().is_some()), |d| {
+                d.child(self.results(t, l, cx)).child(self.splitter(t, Drag::Detail, cx)).child(self.detail(t, l, cx))
+            })
+    }
+
+    /// Archive ids the tree shows now, depth-first, children of open nodes only.
+    fn tree_rows(&self) -> Vec<u32> {
+        let Some(lib) = &self.lib else { return Vec::new() };
+        let mut out = Vec::new();
+        let mut stack: Vec<u32> = lib.tree.roots.iter().rev().copied().collect();
+        while let Some(n) = stack.pop() {
+            out.push(n);
+            if self.expanded.contains(&n) {
+                // Nested archives without an index have nothing to show yet;
+                // they stay in the results as entries.
+                let nodes = &lib.tree.nodes;
+                stack.extend(nodes[n as usize].children.iter().rev().filter(|&&c| nodes[c as usize].indexed));
+            }
+        }
+        out
+    }
+
+    fn tree_row(&self, t: &Theme, n: u32, cx: &mut Context<Self>) -> Stateful<Div> {
+        let lib = self.lib.as_ref().unwrap();
+        let node = &lib.tree.nodes[n as usize];
+        let sel = self.tree_sel == Some(n);
+        let open = self.expanded.contains(&n);
+        let has_children = node.children.iter().any(|&c| lib.tree.nodes[c as usize].indexed);
+        let (fg, faint) = if sel { (t.text_on_light, t.text_on_light) } else { (t.text, t.text_faint) };
+        let right: SharedString = if !node.indexed {
+            if node.error.is_some() { "erro".into() } else { "sem índice".into() }
+        } else if node.depth == 0 {
+            human_size(node.bytes).into()
+        } else {
+            group(node.entries as usize).into()
+        };
+        div()
+            .id(("tree", n as usize))
+            .w_full()
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .h(px(28.))
+            .pl(px(6. + node.depth.min(6) as f32 * 14.))
+            .pr(px(10.))
+            .rounded(px(2.))
+            .cursor_pointer()
+            .text_color(if node.indexed { fg } else { faint })
+            .when(sel, |d| d.bg(t.text))
+            .when(!sel, |d| d.hover(|s| s.bg(t.bg_raised)))
+            .on_click(cx.listener(move |this, e: &ClickEvent, _, cx| {
+                // Click selects; clicking the selected one (or double-click) opens it.
+                if this.tree_sel == Some(n) || e.click_count() > 1 {
+                    if !this.expanded.remove(&n) {
+                        this.expanded.insert(n);
+                    }
+                }
+                this.tree_sel = Some(n);
+                this.refilter();
+                cx.notify();
+            }))
+            .child(div().size(px(14.)).flex_none().children(has_children.then(|| {
+                ui::icon(if open { "icons/chevron-down.svg" } else { "icons/chevron-right.svg" }, 14., if sel { fg } else { t.text_faint })
+            })))
+            .child(ui::icon("icons/rpf.svg", 16., if sel { fg } else { t.text_muted }))
+            .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(node.name.clone()))
+            .child(ui::mono(t, right).flex_none().text_size(px(11.)).text_color(faint))
+    }
+
+    fn tree(&self, t: &Theme, width: f32, cx: &mut Context<Self>) -> Div {
+        let rows = self.tree_rows();
+        let total = self.lib.as_ref().map_or(0, |l| l.tree.nodes.len());
+        div()
+            .w(px(width))
+            .flex_none()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .bg(t.bg_surface)
+            .border_r_1()
+            .border_color(t.border)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .px(px(14.))
+                    .py(px(12.))
+                    .child(ui::section(t, "Archives"))
+                    .child(ui::spacer())
+                    .child(ui::mono(t, group(total)).text_color(t.text_faint)),
+            )
+            .child(
+                div()
+                    .id("tree-all")
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .h(px(28.))
+                    .mx(px(6.))
+                    .px(px(6.))
+                    .rounded(px(2.))
+                    .cursor_pointer()
+                    .when(self.tree_sel.is_none(), |d| d.bg(t.text).text_color(t.text_on_light))
+                    .when(self.tree_sel.is_some(), |d| d.hover(|s| s.bg(t.bg_raised)))
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.tree_sel = None;
+                        this.refilter();
+                        cx.notify();
+                    }))
+                    .child(ui::icon("icons/library.svg", 16., if self.tree_sel.is_none() { t.text_on_light } else { t.text_muted }))
+                    .child("Todos os archives"),
+            )
+            .child(
+                uniform_list(
+                    "tree-rows",
+                    rows.len(),
+                    cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
+                        let t = cx.theme().clone();
+                        let rows = this.tree_rows();
+                        range.filter_map(|i| rows.get(i).copied()).map(|n| this.tree_row(&t, n, cx)).collect::<Vec<_>>()
+                    }),
+                )
+                .track_scroll(self.tree_scroll.clone())
+                .flex_1()
+                .px(px(6.)),
+            )
+            .child(
+                div()
+                    .px(px(14.))
+                    .py(px(12.))
+                    .border_t_1()
+                    .border_color(t.border)
+                    .child(ui::section(t, "Filtros").mb(px(10.)))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap(px(6.))
+                            .children(
+                                [
+                                    (AssetKind::Texture, "textura"),
+                                    (AssetKind::Model, "modelo"),
+                                    (AssetKind::Audio, "audio"),
+                                    (AssetKind::Video, "video"),
+                                    (AssetKind::Data, "dados"),
+                                    (AssetKind::Archive, "archive"),
+                                ]
+                                .into_iter()
+                                .map(|(k, word)| {
+                                    let on = self.query.split_whitespace().any(|w| w.eq_ignore_ascii_case(&format!("tipo:{word}")));
+                                    ui::kind_tag(t, k)
+                                        .when(on, |d| d.bg(t.text).text_color(t.text_on_light))
+                                        .id(word)
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                            // One type at a time: replace any tipo: word.
+                                            this.toggle_query_word("tipo:", word);
+                                            cx.notify();
+                                        }))
+                                }),
+                            ),
+                    )
+                    .child(self.format_filters(t, cx)),
+            )
+    }
+
+    /// Format families as tags with counts, for the current type filter;
+    /// the common ones first, the rest behind "mais".
+    fn format_filters(&self, t: &Theme, cx: &mut Context<Self>) -> Div {
+        let Some(lib) = &self.lib else { return div() };
+        let q = self.query.to_lowercase();
+        let kind = q.split_whitespace().find_map(|w| w.strip_prefix("tipo:")).and_then(|k| match k {
+            "textura" => Some(AssetKind::Texture),
+            "modelo" => Some(AssetKind::Model),
+            "audio" | "áudio" => Some(AssetKind::Audio),
+            "video" | "vídeo" => Some(AssetKind::Video),
+            "dados" => Some(AssetKind::Data),
+            "archive" | "rpf" => Some(AssetKind::Archive),
+            _ => None,
+        });
+        let active = q.split_whitespace().find_map(|w| w.strip_prefix("formato:")).map(str::to_string);
+        let fams: Vec<(usize, &crate::data::Family)> = lib.families.iter().enumerate().filter(|(_, f)| kind.is_none_or(|k| f.kind == k)).collect();
+        const FEW: usize = 12;
+        let shown = if self.formats_all { fams.len() } else { fams.len().min(FEW) };
+        div()
+            .mt(px(12.))
+            .child(ui::section(t, "Formatos").mb(px(8.)))
+            .child(
+                div()
+                    .id("format-filters")
+                    .max_h(px(220.))
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(6.))
+                    .children(fams[..shown].iter().map(|&(i, f)| {
+                        let on = active.as_deref() == Some(f.slug.as_str());
+                        let slug = f.slug.clone();
+                        div()
+                            .id(("fmt", i))
+                            .flex()
+                            .items_center()
+                            .gap(px(5.))
+                            .px(px(6.))
+                            .h(px(20.))
+                            .rounded(px(2.))
+                            .cursor_pointer()
+                            .text_size(px(11.))
+                            .bg(if on { t.text } else { t.bg_raised })
+                            .text_color(if on { t.text_on_light } else { t.text_muted })
+                            .when(!on, |d| d.hover(|s| s.text_color(t.text)))
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                this.toggle_query_word("formato:", &slug);
+                                cx.notify();
+                            }))
+                            .child(f.name.clone())
+                            .child(ui::mono(t, short_count(f.count)).text_size(px(10.)).text_color(if on { t.text_on_light } else { t.text_faint }))
+                    }))
+                    .when(fams.len() > FEW, |d| {
+                        d.child(
+                            div()
+                                .id("formats-more")
+                                .flex()
+                                .items_center()
+                                .px(px(6.))
+                                .h(px(20.))
+                                .cursor_pointer()
+                                .text_size(px(11.))
+                                .text_color(t.accent)
+                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    this.formats_all = !this.formats_all;
+                                    cx.notify();
+                                }))
+                                .child(if self.formats_all { "menos".to_string() } else { format!("mais {}", fams.len() - FEW) }),
+                        )
+                    }),
+            )
+    }
+
+    fn results(&self, t: &Theme, l: Layout, cx: &mut Context<Self>) -> Stateful<Div> {
+        let header = |l: &str| ui::display(t, l, 12.).font_weight(FontWeight::SEMIBOLD).text_color(t.text_faint);
+        div()
+            .id("results")
+            .key_context("Results")
+            .track_focus(&self.list_focus)
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .px(px(16.))
+                    .py(px(12.))
+                    .child(ui::display(t, self.scope_name(), 18.).flex_none())
+                    .child(
+                        div()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .text_color(t.text_faint)
+                            .child(format!("· {} resultados", group(self.hits.len()))),
+                    )
+                    .child(ui::spacer())
+                    .child(self.view_switch(t, cx)),
+            )
+            .when(!self.grid, |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(10.))
+                        .mx(px(8.))
+                        .px(px(12.))
+                        .h(px(30.))
+                        .border_b_1()
+                        .border_color(t.border)
+                        .child(div().w(px(18.)))
+                        .child(header("Nome").flex_1())
+                        .child(header("Tipo").w(px(96.)).flex_none())
+                        .children(l.col_size.then(|| header("Tamanho").w(px(82.)).flex_none()))
+                        .children(l.col_format.then(|| header("Formato").w(px(150.)).flex_none())),
+                )
+            })
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .child(if self.grid {
+                        let cols = self.cols.max(1);
+                        uniform_list(
+                            "result-grid",
+                            self.hits.len().div_ceil(cols),
+                            cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
+                                let t = cx.theme().clone();
+                                range
+                                    .map(|r| {
+                                        div().flex().gap(px(8.)).h(px(CELL_H)).py(px(4.)).children(
+                                            (r * cols..((r + 1) * cols).min(this.hits.len())).map(|ix| this.result_card(&t, ix, cx)),
+                                        )
+                                    })
+                                    .collect::<Vec<_>>()
+                            }),
+                        )
+                        .track_scroll(self.list.clone())
+                        .flex_1()
+                        .px(px(12.))
+                    } else {
+                        uniform_list(
+                            "result-rows",
+                            self.hits.len(),
+                            cx.processor(|this, range: std::ops::Range<usize>, window, cx| {
+                                let t = cx.theme().clone();
+                                let l = this.layout(window);
+                                range.map(|ix| this.result_row(&t, l, ix, cx)).collect::<Vec<_>>()
+                            }),
+                        )
+                        .track_scroll(self.list.clone())
+                        .flex_1()
+                        .px(px(8.))
+                    })
+                    .child(self.scrollbar(t, Bar::Results, cx)),
+            )
+    }
+
+    /// Lista / Grade.
+    fn view_switch(&self, t: &Theme, cx: &mut Context<Self>) -> Div {
+        div().flex().flex_none().h(px(26.)).rounded(px(2.)).overflow_hidden().bg(t.bg_app).children(["Lista", "Grade"].into_iter().enumerate().map(|(i, label)| {
+            let on = (i == 1) == self.grid;
+            div()
+                .id(label)
+                .flex()
+                .items_center()
+                .px(px(12.))
+                .cursor_pointer()
+                .bg(if on { t.text } else { gpui::transparent_black() })
+                .text_color(if on { t.text_on_light } else { t.text_muted })
+                .when(!on, |d| d.hover(|s| s.text_color(t.text)))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    if this.grid != (i == 1) {
+                        this.grid = i == 1;
+                        if let Some(ix) = this.selected {
+                            let row = if this.grid { ix / this.cols.max(1) } else { ix };
+                            this.list.scroll_to_item(row, ScrollStrategy::Top);
+                        }
+                        cx.notify();
+                    }
+                }))
+                .child(ui::display(t, label, 13.))
+        }))
+    }
+
+    fn result_card(&self, t: &Theme, ix: usize, cx: &mut Context<Self>) -> Stateful<Div> {
+        let a = &self.assets()[self.hits[ix] as usize];
+        let sel = self.selected == Some(ix);
+        let faint = if sel { gpui::rgb(0x4a4d66).into() } else { t.text_faint };
+        let family_name = self.lib.as_ref().and_then(|l| l.families.get(a.family as usize)).map(|f| f.name.clone()).unwrap_or_default();
+        div()
+            .id(("card", ix))
+            .w(px(CELL_W - 8.))
+            .h_full()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .p(px(10.))
+            .rounded(px(2.))
+            .border_1()
+            .border_color(if sel { t.text } else { t.border })
+            .text_color(if sel { t.text_on_light } else { t.text })
+            .when(sel, |d| d.bg(t.text))
+            .when(!sel, |d| d.bg(t.bg_surface).hover(|s| s.bg(t.bg_raised)))
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                window.focus(&this.list_focus);
+                this.select(ix, cx);
+            }))
+            .child(div().flex_1().flex().items_center().justify_center().child(ui::icon(a.kind.icon(), 40., if sel { t.text_on_light } else { t.kind_color(a.kind) })))
+            .child(div().w_full().text_size(px(12.)).overflow_hidden().whitespace_nowrap().text_ellipsis().child(a.name.clone()))
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .overflow_hidden()
+                    .child(if sel { ui::kind_tag(t, a.kind).bg(t.text_on_light.opacity(0.1)).text_color(t.text_on_light) } else { ui::kind_tag(t, a.kind) })
+                    .child(
+                        div()
+                            .min_w_0()
+                            .px(px(5.))
+                            .h(px(18.))
+                            .flex()
+                            .items_center()
+                            .rounded(px(2.))
+                            .bg(if sel { t.text_on_light.opacity(0.1) } else { t.bg_raised })
+                            .text_size(px(10.))
+                            .text_color(faint)
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .child(family_name),
+                    ),
+            )
+            .child(ui::mono(t, human_size(a.size)).w_full().text_size(px(10.)).text_color(faint))
+    }
+
+    fn result_row(&self, t: &Theme, l: Layout, ix: usize, cx: &mut Context<Self>) -> Stateful<Div> {
+        let a = &self.assets()[self.hits[ix] as usize];
+        let sel = self.selected == Some(ix);
+        let (fg, faint) = if sel { (t.text_on_light, gpui::rgb(0x4a4d66).into()) } else { (t.text, t.text_faint) };
+        div()
+            .id(("row", ix))
+            .w_full()
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .h(px(ROW_H))
+            .px(px(12.))
+            .rounded(px(2.))
+            .text_color(fg)
+            .when(sel, |d| d.bg(t.text))
+            .when(!sel, |d| d.hover(|s| s.bg(t.bg_raised)))
+            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                window.focus(&this.list_focus);
+                this.select(ix, cx);
+            }))
+            .child(ui::icon(a.kind.icon(), 16., if sel { t.text_on_light } else { t.kind_color(a.kind) }))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .child(div().whitespace_nowrap().text_ellipsis().child(a.name.clone()))
+                    .child(ui::mono(t, a.dir.clone()).text_size(px(11.)).text_color(faint).whitespace_nowrap().text_ellipsis()),
+            )
+            .child(div().w(px(96.)).flex_none().flex().child(if a.modified {
+                ui::tag(t, "Modificado", if sel { t.text_on_light } else { t.accent })
+            } else if sel {
+                ui::kind_tag(t, a.kind).bg(t.text_on_light.opacity(0.1)).text_color(t.text_on_light)
+            } else {
+                ui::kind_tag(t, a.kind)
+            }))
+            .children(l.col_size.then(|| ui::mono(t, human_size(a.size)).w(px(82.)).flex_none().text_color(if sel { fg } else { t.text_muted })))
+            .children(l.col_format.then(|| {
+                ui::mono(t, a.format.clone()).w(px(150.)).flex_none().overflow_hidden().whitespace_nowrap().text_ellipsis().text_color(faint)
+            }))
+    }
+
+    fn detail(&self, t: &Theme, l: Layout, cx: &mut Context<Self>) -> Div {
+        let panel = div()
+            .w(px(l.detail))
+            .flex_none()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .bg(t.bg_surface)
+            .border_l_1()
+            .border_color(t.border);
+        let Some(a) = self.current() else {
+            return panel.child(empty(t, "icons/search.svg", "Nada encontrado", "Tente outro termo ou tire o filtro de tipo."));
+        };
+        let wide = l.detail >= 460.;
+        panel
+            .child(
+                div()
+                    .px(px(16.))
+                    .pt(px(14.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(10.))
+                            .child(ui::display(t, a.name.clone(), 19.).flex_1().min_w_0().overflow_hidden())
+                            .children(a.modified.then(|| ui::tag(t, "Modificado", t.accent))),
+                    )
+                    .child(
+                        ui::mono(t, format!("{} · {}", a.dir, a.format))
+                            .text_color(t.text_faint)
+                            .mt(px(4.))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis(),
+                    ),
+            )
+            .child(self.viewer_tabs(t, false, cx))
+            .child(div().flex_1().min_h_0().flex().flex_col().px(px(16.)).py(px(12.)).child(self.viewer(t, l.detail - 32., false, cx)))
+            .child(
+                div()
+                    .px(px(16.))
+                    .pb(px(8.))
+                    .child(
+                        ui::mono(t, format!("{} · {} no archive · offset {:#x}", human_size(a.size), human_size(a.stored), a.offset))
+                            .text_size(px(11.))
+                            .text_color(t.text_faint)
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis(),
+                    ),
+            )
+            .child(if wide {
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .px(px(16.))
+                    .py(px(14.))
+                    .border_t_1()
+                    .border_color(t.border)
+                    .child(self.extract_button(t, cx))
+                    .children(a.modified.then(|| ui::button(t, "revert", "Reverter", Variant::Ghost)))
+                    .child(ui::spacer())
+                    .child(ui::button(t, "replace", "Substituir…", Variant::Primary))
+            } else {
+                // Narrow: the main action gets its own full-width row.
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .px(px(16.))
+                    .py(px(14.))
+                    .border_t_1()
+                    .border_color(t.border)
+                    .child(ui::button(t, "replace", "Substituir…", Variant::Primary).w_full())
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(8.))
+                            .child(self.extract_button(t, cx).flex_1())
+                            .children(a.modified.then(|| ui::button(t, "revert", "Reverter", Variant::Ghost).flex_1())),
+                    )
+            })
+    }
+
+    fn extract_button(&self, t: &Theme, cx: &mut Context<Self>) -> Stateful<Div> {
+        ui::button(t, "extract", if self.extract_asks { "Extrair…" } else { "Extrair" }, Variant::Secondary)
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.extract(cx)))
+    }
+
+    /// Visualizar / Hex, the font size and the expand button.
+    fn viewer_tabs(&self, t: &Theme, full: bool, cx: &mut Context<Self>) -> Div {
+        let tab = |i: usize, label: &'static str, cx: &mut Context<Self>| {
+            let on = self.detail_tab == i;
+            div()
+                .id(label)
+                .px(px(12.))
+                .pt(px(10.))
+                .pb(px(8.))
+                .border_b_2()
+                .border_color(if on { t.text } else { gpui::transparent_black() })
+                .text_color(if on { t.text } else { t.text_faint })
+                .cursor_pointer()
+                .hover(|s| s.text_color(t.text))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.detail_tab = i;
+                    cx.notify();
+                }))
+                .child(ui::display(t, label, 14.))
+        };
+        let small = |id: &'static str, label: &'static str, by: f32, cx: &mut Context<Self>| {
+            div()
+                .id(id)
+                .px(px(8.))
+                .py(px(2.))
+                .rounded(px(2.))
+                .cursor_pointer()
+                .text_color(t.text_muted)
+                .hover(|s| s.bg(t.bg_raised).text_color(t.text))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.view_font = (this.view_font + by).clamp(9., 24.);
+                    cx.notify();
+                }))
+                .child(ui::display(t, label, 13.))
+        };
+        // The size and expand controls matter for text and hex.
+        let textual = self.detail_tab == 1 || self.shown_preview().is_some_and(|p| p.lines.is_some());
+        div()
+            .mx(px(8.))
+            .mt(px(10.))
+            .flex()
+            .items_center()
+            .border_b_1()
+            .border_color(t.border)
+            .child(tab(0, "Visualizar", cx))
+            .child(tab(1, "Hex", cx))
+            .child(ui::spacer())
+            .when(textual, |d| {
+                d.child(small("font-down", "A−", -1., cx)).child(small("font-up", "A+", 1., cx)).child(
+                    div()
+                        .id("expand")
+                        .ml(px(4.))
+                        .px(px(8.))
+                        .py(px(2.))
+                        .rounded(px(2.))
+                        .cursor_pointer()
+                        .text_color(t.text_muted)
+                        .hover(|s| s.bg(t.bg_raised).text_color(t.text))
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.viewer_full = !this.viewer_full;
+                            cx.notify();
+                        }))
+                        .child(ui::display(t, if full { "Recolher" } else { "Expandir" }, 13.)),
+                )
+            })
+    }
+
+    fn shown_preview(&self) -> Option<&Preview> {
+        let id = self.current_id();
+        self.preview.as_ref().filter(|(pid, _)| Some(*pid) == id).map(|(_, p)| p)
+    }
+
+    /// The selected entry's content for the current tab, `width` wide.
+    fn viewer(&self, t: &Theme, width: f32, full: bool, cx: &mut Context<Self>) -> AnyElement {
+        let Some(a) = self.current() else { return div().into_any_element() };
+        let id = self.current_id();
+        let box_h = (width * 9. / 16.).clamp(180., 640.);
+        let frame = || div().flex_1().min_h(px(160.)).rounded(px(2.)).bg(t.bg_raised).overflow_hidden();
+        let note = |text: SharedString, color| frame().p(px(12.)).child(div().text_color(color).text_size(px(12.)).child(text)).into_any_element();
+        if self.detail_tab == 0 && !full {
+            if let Some(v) = self.video.as_ref().filter(|v| Some(v.id) == id) {
+                return self.video_view(t, v, box_h, false, cx).into_any_element();
+            }
+            if let Some(s) = self.sounds.as_ref().filter(|s| Some(s.id) == id) {
+                return self.sound_view(t, s, box_h.min(260.), cx).into_any_element();
+            }
+            if a.format.as_ref() == "Bink 2" {
+                return note("Abrindo vídeo…".into(), t.text_faint);
+            }
+        }
+        let Some(p) = self.shown_preview() else { return note("Lendo…".into(), t.text_faint) };
+        if let Some(e) = p.error.clone() {
+            return note(e, t.danger);
+        }
+        let partial = (!p.whole).then(|| {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .mb(px(8.))
+                .child(
+                    div()
+                        .flex_1()
+                        .text_size(px(11.))
+                        .text_color(t.text_faint)
+                        .child(format!("Mostrando os primeiros {} de {}", human_size(p.bytes.len() as u64), human_size(a.size))),
+                )
+                .child(
+                    ui::button(t, "load-all", "Carregar tudo", Variant::Ghost)
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.load_all(cx))),
+                )
+        });
+        let body = match (self.detail_tab, &p.lines) {
+            (0, Some(lines)) => self.text_view(t, lines.clone(), p.note.clone(), cx),
+            (0, None) => frame()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(10.))
+                .child(ui::icon(a.kind.icon(), 56., t.kind_color(a.kind)))
+                .child(
+                    div()
+                        .text_color(t.text_faint)
+                        .text_size(px(12.))
+                        .child(p.note.clone().unwrap_or_else(|| "Sem visualizador para este formato ainda · veja Hex".into())),
+                )
+                .into_any_element(),
+            _ => self.hex_view(t, p.bytes.clone(), width, cx),
+        };
+        div().flex_1().min_h_0().flex().flex_col().children(partial).child(body).into_any_element()
+    }
+
+    fn line_h(&self) -> f32 {
+        (self.view_font * 1.45).round()
+    }
+
+    /// Text, virtualized line by line, scrolling both ways.
+    fn text_view(&self, t: &Theme, lines: Arc<Vec<SharedString>>, note: Option<SharedString>, cx: &mut Context<Self>) -> AnyElement {
+        let (fs, lh) = (self.view_font, self.line_h());
+        let digits = lines.len().max(1).to_string().len();
+        let gutter = (digits as f32 + 1.) * fs * 0.62;
+        let (muted, faint) = (t.text_muted, t.text_faint);
+        let mono = t.font_mono.clone();
+        div()
+            .flex_1()
+            .min_h(px(160.))
+            .flex()
+            .flex_col()
+            .children(note.map(|n| div().mb(px(6.)).text_size(px(11.)).text_color(t.text_faint).child(n)))
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .rounded(px(2.))
+                    .bg(t.bg_raised)
+                    .overflow_hidden()
+                    .child(
+                        uniform_list("text-lines", lines.len(), move |range: std::ops::Range<usize>, _, _| {
+                            range
+                                .map(|i| {
+                                    div()
+                                        .flex()
+                                        .h(px(lh))
+                                        .font_family(mono.clone())
+                                        .text_size(px(fs))
+                                        .line_height(px(lh))
+                                        .whitespace_nowrap()
+                                        .child(div().flex_none().w(px(gutter)).mr(px(10.)).text_right().text_color(faint).child((i + 1).to_string()))
+                                        .child(div().flex_none().text_color(muted).child(lines[i].clone()))
+                                })
+                                .collect::<Vec<_>>()
+                        })
+                        .with_horizontal_sizing_behavior(gpui::ListHorizontalSizingBehavior::Unconstrained)
+                        .track_scroll(self.viewer_scroll.clone())
+                        .size_full()
+                        .p(px(8.)),
+                    )
+                    .child(self.scrollbar(t, Bar::Viewer, cx)),
+            )
+            .into_any_element()
+    }
+
+    /// Bytes as hex and ASCII, as many a row as fit; a click picks a byte and
+    /// the inspector below reads it as numbers and text.
+    fn hex_view(&self, t: &Theme, bytes: Arc<Vec<u8>>, width: f32, cx: &mut Context<Self>) -> AnyElement {
+        let (fs, lh) = (self.view_font - 1., self.line_h() - 1.);
+        let cw = fs * 0.62;
+        // Offset (8) + gap, 3 a byte, gap, 1 a byte; the scrollbar and padding.
+        let fits = |n: usize| (10. + 3. * n as f32 + 2. + n as f32) * cw + 36. <= width;
+        let per_row = [32usize, 16, 8].into_iter().find(|&n| fits(n)).unwrap_or(4);
+        let rows = bytes.len().div_ceil(per_row);
+        let sel = self.hex_sel;
+        let mono = t.font_mono.clone();
+        let (muted, faint, on_bg, on_fg, accent) = (t.text_muted, t.text_faint, t.accent, t.text_on_light, t.accent.opacity(0.25));
+        let list_bytes = bytes.clone();
+        let list = uniform_list(
+            "hex-rows",
+            rows,
+            cx.processor(move |_this, range: std::ops::Range<usize>, _, cx| {
+                let b = &list_bytes;
+                range
+                    .map(|r| {
+                        let start = r * per_row;
+                        let end = (start + per_row).min(b.len());
+                        let cell = |off: usize, text: String, w: f32, hex: bool, cx: &mut Context<Self>| {
+                            let picked = sel == Some(off);
+                            div()
+                                .id((if hex { "hx" } else { "ha" }, off))
+                                .flex_none()
+                                .w(px(w))
+                                .cursor_pointer()
+                                .when(picked, |d| d.bg(on_bg).text_color(on_fg))
+                                .when(!picked && sel.is_some_and(|s| s / per_row == r), |d| d.bg(accent))
+                                .on_mouse_down(
+                                    gpui::MouseButton::Left,
+                                    cx.listener(move |this, _: &gpui::MouseDownEvent, _, cx| {
+                                        this.hex_sel = Some(off);
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(text)
+                        };
+                        let hex: Vec<_> = (start..end).map(|o| cell(o, format!("{:02x}", b[o]), cw * 3., true, cx)).collect();
+                        let ascii: Vec<_> = (start..end)
+                            .map(|o| {
+                                let c = b[o];
+                                cell(o, if (0x20..0x7f).contains(&c) { (c as char).to_string() } else { ".".into() }, cw, false, cx)
+                            })
+                            .collect();
+                        div()
+                            .flex()
+                            .h(px(lh))
+                            .font_family(mono.clone())
+                            .text_size(px(fs))
+                            .line_height(px(lh))
+                            .whitespace_nowrap()
+                            .text_color(muted)
+                            .child(div().flex_none().w(px(cw * 10.)).text_color(faint).child(format!("{start:08x}")))
+                            .children(hex)
+                            .child(div().flex_none().w(px(cw * 2.)))
+                            .children(ascii)
+                    })
+                    .collect::<Vec<_>>()
+            }),
+        )
+        .track_scroll(self.viewer_scroll.clone())
+        .size_full()
+        .p(px(8.));
+        let inspector = div()
+            .mt(px(8.))
+            .p(px(10.))
+            .rounded(px(2.))
+            .bg(t.bg_raised)
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .text_size(px(11.))
+            .children(match sel.filter(|&s| s < bytes.len()) {
+                Some(at) => inspect(&bytes, at)
+                    .into_iter()
+                    .map(|(k, v)| {
+                        div()
+                            .flex()
+                            .gap(px(10.))
+                            .child(div().w(px(64.)).flex_none().text_color(t.text_faint).child(k))
+                            .child(ui::mono(t, v).text_color(t.text_muted).overflow_hidden().whitespace_nowrap().text_ellipsis())
+                    })
+                    .collect::<Vec<_>>(),
+                None => vec![div().text_color(t.text_faint).child("Clique num byte para ver o que ele representa.")],
+            });
+        div()
+            .flex_1()
+            .min_h(px(160.))
+            .flex()
+            .flex_col()
+            .child(div().relative().flex_1().min_h_0().rounded(px(2.)).bg(t.bg_raised).overflow_hidden().child(list).child(self.scrollbar(t, Bar::Viewer, cx)))
+            .child(inspector)
+            .into_any_element()
+    }
+
+    /// The text or hex view over the list and the detail.
+    fn viewer_page(&self, t: &Theme, l: Layout, cx: &mut Context<Self>) -> Div {
+        let Some(a) = self.current() else { return div() };
+        let width = l.list + SPLIT + l.detail;
+        div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .bg(t.bg_surface)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(12.))
+                    .px(px(16.))
+                    .pt(px(14.))
+                    .child(ui::display(t, a.name.clone(), 19.).min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis())
+                    .child(ui::mono(t, format!("{} · {}", a.dir, a.format)).text_color(t.text_faint).overflow_hidden().whitespace_nowrap().text_ellipsis())
+                    .child(ui::spacer())
+                    .child(ui::key(t, "Esc")),
+            )
+            .child(self.viewer_tabs(t, true, cx))
+            .child(div().flex_1().min_h_0().flex().flex_col().px(px(16.)).py(px(12.)).child(self.viewer(t, width - 32., true, cx)))
+    }
+}
+
+impl Chomp {
+    fn settings(&self, t: &Theme, cx: &mut Context<Self>) -> Div {
+        let folder: SharedString = match (&self.lib, &self.folder_error) {
+            (Some(lib), _) => lib.install.root.display().to_string().into(),
+            (None, Some(e)) => e.clone(),
+            (None, None) => "Nenhuma".into(),
+        };
+        div()
+            .flex_1()
+            .flex()
+            .flex_col()
+            .px(px(56.))
+            .py(px(44.))
+            .child(ui::section(t, "Configurações"))
+            .child(div().w(px(56.)).h(px(2.)).bg(t.accent).mt(px(12.)).mb(px(22.)))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(12.))
+                    .max_w(px(820.))
+                    .p(px(16.))
+                    .bg(t.bg_surface)
+                    .rounded(px(4.))
+                    .border_1()
+                    .border_color(t.border)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(ui::display(t, "Pasta do jogo", 18.))
+                            .child(ui::mono(t, folder).text_color(t.text_faint).mt(px(6.)).overflow_hidden().whitespace_nowrap().text_ellipsis()),
+                    )
+                    .child(
+                        ui::button(t, "settings-choose", "Escolher pasta…", Variant::Secondary)
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.choose_folder(cx))),
+                    ),
+            )
+            .child(div().mt(px(14.)).max_w(px(820.)).text_size(px(12.)).text_color(t.text_faint).child(
+                "O Chomp só lê a pasta escolhida. Índices em claro de archives assinados podem ser postos em %LOCALAPPDATA%\\chomp\\toc.",
+            ))
+            .child(
+                div()
+                    .mt(px(22.))
+                    .max_w(px(820.))
+                    .p(px(16.))
+                    .bg(t.bg_surface)
+                    .rounded(px(4.))
+                    .border_1()
+                    .border_color(t.border)
+                    .flex()
+                    .flex_col()
+                    .gap(px(14.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(12.))
+                            .child(div().flex_1().child(ui::display(t, "Ao extrair", 18.)).child(
+                                div().mt(px(6.)).text_size(px(12.)).text_color(t.text_faint).child(if self.extract_asks {
+                                    "Cada arquivo pergunta onde salvar, começando na pasta de saída."
+                                } else {
+                                    "Os arquivos vão para a pasta de saída, em pastas com o caminho do archive."
+                                }),
+                            ))
+                            .child(div().flex().flex_none().h(px(26.)).rounded(px(2.)).overflow_hidden().bg(t.bg_app).children(
+                                [("Perguntar onde salvar", true), ("Usar a pasta de saída", false)].into_iter().map(|(label, ask)| {
+                                    let on = self.extract_asks == ask;
+                                    div()
+                                        .id(label)
+                                        .flex()
+                                        .items_center()
+                                        .px(px(12.))
+                                        .cursor_pointer()
+                                        .bg(if on { t.text } else { gpui::transparent_black() })
+                                        .text_color(if on { t.text_on_light } else { t.text_muted })
+                                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                            this.extract_asks = ask;
+                                            let _ = settings::set_extract_asks(ask);
+                                            cx.notify();
+                                        }))
+                                        .child(ui::display(t, label, 13.))
+                                }),
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(12.))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(ui::display(t, "Pasta de saída", 18.))
+                                    .child(ui::mono(t, self.extract_dir.display().to_string()).text_color(t.text_faint).mt(px(6.)).overflow_hidden().whitespace_nowrap().text_ellipsis()),
+                            )
+                            .child(
+                                ui::button(t, "extract-choose", "Escolher pasta…", Variant::Secondary)
+                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.choose_extract_dir(cx))),
+                            ),
+                    ),
+            )
+    }
+}
+
+struct Video {
+    id: u32,
+    player: Option<Player>,
+    image: Option<Arc<RenderImage>>,
+    error: Option<SharedString>,
+    /// Where the progress bar was painted, for clicks.
+    bar: Rc<Cell<Bounds<Pixels>>>,
+    /// Position, paused and failed as last drawn.
+    seen: (u32, bool, bool),
+}
+
+struct Sounds {
+    id: u32,
+    bank: Option<Arc<sound::Bank>>,
+    error: Option<SharedString>,
+    index: usize,
+    /// The shown sound, once decoded (or why it was not).
+    clip: Option<Result<Arc<Clip>, SharedString>>,
+    peaks: Vec<(f32, f32)>,
+    voice: Option<Voice>,
+    /// Where the waveform was painted, for clicks.
+    wave: Rc<Cell<Bounds<Pixels>>>,
+    /// Position (1/30 s) and paused as last drawn.
+    seen: (u64, bool),
+}
+
+fn clock(secs: f64) -> String {
+    let s = secs.max(0.) as u64;
+    format!("{}:{:02}", s / 60, s % 60)
+}
+
+impl Chomp {
+    /// Into and out of full screen, for the selected entry's video.
+    fn toggle_fullscreen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let has_video = self.video.as_ref().is_some_and(|v| Some(v.id) == self.current_id() && v.player.is_some());
+        self.fullscreen = !self.fullscreen && has_video;
+        if window.is_fullscreen() != self.fullscreen {
+            window.toggle_fullscreen();
+        }
+        window.focus(&self.list_focus);
+        cx.notify();
+    }
+
+    fn video_view(&self, t: &Theme, v: &Video, box_h: f32, full: bool, cx: &mut Context<Self>) -> Div {
+        let screen = div().h(px(box_h)).rounded(px(2.)).bg(gpui::black()).overflow_hidden();
+        let error = v.error.clone().or_else(|| v.player.as_ref().and_then(|p| p.error()).map(Into::into));
+        if let Some(e) = error {
+            return div().child(screen.p(px(12.)).child(div().text_color(t.danger).text_size(px(12.)).child(e)));
+        }
+        let Some(p) = v.player.as_ref() else { return div() };
+        let info = p.info().unwrap_or_default();
+        let fps = if info.fps > 0. { info.fps } else { 30. };
+        let pos = p.position();
+        let frac = if info.frames > 1 { pos as f32 / (info.frames - 1) as f32 } else { 0. };
+        let img = v.image.clone();
+        let picture = canvas(
+            |_, _, _| (),
+            move |bounds, _, window, _| {
+                let Some(img) = img else { return };
+                let sz = img.size(0);
+                let (iw, ih) = (i32::from(sz.width) as f32, i32::from(sz.height) as f32);
+                let (bw, bh) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
+                if iw <= 0. || ih <= 0. {
+                    return;
+                }
+                // Fit inside, centered.
+                let k = (bw / iw).min(bh / ih);
+                let (w, h) = (iw * k, ih * k);
+                let origin = point(bounds.origin.x + px((bw - w) / 2.), bounds.origin.y + px((bh - h) / 2.));
+                let _ = window.paint_image(Bounds::new(origin, size(px(w), px(h))), Corners::default(), img, 0, false);
+            },
+        )
+        .size_full();
+        let bar = v.bar.clone();
+        let frames = info.frames;
+        let playing = !p.paused();
+        let label = if p.ended() { "Repetir" } else if playing { "Pausar" } else { "Reproduzir" };
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(screen.child(picture))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .child(
+                        ui::button(t, "play", label, Variant::Secondary)
+                            .child(ui::key(t, "Espaço"))
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_play(cx))),
+                    )
+                    .child(
+                        ui::button(t, "fullscreen", if full { "Sair da tela cheia" } else { "Tela cheia" }, Variant::Ghost)
+                            .child(ui::key(t, "F"))
+                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.toggle_fullscreen(window, cx))),
+                    )
+                    .child(
+                        div()
+                            .id("seek")
+                            .relative()
+                            .flex_1()
+                            .h(px(8.))
+                            .rounded(px(4.))
+                            .bg(t.bg_raised)
+                            .cursor_pointer()
+                            .child(div().absolute().left_0().top_0().h_full().rounded(px(4.)).bg(t.accent).w(relative(frac)))
+                            .child({
+                                let bar = bar.clone();
+                                canvas(move |b, _, _| bar.set(b), |_, _, _, _| ()).absolute().size_full()
+                            })
+                            .on_mouse_down(
+                                gpui::MouseButton::Left,
+                                cx.listener(move |this, e: &gpui::MouseDownEvent, _, cx| {
+                                    let b = bar.get();
+                                    let w = f32::from(b.size.width);
+                                    if w <= 0. || frames == 0 {
+                                        return;
+                                    }
+                                    let f = (f32::from(e.position.x - b.origin.x) / w).clamp(0., 1.);
+                                    if let Some(p) = this.video.as_ref().and_then(|v| v.player.as_ref()) {
+                                        p.seek((f * (frames - 1) as f32).round() as u32);
+                                    }
+                                    cx.notify();
+                                }),
+                            ),
+                    )
+                    .child(
+                        ui::mono(t, format!("{} / {}", clock(pos as f64 / fps), clock(frames as f64 / fps)))
+                            .text_size(px(11.))
+                            .text_color(t.text_faint),
+                    ),
+            )
+            .child(
+                ui::mono(
+                    t,
+                    format!(
+                        "{}×{} · {:.2} fps · {} quadros · {}",
+                        info.width,
+                        info.height,
+                        fps,
+                        group(frames as usize),
+                        match info.audio {
+                            Some((rate, ch)) => format!("áudio {} Hz, {} canais", rate, ch),
+                            None => "sem áudio".into(),
+                        }
+                    ),
+                )
+                .text_size(px(11.))
+                .text_color(t.text_faint),
+            )
+    }
+}
+
+impl Chomp {
+    fn sound_view(&self, t: &Theme, s: &Sounds, box_h: f32, cx: &mut Context<Self>) -> Div {
+        let frame = || div().h(px(box_h)).rounded(px(2.)).bg(t.bg_raised).overflow_hidden();
+        let note = |text: SharedString, color| frame().p(px(12.)).child(div().text_color(color).text_size(px(12.)).child(text));
+        if let Some(e) = s.error.clone() {
+            return div().child(note(e, t.danger));
+        }
+        let Some(bank) = s.bank.as_ref() else { return div().child(note("Abrindo banco de som…".into(), t.text_faint)) };
+        let n = bank.sounds.len();
+        let snd = &bank.sounds[s.index];
+        let wave: AnyElement = match &s.clip {
+            None => note("Decodificando…".into(), t.text_faint).into_any_element(),
+            Some(Err(e)) => note(e.clone(), t.danger).into_any_element(),
+            Some(Ok(_)) => {
+                let peaks = s.peaks.clone();
+                let frac = s.voice.as_ref().map_or(0., |v| (v.secs() / v.clip.secs().max(1e-9)) as f32);
+                let (fg, played, head) = (t.text_faint, t.accent, t.text);
+                let cell = s.wave.clone();
+                frame()
+                    .id("wave")
+                    .cursor_pointer()
+                    .child(
+                        canvas(
+                            move |b, _, _| cell.set(b),
+                            move |bounds, _, window, _| {
+                                let (bw, bh) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
+                                if peaks.is_empty() || bw <= 0. {
+                                    return;
+                                }
+                                let mid = bh / 2.;
+                                let top = peaks.iter().fold(1e-6f32, |m, &(lo, hi)| m.max(-lo).max(hi));
+                                let cols = (bw as usize).max(1);
+                                for x in 0..cols {
+                                    let (lo, hi) = peaks[x * peaks.len() / cols];
+                                    let (y0, y1) = (mid - hi / top * (mid - 6.), mid - lo / top * (mid - 6.));
+                                    let color = if (x as f32) < frac * bw { played } else { fg };
+                                    let o = point(bounds.origin.x + px(x as f32), bounds.origin.y + px(y0));
+                                    window.paint_quad(gpui::fill(Bounds::new(o, size(px(1.), px((y1 - y0).max(1.)))), color));
+                                }
+                                let o = point(bounds.origin.x + px(frac * bw), bounds.origin.y);
+                                window.paint_quad(gpui::fill(Bounds::new(o, size(px(1.), px(bh))), head));
+                            },
+                        )
+                        .size_full(),
+                    )
+                    .on_mouse_down(
+                        gpui::MouseButton::Left,
+                        cx.listener(|this, e: &gpui::MouseDownEvent, _, cx| {
+                            let Some(s) = this.sounds.as_ref() else { return };
+                            let b = s.wave.get();
+                            let w = f32::from(b.size.width);
+                            if let (Some(v), true) = (s.voice.as_ref(), w > 0.) {
+                                v.seek(f32::from(e.position.x - b.origin.x) / w);
+                                cx.notify();
+                            }
+                        }),
+                    )
+                    .into_any_element()
+            }
+        };
+        let (pos, len, label) = match s.voice.as_ref() {
+            Some(v) => (v.secs(), v.clip.secs(), if v.ended() { "Repetir" } else if v.paused.load(std::sync::atomic::Ordering::Relaxed) { "Reproduzir" } else { "Pausar" }),
+            None => (0., 0., "Reproduzir"),
+        };
+        let info = match &s.clip {
+            Some(Ok(c)) => format!("{} · {} Hz · {} · {:.1} s", sound::codec_name(snd.codec), c.rate, if c.channels == 2 { "estéreo" } else { "mono" }, c.secs()),
+            _ => format!("{} · {} Hz", sound::codec_name(snd.codec), snd.rate),
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(wave)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .child(
+                        ui::button(t, "play", label, Variant::Secondary)
+                            .child(ui::key(t, "Espaço"))
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_play(cx))),
+                    )
+                    .child(
+                        ui::button(t, "prev-sound", "Anterior", Variant::Ghost)
+                            .child(ui::key(t, "←"))
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.step_sound(-1, cx))),
+                    )
+                    .child(
+                        ui::button(t, "next-sound", "Próximo", Variant::Ghost)
+                            .child(ui::key(t, "→"))
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.step_sound(1, cx))),
+                    )
+                    .child(div().flex_1())
+                    .child(ui::mono(t, format!("{} / {}", clock(pos), clock(len))).text_size(px(11.)).text_color(t.text_faint)),
+            )
+            .child(
+                ui::mono(t, format!("som {} de {} · id {:08x} · {info}", group(s.index + 1), group(n), snd.id))
+                    .text_size(px(11.))
+                    .text_color(t.text_faint),
+            )
+    }
+}
+
+fn mod_row(t: &Theme, name: &str, sub: &str, tag: Div, sel: bool) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .h(px(56.))
+        .px(px(12.))
+        .rounded(px(2.))
+        .when(sel, |d| d.bg(t.text).text_color(t.text_on_light))
+        .child(
+            div()
+                .flex_1()
+                .child(div().font_weight(FontWeight::SEMIBOLD).child(name.to_string()))
+                .child(div().text_size(px(12.)).text_color(if sel { gpui::rgb(0x4a4d66).into() } else { t.text_faint }).child(sub.to_string())),
+        )
+        .child(tag)
+}
+
+fn empty(t: &Theme, icon: &'static str, title: &str, body: &str) -> Div {
+    div()
+        .flex_1()
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .gap(px(10.))
+        .p(px(24.))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(px(56.))
+                .rounded(px(28.))
+                .bg(t.icon_disc)
+                .child(ui::icon(icon, 26., t.text_muted)),
+        )
+        .child(ui::display(t, title, 20.))
+        .child(div().text_color(t.text_muted).text_size(px(13.)).child(body.to_string()))
+}
+
+/// 34402 -> "34.402"
+fn group(n: usize) -> String {
+    let s = n.to_string();
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i) % 3 == 0 {
+            out.push('.');
+        }
+        out.push(c);
+    }
+    out
+}
+
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn reads_bytes() {
+        let b = [0x41, 0x00, 0x00, 0x80, 0x3f, 0, 0, 0];
+        let v = super::inspect(&b, 1);
+        assert_eq!(v[0].1, "0x1 · 1");
+        assert!(v.iter().any(|(k, s)| *k == "float" && s.starts_with("1 (LE)")));
+        assert_eq!(super::inspect(&b, 7).len(), 3); // offset, byte, text
+    }
+
+    #[test]
+    fn splits_text() {
+        let l = super::text_lines(b"\xef\xbb\xbfa\tb\r\nsecond").unwrap();
+        assert_eq!(l, vec!["a    b".into(), gpui::SharedString::from("second")]);
+        assert!(super::text_lines(&[0u8, 1, 2, 3]).is_none());
+    }
+}
+
+/// 49197 -> "49k", 813 -> "813".
+fn short_count(n: usize) -> String {
+    if n >= 10_000 { format!("{}k", n / 1000) } else { n.to_string() }
+}

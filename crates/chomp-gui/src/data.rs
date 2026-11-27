@@ -1,0 +1,230 @@
+//! What the screens show, built from the installation's index (chomp-vfs).
+
+use gpui::SharedString;
+
+use chomp_vfs::{Index, Install, Kind, Status};
+
+use crate::theme::AssetKind;
+
+#[derive(Clone)]
+pub struct Asset {
+    pub name: SharedString,
+    /// Name, archive path and format, lowercased: what the search matches.
+    pub lower: String,
+    /// Archive path the entry sits in ("levels.rpf/1a2b3c4d").
+    pub dir: SharedString,
+    pub archive: u32,
+    pub kind: AssetKind,
+    pub size: u64,
+    pub stored: u64,
+    pub offset: u64,
+    /// Top-level archive file (index into the install's archives).
+    pub file: u32,
+    pub format: SharedString,
+    /// The format's family, an index into [`Library::families`].
+    pub family: u16,
+    pub modified: bool,
+}
+
+/// A short name for what a format is, for tags and filters: "XML",
+/// "drawable", "recurso 0x49", "binário".
+pub fn family(format: &str) -> String {
+    let f = format.strip_prefix("zlib · ").unwrap_or(format);
+    // Resources drop their version: "recurso · drawable v1" -> "drawable".
+    let unversioned = |s: &str| match s.rsplit_once(" v") {
+        Some((head, v)) if !v.is_empty() && v.chars().all(|c| c.is_ascii_digit()) => head.to_string(),
+        _ => s.to_string(),
+    };
+    if let Some(r) = f.strip_prefix("recurso · ") {
+        return unversioned(r);
+    }
+    if f.starts_with("recurso ") {
+        return unversioned(f);
+    }
+    match f {
+        "áudio" => "áudio AWC".into(),
+        "RBF0" => "XML binário".into(),
+        "?" => "binário".into(),
+        _ if f.len() == 8 && f.chars().all(|c| c.is_ascii_hexdigit()) => "binário".into(),
+        _ => f.into(),
+    }
+}
+
+/// The word a family goes by in the search ("formato:dicionário-de-clips").
+pub fn slug(family: &str) -> String {
+    family.to_lowercase().replace(' ', "-")
+}
+
+pub struct Family {
+    pub name: SharedString,
+    pub slug: String,
+    pub kind: AssetKind,
+    pub count: usize,
+}
+
+/// Archive tree: one node per archive, nested ones under their parent.
+pub struct Tree {
+    pub nodes: Vec<Node>,
+    pub roots: Vec<u32>,
+}
+
+pub struct Node {
+    pub name: SharedString,
+    pub depth: u32,
+    pub children: Vec<u32>,
+    pub entries: u32,
+    pub bytes: u64,
+    pub indexed: bool,
+    pub error: Option<SharedString>,
+    /// Last node of this subtree (ids are depth-first, so a subtree is a range).
+    pub last: u32,
+}
+
+/// Everything the app knows about one installation.
+pub struct Library {
+    pub install: Install,
+    pub assets: Vec<Asset>,
+    pub tree: Tree,
+    pub captures: usize,
+    pub index_ms: f64,
+    pub indexed: usize,
+    /// Format families, most common first.
+    pub families: Vec<Family>,
+}
+
+impl Library {
+    pub fn file_path(&self, a: &Asset) -> std::path::PathBuf {
+        self.install.root.join(&self.install.archives[a.file as usize])
+    }
+
+    pub fn build(install: Install, ix: Index) -> Self {
+        let tree = tree(&ix);
+        let indexed = ix.indexed_archives();
+        let assets = ix
+            .items
+            .iter()
+            .map(|i| {
+                let dir = ix.archives[i.archive as usize].path.clone();
+                let lower = format!("{} {} {}", i.name, dir, i.format).to_lowercase();
+                Asset {
+                    name: i.name.clone().into(),
+                    lower,
+                    dir: dir.into(),
+                    archive: i.archive,
+                    kind: kind(i.kind),
+                    size: i.size,
+                    stored: i.stored,
+                    offset: i.offset,
+                    file: i.file,
+                    format: i.format.clone().into(),
+                    family: 0,
+                    modified: false,
+                }
+            })
+            .collect::<Vec<_>>();
+        let mut assets = assets;
+        // Families: one name per distinct format, counted, most common first.
+        let mut by_format: std::collections::HashMap<SharedString, usize> = Default::default();
+        let mut by_name: std::collections::HashMap<String, usize> = Default::default();
+        let mut families: Vec<Family> = Vec::new();
+        let mut of_asset = Vec::with_capacity(assets.len());
+        for a in &assets {
+            let f = *by_format.entry(a.format.clone()).or_insert_with(|| {
+                let name = family(&a.format);
+                *by_name.entry(name.clone()).or_insert_with(|| {
+                    families.push(Family { slug: slug(&name), name: name.into(), kind: a.kind, count: 0 });
+                    families.len() - 1
+                })
+            });
+            families[f].count += 1;
+            of_asset.push(f);
+        }
+        let mut order: Vec<usize> = (0..families.len()).collect();
+        order.sort_by(|&x, &y| families[y].count.cmp(&families[x].count).then(families[x].name.cmp(&families[y].name)));
+        let mut rank = vec![0u16; families.len()];
+        for (r, &f) in order.iter().enumerate() {
+            rank[f] = r as u16;
+        }
+        for (a, f) in assets.iter_mut().zip(of_asset) {
+            a.family = rank[f];
+        }
+        let mut slots: Vec<Option<Family>> = families.into_iter().map(Some).collect();
+        let families = order.iter().map(|&f| slots[f].take().unwrap()).collect();
+        Self { install, assets, tree, captures: ix.captures, index_ms: ix.millis, indexed, families }
+    }
+}
+
+fn kind(k: Kind) -> AssetKind {
+    match k {
+        Kind::Archive => AssetKind::Archive,
+        Kind::Video => AssetKind::Video,
+        Kind::Texture => AssetKind::Texture,
+        Kind::Model => AssetKind::Model,
+        Kind::Audio => AssetKind::Audio,
+        Kind::Data => AssetKind::Data,
+    }
+}
+
+fn tree(ix: &Index) -> Tree {
+    // chomp-vfs lists archives depth-first, each after its parent.
+    let mut nodes: Vec<Node> = ix
+        .archives
+        .iter()
+        .map(|a| Node {
+            // "pack/story000/story000.rpf" shows as its file name.
+            name: a.name.rsplit('/').next().unwrap_or(&a.name).to_string().into(),
+            depth: a.depth,
+            children: Vec::new(),
+            entries: a.entries,
+            bytes: a.bytes,
+            indexed: matches!(a.status, Status::Ok),
+            error: match &a.status {
+                Status::Error(e) => Some(e.clone().into()),
+                _ => None,
+            },
+            last: 0,
+        })
+        .collect();
+    let mut roots = Vec::new();
+    for (i, a) in ix.archives.iter().enumerate() {
+        match a.parent {
+            Some(p) => nodes[p as usize].children.push(i as u32),
+            None => roots.push(i as u32),
+        }
+    }
+    for i in (0..nodes.len()).rev() {
+        nodes[i].last = nodes[i].children.last().map_or(i as u32, |&c| nodes[c as usize].last);
+    }
+    Tree { nodes, roots }
+}
+
+pub fn human_size(b: u64) -> String {
+    const K: u64 = 1024;
+    if b >= K * K * K {
+        format!("{:.1} GB", b as f64 / (K * K * K) as f64).replace('.', ",")
+    } else if b >= K * K {
+        format!("{:.1} MB", b as f64 / (K * K) as f64).replace('.', ",")
+    } else {
+        format!("{} KB", b.div_ceil(K))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn families() {
+        for (f, want) in [
+            ("recurso · dicionário de clips v1", "dicionário de clips"),
+            ("recurso 0x49 v3", "recurso 0x49"),
+            ("zlib · XML", "XML"),
+            ("zlib · RBF0", "XML binário"),
+            ("zlib · 01000102", "binário"),
+            ("áudio", "áudio AWC"),
+            ("RPF9", "RPF9"),
+            ("zlib · PSIN", "PSIN"),
+        ] {
+            assert_eq!(super::family(f), want);
+        }
+        assert_eq!(super::slug("XML binário"), "xml-binário");
+    }
+}

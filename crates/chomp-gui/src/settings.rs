@@ -1,0 +1,67 @@
+//! What the app remembers between runs, in `%LOCALAPPDATA%\chomp\settings.txt`
+//! (`key=value` lines): the game folder, where extracted files go and the
+//! panels' widths.
+
+use std::path::PathBuf;
+
+fn file() -> Option<PathBuf> {
+    Some(PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("chomp").join("settings.txt"))
+}
+
+fn read() -> Vec<(String, String)> {
+    let Some(text) = file().and_then(|f| std::fs::read_to_string(f).ok()) else { return Vec::new() };
+    text.lines().filter_map(|l| l.split_once('=')).map(|(k, v)| (k.trim().to_string(), v.trim().to_string())).collect()
+}
+
+fn get(key: &str) -> Option<String> {
+    read().into_iter().find(|(k, _)| k == key).map(|(_, v)| v).filter(|v| !v.is_empty())
+}
+
+fn set(key: &str, value: &str) -> std::io::Result<()> {
+    let Some(f) = file() else { return Ok(()) };
+    let mut kv: Vec<(String, String)> = read().into_iter().filter(|(k, _)| k != key).collect();
+    kv.push((key.into(), value.into()));
+    if let Some(d) = f.parent() {
+        std::fs::create_dir_all(d)?;
+    }
+    std::fs::write(f, kv.iter().map(|(k, v)| format!("{k}={v}\n")).collect::<String>())
+}
+
+pub fn game_dir() -> Option<PathBuf> {
+    get("game").map(PathBuf::from)
+}
+
+pub fn set_game_dir(dir: &std::path::Path) -> std::io::Result<()> {
+    set("game", &dir.display().to_string())
+}
+
+/// Where "Extrair" writes when it does not ask: the chosen folder, or
+/// Documents\Chomp\Extraídos.
+pub fn extract_dir() -> PathBuf {
+    get("extract_dir").map(PathBuf::from).unwrap_or_else(|| {
+        let home = std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_default();
+        home.join("Documents").join("Chomp").join("Extraídos")
+    })
+}
+
+pub fn set_extract_dir(dir: &std::path::Path) -> std::io::Result<()> {
+    set("extract_dir", &dir.display().to_string())
+}
+
+/// Whether "Extrair" asks where to save each file (the default).
+pub fn extract_asks() -> bool {
+    get("extract_mode").is_none_or(|m| m != "folder")
+}
+
+pub fn set_extract_asks(ask: bool) -> std::io::Result<()> {
+    set("extract_mode", if ask { "ask" } else { "folder" })
+}
+
+/// A panel's width as the user left it.
+pub fn width(panel: &str) -> Option<f32> {
+    get(&format!("width_{panel}")).and_then(|v| v.parse().ok())
+}
+
+pub fn set_width(panel: &str, w: f32) -> std::io::Result<()> {
+    set(&format!("width_{panel}"), &format!("{w:.0}"))
+}

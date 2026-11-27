@@ -1,0 +1,24 @@
+[package]
+name = "chomp-gui"
+description = "Chomp: view, edit and repack game assets (GPUI desktop app)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "chomp"
+path = "src/main.rs"
+
+[dependencies]
+gpui.workspace = true
+chomp-vfs = { path = "../chomp-vfs" }
+# Bink 2 video and audio (Apache-2.0), pinned.
+bink2 = { git = "https://github.com/codingkoala/bink2-decoder", rev = "2e709c2" }
+cpal = "0.16"
+opus-pure = "0.2.4"
+image = { version = "0.25", default-features = false }
+memmap2 = "0.9"
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"

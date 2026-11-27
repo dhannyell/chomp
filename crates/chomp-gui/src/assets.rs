@@ -1,0 +1,53 @@
+//! Assets compiled into the binary: the app icon and the UI icon set.
+
+use std::borrow::Cow;
+
+use gpui::{AssetSource, Result, SharedString};
+
+macro_rules! embedded {
+    ($($name:literal),* $(,)?) => {
+        const FILES: &[(&str, &[u8])] = &[
+            $(($name, include_bytes!(concat!("../assets/", $name)))),*
+        ];
+    };
+}
+
+embedded!(
+    "chomp-icon.svg",
+    "icons/library.svg",
+    "icons/layers.svg",
+    "icons/live.svg",
+    "icons/gear.svg",
+    "icons/search.svg",
+    "icons/chevron-right.svg",
+    "icons/chevron-down.svg",
+    "icons/rpf.svg",
+    "icons/folder.svg",
+    "icons/cube.svg",
+    "icons/image.svg",
+    "icons/wave.svg",
+    "icons/film.svg",
+    "icons/doc.svg",
+    "icons/swap.svg",
+    "icons/check.svg",
+    "icons/warn.svg",
+    "icons/win-min.svg",
+    "icons/win-max.svg",
+    "icons/win-close.svg",
+);
+
+pub struct Assets;
+
+impl AssetSource for Assets {
+    fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
+        Ok(FILES.iter().find(|(n, _)| *n == path).map(|(_, b)| Cow::Borrowed(*b)))
+    }
+
+    fn list(&self, path: &str) -> Result<Vec<SharedString>> {
+        Ok(FILES.iter().filter(|(n, _)| n.starts_with(path)).map(|(n, _)| (*n).into()).collect())
+    }
+}
+
+pub fn app_icon() -> &'static [u8] {
+    FILES[0].1
+}

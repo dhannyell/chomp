@@ -1,0 +1,853 @@
+//! Chomp's view of a game installation: opens the folder the user chose,
+//! reads its RPF9 archives (nested ones too) and lists every entry with its
+//! size and type.
+//!
+//! Unsigned archives carry a plaintext index. For signed ones Chomp reads a
+//! plaintext copy of the index the user provides (see [`Captures`]); it does
+//! not decrypt archives itself.
+pub mod awc;
+pub mod rbf;
+pub mod rpf9;
+
+use std::collections::{HashMap, HashSet};
+use std::fs::File;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use rayon::prelude::*;
+
+use rpf9::{HEADER, Header};
+
+#[cfg(windows)]
+fn read_at(f: &File, buf: &mut [u8], off: u64) -> std::io::Result<usize> {
+    use std::os::windows::fs::FileExt;
+    f.seek_read(buf, off)
+}
+#[cfg(not(windows))]
+fn read_at(f: &File, buf: &mut [u8], off: u64) -> std::io::Result<usize> {
+    use std::os::unix::fs::FileExt;
+    f.read_at(buf, off)
+}
+
+fn read_exact_at(f: &File, buf: &mut [u8], off: u64) -> bool {
+    let mut done = 0;
+    while done < buf.len() {
+        match read_at(f, &mut buf[done..], off + done as u64) {
+            Ok(0) | Err(_) => return false,
+            Ok(n) => done += n,
+        }
+    }
+    true
+}
+
+// ------------------------------------------------------------ installations
+
+#[derive(Clone, Debug)]
+pub struct Install {
+    pub root: PathBuf,
+    pub platform: &'static str,
+    /// Archive files at any depth, relative to the root.
+    pub archives: Vec<PathBuf>,
+    pub bytes: u64,
+}
+
+fn looks_like_install(dir: &Path) -> bool {
+    dir.join("common.rpf").is_file() && dir.join("levels.rpf").is_file()
+}
+
+/// Opens the game folder the user chose. Nothing else on the computer is
+/// read: only this folder and the archives below it.
+pub fn open_install(dir: impl AsRef<Path>) -> Result<Install, String> {
+    let d = dir.as_ref().to_path_buf();
+    if !d.is_dir() {
+        return Err(format!("{} não é uma pasta", d.display()));
+    }
+    if !looks_like_install(&d) {
+        return Err(format!("{} não tem common.rpf e levels.rpf", d.display()));
+    }
+    let platform = if d.join("MicrosoftGame.Config").is_file() || d.join("appxmanifest.xml").is_file() {
+        "Xbox Series"
+    } else {
+        "PC"
+    };
+    let mut archives = Vec::new();
+    let mut bytes = 0;
+    collect_rpfs(&d, &d, &mut archives, &mut bytes);
+    archives.sort();
+    Ok(Install { root: d, platform, archives, bytes })
+}
+
+/// The folder in `CHOMP_GAME`, for the examples and development runs.
+pub fn install_from_env() -> Result<Install, String> {
+    let d = std::env::var("CHOMP_GAME").map_err(|_| "defina CHOMP_GAME com a pasta do jogo".to_string())?;
+    open_install(d)
+}
+
+fn collect_rpfs(root: &Path, dir: &Path, out: &mut Vec<PathBuf>, bytes: &mut u64) {
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    for e in rd.flatten() {
+        let p = e.path();
+        let Ok(t) = e.file_type() else { continue };
+        if t.is_dir() {
+            collect_rpfs(root, &p, out, bytes);
+        } else if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("rpf")) {
+            *bytes += e.metadata().map(|m| m.len()).unwrap_or(0);
+            out.push(p.strip_prefix(root).unwrap_or(&p).to_path_buf());
+        }
+    }
+}
+
+// ------------------------------------------------------------ captures
+
+/// Plaintext indexes by header.
+#[derive(Default)]
+pub struct Captures {
+    by_header: HashMap<Header, PathBuf>,
+}
+
+impl Captures {
+    pub fn default_dirs() -> Vec<PathBuf> {
+        if let Ok(v) = std::env::var("CHOMP_TOC") {
+            return v.split(';').filter(|s| !s.is_empty()).map(PathBuf::from).collect();
+        }
+        std::env::var_os("LOCALAPPDATA").map(|l| vec![PathBuf::from(l).join("chomp").join("toc")]).unwrap_or_default()
+    }
+
+    pub fn load(dirs: &[PathBuf]) -> Self {
+        let mut by_header = HashMap::new();
+        for d in dirs {
+            let Ok(rd) = std::fs::read_dir(d) else { continue };
+            for e in rd.flatten() {
+                let p = e.path();
+                let name = e.file_name();
+                let name = name.to_string_lossy();
+                if !(name.starts_with("toc_") && name.ends_with(".bin")) {
+                    continue;
+                }
+                let mut h = [0u8; HEADER];
+                if File::open(&p).and_then(|mut f| f.read_exact(&mut h)).is_ok() && rpf9::is_rpf9(&h) {
+                    by_header.entry(h).or_insert(p);
+                }
+            }
+        }
+        Self { by_header }
+    }
+
+    pub fn len(&self) -> usize {
+        self.by_header.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.by_header.is_empty()
+    }
+
+    fn index_for(&self, h: &Header) -> Option<Vec<u8>> {
+        std::fs::read(self.by_header.get(h)?).ok()
+    }
+}
+
+// ------------------------------------------------------------ names
+
+/// Paths by the index's hashes. The index keeps only hashes of each entry's
+/// path; the names come from lists of paths (one per line; `device:/` and
+/// backslashes accepted) in the `CHOMP_NAMES` dirs or `%LOCALAPPDATA%\chomp\names`.
+#[derive(Default)]
+pub struct Names {
+    by32: HashMap<u32, Box<str>>,
+    by64: HashMap<u64, Box<str>>,
+}
+
+impl Names {
+    pub fn default_dirs() -> Vec<PathBuf> {
+        if let Ok(v) = std::env::var("CHOMP_NAMES") {
+            return v.split(';').filter(|s| !s.is_empty()).map(PathBuf::from).collect();
+        }
+        std::env::var_os("LOCALAPPDATA").map(|l| vec![PathBuf::from(l).join("chomp").join("names")]).unwrap_or_default()
+    }
+
+    pub fn load(dirs: &[PathBuf]) -> Self {
+        let mut n = Self::default();
+        for d in dirs {
+            let Ok(rd) = std::fs::read_dir(d) else { continue };
+            for e in rd.flatten() {
+                let p = e.path();
+                if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("txt")) {
+                    if let Ok(t) = std::fs::read_to_string(&p) {
+                        t.lines().for_each(|l| {
+                            n.add(l);
+                        });
+                    }
+                }
+            }
+        }
+        n
+    }
+
+    /// Adds one path; returns it normalized, or `None` if empty.
+    pub fn add(&mut self, line: &str) -> Option<String> {
+        let p = normalize_path(line)?;
+        self.by32.entry(rpf9::joaat(&p)).or_insert_with(|| p.clone().into());
+        self.by64.entry(rpf9::hash64(&p)).or_insert_with(|| p.clone().into());
+        Some(p)
+    }
+
+    pub fn len(&self) -> usize {
+        self.by64.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.by64.is_empty()
+    }
+
+    /// The path with these hashes; both must agree when both are known.
+    pub fn get(&self, hash: Option<u32>, hash64: Option<u64>) -> Option<&str> {
+        let ok = |p: &str| hash.is_none_or(|h| rpf9::joaat(p) == h) && hash64.is_none_or(|h| rpf9::hash64(p) == h);
+        let a = hash64.and_then(|h| self.by64.get(&h)).map(|p| &**p).filter(|p| ok(p));
+        a.or_else(|| hash.and_then(|h| self.by32.get(&h)).map(|p| &**p).filter(|p| ok(p)))
+    }
+}
+
+/// `platform:/Data\X.meta` -> `data/x.meta`, the form the index hashes.
+pub fn normalize_path(line: &str) -> Option<String> {
+    let l = line.trim().trim_start_matches('\u{feff}');
+    if l.is_empty() || l.starts_with('#') {
+        return None;
+    }
+    let l = l.replace('\\', "/");
+    let l = match l.find(":/") {
+        Some(i) if i > 1 => &l[i + 2..],
+        _ => &l[..],
+    };
+    let l = l.trim_start_matches('/');
+    (!l.is_empty()).then(|| l.to_ascii_lowercase())
+}
+
+// ------------------------------------------------------------ the index
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+pub enum Kind {
+    Archive,
+    Video,
+    Texture,
+    Model,
+    Audio,
+    Data,
+}
+
+#[derive(Clone, Debug)]
+pub enum Status {
+    Ok,
+    /// No plaintext index for this archive yet.
+    NoIndex,
+    Error(String),
+}
+
+#[derive(Clone, Debug)]
+pub struct ArchiveNode {
+    /// "levels.rpf" or the entry's name inside its parent.
+    pub name: String,
+    /// "levels.rpf/12a4f0c3" (display path).
+    pub path: String,
+    pub parent: Option<u32>,
+    pub depth: u32,
+    /// Bytes this archive takes.
+    pub bytes: u64,
+    pub entries: u32,
+    pub status: Status,
+    /// Name hashes of the entry this archive is, inside its parent.
+    pub hash: Option<u32>,
+    pub hash64: Option<u64>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Item {
+    /// The entry's path when known, else its hash in hex.
+    pub name: String,
+    pub hash: Option<u32>,
+    pub hash64: Option<u64>,
+    /// Archive the entry sits in (index into `Index::archives`).
+    pub archive: u32,
+    /// Top-level archive file, relative to the installation root.
+    pub file: u32,
+    /// Payload offset in that file.
+    pub offset: u64,
+    pub stored: u64,
+    pub size: u64,
+    pub kind: Kind,
+    /// What the payload says it is: container and inner magic.
+    pub format: String,
+}
+
+pub struct Index {
+    pub root: PathBuf,
+    pub files: Vec<PathBuf>,
+    pub archives: Vec<ArchiveNode>,
+    pub items: Vec<Item>,
+    pub captures: usize,
+    pub millis: f64,
+}
+
+impl Index {
+    pub fn indexed_archives(&self) -> usize {
+        self.archives.iter().filter(|a| matches!(a.status, Status::Ok)).count()
+    }
+}
+
+/// Opens every archive of the installation and lists its entries, nested
+/// archives included. Top-level files are read in parallel.
+pub fn index(install: &Install, captures: &Captures) -> Index {
+    let t = Instant::now();
+    let names = Names::load(&Names::default_dirs());
+    let parts: Vec<(Vec<ArchiveNode>, Vec<Item>)> = install
+        .archives
+        .par_iter()
+        .enumerate()
+        .map(|(fi, rel)| {
+            let mut w = Walker { captures, names: &names, file: fi as u32, archives: Vec::new(), items: Vec::new() };
+            let name = rel.to_string_lossy().replace('\\', "/");
+            match File::open(install.root.join(rel)) {
+                Ok(f) => {
+                    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+                    w.archive(&f, 0, len, name.clone(), name, None, 0);
+                }
+                Err(e) => w.archives.push(ArchiveNode {
+                    name: name.clone(),
+                    path: name,
+                    parent: None,
+                    depth: 0,
+                    bytes: 0,
+                    entries: 0,
+                    status: Status::Error(e.to_string()),
+                    hash: None,
+                    hash64: None,
+                }),
+            }
+            (w.archives, w.items)
+        })
+        .collect();
+    let mut archives = Vec::new();
+    let mut items = Vec::new();
+    for (a, mut it) in parts {
+        let shift = archives.len() as u32;
+        archives.extend(a.into_iter().map(|mut n| {
+            n.parent = n.parent.map(|p| p + shift);
+            n
+        }));
+        for i in &mut it {
+            i.archive += shift;
+        }
+        items.append(&mut it);
+    }
+    let mut ix = Index {
+        root: install.root.clone(),
+        files: install.archives.clone(),
+        archives,
+        items,
+        captures: captures.len(),
+        millis: 0.,
+    };
+    ix.harvested_names();
+    ix.millis = t.elapsed().as_secs_f64() * 1000.;
+    ix
+}
+
+struct Walker<'a> {
+    captures: &'a Captures,
+    names: &'a Names,
+    file: u32,
+    archives: Vec<ArchiveNode>,
+    items: Vec<Item>,
+}
+
+const MAX_DEPTH: u32 = 6;
+
+impl Walker<'_> {
+    #[allow(clippy::too_many_arguments)]
+    fn archive(&mut self, f: &File, base: u64, bytes: u64, name: String, path: String, parent: Option<u32>, depth: u32) {
+        let me = self.archives.len() as u32;
+        self.archives.push(ArchiveNode { name, path: path.clone(), parent, depth, bytes, entries: 0, status: Status::Ok, hash: None, hash64: None });
+        let mut h = [0u8; HEADER];
+        if !read_exact_at(f, &mut h, base) || !rpf9::is_rpf9(&h) {
+            self.archives[me as usize].status = Status::Error("não é RPF9".into());
+            return;
+        }
+        let toc = if rpf9::is_unsigned(&h) {
+            read_toc(f, base, bytes, rpf9::index_size(&h))
+        } else {
+            self.captures.index_for(&h)
+        };
+        let Some(toc) = toc else {
+            self.archives[me as usize].status = Status::NoIndex;
+            return;
+        };
+        let rows = match rpf9::parse(&toc) {
+            Ok(r) => r,
+            Err(e) => {
+                self.archives[me as usize].status = Status::Error(e.0);
+                return;
+            }
+        };
+        self.archives[me as usize].entries = rows.len() as u32;
+        for (i, r) in rows.iter().enumerate() {
+            if !r.has_location {
+                continue;
+            }
+            let name = match (self.names.get(r.hash, r.hash64), r.hash, r.hash64) {
+                (Some(n), _, _) => n.to_string(),
+                (None, Some(h), _) => format!("{h:08x}"),
+                (None, None, Some(h)) => format!("{h:016x}"),
+                (None, None, None) => format!("#{i}"),
+            };
+            let at = base + r.offset;
+            let (mut kind, mut format, nested) = sniff(f, at, r.stored);
+            if r.tag != 0 && format.ends_with("00000000") {
+                (kind, format) = resource(r.tag, r.flags);
+            }
+            if nested && depth < MAX_DEPTH {
+                let child = self.archives.len();
+                self.archive(f, at, r.stored, name.clone(), format!("{path}/{name}"), Some(me), depth + 1);
+                self.archives[child].hash = r.hash;
+                self.archives[child].hash64 = r.hash64;
+            }
+            self.items.push(Item { name, hash: r.hash, hash64: r.hash64, archive: me, file: self.file, offset: at, stored: r.stored, size: r.size, kind, format });
+        }
+    }
+}
+
+fn read_toc(f: &File, base: u64, bytes: u64, len: usize) -> Option<Vec<u8>> {
+    if len < HEADER || len as u64 > bytes {
+        return None;
+    }
+    let mut data = Vec::new();
+    data.try_reserve_exact(len).ok()?;
+    data.resize(len, 0);
+    read_exact_at(f, &mut data, base).then_some(data)
+}
+
+/// Reads the start of a payload and says what it is. Returns (kind, format,
+/// is a nested archive).
+/// Compiled resources (the compact location's type and version): pointer-
+/// relocated structures, so they open with zeros where the vtable goes.
+/// Names only where the contents and folders agree on them.
+fn resource(tag: u32, flags: u32) -> (Kind, String) {
+    let (kind, what) = match tag {
+        0x02 => (Kind::Model, "drawable"),
+        0x03 => (Kind::Model, "fragment"),
+        0x05 => (Kind::Texture, "dicionário de texturas"),
+        0x0f..=0x11 => (Kind::Data, "BVH"),
+        0x43 => (Kind::Data, "dicionário de clips"),
+        0x46 => (Kind::Data, "motion"),
+        0x4f | 0x64 | 0x73 => (Kind::Data, "navmesh"),
+        0x57 => (Kind::Data, "animscene"),
+        0x59 => (Kind::Data, "script"),
+        0x66 => (Kind::Data, "motion matcher"),
+        0x6d => (Kind::Data, "rig"),
+        0x6f => (Kind::Data, "texto localizado"),
+        _ => (Kind::Data, ""),
+    };
+    let v = flags & 0xf;
+    if what.is_empty() {
+        (kind, format!("recurso {tag:#x} v{v}"))
+    } else {
+        (kind, format!("recurso · {what} v{v}"))
+    }
+}
+
+fn is_zlib(b: &[u8]) -> bool {
+    b.len() >= 2 && b[0] & 15 == 8 && b[0] >> 4 <= 7 && u16::from_be_bytes([b[0], b[1]]) % 31 == 0
+}
+
+/// Where the payload starts: the archives with the compact location column
+/// put 16 zero bytes before their zlib streams.
+fn payload_start(b: &[u8]) -> usize {
+    if b.len() > 18 && b[..16].iter().all(|&x| x == 0) && is_zlib(&b[16..]) {
+        16
+    } else {
+        0
+    }
+}
+
+fn sniff(f: &File, at: u64, stored: u64) -> (Kind, String, bool) {
+    let mut buf = [0u8; 512];
+    let n = (stored as usize).min(buf.len());
+    if n < 4 || !read_exact_at(f, &mut buf[..n], at) {
+        return (Kind::Data, "vazio".into(), false);
+    }
+    let b = &buf[..n];
+    let b = &b[payload_start(b)..];
+    if rpf9::is_rpf9(b) {
+        return (Kind::Archive, "RPF9".into(), true);
+    }
+    if &b[..3] == b"KB2" {
+        return (Kind::Video, "Bink 2".into(), false);
+    }
+    if &b[..4] == b"SGD5" {
+        return (Kind::Data, "SGD5".into(), false);
+    }
+    if b[0] == 0x78 && u16::from_be_bytes([b[0], b[1]]) % 31 == 0 {
+        let mut out = [0u8; 64];
+        let mut z = flate2::Decompress::new(true);
+        let _ = z.decompress(b, &mut out, flate2::FlushDecompress::None);
+        let m = z.total_out() as usize;
+        let (kind, what) = inner(&out[..m]);
+        return (kind, format!("zlib · {what}"), false);
+    }
+    let (kind, what) = inner(b);
+    (kind, what, false)
+}
+
+fn inner(b: &[u8]) -> (Kind, String) {
+    let starts = |m: &[u8]| b.len() >= m.len() && &b[..m.len()] == m;
+    let tag = |s: &str| s.to_string();
+    if starts(b"RDS5") {
+        // Resource store; the texture marker follows the store header.
+        let tex = b.windows(4).any(|w| w == b"ETPF" || w == b"TTPF");
+        return if tex { (Kind::Texture, tag("RDS5 textura")) } else { (Kind::Model, tag("RDS5")) };
+    }
+    if starts(b"TTPF") || starts(b"ETPF") {
+        return (Kind::Texture, String::from_utf8_lossy(&b[..4]).into_owned());
+    }
+    if starts(b"GFX") || starts(b"CFX") {
+        return (Kind::Data, tag("Scaleform GFX"));
+    }
+    if starts(b"RBF0") {
+        return (Kind::Data, tag("RBF0"));
+    }
+    // "<" alone also starts compressed data: the head must read as text.
+    let texty = || b.len() >= 8 && b[..b.len().min(64)].iter().all(|&c| c >= 0x20 || c == b'\n' || c == b'\r' || c == b'\t');
+    if starts(b"<?xml") || starts(b"\xef\xbb\xbf<") || (starts(b"<") && texty()) {
+        return (Kind::Data, tag("XML"));
+    }
+    if starts(b"ADAT") || starts(b"TADA") {
+        return (Kind::Audio, tag("áudio"));
+    }
+    // Plain text that is not XML (the 4-letter rule below would take its first word for a magic).
+    if texty() {
+        return (Kind::Data, tag(if starts(b"{") || starts(b"[") { "JSON" } else { "texto" }));
+    }
+    if b.len() >= 4 && b[..4].iter().all(|c| c.is_ascii_alphanumeric()) {
+        return (Kind::Data, String::from_utf8_lossy(&b[..4]).into_owned());
+    }
+    if b.len() >= 4 {
+        return (Kind::Data, format!("{:02x}{:02x}{:02x}{:02x}", b[0], b[1], b[2], b[3]));
+    }
+    (Kind::Data, tag("?"))
+}
+
+// ------------------------------------------------------------ reading entries
+
+/// The payload as stored: `stored` bytes at `offset` of the top-level file.
+pub fn read_stored(file: &Path, offset: u64, stored: u64) -> std::io::Result<Vec<u8>> {
+    let f = File::open(file)?;
+    let mut buf = vec![0u8; stored as usize];
+    if !read_exact_at(&f, &mut buf, offset) {
+        return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "payload além do fim do arquivo"));
+    }
+    Ok(buf)
+}
+
+/// Decodes a stored payload into its `size` bytes. Compressed entries are a
+/// run of chunks of at most 64 KiB once decoded, each a zlib stream or a
+/// literal block, each padded to 16 bytes. Anything else is stored as is.
+pub fn decode(raw: &[u8], size: u64) -> Result<Vec<u8>, rpf9::Error> {
+    let fail = |s: String| Err(rpf9::Error(s));
+    let zlib_at = is_zlib;
+    if payload_start(raw) == 16 {
+        return decode_streams(&raw[16..], size);
+    }
+    if !zlib_at(raw) {
+        let n = (size as usize).min(raw.len());
+        return Ok(raw[..n].to_vec());
+    }
+    const CHUNK: usize = 65536;
+    let size = size as usize;
+    let mut out = Vec::with_capacity(size);
+    let mut at = 0usize;
+    while out.len() < size {
+        if at >= raw.len() {
+            return fail(format!("fim em +{at:#x}: expandidos {}, esperados {size}", out.len()));
+        }
+        let before = out.len();
+        let used = if zlib_at(&raw[at..]) {
+            let mut z = flate2::Decompress::new(true);
+            out.reserve(CHUNK + 1);
+            loop {
+                let room = (before + CHUNK + 1).min(out.capacity());
+                let in_at = at + z.total_in() as usize;
+                let st = z.decompress_vec(&raw[in_at..], &mut out, flate2::FlushDecompress::Finish);
+                match st {
+                    Ok(flate2::Status::StreamEnd) => break,
+                    Ok(_) if out.len() - before > CHUNK || out.len() >= room && z.total_in() as usize + at >= raw.len() => {
+                        return fail(format!("bloco +{at:#x}: fluxo zlib não termina"));
+                    }
+                    Ok(_) => out.reserve(CHUNK),
+                    Err(e) => return fail(format!("bloco +{at:#x}: {e}")),
+                }
+            }
+            z.total_in() as usize
+        } else {
+            if at == 0 {
+                return fail("bloco literal no início".into());
+            }
+            let n = CHUNK.min(size - out.len()).min(raw.len() - at);
+            out.extend_from_slice(&raw[at..at + n]);
+            n
+        };
+        let n = out.len() - before;
+        if n == 0 || n > CHUNK || (out.len() < size && n != CHUNK) {
+            return fail(format!("bloco +{at:#x}: {n} bytes expandidos"));
+        }
+        at += (used + 15) & !15;
+    }
+    if out.len() != size {
+        return fail(format!("expandidos {}, esperados {size}", out.len()));
+    }
+    Ok(out)
+}
+
+/// The compact-location payloads: zlib streams of any length one after
+/// another, each 16-aligned. The size field is not always the decoded size,
+/// so the streams decide.
+fn decode_streams(raw: &[u8], size: u64) -> Result<Vec<u8>, rpf9::Error> {
+    let mut out = Vec::with_capacity(size as usize);
+    let mut at = 0usize;
+    while at < raw.len() && is_zlib(&raw[at..]) {
+        let mut z = flate2::Decompress::new(true);
+        loop {
+            out.reserve(65536);
+            let (i0, o0) = (z.total_in(), z.total_out());
+            match z.decompress_vec(&raw[at + i0 as usize..], &mut out, flate2::FlushDecompress::None) {
+                Ok(flate2::Status::StreamEnd) => break,
+                // Out of input mid-stream: a preview reads only the start.
+                Ok(_) if z.total_in() == i0 && z.total_out() == o0 => {
+                    if out.is_empty() {
+                        return Err(rpf9::Error(format!("bloco +{at:#x}: fluxo zlib não termina")));
+                    }
+                    return Ok(out);
+                }
+                Ok(_) => {}
+                Err(e) => return Err(rpf9::Error(format!("bloco +{at:#x}: {e}"))),
+            }
+        }
+        at += (z.total_in() as usize + 15) & !15;
+    }
+    if out.is_empty() {
+        return Err(rpf9::Error("nenhum fluxo zlib".into()));
+    }
+    Ok(out)
+}
+
+/// File extension for an extracted payload, from its format.
+pub fn extension(format: &str) -> &'static str {
+    let f = format.trim_start_matches("zlib · ");
+    match f {
+        "RPF9" => "rpf",
+        "Bink 2" => "bk2",
+        "XML" => "xml",
+        "Scaleform GFX" => "gfx",
+        "RBF0" => "rbf",
+        "SGD5" => "sgd",
+        "áudio" => "awc",
+        _ if f.starts_with("RDS5") || f == "TTPF" || f == "ETPF" => "rsc",
+        _ => "bin",
+    }
+}
+
+// ------------------------------------------------------------ harvested names
+
+/// Cache of the names [`harvest_names`] found, next to the user's lists.
+fn harvest_file() -> Option<PathBuf> {
+    Some(Names::default_dirs().into_iter().next()?.join("harvest.txt"))
+}
+
+/// What the cache was built from: entries and archive files.
+fn harvest_stamp(ix: &Index) -> String {
+    format!("# chomp harvest v1 items={} files={}", ix.items.len(), ix.files.len())
+}
+
+fn printable_runs(b: &[u8], out: &mut HashSet<String>) {
+    let ok = |c: u8| c.is_ascii_alphanumeric() || b"_-./\\:%@ ".contains(&c);
+    let mut push = |s: &str| {
+        let s = s.trim();
+        if (3..=240).contains(&s.len()) {
+            out.insert(s.to_string());
+        }
+    };
+    let mut i = 0;
+    while i < b.len() {
+        let s = i;
+        while i < b.len() && ok(b[i]) {
+            i += 1;
+        }
+        if i - s >= 3 {
+            push(std::str::from_utf8(&b[s..i]).unwrap_or(""));
+        }
+        i += 1;
+    }
+    // UTF-16LE.
+    for start in 0..2 {
+        let mut cur = String::new();
+        let mut i = start;
+        while i + 1 < b.len() {
+            if b[i + 1] == 0 && ok(b[i]) {
+                cur.push(b[i] as char);
+            } else {
+                if cur.len() >= 3 {
+                    push(&cur);
+                }
+                cur.clear();
+            }
+            i += 2;
+        }
+    }
+}
+
+/// A string's pieces as paths: each piece, its tails after `/`, the folders
+/// above it, and the name without its extension.
+fn path_candidates(s: &str, out: &mut Vec<String>) {
+    for piece in s.split([' ', '"', '\'', '<', '>', '=', ',', ';']) {
+        let Some(p) = normalize_path(piece) else { continue };
+        let mut rest = p.as_str();
+        loop {
+            out.push(rest.to_string());
+            match rest.find('/') {
+                Some(i) => rest = &rest[i + 1..],
+                None => break,
+            }
+        }
+        let mut d = p.as_str();
+        while let Some(i) = d.rfind('/') {
+            d = &d[..i];
+            out.push(d.to_string());
+        }
+        if let Some(i) = p.rfind('.') {
+            out.push(p[..i].to_string());
+        }
+    }
+}
+
+/// Reads the game's own text (the executable and every small payload) and
+/// returns the paths whose hashes some entry of `ix` has. Nested archives'
+/// names are mostly found this way; a few seconds on a warm disk.
+pub fn harvest_names(ix: &Index) -> Vec<String> {
+    let want64: HashSet<u64> = ix.items.iter().filter_map(|i| i.hash64).collect();
+    const LIMIT: u64 = 4 << 20;
+    let found: Vec<HashSet<String>> = ix
+        .items
+        .par_iter()
+        .filter(|i| i.size <= LIMIT && !matches!(i.kind, Kind::Archive | Kind::Video | Kind::Audio))
+        .map(|i| {
+            let mut s = HashSet::new();
+            let path = ix.root.join(&ix.files[i.file as usize]);
+            if let Ok(data) = read_stored(&path, i.offset, i.stored).map_err(|e| e.to_string()).and_then(|raw| decode(&raw, i.size).map_err(|e| e.0)) {
+                printable_runs(&data, &mut s);
+            }
+            s
+        })
+        .collect();
+    let mut all: HashSet<String> = found.into_iter().flatten().collect();
+    if let Ok(rd) = std::fs::read_dir(&ix.root) {
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("exe")) {
+                if let Ok(b) = std::fs::read(&p) {
+                    printable_runs(&b, &mut all);
+                }
+            }
+        }
+    }
+    let all: Vec<String> = all.into_iter().collect();
+    let keep: HashSet<String> = all
+        .par_iter()
+        .fold(HashSet::new, |mut keep, s| {
+            let mut c = Vec::new();
+            path_candidates(s, &mut c);
+            for p in c {
+                // Every row has the 64-bit hash; the 32-bit one alone admits junk.
+                if want64.contains(&rpf9::hash64(&p)) {
+                    keep.insert(p);
+                }
+            }
+            keep
+        })
+        .reduce(HashSet::new, |mut a, b| {
+            a.extend(b);
+            a
+        });
+    let mut keep: Vec<String> = keep.into_iter().collect();
+    keep.sort();
+    keep
+}
+
+impl Index {
+    /// Names entries and nested archives whose hashes `names` knows.
+    pub fn apply_names(&mut self, names: &Names) {
+        for i in &mut self.items {
+            if let Some(n) = names.get(i.hash, i.hash64) {
+                i.name = n.to_string();
+            }
+        }
+        // Parents come before their children, so their paths are final.
+        for a in 0..self.archives.len() {
+            let Some(p) = self.archives[a].parent else { continue };
+            if let Some(n) = names.get(self.archives[a].hash, self.archives[a].hash64) {
+                self.archives[a].name = n.to_string();
+            }
+            self.archives[a].path = format!("{}/{}", self.archives[p as usize].path, self.archives[a].name);
+        }
+    }
+
+    /// Fills in names from the cached harvest, harvesting (and caching) when
+    /// the cache is missing or was built from other files. `CHOMP_HARVEST=0` skips it.
+    pub fn harvested_names(&mut self) {
+        if std::env::var("CHOMP_HARVEST").is_ok_and(|v| v == "0") {
+            return;
+        }
+        let Some(file) = harvest_file() else { return };
+        let stamp = harvest_stamp(self);
+        let cached = std::fs::read_to_string(&file).ok().filter(|t| t.lines().next() == Some(stamp.as_str()));
+        let text = match cached {
+            Some(t) => t,
+            None => {
+                let t = format!("{stamp}\n{}\n", harvest_names(self).join("\n"));
+                if let Some(d) = file.parent() {
+                    let _ = std::fs::create_dir_all(d);
+                }
+                let _ = std::fs::write(&file, &t);
+                t
+            }
+        };
+        let mut names = Names::default();
+        text.lines().for_each(|l| {
+            names.add(l);
+        });
+        self.apply_names(&names);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+
+    fn zlib(data: &[u8]) -> Vec<u8> {
+        let mut e = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        e.write_all(data).unwrap();
+        e.finish().unwrap()
+    }
+
+    /// Compact-location payload: 16 zero bytes, then 16-aligned zlib streams.
+    #[test]
+    fn decodes_compact_streams() {
+        let a: Vec<u8> = (0..100_000u32).map(|i| (i * 7 % 251) as u8).collect();
+        let b: Vec<u8> = (0..300u32).map(|i| (i % 13) as u8).collect();
+        let mut raw = vec![0u8; 16];
+        for part in [&a, &b] {
+            raw.extend(zlib(part));
+            raw.resize((raw.len() + 15) & !15, 0);
+        }
+        raw.extend([0u8; 32]);
+        let out = super::decode(&raw, 12345).unwrap();
+        assert_eq!(out, [a, b].concat());
+    }
+}

@@ -1,0 +1,28 @@
+# Build output
+/target/
+**/target/
+
+# Game data never goes in the repository: plaintext indexes, name lists,
+# extracted assets, decoded media.
+*.bin
+*.rpf
+*.bk2
+*.yuv
+*.y4m
+*.wav
+*.dds
+toc/
+names/
+
+# Local notes
+/PUBLICACAO.md
+
+# Editors and OS
+.vscode/
+.idea/
+*.swp
+Thumbs.db
+.DS_Store
+
+# Design sources and mockups stay local
+/design/
