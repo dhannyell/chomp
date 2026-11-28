@@ -423,6 +423,7 @@ static PT: &[(&str, &str)] = &[
     ("· {} results", "· {} resultados"),
     ("Name", "Nome"),
     ("Thumbnail size", "Tamanho da miniatura"),
+    ("Sort", "Ordenar"),
     ("Small", "Pequena"),
     ("Medium", "Média"),
     ("Large", "Grande"),

@@ -70,6 +70,8 @@ const THUMB_SIZES: [(&str, f32, f32, f32, f32); 4] = [
     ("Extra large", 96., 80., 282., 242.),
 ];
 
+const DEFAULT_THUMB_SIZE: usize = 1;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SortBy { Archive, Name, Size }
 /// The handles between panels.
@@ -217,6 +219,9 @@ pub struct Chomp {
     /// The format menu is open.
     formats_open: bool,
     view_options_open: bool,
+    /// Where the open dropdown was drawn. It hangs outside its button, so a
+    /// press there is not "outside" the dropdown.
+    menu_area: Rc<Cell<Bounds<Pixels>>>,
     /// The texture shown from the selected dictionary.
     tex: Option<TexView>,
     /// Which entries cite which, once found.
@@ -294,13 +299,14 @@ impl Chomp {
             drag: None,
             cols: 1,
             grid: false,
-            list_size: 1,
-            grid_size: 1,
+            list_size: DEFAULT_THUMB_SIZE,
+            grid_size: DEFAULT_THUMB_SIZE,
             sort_by: SortBy::Archive,
             sort_descending: false,
             thumbnails: Default::default(),
             formats_open: false,
             view_options_open: false,
+            menu_area: Default::default(),
             tex: None,
             refs: None,
             refs_busy: false,
@@ -625,7 +631,7 @@ impl Chomp {
     }
 
     fn grid_cols(&self, l: Layout) -> usize {
-        (((l.list - 16.) / THUMB_SIZES[self.grid_size].3).floor() as usize).max(1)
+        (((l.list - 16.) / THUMB_SIZES[self.thumb_size(self.grid_size)].3).floor() as usize).max(1)
     }
 
     /// Follows the mouse while a panel edge or a scrollbar is held.
@@ -2305,8 +2311,8 @@ impl Chomp {
         let mut button = div()
             .id("formats")
             .relative()
-            .on_mouse_down_out(cx.listener(|this, _: &gpui::MouseDownEvent, _, cx| {
-                if this.formats_open {
+            .on_mouse_down_out(cx.listener(|this, e: &gpui::MouseDownEvent, _, cx| {
+                if this.formats_open && !this.menu_area.get().contains(&e.position) {
                     this.formats_open = false;
                     cx.notify();
                 }
@@ -2369,14 +2375,17 @@ impl Chomp {
                 .top(px(24.))
                 .left_0()
                 .w(px(300.))
-                .max_h(px(420.))
-                .overflow_y_scroll()
-                .p(px(4.))
                 .rounded(px(3.))
                 .border_1()
                 .border_color(t.border)
                 .bg(t.bg_surface)
                 .shadow_lg()
+                .child(self.menu_probe());
+            let list = div()
+                .id("format-list")
+                .max_h(px(420.))
+                .overflow_y_scroll()
+                .p(px(4.))
                 .child(row(("fmt-all", 0), tr("All formats").into(), None, !on).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                     if let Some(f) = this.active_word(Word::Format) {
                         this.toggle_query_word(Word::Format, &f);
@@ -2396,7 +2405,7 @@ impl Chomp {
                         cx.notify();
                     }))
                 }));
-            button = button.child(gpui::deferred(menu).with_priority(1));
+            button = button.child(gpui::deferred(menu.child(list)).with_priority(1));
         }
         button
     }
@@ -2429,7 +2438,7 @@ impl Chomp {
                             .child(trf("· {} results", &[&group(self.hits.len())])),
                     )
                     .child(ui::spacer())
-                    .child(self.result_options(t, l, cx))
+                    .children(self.result_options(t, l, cx))
                     .child(self.view_switch(t, cx)),
             )
             .child(self.filter_bar(t, cx))
@@ -2444,7 +2453,7 @@ impl Chomp {
                         .h(px(30.))
                         .border_b_1()
                         .border_color(t.border)
-                        .child(div().w(px(THUMB_SIZES[self.list_size].1)).flex_none())
+                        .child(div().w(px(THUMB_SIZES[self.thumb_size(self.list_size)].1)).flex_none())
                         .child(self.sort_header(t, SortBy::Name, "Name", cx).flex_1())
                         .child(header(tr("Type")).w(px(96.)).flex_none())
                         .children(l.col_size.then(|| self.sort_header(t, SortBy::Size, "Size", cx).w(px(82.)).flex_none()))
@@ -2470,7 +2479,7 @@ impl Chomp {
                                 }
                                 range
                                     .map(|r| {
-                                        div().flex().gap(px(8.)).h(px(THUMB_SIZES[this.grid_size].4)).py(px(4.)).children(
+                                        div().flex().gap(px(8.)).h(px(THUMB_SIZES[this.thumb_size(this.grid_size)].4)).py(px(4.)).children(
                                             (r * cols..((r + 1) * cols).min(this.hits.len())).map(|ix| this.result_card(&t, ix, cx)),
                                         )
                                     })
@@ -2514,7 +2523,31 @@ impl Chomp {
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.apply_sort(order, cx)))
     }
 
-    fn result_options(&self, t: &Theme, l: Layout, cx: &mut Context<Self>) -> Stateful<Div> {
+    /// Reports where an open dropdown is drawn.
+    fn menu_probe(&self) -> impl IntoElement {
+        let area = self.menu_area.clone();
+        canvas(move |b, _, _| area.set(b), |_, _, _, _| ()).absolute().inset_0()
+    }
+
+    /// Whether the filters leave a view with pictures: textures or videos.
+    fn has_thumbnails(&self) -> bool {
+        let family = self.active_word(Word::Format).and_then(|f| self.family_of(&f));
+        let kind = self.active_kind().or_else(|| Some(self.lib.as_ref()?.families.get(family?)?.kind));
+        matches!(kind, Some(AssetKind::Texture | AssetKind::Video))
+    }
+
+    /// The chosen thumbnail size, or the usual one where there are none.
+    fn thumb_size(&self, chosen: usize) -> usize {
+        if self.has_thumbnails() { chosen } else { DEFAULT_THUMB_SIZE }
+    }
+
+    /// Thumbnail size and sorting; None where neither has anything to offer.
+    fn result_options(&self, t: &Theme, l: Layout, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
+        let thumbs = self.has_thumbnails();
+        // The list's headers sort too; only the menu restores the archive order.
+        if !thumbs && !self.grid && l.col_size && self.sort_by == SortBy::Archive {
+            return None;
+        }
         let selected_size = if self.grid { self.grid_size } else { self.list_size };
         let row = |id: (&'static str, usize), label: String, selected: bool| {
             div().id(id).flex().items_center().h(px(27.)).px(px(8.)).rounded(px(2.))
@@ -2525,8 +2558,8 @@ impl Chomp {
                 .child(label)
         };
         let mut dropdown = div().id("view-options").relative().flex_none()
-            .on_mouse_down_out(cx.listener(|this, _: &gpui::MouseDownEvent, _, cx| {
-                if this.view_options_open {
+            .on_mouse_down_out(cx.listener(|this, e: &gpui::MouseDownEvent, _, cx| {
+                if this.view_options_open && !this.menu_area.get().contains(&e.position) {
                     this.view_options_open = false;
                     cx.notify();
                 }
@@ -2536,7 +2569,7 @@ impl Chomp {
                     .bg(t.bg_overlay).text_color(t.text_muted)
                     .flex().items_center().gap(px(5.)).cursor_pointer()
                     .hover(|d| d.text_color(t.text))
-                    .child(tr("Thumbnail size"))
+                    .child(if thumbs { tr("Thumbnail size") } else { tr("Sort") })
                     .child(ui::icon("icons/chevron-down.svg", 12., t.text_muted))
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.view_options_open = !this.view_options_open;
@@ -2548,7 +2581,8 @@ impl Chomp {
             let menu = div().id("view-options-menu").occlude().absolute().top(px(30.)).right_0()
                 .w(px(176.)).p(px(4.)).rounded(px(3.)).border_1().border_color(t.border)
                 .bg(t.bg_surface).shadow_lg()
-                .children(THUMB_SIZES.iter().enumerate().map(|(index, &(label, ..))| {
+                .child(self.menu_probe())
+                .children(THUMB_SIZES.iter().enumerate().take(if thumbs { THUMB_SIZES.len() } else { 0 }).map(|(index, &(label, ..))| {
                     row(("thumbnail-size", index), tr(label).to_owned(), index == selected_size)
                         .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                             if this.grid {
@@ -2563,7 +2597,7 @@ impl Chomp {
                             cx.notify();
                         }))
                 }))
-                .child(div().border_t_1().border_color(t.border).my(px(4.)))
+                .children(thumbs.then(|| div().border_t_1().border_color(t.border).my(px(4.))))
                 .children([(SortBy::Archive, "Archive order"), (SortBy::Name, "Name"), (SortBy::Size, "Size")]
                     .into_iter().enumerate()
                     .filter(|(_, (order, _))| match order {
@@ -2584,7 +2618,7 @@ impl Chomp {
                     }));
             dropdown = dropdown.child(gpui::deferred(menu).with_priority(1));
         }
-        dropdown
+        Some(dropdown)
     }
 
     /// Lista / Grade.
@@ -2621,7 +2655,7 @@ impl Chomp {
         let family_name = self.lib.as_ref().and_then(|l| l.families.get(a.family as usize)).map(|f| SharedString::from(tr_label(&f.name))).unwrap_or_default();
         div()
             .id(("card", ix))
-            .w(px(THUMB_SIZES[self.grid_size].3 - 8.))
+            .w(px(THUMB_SIZES[self.thumb_size(self.grid_size)].3 - 8.))
             .h_full()
             .flex()
             .flex_col()
@@ -2693,7 +2727,7 @@ impl Chomp {
             .flex()
             .items_center()
             .gap(px(10.))
-            .h(px(THUMB_SIZES[self.list_size].2))
+            .h(px(THUMB_SIZES[self.thumb_size(self.list_size)].2))
             .px(px(12.))
             .rounded(px(2.))
             .text_color(fg)
@@ -2703,7 +2737,7 @@ impl Chomp {
                 window.focus(&this.list_focus);
                 this.select(ix, cx);
             }))
-            .child(div().w(px(THUMB_SIZES[self.list_size].1)).h(px(THUMB_SIZES[self.list_size].2 - 10.)).flex_none().flex().items_center().justify_center().child(
+            .child(div().w(px(THUMB_SIZES[self.thumb_size(self.list_size)].1)).h(px(THUMB_SIZES[self.thumb_size(self.list_size)].2 - 10.)).flex_none().flex().items_center().justify_center().child(
                 self.thumbnails.image(self.hits[ix]).map_or_else(
                     || ui::icon(a.kind.icon(), 16., if sel { t.text_on_light } else { t.kind_color(a.kind) }).into_any_element(),
                     |picture| img(picture).w_full().h_full().object_fit(gpui::ObjectFit::Contain).into_any_element(),
