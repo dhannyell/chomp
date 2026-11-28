@@ -907,42 +907,32 @@ fn path_candidates(s: &str, out: &mut Vec<String>) {
 /// names are mostly found this way; a few seconds on a warm disk.
 pub fn harvest_names(ix: &Index) -> Vec<String> {
     let want64: HashSet<u64> = ix.items.iter().filter_map(|i| i.hash64).collect();
-    const LIMIT: u64 = 4 << 20;
-    let found: Vec<HashSet<String>> = ix
-        .items
-        .par_iter()
-        .filter(|i| i.size <= LIMIT && !matches!(i.kind, Kind::Archive | Kind::Video | Kind::Audio))
-        .map(|i| {
-            let mut s = HashSet::new();
-            let path = ix.root.join(&ix.files[i.file as usize]);
-            if let Ok(data) = read_stored(&path, i.offset, i.stored).map_err(|e| e.to_string()).and_then(|raw| decode(&raw, i.size).map_err(|e| e.0)) {
-                printable_runs(&data, &mut s);
-            }
-            s
-        })
-        .collect();
-    let mut all: HashSet<String> = found.into_iter().flatten().collect();
-    if let Ok(rd) = std::fs::read_dir(&ix.root) {
-        for e in rd.flatten() {
-            let p = e.path();
-            if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("exe")) {
-                if let Ok(b) = std::fs::read(&p) {
-                    printable_runs(&b, &mut all);
-                }
-            }
-        }
-    }
-    let all: Vec<String> = all.into_iter().collect();
-    let keep: HashSet<String> = all
-        .par_iter()
-        .fold(HashSet::new, |mut keep, s| {
-            let mut c = Vec::new();
-            path_candidates(s, &mut c);
-            for p in c {
+    // Only the names that hit an entry are kept, entry by entry: holding
+    // every string of every payload took tens of GB with fully indexed archives.
+    let hits = |strings: HashSet<String>, keep: &mut HashSet<String>| {
+        let mut c = Vec::new();
+        for s in strings {
+            c.clear();
+            path_candidates(&s, &mut c);
+            for p in c.drain(..) {
                 // Every row has the 64-bit hash; the 32-bit one alone admits junk.
                 if want64.contains(&rpf9::hash64(&p)) {
                     keep.insert(p);
                 }
+            }
+        }
+    };
+    const LIMIT: u64 = 4 << 20;
+    let mut keep: HashSet<String> = ix
+        .items
+        .par_iter()
+        .filter(|i| i.size <= LIMIT && !matches!(i.kind, Kind::Archive | Kind::Video | Kind::Audio))
+        .fold(HashSet::new, |mut keep, i| {
+            let path = ix.root.join(&ix.files[i.file as usize]);
+            if let Ok(data) = read_stored(&path, i.offset, i.stored).map_err(|e| e.to_string()).and_then(|raw| decode(&raw, i.size).map_err(|e| e.0)) {
+                let mut s = HashSet::new();
+                printable_runs(&data, &mut s);
+                hits(s, &mut keep);
             }
             keep
         })
@@ -950,6 +940,18 @@ pub fn harvest_names(ix: &Index) -> Vec<String> {
             a.extend(b);
             a
         });
+    if let Ok(rd) = std::fs::read_dir(&ix.root) {
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("exe")) {
+                if let Ok(b) = std::fs::read(&p) {
+                    let mut s = HashSet::new();
+                    printable_runs(&b, &mut s);
+                    hits(s, &mut keep);
+                }
+            }
+        }
+    }
     let mut keep: Vec<String> = keep.into_iter().collect();
     keep.sort();
     keep
