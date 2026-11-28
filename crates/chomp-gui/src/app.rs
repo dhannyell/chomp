@@ -17,6 +17,7 @@ use crate::assets::app_icon;
 use crate::data::{Asset, Library, human_size, slug};
 use crate::i18n::{self, dec, group, tr, tr_error, tr_label, trf};
 use crate::mods;
+use crate::mp4;
 use crate::player::{Player, Source};
 use crate::sound::{self, Clip, Voice};
 use crate::settings;
@@ -191,6 +192,8 @@ pub struct Chomp {
     /// Pictures to take out of the window's atlas on the next frame.
     stale: Vec<Arc<RenderImage>>,
     extracting: usize,
+    /// The MP4 being made, one at a time.
+    mp4: Option<Arc<mp4::Progress>>,
     filter_ms: f64,
     status: SharedString,
     /// Why the chosen folder could not be opened.
@@ -278,6 +281,7 @@ impl Chomp {
             fullscreen: false,
             stale: Vec::new(),
             extracting: 0,
+            mp4: None,
             filter_ms: 0.,
             status: "".into(),
             folder_error: None,
@@ -1458,6 +1462,99 @@ impl Chomp {
         }
     }
 
+    /// Saves the selected video as MP4; while one is being made, stops it.
+    fn export_mp4(&mut self, cx: &mut Context<Self>) {
+        if let Some(p) = self.mp4.as_ref() {
+            p.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            return;
+        }
+        let (Some(id), Some(lib)) = (self.current_id(), self.lib.clone()) else { return };
+        let a = lib.assets[id as usize].clone();
+        let base = a.name.rsplit('/').next().unwrap_or(&a.name);
+        let file = format!("{}.mp4", base.strip_suffix(".bk2").unwrap_or(base));
+        if self.extract_asks {
+            let _ = std::fs::create_dir_all(&self.extract_dir);
+            let rx = cx.prompt_for_new_path(&self.extract_dir, Some(&file));
+            cx.spawn(async move |this, cx| {
+                let Ok(Ok(Some(dest))) = rx.await else { return };
+                this.update(cx, |this, cx| this.write_mp4(lib, id, dest, cx)).ok();
+            })
+            .detach();
+        } else {
+            let mut dest = self.extract_dir.clone();
+            dest.extend(a.dir.split('/'));
+            dest.extend(a.name.split('/').take(a.name.matches('/').count()));
+            dest.push(file);
+            self.write_mp4(lib, id, dest, cx);
+        }
+    }
+
+    fn write_mp4(&mut self, lib: Arc<Library>, id: u32, dest: std::path::PathBuf, cx: &mut Context<Self>) {
+        // A second save dialog may have been open.
+        if self.mp4.is_some() {
+            return;
+        }
+        let a = lib.assets[id as usize].clone();
+        let progress = Arc::new(mp4::Progress::default());
+        self.mp4 = Some(progress.clone());
+        self.say(trf("Exporting {}…", &[&a.name]), cx);
+        // Repaints the button's percentage while it runs.
+        let watched = progress.clone();
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(std::time::Duration::from_millis(250)).await;
+                let running = this.update(cx, |this, cx| {
+                    let running = this.mp4.as_ref().is_some_and(|p| Arc::ptr_eq(p, &watched));
+                    if running {
+                        cx.notify();
+                    }
+                    running
+                });
+                if !running.unwrap_or(false) {
+                    break;
+                }
+            }
+        })
+        .detach();
+        cx.spawn(async move |this, cx| {
+            let path = lib.file_path(&a);
+            let out = dest.clone();
+            let r = cx
+                .background_executor()
+                .spawn(async move {
+                    let source = Source::open(&path, a.offset, a.stored, a.size)?;
+                    mp4::export(&source, &out, &progress)
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                this.mp4 = None;
+                let msg = match r {
+                    Ok(x) => {
+                        let mut msg = trf("MP4 saved · {} · {}", &[&human_size(x.bytes), &dest.display()]);
+                        if x.bad_frames > 0 || x.bad_tracks > 0 {
+                            msg += &trf(" · with faults: {} frames, {} audio tracks", &[&x.bad_frames, &x.bad_tracks]);
+                        }
+                        msg
+                    }
+                    Err(e) => trf("MP4 export failed: {}", &[&e]),
+                };
+                this.say(msg, cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn mp4_button(&self, t: &Theme, cx: &mut Context<Self>) -> Stateful<Div> {
+        let label: SharedString = match self.mp4.as_ref() {
+            Some(p) => trf("Cancel MP4 · {}%", &[&p.percent()]).into(),
+            None if self.extract_asks => tr("Export MP4…").into(),
+            None => tr("Export MP4").into(),
+        };
+        ui::button(t, "export-mp4", &label, Variant::Secondary)
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.export_mp4(cx)))
+    }
+
     fn write_entry(&mut self, lib: Arc<Library>, id: u32, dest: std::path::PathBuf, cx: &mut Context<Self>) {
         let a = lib.assets[id as usize].clone();
         self.extracting += 1;
@@ -2605,6 +2702,7 @@ impl Chomp {
             return panel.child(empty(t, "icons/search.svg", tr("Nothing found"), tr("Try another term or remove the type filter.")));
         };
         let wide = l.detail >= 460.;
+        let video = a.format.as_ref() == "Bink 2";
         panel
             .child(
                 div()
@@ -2653,6 +2751,7 @@ impl Chomp {
                     .border_t_1()
                     .border_color(t.border)
                     .child(self.extract_button(t, cx))
+                    .children(video.then(|| self.mp4_button(t, cx)))
                     .children(a.modified.then(|| ui::button(t, "revert", tr("Revert"), Variant::Ghost)))
                     .child(ui::spacer())
                     .child(ui::button(t, "replace", tr("Replace…"), Variant::Primary).on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.replace_selected(cx))))
@@ -2667,6 +2766,7 @@ impl Chomp {
                     .border_t_1()
                     .border_color(t.border)
                     .child(ui::button(t, "replace", tr("Replace…"), Variant::Primary).w_full().on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.replace_selected(cx))))
+                    .children(video.then(|| self.mp4_button(t, cx).w_full()))
                     .child(
                         div()
                             .flex()

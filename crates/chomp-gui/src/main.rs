@@ -8,6 +8,7 @@ mod assets;
 mod data;
 mod i18n;
 mod mods;
+mod mp4;
 mod player;
 mod settings;
 mod sound;

@@ -34,7 +34,7 @@ impl Source {
         chomp_vfs::decode(&raw, size).map(Self::Owned).map_err(|e| tr_error(&e.0))
     }
 
-    fn bytes(&self) -> &[u8] {
+    pub fn bytes(&self) -> &[u8] {
         match self {
             Self::Mapped(map) => map,
             Self::Owned(v) => v,
