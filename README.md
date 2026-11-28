@@ -23,7 +23,7 @@ Chomp is a Windows desktop tool for exploring RPF9 archives and previewing game 
 - **Archive browser:** browse RPF9 archives and nested archives, search by name, type or format, filter and sort results, and switch between list and grid views.
 - **Encrypted indexes:** read supported encrypted TOCs using cipher material obtained from a local game executable, or use plaintext TOCs supplied by the user. Unknown builds may not be recognized.
 - **Previews:** view texture dictionaries, supported 3D models, Bink 2 videos, AWC audio, heightmaps, PSO metadata, text and hexadecimal data. Export supported textures as PNG and extract individual entries.
-- **Animation preview (experimental):** inspect animation dictionaries and play compatible human animations with a reference skeleton and model assembled from the game installation. Manual resource selection and playback controls are available. Compatibility varies by animation and game build.
+- **Animation preview (experimental):** inspect animation dictionaries and play compatible human animations with a reference skeleton and model assembled from the game installation. Playback starts automatically; transport controls and manual resource selection are available. Compatibility varies by animation and game build.
 - **Thumbnails:** on-demand video and texture thumbnails for visible results, with adjustable sizes.
 - **File relations:** inspect references to and from assets using hashes found in metadata.
 - **Texture mod workflow (experimental):** preview texture replacements on supported models and build replacement patches and a specification file. Loading these patches in-game requires a compatible external workflow.
