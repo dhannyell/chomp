@@ -161,6 +161,8 @@ pub struct Chomp {
     indexing: Option<Indexing>,
     query: String,
     hits: Vec<u32>,
+    /// The search's caret, a byte offset into `query`; `None` is the end.
+    caret: Option<usize>,
     selected: Option<usize>,
     list: UniformListScrollHandle,
     search_focus: FocusHandle,
@@ -214,6 +216,11 @@ pub struct Chomp {
     /// Which entries cite which, once found.
     refs: Option<Arc<chomp_vfs::refs::Refs>>,
     refs_busy: bool,
+    /// The text inside the entries, once read (cached per archive file).
+    text: Option<Arc<chomp_vfs::textindex::TextIndex>>,
+    text_busy: bool,
+    /// With a `text:` search: each result's first matching line.
+    text_hits: HashMap<u32, u32>,
     counts: Counts,
     /// The text or hex view fills the space of the list and the detail.
     viewer_full: bool,
@@ -250,6 +257,7 @@ impl Chomp {
             // CHOMP_QUERY starts with a search (development).
             query: std::env::var("CHOMP_QUERY").unwrap_or_default(),
             hits: Vec::new(),
+            caret: None,
             selected: None,
             list: UniformListScrollHandle::new(),
             search_focus: cx.focus_handle(),
@@ -288,6 +296,9 @@ impl Chomp {
             tex: None,
             refs: None,
             refs_busy: false,
+            text: None,
+            text_busy: false,
+            text_hits: HashMap::new(),
             counts: Counts::default(),
             viewer_full: false,
             viewer_scroll: UniformListScrollHandle::new(),
@@ -346,10 +357,11 @@ impl Chomp {
                         return Ok::<_, String>(None);
                     };
                     let job = chomp_vfs::refs::Job::new(&ix);
+                    let text = chomp_vfs::textindex::Job::new(&ix, &settings::text_langs());
                     if cancel_worker.load(Ordering::Relaxed) {
                         return Ok(None);
                     }
-                    Ok(Some((Library::build(install, ix), job)))
+                    Ok(Some((Library::build(install, ix), job, text)))
                 })
                 .await;
             this.update(cx, |this, cx| {
@@ -358,7 +370,7 @@ impl Chomp {
                 }
                 this.indexing = None;
                 match lib {
-                    Ok(Some((lib, job))) => {
+                    Ok(Some((lib, job, text))) => {
                         if remember {
                             let _ = settings::set_game_dir(&lib.install.root);
                         }
@@ -368,6 +380,9 @@ impl Chomp {
                         this.sync_mod_pictures();
                         this.refs = None;
                         this.start_refs(job, cx);
+                        this.text = None;
+                        this.text_hits.clear();
+                        this.start_text(text, cx);
                         this.selected = None;
                         this.tree_sel = None;
                         this.expanded.clear();
@@ -418,6 +433,32 @@ impl Chomp {
         .detach();
     }
 
+    /// Reads the text inside the entries, off the UI thread (cached per archive file).
+    fn start_text(&mut self, job: chomp_vfs::textindex::Job, cx: &mut Context<Self>) {
+        let lib = self.lib.clone();
+        self.text_busy = true;
+        cx.spawn(async move |this, cx| {
+            let t = Instant::now();
+            let text = cx.background_executor().spawn(async move { job.run() }).await;
+            this.update(cx, |this, cx| {
+                if this.lib.as_ref().map(Arc::as_ptr) != lib.as_ref().map(Arc::as_ptr) {
+                    return;
+                }
+                this.text_busy = false;
+                let n = text.lines();
+                this.text = Some(Arc::new(text));
+                this.say(trf("Text search: {} lines · {} s", &[&group(n), &dec(t.elapsed().as_secs_f64(), 1)]), cx);
+                // A `text:` search typed meanwhile can now run.
+                if this.query.split_whitespace().any(|w| Word::Text.value(&w.to_lowercase()).is_some()) {
+                    this.refilter();
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     /// Shows entry `id` in the results: no filters, no scope.
     fn reveal(&mut self, id: u32, cx: &mut Context<Self>) {
         self.query.clear();
@@ -447,9 +488,15 @@ impl Chomp {
         let mut kind = None;
         let mut family: Option<Option<u16>> = None;
         let mut words = Vec::new();
+        // `text:` takes the rest of the query: words looked for inside the entries.
+        let mut text_words: Option<Vec<String>> = None;
         for w in self.query.split_whitespace() {
             let w = w.to_lowercase();
-            if let Some(f) = Word::Format.value(&w) {
+            if let Some(tw) = &mut text_words {
+                tw.push(w);
+            } else if let Some(v) = Word::Text.value(&w) {
+                text_words = Some(if v.is_empty() { Vec::new() } else { vec![v.to_string()] });
+            } else if let Some(f) = Word::Format.value(&w) {
                 // An unknown family matches nothing.
                 family = Some(self.family_of(f).map(|i| i as u16));
             } else if let Some(k) = Word::Type.value(&w) {
@@ -466,8 +513,19 @@ impl Chomp {
         let mut counts = Counts { families: vec![0; n_fam], ..Default::default() };
         let mut per_node = vec![0u32; n_nodes];
         let mut hits = Vec::new();
+        // Each entry's first matching line; with no index yet, nothing matches.
+        self.text_hits.clear();
+        let text_on = text_words.as_ref().is_some_and(|w| !w.is_empty());
+        if let (Some(tw), Some(text)) = (text_words.as_ref().filter(|w| !w.is_empty()), &self.text) {
+            for h in text.search(tw) {
+                self.text_hits.entry(h.item).or_insert(h.line);
+            }
+        }
         for (i, a) in self.assets().iter().enumerate() {
             if !words.is_empty() && self.lib.as_ref().is_some_and(|lib| !lib.matches_words(a, &words)) {
+                continue;
+            }
+            if text_on && !self.text_hits.contains_key(&(i as u32)) {
                 continue;
             }
             let kind_ok = kind.is_none_or(|k| a.kind == k);
@@ -490,7 +548,7 @@ impl Chomp {
                 }
             }
         }
-        if kind.is_some() || family.is_some() || !words.is_empty() {
+        if kind.is_some() || family.is_some() || !words.is_empty() || text_on {
             let mut run = Vec::with_capacity(n_nodes + 1);
             run.push(0u32);
             for c in per_node {
@@ -706,25 +764,58 @@ impl Chomp {
 
     fn on_search_key(&mut self, e: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         let k = &e.keystroke;
-        if k.modifiers.control || k.modifiers.alt || k.modifiers.platform {
+        let word = k.modifiers.control;
+        if k.modifiers.alt || k.modifiers.platform {
             return;
         }
-        let changed = match k.key.as_str() {
-            "backspace" => self.query.pop().is_some(),
-            "enter" | "escape" | "tab" | "up" | "down" | "pageup" | "pagedown" => false,
+        let at = self.caret();
+        // Where the caret goes: a letter, or a word with ctrl.
+        let left = |q: &str| if word { word_start(q, at) } else { q[..at].chars().next_back().map_or(at, |c| at - c.len_utf8()) };
+        let right = |q: &str| if word { word_end(q, at) } else { q[at..].chars().next().map_or(at, |c| at + c.len_utf8()) };
+        let (moved, changed) = match k.key.as_str() {
+            "left" => (Some(left(&self.query)), false),
+            "right" => (Some(right(&self.query)), false),
+            "home" => (Some(0), false),
+            "end" => (Some(self.query.len()), false),
+            "backspace" => {
+                let from = left(&self.query);
+                self.query.replace_range(from..at, "");
+                (Some(from), from != at)
+            }
+            "delete" => {
+                let to = right(&self.query);
+                self.query.replace_range(at..to, "");
+                (Some(at), to != at)
+            }
+            _ if word => (None, false),
+            // Not every keyboard path gives the space a key_char.
+            "space" => {
+                self.query.insert(at, ' ');
+                (Some(at + 1), true)
+            }
+            "enter" | "escape" | "tab" | "up" | "down" | "pageup" | "pagedown" => (None, false),
             _ => match &k.key_char {
                 Some(c) if !c.chars().any(char::is_control) => {
-                    self.query.push_str(c);
-                    true
+                    self.query.insert_str(at, c);
+                    (Some(at + c.len()), true)
                 }
-                _ => false,
+                _ => (None, false),
             },
         };
-        if changed {
-            self.refilter();
+        if let Some(to) = moved {
+            // At the end the caret stays there when the query changes elsewhere.
+            self.caret = (to < self.query.len()).then_some(to);
             cx.stop_propagation();
             cx.notify();
         }
+        if changed {
+            self.refilter();
+        }
+    }
+
+    /// Where the search's caret is: a byte offset, the end unless moved.
+    fn caret(&self) -> usize {
+        self.caret.filter(|&c| self.query.is_char_boundary(c)).unwrap_or(self.query.len())
     }
 
     fn say(&mut self, s: impl Into<SharedString>, cx: &mut Context<Self>) {
@@ -758,6 +849,7 @@ const KINDS: [AssetKind; 7] = [AssetKind::Texture, AssetKind::Model, AssetKind::
 enum Word {
     Type,
     Format,
+    Text,
 }
 
 impl Word {
@@ -765,6 +857,7 @@ impl Word {
         match self {
             Word::Type => ["type:", "tipo:"],
             Word::Format => ["format:", "formato:"],
+            Word::Text => ["text:", "texto:"],
         }
     }
 
@@ -837,7 +930,11 @@ impl Preview {
             .and_then(|raw| chomp_vfs::decode(&raw, want).map_err(|e| tr_error(&e.0)));
         match decoded {
             Ok(b) => {
-                let (lines, note) = if chomp_vfs::rbf::is_rbf(&b) {
+                let table = if whole && a.format.contains("localized text") { chomp_vfs::loctext::parse(&b).filter(|e| !e.is_empty()) } else { None };
+                let (lines, note) = if let Some(table) = table {
+                    let lines = table.into_iter().map(|e| SharedString::from(format!("{:08x}  {}", e.key, e.text.lines().collect::<Vec<_>>().join(" ")))).collect();
+                    (Some(lines), Some(tr("Localized text: key and string").into()))
+                } else if chomp_vfs::rbf::is_rbf(&b) {
                     match chomp_vfs::rbf::to_xml(&b) {
                         Ok(x) => (text_lines(x.as_bytes()), Some(tr("Binary XML (RBF0), converted").into())),
                         Err(e) if whole => (None, Some(trf("Binary XML (RBF0) unreadable: {}", &[&e]).into())),
@@ -1603,12 +1700,28 @@ impl Chomp {
                             .items_center()
                             .overflow_hidden()
                             .whitespace_nowrap()
-                            .children(if self.query.is_empty() && !focused {
-                                Some(div().text_color(t.text_faint).child(tr("Search assets, commands and mods")))
+                            .child(if self.query.is_empty() && !focused {
+                                div().text_color(t.text_faint).child(tr("Search assets, commands and mods"))
                             } else {
-                                Some(div().child(SharedString::from(self.query.clone())))
-                            })
-                            .children(focused.then(|| div().ml(px(1.)).w(px(2.)).h(px(18.)).bg(t.text))),
+                                // The query laid out whole, and the caret drawn over it where the
+                                // layout puts the letter: the text never moves with the caret.
+                                let text = gpui::StyledText::new(SharedString::from(self.query.clone()));
+                                let layout = text.layout().clone();
+                                let (at, color) = (self.caret(), t.text);
+                                div().relative().h(px(18.)).flex().items_center().child(text).children(focused.then(|| {
+                                    canvas(
+                                        |_, _, _| {},
+                                        move |b, _, window, _| {
+                                            let p = layout.position_for_index(at).unwrap_or(b.origin);
+                                            window.paint_quad(gpui::fill(Bounds::new(point(p.x, b.origin.y), size(px(1.), b.size.height)), color));
+                                        },
+                                    )
+                                    .absolute()
+                                    .top_0()
+                                    .left_0()
+                                    .size_full()
+                                }))
+                            }),
                     )
                     .child(ui::key(t, "Ctrl K").rounded(px(4.))),
             )
@@ -2421,6 +2534,16 @@ impl Chomp {
             .child(ui::mono(t, human_size(a.size)).w_full().text_size(px(10.)).text_color(faint))
     }
 
+    /// The line a `text:` search found in entry `id`, with its key when it has one.
+    fn found_line(&self, id: u32) -> Option<SharedString> {
+        let line = *self.text_hits.get(&id)?;
+        let text = self.text.as_ref()?;
+        Some(match text.key(line) {
+            Some(k) => format!("{k:08x}  {}", text.line(line)).into(),
+            None => text.line(line).to_string().into(),
+        })
+    }
+
     fn result_row(&self, t: &Theme, l: Layout, ix: usize, cx: &mut Context<Self>) -> Stateful<Div> {
         let a = &self.assets()[self.hits[ix] as usize];
         let sel = self.selected == Some(ix);
@@ -2453,7 +2576,7 @@ impl Chomp {
                     .min_w_0()
                     .overflow_hidden()
                     .child(div().whitespace_nowrap().text_ellipsis().child(a.name.clone()))
-                    .child(ui::mono(t, a.dir.clone()).text_size(px(11.)).text_color(faint).whitespace_nowrap().text_ellipsis()),
+                    .child(ui::mono(t, self.found_line(self.hits[ix]).unwrap_or_else(|| a.dir.clone())).text_size(px(11.)).text_color(faint).whitespace_nowrap().text_ellipsis()),
             )
             .child(div().w(px(96.)).flex_none().flex().child(if a.modified {
                 ui::tag(t, tr("Modified"), if sel { t.text_on_light } else { t.accent })
@@ -4035,8 +4158,32 @@ fn empty(t: &Theme, icon: &'static str, title: &str, body: &str) -> Div {
 
 
 
+/// The start of the word before `at` (spaces before it skipped), for ctrl+left.
+fn word_start(q: &str, at: usize) -> usize {
+    let s = q[..at].trim_end();
+    s.rfind(' ').map_or(0, |i| i + 1)
+}
+
+/// The end of the word after `at` (spaces before it skipped), for ctrl+right.
+fn word_end(q: &str, at: usize) -> usize {
+    let rest = &q[at..];
+    let skip = rest.len() - rest.trim_start().len();
+    at + skip + rest[skip..].find(' ').unwrap_or(rest.len() - skip)
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn caret_jumps_by_words() {
+        let q = "texto: suspect  bicycle";
+        assert_eq!(super::word_start(q, q.len()), 16);
+        assert_eq!(super::word_start(q, 16), 7);
+        assert_eq!(super::word_start(q, 3), 0);
+        assert_eq!(super::word_end(q, 0), 6);
+        assert_eq!(super::word_end(q, 6), 14);
+        assert_eq!(super::word_end(q, 14), q.len());
+    }
+
     #[test]
     fn reads_bytes() {
         let b = [0x41, 0x00, 0x00, 0x80, 0x3f, 0, 0, 0];

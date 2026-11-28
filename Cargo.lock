@@ -923,6 +923,7 @@ version = "0.1.0"
 dependencies = [
  "bcdec_rs",
  "flate2",
+ "memchr",
  "rayon",
  "sha2 0.10.9",
  "tempfile",

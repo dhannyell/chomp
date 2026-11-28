@@ -74,3 +74,22 @@ pub fn width(panel: &str) -> Option<f32> {
 pub fn set_width(panel: &str, w: f32) -> std::io::Result<()> {
     set(&format!("width_{panel}"), &format!("{w:.0}"))
 }
+
+/// The languages whose strings the text search reads: `text_langs=american,brazilian`
+/// (or CHOMP_TEXT_LANGS; "all" for every one). By default English and the
+/// interface's language. Names the game does not have are left out, and with
+/// none left every language is read.
+pub fn text_langs() -> Vec<String> {
+    let v = std::env::var("CHOMP_TEXT_LANGS").ok().or_else(|| get("text_langs"));
+    match v.as_deref().map(str::trim) {
+        Some("all") => Vec::new(),
+        Some(list) if !list.is_empty() => list.split(',').map(|l| l.trim().to_lowercase()).filter(|l| !l.is_empty()).collect(),
+        _ => {
+            let mut l = vec!["american".to_string()];
+            if crate::i18n::lang() == crate::i18n::Lang::Pt {
+                l.push("brazilian".into());
+            }
+            l
+        }
+    }
+}
