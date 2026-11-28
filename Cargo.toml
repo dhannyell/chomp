@@ -22,3 +22,11 @@ opt-level = 3
 
 [profile.dev.package.chomp-gui]
 opt-level = 2
+
+[profile.dist]
+inherits = "release"
+debug = false
+strip = "symbols"
+opt-level = "z"
+lto = "thin"
+codegen-units = 1

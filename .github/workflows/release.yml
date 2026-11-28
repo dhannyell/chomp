@@ -1,0 +1,31 @@
+name: Build Windows release
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Install Rust for Windows x64
+        run: rustup toolchain install stable-x86_64-pc-windows-msvc --profile minimal
+
+      - name: Build the release executable
+        run: cargo +stable-x86_64-pc-windows-msvc build --locked --profile dist --target x86_64-pc-windows-msvc -p chomp-gui
+
+      - name: Attach the executable to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          $exe = 'target/x86_64-pc-windows-msvc/dist/chomp.exe'
+          Get-Item -LiteralPath $exe -ErrorAction Stop | Select-Object Name, Length
+          gh release upload --repo "$env:GITHUB_REPOSITORY" -- "$env:RELEASE_TAG" "$exe"
