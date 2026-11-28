@@ -77,6 +77,7 @@ impl Theme {
     pub fn kind_color(&self, kind: AssetKind) -> Hsla {
         match kind {
             AssetKind::Model => self.lavender,
+            AssetKind::Animation => rgb(0xf38cbd).into(),
             AssetKind::Texture => self.mint,
             AssetKind::Audio => self.gold,
             AssetKind::Video => rgb(0xff9a76).into(),
@@ -94,12 +95,14 @@ pub enum AssetKind {
     Video,
     Data,
     Archive,
+    Animation,
 }
 
 impl AssetKind {
     pub fn label(self) -> &'static str {
         match self {
             AssetKind::Model => tr("MODEL"),
+            AssetKind::Animation => tr("ANIMATION"),
             AssetKind::Texture => tr("TEXTURE"),
             AssetKind::Audio => tr("AUDIO"),
             AssetKind::Video => tr("VIDEO"),
@@ -111,6 +114,7 @@ impl AssetKind {
     pub fn icon(self) -> &'static str {
         match self {
             AssetKind::Model => "icons/cube.svg",
+            AssetKind::Animation => "icons/film.svg",
             AssetKind::Texture => "icons/image.svg",
             AssetKind::Audio => "icons/wave.svg",
             AssetKind::Video => "icons/film.svg",

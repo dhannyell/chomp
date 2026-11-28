@@ -183,6 +183,9 @@ pub struct Chomp {
     /// (started on the first model, kept for the next ones).
     model: Option<ModelView>,
     renderer: Option<chomp_render::Viewer>,
+    /// Clip, skeleton and model selected for animation preview.
+    anim_sources: [Option<u32>; 3],
+    anim_setup: bool,
     /// Pictures to take out of the window's atlas on the next frame.
     stale: Vec<Arc<RenderImage>>,
     extracting: usize,
@@ -262,6 +265,8 @@ impl Chomp {
             sounds: None,
             model: None,
             renderer: None,
+            anim_sources: [None; 3],
+            anim_setup: false,
             fullscreen: false,
             stale: Vec::new(),
             extracting: 0,
@@ -359,6 +364,7 @@ impl Chomp {
                         }
                         this.clear_thumbnails();
                         this.lib = Some(Arc::new(lib));
+                        this.anim_sources = [None; 3];
                         this.sync_mod_pictures();
                         this.refs = None;
                         this.start_refs(job, cx);
@@ -744,7 +750,7 @@ struct Preview {
     textures: Option<Arc<Vec<chomp_vfs::texture::Texture>>>,
 }
 
-const KINDS: [AssetKind; 6] = [AssetKind::Texture, AssetKind::Model, AssetKind::Audio, AssetKind::Video, AssetKind::Data, AssetKind::Archive];
+const KINDS: [AssetKind; 7] = [AssetKind::Texture, AssetKind::Model, AssetKind::Animation, AssetKind::Audio, AssetKind::Video, AssetKind::Data, AssetKind::Archive];
 
 /// The query's filter words, "type:texture" and "format:clip-dictionary",
 /// read in either language and written in the interface's.
@@ -777,6 +783,7 @@ fn kind_word(k: AssetKind) -> &'static str {
     match k {
         AssetKind::Texture => tr("texture"),
         AssetKind::Model => tr("model"),
+        AssetKind::Animation => tr("animation"),
         AssetKind::Audio => tr("audio"),
         AssetKind::Video => tr("video"),
         AssetKind::Data => tr("data"),
@@ -788,6 +795,7 @@ fn kind_of_word(w: &str) -> Option<AssetKind> {
     Some(match w {
         "texture" | "textura" => AssetKind::Texture,
         "model" | "modelo" => AssetKind::Model,
+        "animation" | "animacao" | "animação" => AssetKind::Animation,
         "audio" | "áudio" => AssetKind::Audio,
         "video" | "vídeo" => AssetKind::Video,
         "data" | "dados" => AssetKind::Data,
@@ -800,7 +808,7 @@ fn kind_of_word(w: &str) -> Option<AssetKind> {
 #[derive(Default)]
 struct Counts {
     /// Per type, in the scope, with the other filters.
-    kinds: [u32; 6],
+    kinds: [u32; 7],
     /// Per format family, in the scope, with the other filters.
     families: Vec<u32>,
     /// Running totals over the archive tree (an archive's subtree is a
@@ -845,6 +853,24 @@ impl Preview {
                         None => (None, None),
                     }
                 };
+                let (lines, note) = if a.format.contains("clip dictionary") {
+                    if whole {
+                        match chomp_vfs::animation::dictionary(&b) {
+                            Ok(dict) => {
+                                let mut result: Vec<SharedString> = vec![dict.name.into(), "".into()];
+                                for anim in dict.animations {
+                                    result.push(anim.name.into());
+                                    result.push(trf("{} frames · {} s · {} tracks · {} sequences", &[&anim.frames, &format!("{:.2}", anim.duration), &anim.tracks.len(), &anim.sequence_frames.len()]).into());
+                                    result.push("".into());
+                                }
+                                (Some(result), Some(tr("Animation details; use Animation setup to play").into()))
+                            }
+                            Err(_) => (None, Some(tr("Animation details could not be read; see Hex").into())),
+                        }
+                    } else {
+                        (None, Some(tr("Load the complete file to inspect animations").into()))
+                    }
+                } else { (lines, note) };
                 let picture = heightmap_picture(&b);
                 let (textures, lines, note) = if a.kind == AssetKind::Texture && whole {
                     match chomp_vfs::texture::dictionary(&b, a.size as usize) {
@@ -2478,6 +2504,7 @@ impl Chomp {
                             .text_ellipsis(),
                     ),
             )
+            .child(self.animation_setup(t, cx))
             .child(self.viewer_tabs(t, false, cx))
             .child(div().flex_1().min_h_0().flex().flex_col().px(px(16.)).py(px(12.)).child(self.viewer(t, l.detail - 32., false, cx)))
             .child(
@@ -2525,6 +2552,41 @@ impl Chomp {
                             .children(a.modified.then(|| ui::button(t, "revert", tr("Revert"), Variant::Ghost).flex_1())),
                     )
             })
+    }
+
+    fn animation_setup(&self, t: &Theme, cx: &mut Context<Self>) -> Div {
+        let labels = [tr("Animation"), tr("Skeleton"), tr("Model")];
+        let selected = self.current_id();
+        let clip = self.current().is_some_and(|a| a.format.contains("clip dictionary"));
+        let skeleton_candidate = self.current().is_some_and(|a| a.format.contains("fragment") || a.format.contains("drawable"));
+        let model_candidate = self.current().is_some_and(|a| a.kind == AssetKind::Model || a.format.contains("resource 0x4 "));
+        let names: Vec<SharedString> = self.anim_sources.iter().enumerate().map(|(i, id)| {
+            let name = id.and_then(|id| self.lib.as_ref()?.assets.get(id as usize)).map(|a| format!("{} · {}", a.name, a.dir)).unwrap_or_else(|| tr("Not selected").to_string());
+            format!("{}: {}", labels[i], name).into()
+        }).collect();
+        let set = |index: usize, label: &'static str, id: &'static str, cx: &mut Context<Self>| {
+            ui::button(t, id, label, Variant::Secondary).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                this.anim_sources[index] = selected;
+                cx.notify();
+            }))
+        };
+        div().px(px(16.)).pt(px(8.))
+            .when(clip, |d| d.child(ui::button(t, "animation-quick", tr("Quick preview · human reference"), Variant::Primary)
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.start_reference_animation(cx))))
+                .child(div().text_size(px(11.)).text_color(t.text_faint).child(tr("For compatible human animations; reference assets are loaded from your game."))))
+            .child(ui::button(t, "animation-setup-toggle", if self.anim_setup { tr("Animation setup ▴") } else { tr("Animation setup ▾") }, Variant::Ghost)
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| { this.anim_setup = !this.anim_setup; cx.notify(); })))
+            .when(self.anim_setup, |d| d
+                .child(div().mt(px(4.)).text_size(px(11.)).text_color(t.text_faint).child(tr("Select each resource in the results, then assign it below.")))
+                .children(names.into_iter().map(|name| div().text_size(px(11.)).text_color(t.text_muted).overflow_hidden().whitespace_nowrap().text_ellipsis().child(name)))
+                .child(div().mt(px(6.)).flex().gap(px(4.))
+                    .when(clip, |d| d.child(set(0, tr("Use as animation"), "animation-set-clip", cx)))
+                    .when(skeleton_candidate, |d| d.child(set(1, tr("Use as skeleton"), "animation-set-skeleton", cx))))
+                .child(div().mt(px(4.)).flex().gap(px(4.))
+                    .when(model_candidate, |d| d.child(set(2, tr("Use as model"), "animation-set-model", cx)))
+                    .when(self.anim_sources.iter().all(Option::is_some), |d| d.child(ui::button(t, "animation-open", tr("Play animation"), Variant::Primary)
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.start_animation(cx))))))
+            )
     }
 
     fn extract_button(&self, t: &Theme, cx: &mut Context<Self>) -> Stateful<Div> {
@@ -3255,6 +3317,8 @@ struct ModelView {
     image: Option<Arc<RenderImage>>,
     /// GPU time of the shown picture.
     ms: f32,
+    playback: Option<crate::animation_playback::Playback>,
+    playback_error: Option<String>,
     /// Why nothing can be drawn.
     error: Option<SharedString>,
     /// Where the picture was laid out, the window's scale and the background.
@@ -3321,7 +3385,7 @@ const MODEL_TEXTURE_SIDE: u32 = 2048;
 /// A material's color texture: the first of its textures stored in sRGB.
 /// The others are normals and packed masks, not color; a material without
 /// one takes its color from elsewhere (its parameters).
-fn color_texture(
+pub(crate) fn color_texture(
     lib: &Library,
     ttdb: &chomp_vfs::ttdb::Database,
     slots: &[u64],
@@ -3380,6 +3444,8 @@ impl Chomp {
             sent: None,
             image: None,
             ms: 0.,
+            playback: None,
+            playback_error: None,
             error: None,
             area: area.clone(),
             drag: None,
@@ -3420,6 +3486,53 @@ impl Chomp {
         .detach();
     }
 
+    fn start_reference_animation(&mut self, cx: &mut Context<Self>) {
+        let (Some(clip), Some(lib)) = (self.current_id(), self.lib.as_ref()) else { return };
+        if let Some((skeleton, model)) = crate::animation_playback::human_reference(lib) {
+            self.anim_sources = [Some(clip), Some(skeleton), Some(model)];
+            self.start_animation(cx);
+        } else {
+            self.say(tr("Human reference assets not found in this installation"), cx);
+        }
+    }
+
+    fn start_animation(&mut self, cx: &mut Context<Self>) {
+        let (Some(id), Some(lib), [Some(clip), Some(skeleton), Some(model)]) = (self.current_id(), self.lib.clone(), self.anim_sources) else { return };
+        self.clear_media();
+        self.detail_tab = 0;
+        self.anim_setup = false;
+        let area = Rc::new(Cell::new(Default::default()));
+        self.model = Some(ModelView {
+            id, info: None, shown: 0,
+            view: chomp_render::View { zoom: 1.5, ..Default::default() },
+            sent: None, image: None, ms: 0., playback: None, playback_error: None,
+            error: None, area: area.clone(), drag: None, textures: Vec::new(), tex_sel: 0,
+        });
+        cx.spawn(async move |this, cx| {
+            let loaded = cx.background_executor().spawn(async move { crate::animation_playback::load(&lib, [clip, skeleton, model]) }).await;
+            let ok = this.update(cx, |this, cx| {
+                let Some(m) = this.model.as_mut().filter(|m| Rc::ptr_eq(&m.area, &area)) else { return false };
+                let ok = loaded.is_ok();
+                match loaded {
+                    Ok((model, player)) => {
+                        m.info = Some(Ok((model.positions.len(), model.indices.len()/3, model.parts.len())));
+                        m.shown = this.renderer.get_or_insert_with(chomp_render::Viewer::new).show(model);
+                        m.playback = Some(player);
+                    }
+                    Err(e) => m.info = Some(Err(tr_error(&e).into())),
+                }
+                cx.notify(); ok
+            }).unwrap_or(false);
+            if !ok { return; }
+            loop {
+                cx.background_executor().timer(std::time::Duration::from_millis(8)).await;
+                if !this.update(cx, |this, cx| {
+                    this.model.as_ref().is_some_and(|m| Rc::ptr_eq(&m.area, &area)) && this.poll_model(id, cx)
+                }).unwrap_or(false) { break; }
+            }
+        }).detach();
+    }
+
     /// Sends the view if it changed and takes a new picture; false once the
     /// model is no longer shown.
     fn poll_model(&mut self, id: u32, cx: &mut Context<Self>) -> bool {
@@ -3435,6 +3548,18 @@ impl Chomp {
             m.sent = Some(v);
         }
         let mut changed = false;
+        if let Some(player) = m.playback.as_mut() {
+            let mut state = player.latest.lock().unwrap();
+            if state.error.is_some() { player.paused = true; }
+            if let Some(pose) = state.pose.take() {
+                r.pose(m.shown, pose);
+                changed = true;
+            }
+            if state.error != m.playback_error {
+                m.playback_error = state.error.clone();
+                changed = true;
+            }
+        }
         if let Some(f) = r.take_frame().filter(|f| f.model == m.shown)
             && let Some(img) = image::RgbaImage::from_raw(f.width, f.height, f.bgra)
         {
@@ -3579,6 +3704,17 @@ impl Chomp {
                     )
                     .child(div().flex_1().text_size(px(11.)).text_color(t.text_faint).child(tr("Drag to turn · right-drag to move · wheel to zoom"))),
             )
+            .children(m.playback.as_ref().map(|player| {
+                let state = player.latest.lock().unwrap();
+                let label: SharedString = if let Some(error) = &state.error { tr_error(error).into() } else { format!("{}  ·  {:.1} / {:.1} s", state.name, state.time, state.duration).into() };
+                div().flex().flex_col().gap(px(4.))
+                    .child(div().text_size(px(11.)).text_color(if state.error.is_some() { t.danger } else { t.text_muted }).overflow_hidden().whitespace_nowrap().text_ellipsis().child(label))
+                    .child(div().flex().gap(px(6.))
+                        .child(ui::button(t, "animation-pause", if player.paused { tr("Resume") } else { tr("Pause") }, Variant::Secondary)
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| { if let Some(p) = this.model.as_mut().and_then(|m| m.playback.as_mut()) { p.toggle(); cx.notify(); } })))
+                        .child(ui::button(t, "animation-next", tr("Next animation"), Variant::Ghost)
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| { if let Some(p) = this.model.as_ref().and_then(|m| m.playback.as_ref()) { p.next(); cx.notify(); } }))))
+            }))
             .child(
                 ui::mono(t, trf("{} vertices · {} triangles · {} parts · {} ms", &[&group(verts), &group(tris), &group(parts), &dec(m.ms as f64, 1)]))
                     .text_size(px(11.))

@@ -2,6 +2,7 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod animation_playback;
 mod app;
 mod assets;
 mod data;

@@ -12,6 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 gpui.workspace = true
+glam = "0.34"
 chomp-vfs = { path = "../chomp-vfs" }
 chomp-render = { path = "../chomp-render" }
 # Bink 2 video and audio (Apache-2.0), pinned.

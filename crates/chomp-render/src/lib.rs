@@ -8,6 +8,8 @@
 //! the latest request when several arrive meanwhile, and leaves the newest
 //! picture for the UI to take. The UI thread never waits on the GPU.
 
+pub mod skin;
+
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 
@@ -103,6 +105,7 @@ pub struct Frame {
 
 enum Cmd {
     Show(u64, Arc<Model>),
+    Pose(u64, Arc<skin::Deformed>),
     Clear,
     View(View),
 }
@@ -143,6 +146,12 @@ impl Viewer {
         self.next
     }
 
+    /// Updates vertices of the shown model without re-uploading materials or indices.
+    /// Poses for an old model or with a different vertex count are ignored.
+    pub fn pose(&self, model: u64, pose: Arc<skin::Deformed>) {
+        let _ = self.tx.send(Cmd::Pose(model, pose));
+    }
+
     /// Frees the shown model.
     pub fn clear(&self) {
         let _ = self.tx.send(Cmd::Clear);
@@ -167,14 +176,22 @@ fn run(rx: Receiver<Cmd>, shared: Arc<Mutex<Shared>>) {
     let mut gpu: Option<Gpu> = None;
     let mut model: Option<(u64, Arc<Model>)> = None;
     let mut view: Option<View> = None;
+    let mut pending_pose: Option<Arc<skin::Deformed>> = None;
     let mut drawn: Option<(u64, View)> = None;
     while let Ok(first) = rx.recv() {
         for cmd in std::iter::once(first).chain(rx.try_iter()) {
             match cmd {
                 Cmd::Show(id, m) => {
                     model = Some((id, m));
+                    pending_pose = None;
                 }
-                Cmd::Clear => model = None,
+                Cmd::Pose(id, pose) => {
+                    if model.as_ref().is_some_and(|(shown, m)| *shown == id && pose.positions.len() == m.positions.len() && pose.normals.len() == m.positions.len()) {
+                        pending_pose = Some(pose);
+                        drawn = None;
+                    }
+                }
+                Cmd::Clear => { model = None; pending_pose = None; },
                 Cmd::View(v) => view = Some(v),
             }
         }
@@ -200,6 +217,9 @@ fn run(rx: Receiver<Cmd>, shared: Arc<Mutex<Shared>>) {
         let g = gpu.as_mut().unwrap();
         if g.mesh.as_ref().is_none_or(|(mid, _)| mid != id) {
             g.upload(*id, m);
+        }
+        if let Some(pose) = pending_pose.take() {
+            g.update_pose(m, &pose);
         }
         let t = std::time::Instant::now();
         let bgra = g.draw(m, &v);
@@ -449,7 +469,7 @@ impl Gpu {
         let vbuf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("vertices"),
             contents: bytemuck::cast_slice(if verts.is_empty() { &EMPTY[..] } else { &verts[..] }),
-            usage: wgpu::BufferUsages::VERTEX,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
         });
         let ibuf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("indices"),
@@ -477,6 +497,24 @@ impl Gpu {
             .collect();
         let plain = self.tint(CLAY, None);
         self.mesh = Some((id, Mesh { vbuf, ibuf, parts, plain, sphere: m.sphere() }));
+    }
+
+    fn update_pose(&mut self, model: &Model, pose: &skin::Deformed) {
+        let Some((_, mesh)) = self.mesh.as_mut() else { return };
+        if pose.positions.is_empty() { return; }
+        let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
+        for p in &pose.positions {
+            let p = Vec3::from(*p);
+            lo = lo.min(p);
+            hi = hi.max(p);
+        }
+        mesh.sphere.0 = (lo + hi) / 2.;
+        let vertices: Vec<Vertex> = pose.positions.iter().enumerate().map(|(i, p)| Vertex {
+            pos: *p,
+            normal: pose.normals[i],
+            uv: model.uvs.get(i).copied().unwrap_or_default(),
+        }).collect();
+        self.queue.write_buffer(&mesh.vbuf, 0, bytemuck::cast_slice(&vertices));
     }
 
     fn target(&mut self, w: u32, h: u32) {
@@ -710,5 +748,17 @@ mod tests {
         let at = |x: usize, y: usize| &f.bgra[(y * 64 + x) * 4..][..4];
         assert!(at(32, 24).iter().take(3).any(|&c| c > 40), "center: {:?}", at(32, 24));
         assert_eq!(&at(1, 1)[..3], &[0, 0, 0]);
+        v.pose(id, Arc::new(skin::Deformed {
+            positions: vec![[-0.3, 0., -1.], [1.7, 0., -1.], [0.7, 0., 1.5]],
+            normals: vec![[0., -1., 0.]; 3],
+        }));
+        let t = std::time::Instant::now();
+        let moved = loop {
+            if let Some(f) = v.take_frame() { break f; }
+            assert!(t.elapsed().as_secs() <= 20, "pose was not rendered");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        assert_eq!(moved.model, id);
+        assert_ne!(moved.bgra, f.bgra, "pose should change the rendered picture");
     }
 }

@@ -5,6 +5,7 @@
 //! Unsigned archives carry a plaintext index. For signed ones Chomp reads a
 //! plaintext copy of the index the user provides (see [`Captures`]); it does
 //! not decrypt archives itself.
+pub mod animation;
 pub mod awc;
 mod payload_cache;
 pub mod encode;

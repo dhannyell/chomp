@@ -196,6 +196,8 @@ pub struct Layout {
     /// The drawable's offset and its u64 at 0x18 (a skeleton, when set).
     pub drawable: usize,
     pub skeleton: u64,
+    /// The model containing this geometry and its bone palette.
+    pub model: usize,
     /// The geometry, its vertex buffer, its index buffer reference
     /// ({u64 index buffer, u16 meshlets, u16 triangles, u32 meshlet
     /// vertices << 8}) and index buffer.
@@ -237,7 +239,7 @@ fn layout_at(r: &Res, d: usize) -> Result<Vec<Layout>, String> {
             for (k, s) in slots.iter_mut().enumerate() {
                 *s = r.u32(vertices + 4 * k).unwrap_or(0);
             }
-            out.push(Layout { drawable: d, skeleton: r.u64(d + 0x18).unwrap_or(0), geometry: at, vertex_buffer: vb, index_ref: ibr, index_buffer: ib, vertices, index, slots });
+            out.push(Layout { drawable: d, model: m, skeleton: r.u64(d + 0x18).unwrap_or(0), geometry: at, vertex_buffer: vb, index_ref: ibr, index_buffer: ib, vertices, index, slots });
         }
     }
     Ok(out)

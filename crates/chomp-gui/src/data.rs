@@ -149,7 +149,7 @@ impl Library {
                     format_id: *format_id,
                     dir: archive_labels[i.archive as usize].clone(),
                     archive: i.archive,
-                    kind: kind(i.kind),
+                    kind: asset_kind(i.kind, format),
                     size: i.size,
                     stored: i.stored,
                     offset: i.offset,
@@ -192,7 +192,10 @@ impl Library {
     }
 }
 
-fn kind(k: Kind) -> AssetKind {
+fn asset_kind(k: Kind, format: &str) -> AssetKind {
+    if matches!(k, Kind::Data) && format.contains("clip dictionary") && family(format) == "clip dictionary" {
+        return AssetKind::Animation;
+    }
     match k {
         Kind::Archive => AssetKind::Archive,
         Kind::Video => AssetKind::Video,
@@ -249,6 +252,15 @@ pub fn human_size(b: u64) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn animation_kind_uses_indexed_format() {
+        use super::{asset_kind, AssetKind, Kind};
+        assert_eq!(asset_kind(Kind::Data, "resource · clip dictionary v1"), AssetKind::Animation);
+        assert_eq!(asset_kind(Kind::Data, "zlib · resource · clip dictionary v2"), AssetKind::Animation);
+        assert_eq!(asset_kind(Kind::Data, "resource · drawable v1"), AssetKind::Data);
+        assert_eq!(asset_kind(Kind::Model, "resource · clip dictionary v1"), AssetKind::Model);
+    }
+
     #[test]
     fn families() {
         for (f, want) in [

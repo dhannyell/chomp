@@ -897,6 +897,7 @@ dependencies = [
  "chomp-vfs",
  "cpal",
  "flate2",
+ "glam",
  "gpui",
  "image",
  "memmap2",
