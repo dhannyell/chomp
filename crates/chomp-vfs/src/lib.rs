@@ -6,6 +6,7 @@
 //! plaintext copy of the index the user provides (see [`Captures`]); it does
 //! not decrypt archives itself.
 pub mod awc;
+mod payload_cache;
 pub mod encode;
 pub mod gltf;
 pub mod mesh;
@@ -22,6 +23,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use rayon::prelude::*;
@@ -315,6 +317,7 @@ pub fn normalize_path(line: &str) -> Option<String> {
 // ------------------------------------------------------------ the index
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+#[repr(u8)]
 pub enum Kind {
     Archive,
     Video,
@@ -396,19 +399,38 @@ pub fn index(install: &Install, captures: &Captures) -> Index {
 /// Opens the installation using available name dictionaries. Suitable for
 /// interactive loading, where generating a dictionary would delay browsing.
 pub fn index_with_saved_names(install: &Install, captures: &Captures) -> Index {
+    index_cancellable(install, captures, &AtomicBool::new(false)).expect("uncancelled index")
+}
+
+/// Returns no catalog if cancellation is requested while reading the archives.
+pub fn index_cancellable(install: &Install, captures: &Captures, cancelled: &AtomicBool) -> Option<Index> {
+    if cancelled.load(Ordering::Relaxed) {
+        return None;
+    }
     let t = Instant::now();
     let names = Names::load(&Names::default_dirs());
+    let capture_stamp = payload_cache::capture_stamp(captures);
     let parts: Vec<(Vec<ArchiveNode>, Vec<Item>)> = install
         .archives
         .par_iter()
         .enumerate()
         .map(|(fi, rel)| {
-            let mut w = Walker { captures, names: &names, file: fi as u32, archives: Vec::new(), items: Vec::new() };
+            if cancelled.load(Ordering::Relaxed) {
+                return (Vec::new(), Vec::new());
+            }
+            let mut w = Walker { captures, names: &names, cancelled, formats: Default::default(), file: fi as u32, archives: Vec::new(), items: Vec::new() };
             let name = rel.to_string_lossy().replace('\\', "/");
-            match File::open(install.root.join(rel)) {
+            let path = install.root.join(rel);
+            match File::open(&path) {
                 Ok(f) => {
-                    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
-                    w.archive(&f, 0, len, name.clone(), name, None, 0);
+                    let metadata = f.metadata().ok();
+                    if let Some(m) = &metadata {
+                        w.formats = payload_cache::Cache::open(&path, m, capture_stamp);
+                    }
+                    w.archive(&f, 0, metadata.map_or(0, |m| m.len()), name.clone(), name, None, 0);
+                    if !cancelled.load(Ordering::Relaxed) && w.archives.iter().all(|a| matches!(a.status, Status::Ok)) {
+                        w.formats.finish();
+                    }
                 }
                 Err(e) => w.archives.push(ArchiveNode {
                     name: name.clone(),
@@ -425,9 +447,15 @@ pub fn index_with_saved_names(install: &Install, captures: &Captures) -> Index {
             (w.archives, w.items)
         })
         .collect();
+    if cancelled.load(Ordering::Relaxed) {
+        return None;
+    }
     let mut archives = Vec::new();
     let mut items = Vec::new();
     for (a, mut it) in parts {
+        if cancelled.load(Ordering::Relaxed) {
+            return None;
+        }
         let shift = archives.len() as u32;
         archives.extend(a.into_iter().map(|mut n| {
             n.parent = n.parent.map(|p| p + shift);
@@ -438,19 +466,21 @@ pub fn index_with_saved_names(install: &Install, captures: &Captures) -> Index {
         }
         items.append(&mut it);
     }
-    Index {
+    Some(Index {
         root: install.root.clone(),
         files: install.archives.clone(),
         archives,
         items,
         captures: captures.len(),
         millis: t.elapsed().as_secs_f64() * 1000.,
-    }
+    })
 }
 
 struct Walker<'a> {
     captures: &'a Captures,
     names: &'a Names,
+    cancelled: &'a AtomicBool,
+    formats: payload_cache::Cache,
     file: u32,
     archives: Vec<ArchiveNode>,
     items: Vec<Item>,
@@ -461,6 +491,9 @@ const MAX_DEPTH: u32 = 6;
 impl Walker<'_> {
     #[allow(clippy::too_many_arguments)]
     fn archive(&mut self, f: &File, base: u64, bytes: u64, name: String, path: String, parent: Option<u32>, depth: u32) {
+        if self.cancelled.load(Ordering::Relaxed) {
+            return;
+        }
         let me = self.archives.len() as u32;
         self.archives.push(ArchiveNode { name, path: path.clone(), parent, depth, bytes, entries: 0, status: Status::Ok, hash: None, hash64: None });
         let mut h = [0u8; HEADER];
@@ -486,6 +519,9 @@ impl Walker<'_> {
         };
         self.archives[me as usize].entries = rows.len() as u32;
         for (i, r) in rows.iter().enumerate() {
+            if self.cancelled.load(Ordering::Relaxed) {
+                return;
+            }
             if !r.has_location {
                 continue;
             }
@@ -496,15 +532,17 @@ impl Walker<'_> {
                 (None, None, None) => format!("#{i}"),
             };
             let at = base + r.offset;
-            let (mut kind, mut format, nested) = sniff(f, at, r.stored);
+            let (mut kind, mut format, nested) = self.formats.classify(f, at, r.stored);
             if r.tag != 0 && format.ends_with("00000000") {
                 (kind, format) = resource(r.tag, r.flags);
             }
-            if nested && depth < MAX_DEPTH {
+            if nested && depth < MAX_DEPTH && !self.cancelled.load(Ordering::Relaxed) {
                 let child = self.archives.len();
                 self.archive(f, at, r.stored, name.clone(), format!("{path}/{name}"), Some(me), depth + 1);
-                self.archives[child].hash = r.hash;
-                self.archives[child].hash64 = r.hash64;
+                if let Some(node) = self.archives.get_mut(child) {
+                    node.hash = r.hash;
+                    node.hash64 = r.hash64;
+                }
             }
             self.items.push(Item { name, hash: r.hash, hash64: r.hash64, archive: me, file: self.file, offset: at, stored: r.stored, size: r.size, kind, format });
         }
@@ -575,13 +613,13 @@ fn sniff(f: &File, at: u64, stored: u64) -> (Kind, String, bool) {
     if rpf9::is_rpf9(b) {
         return (Kind::Archive, "RPF9".into(), true);
     }
-    if &b[..3] == b"KB2" {
+    if b.starts_with(b"KB2") {
         return (Kind::Video, "Bink 2".into(), false);
     }
-    if &b[..4] == b"SGD5" {
+    if b.starts_with(b"SGD5") {
         return (Kind::Data, "SGD5".into(), false);
     }
-    if b[0] == 0x78 && u16::from_be_bytes([b[0], b[1]]) % 31 == 0 {
+    if b.starts_with(b"\x78") && is_zlib(b) {
         let mut out = [0u8; 64];
         let mut z = flate2::Decompress::new(true);
         let _ = z.decompress(b, &mut out, flate2::FlushDecompress::None);

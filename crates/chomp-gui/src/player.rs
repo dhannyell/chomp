@@ -12,20 +12,22 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 
 /// The video's bytes: mapped from the archive when stored as is, else decoded.
 pub enum Source {
-    Mapped { map: memmap2::Mmap, start: usize, len: usize },
+    Mapped(memmap2::Mmap),
     Owned(Vec<u8>),
 }
 
 impl Source {
     /// Maps `len` bytes at `offset` of `file`; plain stored payloads only.
     pub fn open(file: &std::path::Path, offset: u64, stored: u64, size: u64) -> Result<Self, String> {
-        if stored >= size {
+        if stored >= size && size >= 3 && let Ok(len) = usize::try_from(size) {
             let f = std::fs::File::open(file).map_err(|e| e.to_string())?;
-            // SAFETY: the game files are read-only for us; nothing truncates them while mapped.
-            let map = unsafe { memmap2::Mmap::map(&f) }.map_err(|e| e.to_string())?;
-            let (start, len) = (offset as usize, size as usize);
-            if map.get(start..start + len).is_some_and(|b| b.starts_with(b"KB2")) {
-                return Ok(Self::Mapped { map, start, len });
+            let in_file = offset.checked_add(size).is_some_and(|end| f.metadata().is_ok_and(|m| end <= m.len()));
+            if in_file {
+                // SAFETY: the game files are read-only for us; nothing truncates them while mapped.
+                let mapped = unsafe { memmap2::MmapOptions::new().offset(offset).len(len).map(&f) };
+                if let Ok(map) = mapped && map.starts_with(b"KB2") {
+                    return Ok(Self::Mapped(map));
+                }
             }
         }
         let raw = chomp_vfs::read_stored(file, offset, stored).map_err(|e| tr_error(&e.to_string()))?;
@@ -34,7 +36,7 @@ impl Source {
 
     fn bytes(&self) -> &[u8] {
         match self {
-            Self::Mapped { map, start, len } => &map[*start..*start + *len],
+            Self::Mapped(map) => map,
             Self::Owned(v) => v,
         }
     }
@@ -341,6 +343,9 @@ fn run(source: &Source, s: &Arc<Shared>) -> Result<(), String> {
                 break;
             }
             std::thread::sleep(Duration::from_millis(2));
+        }
+        if s.stop.load(Relaxed) {
+            break;
         }
         if s.seek.load(Relaxed) >= 0 {
             continue;

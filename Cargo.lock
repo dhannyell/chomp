@@ -896,6 +896,7 @@ dependencies = [
  "chomp-render",
  "chomp-vfs",
  "cpal",
+ "flate2",
  "gpui",
  "image",
  "memmap2",
@@ -922,6 +923,7 @@ dependencies = [
  "bcdec_rs",
  "flate2",
  "rayon",
+ "tempfile",
  "zopfli",
 ]
 

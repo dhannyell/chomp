@@ -45,7 +45,7 @@ impl Chomp {
             this.update(cx, |this, cx| match r {
                 Ok(scaled) => {
                     this.modpack.set(t.hash, path);
-                    this.mod_changed(t.hash, cx);
+                    this.mod_changed(cx);
                     let msg: String = if scaled { trf("Texture replaced · the picture was scaled to {}", &[&format!("{}x{}", t.width, t.height)]) } else { tr("Texture replaced").into() };
                     this.say(msg, cx);
                 }
@@ -58,19 +58,18 @@ impl Chomp {
 
     fn revert_texture(&mut self, hash: u64, cx: &mut Context<Self>) {
         self.modpack.remove(hash);
-        self.mod_changed(hash, cx);
+        self.mod_changed(cx);
         self.say(tr("Texture back to the game's"), cx);
     }
 
     /// Saves the mod, and shows the change in the 3D view.
-    fn mod_changed(&mut self, hash: u64, cx: &mut Context<Self>) {
+    fn mod_changed(&mut self, cx: &mut Context<Self>) {
         if let Err(e) = self.modpack.save() {
             self.say(trf("Could not save the mod: {}", &[&e.to_string()]), cx);
         }
         self.built = None;
         self.sync_mod_pictures();
         if let Some(lib) = self.lib.clone() {
-            lib.model_textures.lock().unwrap().remove(&hash);
             if let Some(m) = self.model.as_ref() {
                 let (id, view, sel) = (m.id, m.view, m.tex_sel);
                 self.drop_model();

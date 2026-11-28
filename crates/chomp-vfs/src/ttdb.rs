@@ -343,6 +343,11 @@ impl Database {
         Database { stores: files.into_iter().map(|p| (p, OnceLock::new())).collect() }
     }
 
+    /// Shares the list of paths without keeping previously opened stores alive.
+    pub fn unopened(&self) -> Self {
+        Self { stores: self.stores.iter().map(|(path, _)| (path.clone(), OnceLock::new())).collect() }
+    }
+
     pub fn files(&self) -> usize {
         self.stores.len()
     }

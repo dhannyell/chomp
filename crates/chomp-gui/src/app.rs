@@ -1,13 +1,14 @@
 //! The window: titlebar, rail, current screen and the prompt bar.
 
 use std::cell::Cell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyElement, App, Bounds, ClickEvent, Corners, Pixels, RenderImage, canvas, point, relative, size, Context, Div, FocusHandle, FontWeight, Image, ImageFormat, KeyBinding, KeyDownEvent,
+    Animation, AnimationExt, AnyElement, App, Bounds, ClickEvent, Corners, Pixels, RenderImage, canvas, point, relative, size, Context, Div, FocusHandle, FontWeight, Image, ImageFormat, KeyBinding, KeyDownEvent,
     ScrollStrategy, SharedString, Stateful, UniformListScrollHandle, Window, WindowControlArea, actions, div, img,
     prelude::*, px, uniform_list,
 };
@@ -24,6 +25,7 @@ use crate::ui::{self, Variant};
 use crate::mods::Mod;
 
 mod mods_ui;
+mod thumbnails;
 
 actions!(chomp, [SelectPrev, SelectNext, PageUp, PageDown, FocusSearch, Escape, Open, Replace, Extract, FindInGame, TogglePlay, ToggleFullscreen, PrevSound, NextSound]);
 
@@ -59,10 +61,16 @@ enum Screen {
     Settings,
 }
 
-const ROW_H: f32 = 44.;
 /// The grid's cells.
-const CELL_W: f32 = 168.;
-const CELL_H: f32 = 158.;
+const THUMB_SIZES: [(&str, f32, f32, f32, f32); 4] = [
+    ("Small", 26., 36., 130., 120.),
+    ("Medium", 36., 44., 168., 158.),
+    ("Large", 62., 58., 220., 196.),
+    ("Extra large", 96., 80., 282., 242.),
+];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SortBy { Archive, Name, Size }
 /// The handles between panels.
 const SPLIT: f32 = 5.;
 const RAIL: f32 = 56.;
@@ -141,11 +149,16 @@ impl Layout {
     }
 }
 
+struct Indexing {
+    dir: std::path::PathBuf,
+    cancelled: Arc<AtomicBool>,
+}
+
 pub struct Chomp {
     screen: Screen,
     icon: Arc<Image>,
     lib: Option<Arc<Library>>,
-    loading: bool,
+    indexing: Option<Indexing>,
     query: String,
     hits: Vec<u32>,
     selected: Option<usize>,
@@ -159,6 +172,7 @@ pub struct Chomp {
     /// Decoded start of the selected entry, by asset index.
     preview: Option<(u32, Preview)>,
     preview_for: Option<u32>,
+    preview_generation: u64,
     /// The selected video's player and its latest picture.
     /// The video fills the window (and the screen).
     fullscreen: bool,
@@ -184,8 +198,14 @@ pub struct Chomp {
     cols: usize,
     /// Results as a grid of cards instead of a list.
     grid: bool,
+    list_size: usize,
+    grid_size: usize,
+    sort_by: SortBy,
+    sort_descending: bool,
+    thumbnails: thumbnails::Thumbnails,
     /// The format menu is open.
     formats_open: bool,
+    view_options_open: bool,
     /// The texture shown from the selected dictionary.
     tex: Option<TexView>,
     /// Which entries cite which, once found.
@@ -223,7 +243,7 @@ impl Chomp {
             screen,
             icon: Arc::new(Image::from_bytes(ImageFormat::Svg, app_icon().to_vec())),
             lib: None,
-            loading: true,
+            indexing: None,
             // CHOMP_QUERY starts with a search (development).
             query: std::env::var("CHOMP_QUERY").unwrap_or_default(),
             hits: Vec::new(),
@@ -237,6 +257,7 @@ impl Chomp {
             detail_tab: 0,
             preview: None,
             preview_for: None,
+            preview_generation: 0,
             video: None,
             sounds: None,
             model: None,
@@ -252,7 +273,13 @@ impl Chomp {
             drag: None,
             cols: 1,
             grid: false,
+            list_size: 1,
+            grid_size: 1,
+            sort_by: SortBy::Archive,
+            sort_descending: false,
+            thumbnails: Default::default(),
             formats_open: false,
+            view_options_open: false,
             tex: None,
             refs: None,
             refs_busy: false,
@@ -269,8 +296,6 @@ impl Chomp {
         };
         if let Some(dir) = start {
             me.open_folder(dir, false, cx);
-        } else {
-            me.loading = false;
         }
         me
     }
@@ -291,29 +316,48 @@ impl Chomp {
         .detach();
     }
 
+    fn cancel_indexing(&mut self, cx: &mut Context<Self>) {
+        if let Some(job) = self.indexing.take() {
+            job.cancelled.store(true, Ordering::Relaxed);
+            cx.notify();
+        }
+    }
+
     /// Indexes `dir` off the UI thread; `remember` saves it for the next run.
     fn open_folder(&mut self, dir: std::path::PathBuf, remember: bool, cx: &mut Context<Self>) {
-        self.loading = true;
+        self.cancel_indexing(cx);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        self.indexing = Some(Indexing { dir: dir.clone(), cancelled: cancelled.clone() });
         self.folder_error = None;
         cx.notify();
         cx.spawn(async move |this, cx| {
+            let cancel_worker = cancelled.clone();
             let lib = cx
                 .background_executor()
                 .spawn(async move {
                     let install = chomp_vfs::open_install(&dir)?;
                     let caps = chomp_vfs::Captures::load(&chomp_vfs::Captures::default_dirs());
-                    let ix = chomp_vfs::index_with_saved_names(&install, &caps);
-                    if remember {
-                        let _ = settings::set_game_dir(&install.root);
-                    }
+                    let Some(ix) = chomp_vfs::index_cancellable(&install, &caps, &cancel_worker) else {
+                        return Ok::<_, String>(None);
+                    };
                     let job = chomp_vfs::refs::Job::new(&ix);
-                    Ok::<_, String>((Library::build(install, ix), job))
+                    if cancel_worker.load(Ordering::Relaxed) {
+                        return Ok(None);
+                    }
+                    Ok(Some((Library::build(install, ix), job)))
                 })
                 .await;
             this.update(cx, |this, cx| {
-                this.loading = false;
+                if !this.indexing.as_ref().is_some_and(|job| Arc::ptr_eq(&job.cancelled, &cancelled)) {
+                    return;
+                }
+                this.indexing = None;
                 match lib {
-                    Ok((lib, job)) => {
+                    Ok(Some((lib, job))) => {
+                        if remember {
+                            let _ = settings::set_game_dir(&lib.install.root);
+                        }
+                        this.clear_thumbnails();
                         this.lib = Some(Arc::new(lib));
                         this.sync_mod_pictures();
                         this.refs = None;
@@ -322,9 +366,18 @@ impl Chomp {
                         this.tree_sel = None;
                         this.expanded.clear();
                         this.set_preview(None, cx);
+                        // A fresh catalog may reuse the same entry IDs.
+                        this.clear_media();
+                        this.renderer = None;
+                        this.preview_generation = this.preview_generation.wrapping_add(1);
                         this.preview_for = None;
                     }
-                    Err(e) => this.folder_error = Some(tr_error(&e).into()),
+                    Ok(None) => {}
+                    Err(e) => {
+                        let error: SharedString = tr_error(&e).into();
+                        this.folder_error = Some(error.clone());
+                        this.say(error, cx);
+                    }
                 }
                 this.refilter();
                 // CHOMP_EXTRACT=1 extracts the first result once loaded (development).
@@ -439,6 +492,7 @@ impl Chomp {
             }
             counts.tree = Some(run);
         }
+        self.sort_hits(&mut hits);
         self.hits = hits;
         self.counts = counts;
         self.filter_ms = t.elapsed().as_secs_f64() * 1000.;
@@ -468,8 +522,37 @@ impl Chomp {
     }
 
     /// Cards a grid row holds at the list's width.
+    fn sort_hits(&self, hits: &mut [u32]) {
+        let assets = self.assets();
+        match self.sort_by {
+            SortBy::Archive => hits.sort_unstable(),
+            order => hits.sort_unstable_by(|&a, &b| {
+                let (left, right) = (&assets[a as usize], &assets[b as usize]);
+                let key = match order {
+                    SortBy::Name => left.sort_name().cmp(right.sort_name()),
+                    SortBy::Size => left.size.cmp(&right.size),
+                    SortBy::Archive => unreachable!(),
+                };
+                (if self.sort_descending { key.reverse() } else { key }).then_with(|| a.cmp(&b))
+            }),
+        }
+    }
+
+    fn apply_sort(&mut self, order: SortBy, cx: &mut Context<Self>) {
+        let selected = self.current_id();
+        self.sort_descending = order != SortBy::Archive && self.sort_by == order && !self.sort_descending;
+        self.sort_by = order;
+        let mut hits = std::mem::take(&mut self.hits);
+        self.sort_hits(&mut hits);
+        self.selected = selected.and_then(|id| hits.iter().position(|&hit| hit == id));
+        self.hits = hits;
+        let row = self.selected.unwrap_or(0) / if self.grid { self.cols.max(1) } else { 1 };
+        self.list.scroll_to_item(row, ScrollStrategy::Top);
+        cx.notify();
+    }
+
     fn grid_cols(&self, l: Layout) -> usize {
-        (((l.list - 16.) / CELL_W).floor() as usize).max(1)
+        (((l.list - 16.) / THUMB_SIZES[self.grid_size].3).floor() as usize).max(1)
     }
 
     /// Follows the mouse while a panel edge or a scrollbar is held.
@@ -911,17 +994,20 @@ impl Chomp {
             return;
         }
         self.preview_for = id;
+        self.preview_generation = self.preview_generation.wrapping_add(1);
+        let generation = self.preview_generation;
         self.hex_sel = None;
         self.viewer_scroll.0.borrow().base_handle.set_offset(point(px(0.), px(0.)));
-        if let Some(old) = self.video.take() {
-            self.stale.extend(old.image);
-        }
-        self.sounds = None;
-        self.drop_texture();
-        self.drop_model();
-        let (Some(id), Some(lib)) = (id, self.lib.clone()) else { return };
+        self.clear_media();
+        self.set_preview(None, cx);
+        let (Some(id), Some(lib)) = (id, self.lib.clone()) else {
+            self.renderer = None;
+            return;
+        };
         if is_model(&lib.assets[id as usize]) {
             self.start_model(id, lib.clone(), cx);
+        } else {
+            self.renderer = None;
         }
         if lib.assets[id as usize].format.as_ref() == "Bink 2" {
             self.start_video(id, lib.clone(), cx);
@@ -934,7 +1020,7 @@ impl Chomp {
             let path = lib.file_path(&a);
             let p = cx.background_executor().spawn(async move { Preview::load(path, &a, PREVIEW_BYTES) }).await;
             this.update(cx, |this, cx| {
-                if this.preview_for == Some(id) {
+                if this.preview_generation == generation {
                     this.set_preview(Some((id, p)), cx);
                     cx.notify();
                 }
@@ -942,6 +1028,15 @@ impl Chomp {
             .ok();
         })
         .detach();
+    }
+
+    fn clear_media(&mut self) {
+        if let Some(old) = self.video.take() {
+            self.stale.extend(old.image);
+        }
+        self.sounds = None;
+        self.drop_texture();
+        self.drop_model();
     }
 
     fn set_preview(&mut self, p: Option<(u32, Preview)>, cx: &mut Context<Self>) {
@@ -1014,13 +1109,14 @@ impl Chomp {
     /// Reads the whole selected entry into the viewers.
     fn load_all(&mut self, cx: &mut Context<Self>) {
         let (Some(id), Some(lib)) = (self.current_id(), self.lib.clone()) else { return };
+        let generation = self.preview_generation;
         self.say(tr("Loading the whole file…"), cx);
         cx.spawn(async move |this, cx| {
             let a = lib.assets[id as usize].clone();
             let path = lib.file_path(&a);
             let p = cx.background_executor().spawn(async move { Preview::load(path, &a, FULL_BYTES) }).await;
             this.update(cx, |this, cx| {
-                if this.preview_for == Some(id) {
+                if this.preview_generation == generation {
                     this.set_preview(Some((id, p)), cx);
                     this.status = "".into();
                     cx.notify();
@@ -1033,13 +1129,14 @@ impl Chomp {
 
     /// Opens the video off the UI thread, then repaints whenever a new picture is ready.
     fn start_video(&mut self, id: u32, lib: Arc<Library>, cx: &mut Context<Self>) {
+        let generation = self.preview_generation;
         cx.spawn(async move |this, cx| {
             let a = lib.assets[id as usize].clone();
             let path = lib.file_path(&a);
             let source = cx.background_executor().spawn(async move { Source::open(&path, a.offset, a.stored, a.size) }).await;
             let ok = this
                 .update(cx, |this, cx| {
-                    if this.preview_for != Some(id) {
+                    if this.preview_generation != generation {
                         return false;
                     }
                     this.video = Some(match source {
@@ -1057,7 +1154,10 @@ impl Chomp {
                 cx.background_executor().timer(std::time::Duration::from_millis(8)).await;
                 let alive = this
                     .update(cx, |this, cx| {
-                        let Some(v) = this.video.as_mut().filter(|v| v.id == id) else { return false };
+                        if this.preview_generation != generation {
+                            return false;
+                        }
+                        let Some(v) = this.video.as_mut() else { return false };
                         let Some(p) = v.player.as_mut() else { return false };
                         let mut changed = false;
                         if let Some(pic) = p.take_new() {
@@ -1319,7 +1419,7 @@ impl Render for Chomp {
                 window.toggle_fullscreen();
             }
         }
-        let body: AnyElement = match self.screen {
+        let body = match self.screen {
             Screen::Home => self.home(&t, l, cx).into_any_element(),
             Screen::Browser => self.browser(&t, l, cx).into_any_element(),
             Screen::Mods => self.mods_screen(&t, cx),
@@ -1373,9 +1473,7 @@ impl Render for Chomp {
             }))
             .on_action(cx.listener(|this, _: &Open, window, cx| {
                 if this.screen == Screen::Home && this.lib.is_none() {
-                    if !this.loading {
-                        this.choose_folder(cx);
-                    }
+                    this.choose_folder(cx);
                 } else if this.screen == Screen::Home {
                     this.screen = Screen::Browser;
                 } else if this.search_focus.is_focused(window) {
@@ -1429,20 +1527,24 @@ impl Chomp {
             .border_b_1()
             .border_color(t.border)
             .child(
-                div()
-                    .id("brand")
-                    .flex()
-                    .items_center()
-                    .flex_none()
-                    .gap(px(10.))
-                    .h_full()
-                    .pl(px(14.))
-                    .pr(px(16.))
-                    .window_control_area(WindowControlArea::Drag)
-                    .child(img(self.icon.clone()).size(px(24.)))
-                    .child(ui::display(t, "Chomp", 20.)),
+                div().flex().flex_1().min_w_0().h_full().items_center().overflow_hidden()
+                    .child(
+                        div()
+                            .id("brand")
+                            .flex()
+                            .items_center()
+                            .flex_none()
+                            .gap(px(10.))
+                            .h_full()
+                            .pl(px(14.))
+                            .pr(px(16.))
+                            .window_control_area(WindowControlArea::Drag)
+                            .child(img(self.icon.clone()).size(px(24.)))
+                            .child(ui::display(t, "Chomp", 20.)),
+                    )
+                    .children((l.w >= 960. && (self.lib.is_some() || self.indexing.is_none())).then(|| ui::chip(t, &self.lib.as_ref().map_or(tr("No installation").into(), |l| l.install.build.label()), None, None)))
+                    .child(ui::spacer().id("drag-left").h_full().window_control_area(WindowControlArea::Drag)),
             )
-            .children((l.w >= 960.).then(|| ui::chip(t, &self.lib.as_ref().map_or(tr("No installation").into(), |l| l.install.build.label()), None, None)))
             .child(
                 div()
                     .id("search")
@@ -1454,10 +1556,8 @@ impl Chomp {
                         window.focus(&this.search_focus);
                         cx.notify();
                     }))
-                    .ml(px(if l.w >= 1200. { 24. } else { 12. }))
-                    .flex_1()
-                    .min_w(px(150.))
-                    .max_w(px(520.))
+                    .flex_none()
+                    .w(px((l.w - 600.).clamp(150., 520.)))
                     .h(px(30.))
                     .flex()
                     .items_center()
@@ -1486,10 +1586,13 @@ impl Chomp {
                     )
                     .child(ui::key(t, "Ctrl K").rounded(px(4.))),
             )
-            .child(ui::spacer().id("drag").min_w(px(24.)).h_full().window_control_area(WindowControlArea::Drag))
-            .child(win_btn("min", "icons/win-min.svg", WindowControlArea::Min, t.bg_raised))
-            .child(win_btn("max", "icons/win-max.svg", WindowControlArea::Max, t.bg_raised))
-            .child(win_btn("close", "icons/win-close.svg", WindowControlArea::Close, gpui::rgb(0xc42b1c).into()))
+            .child(
+                div().flex().flex_1().min_w_0().h_full().items_center()
+                    .child(ui::spacer().id("drag-right").min_w(px(24.)).h_full().window_control_area(WindowControlArea::Drag))
+                    .child(win_btn("min", "icons/win-min.svg", WindowControlArea::Min, t.bg_raised))
+                    .child(win_btn("max", "icons/win-max.svg", WindowControlArea::Max, t.bg_raised))
+                    .child(win_btn("close", "icons/win-close.svg", WindowControlArea::Close, gpui::rgb(0xc42b1c).into())),
+            )
     }
 
     fn rail(&self, t: &Theme, cx: &mut Context<Self>) -> Div {
@@ -1543,7 +1646,9 @@ impl Chomp {
             .bg(t.bg_surface)
             .border_t_1()
             .border_color(t.border);
-        let left: SharedString = if !self.status.is_empty() {
+        let left: SharedString = if self.indexing.is_some() {
+            tr("Indexing game files…").into()
+        } else if !self.status.is_empty() {
             self.status.clone()
         } else if self.screen == Screen::Browser {
             trf(
@@ -1551,8 +1656,6 @@ impl Chomp {
                 &[&group(self.hits.len()), &group(self.assets().len()), &dec(self.filter_ms, 1)],
             )
             .into()
-        } else if self.loading {
-            tr("Reading the chosen folder's archives…").into()
         } else if let Some(lib) = &self.lib {
             trf(
                 "{} indexed archives of {} · {} entries · read in {} ms",
@@ -1595,8 +1698,9 @@ impl Chomp {
     fn home(&self, t: &Theme, l: Layout, cx: &mut Context<Self>) -> Stateful<Div> {
         let rule = || div().w(px(56.)).h(px(2.)).bg(t.accent).mt(px(12.)).mb(px(22.));
         let roomy = l.w >= 1280.;
-        let (install_title, install_sub, index_line, index_frac): (SharedString, SharedString, SharedString, f32) = match &self.lib {
-            Some(lib) => (
+        let (install_title, install_sub, index_line, index_frac): (SharedString, SharedString, SharedString, f32) = match (&self.indexing, &self.lib) {
+            (Some(job), _) => (tr("Indexing game files…").into(), job.dir.display().to_string().into(), "".into(), 0.),
+            (None, Some(lib)) => (
                 lib.install.build.label().into(),
                 format!(
                     "{} · {} archives · {}",
@@ -1612,8 +1716,7 @@ impl Chomp {
                 .into(),
                 lib.indexed as f32 / lib.tree.nodes.len().max(1) as f32,
             ),
-            None if self.loading => (tr("Opening…").into(), tr("Reading the chosen folder's archives").into(), tr("Index · reading").into(), 0.),
-            None => (
+            (None, None) => (
                 tr("No folder chosen").into(),
                 self.folder_error.clone().unwrap_or_else(|| tr("Choose the folder with common.rpf and levels.rpf").into()),
                 tr("Index · empty").into(),
@@ -1667,6 +1770,7 @@ impl Chomp {
                                                     .text_ellipsis(),
                                             ),
                                     )
+                                    .children(self.indexing.as_ref().map(|_| cancel_index_button(t, "home-cancel-indexing", cx)))
                                     .children(has_lib.then(|| {
                                         ui::button(t, "change", tr("Change folder"), Variant::Secondary)
                                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.choose_folder(cx)))
@@ -1679,13 +1783,17 @@ impl Chomp {
                                                 cx.notify();
                                             }))
                                     } else {
-                                        ui::button(t, "choose", tr("Choose folder…"), Variant::Primary)
+                                        let label = if self.indexing.is_some() { tr("Change folder") } else { tr("Choose folder…") };
+                                        ui::button(t, "choose", label, Variant::Primary)
                                             .child(ui::key(t, "⏎").bg(t.text_on_light).text_color(t.accent))
                                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.choose_folder(cx)))
                                     }),
                             )
-                            .child(div().text_size(px(12.)).text_color(t.text_muted).child(index_line))
-                            .child(ui::meter(t, "icons/search.svg", index_frac, t.accent, &format!("{:.0}%", index_frac * 100.))),
+                            .when(self.indexing.is_some(), |card| card.child(indexing_track(t)))
+                            .when(self.indexing.is_none(), |card| {
+                                card.child(div().text_size(px(12.)).text_color(t.text_muted).child(index_line))
+                                    .child(ui::meter(t, "icons/search.svg", index_frac, t.accent, &format!("{:.0}%", index_frac * 100.)))
+                            }),
                     ),
             )
     }
@@ -2043,6 +2151,7 @@ impl Chomp {
                             .child(trf("· {} results", &[&group(self.hits.len())])),
                     )
                     .child(ui::spacer())
+                    .child(self.result_options(t, l, cx))
                     .child(self.view_switch(t, cx)),
             )
             .child(self.filter_bar(t, cx))
@@ -2057,10 +2166,10 @@ impl Chomp {
                         .h(px(30.))
                         .border_b_1()
                         .border_color(t.border)
-                        .child(div().w(px(18.)))
-                        .child(header(tr("Name")).flex_1())
+                        .child(div().w(px(THUMB_SIZES[self.list_size].1)).flex_none())
+                        .child(self.sort_header(t, SortBy::Name, "Name", cx).flex_1())
                         .child(header(tr("Type")).w(px(96.)).flex_none())
-                        .children(l.col_size.then(|| header(tr("Size")).w(px(82.)).flex_none()))
+                        .children(l.col_size.then(|| self.sort_header(t, SortBy::Size, "Size", cx).w(px(82.)).flex_none()))
                         .children(l.col_format.then(|| header(tr("Format")).w(px(150.)).flex_none())),
                 )
             })
@@ -2078,9 +2187,12 @@ impl Chomp {
                             self.hits.len().div_ceil(cols),
                             cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
                                 let t = cx.theme().clone();
+                                if range.len() > 1 || this.hits.len() <= cols {
+                                    this.visible_thumbnails(range.start * cols..range.end * cols, cx);
+                                }
                                 range
                                     .map(|r| {
-                                        div().flex().gap(px(8.)).h(px(CELL_H)).py(px(4.)).children(
+                                        div().flex().gap(px(8.)).h(px(THUMB_SIZES[this.grid_size].4)).py(px(4.)).children(
                                             (r * cols..((r + 1) * cols).min(this.hits.len())).map(|ix| this.result_card(&t, ix, cx)),
                                         )
                                     })
@@ -2097,6 +2209,9 @@ impl Chomp {
                             cx.processor(|this, range: std::ops::Range<usize>, window, cx| {
                                 let t = cx.theme().clone();
                                 let l = this.layout(window);
+                                if range.len() > 1 || this.hits.len() == 1 {
+                                    this.visible_thumbnails(range.clone(), cx);
+                                }
                                 range.map(|ix| this.result_row(&t, l, ix, cx)).collect::<Vec<_>>()
                             }),
                         )
@@ -2106,6 +2221,92 @@ impl Chomp {
                     })
                     .child(self.scrollbar(t, Bar::Results, cx)),
             )
+    }
+
+    fn sort_header(&self, t: &Theme, order: SortBy, label: &'static str, cx: &mut Context<Self>) -> Stateful<Div> {
+        let active = self.sort_by == order;
+        div().id(label).flex().items_center().gap(px(5.)).cursor_pointer()
+            .text_color(if active { t.text } else { t.text_faint })
+            .hover(|d| d.text_color(t.text))
+            .child(ui::display(t, tr(label), 12.).font_weight(FontWeight::SEMIBOLD))
+            .children((active || order == SortBy::Size).then(|| {
+                let arrow = if !active { "↕" } else if self.sort_descending { "↓" } else { "↑" };
+                div().text_size(px(12.)).child(arrow)
+            }))
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.apply_sort(order, cx)))
+    }
+
+    fn result_options(&self, t: &Theme, l: Layout, cx: &mut Context<Self>) -> Stateful<Div> {
+        let selected_size = if self.grid { self.grid_size } else { self.list_size };
+        let row = |id: (&'static str, usize), label: String, selected: bool| {
+            div().id(id).flex().items_center().h(px(27.)).px(px(8.)).rounded(px(2.))
+                .cursor_pointer().text_size(px(12.))
+                .bg(if selected { t.bg_raised } else { gpui::transparent_black() })
+                .text_color(if selected { t.accent } else { t.text })
+                .hover(|d| d.bg(t.bg_overlay))
+                .child(label)
+        };
+        let mut dropdown = div().id("view-options").relative().flex_none()
+            .on_mouse_down_out(cx.listener(|this, _: &gpui::MouseDownEvent, _, cx| {
+                if this.view_options_open {
+                    this.view_options_open = false;
+                    cx.notify();
+                }
+            }))
+            .child(
+                div().id("view-options-trigger").h(px(26.)).px(px(8.)).rounded(px(2.))
+                    .bg(t.bg_overlay).text_color(t.text_muted)
+                    .flex().items_center().gap(px(5.)).cursor_pointer()
+                    .hover(|d| d.text_color(t.text))
+                    .child(tr("Thumbnail size"))
+                    .child(ui::icon("icons/chevron-down.svg", 12., t.text_muted))
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.view_options_open = !this.view_options_open;
+                        cx.notify();
+                    })),
+            );
+
+        if self.view_options_open {
+            let menu = div().id("view-options-menu").occlude().absolute().top(px(30.)).right_0()
+                .w(px(176.)).p(px(4.)).rounded(px(3.)).border_1().border_color(t.border)
+                .bg(t.bg_surface).shadow_lg()
+                .children(THUMB_SIZES.iter().enumerate().map(|(index, &(label, ..))| {
+                    row(("thumbnail-size", index), tr(label).to_owned(), index == selected_size)
+                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                            if this.grid {
+                                this.grid_size = index;
+                                this.cols = this.grid_cols(this.layout(window));
+                            } else {
+                                this.list_size = index;
+                            }
+                            this.view_options_open = false;
+                            let row = this.selected.unwrap_or(0) / if this.grid { this.cols.max(1) } else { 1 };
+                            this.list.scroll_to_item(row, ScrollStrategy::Top);
+                            cx.notify();
+                        }))
+                }))
+                .child(div().border_t_1().border_color(t.border).my(px(4.)))
+                .children([(SortBy::Archive, "Archive order"), (SortBy::Name, "Name"), (SortBy::Size, "Size")]
+                    .into_iter().enumerate()
+                    .filter(|(_, (order, _))| match order {
+                        SortBy::Archive => true,
+                        SortBy::Name => self.grid,
+                        SortBy::Size => self.grid || !l.col_size,
+                    })
+                    .map(|(index, (order, label))| {
+                        let active = self.sort_by == order;
+                        let label = if active && order != SortBy::Archive {
+                            format!("{} {}", tr(label), if self.sort_descending { "↓" } else { "↑" })
+                        } else { tr(label).to_owned() };
+                        row(("sort-results", index), label, active)
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                this.view_options_open = false;
+                                this.apply_sort(order, cx);
+                            }))
+                    }));
+            dropdown = dropdown.child(gpui::deferred(menu).with_priority(1));
+        }
+        dropdown
     }
 
     /// Lista / Grade.
@@ -2142,7 +2343,7 @@ impl Chomp {
         let family_name = self.lib.as_ref().and_then(|l| l.families.get(a.family as usize)).map(|f| SharedString::from(tr_label(&f.name))).unwrap_or_default();
         div()
             .id(("card", ix))
-            .w(px(CELL_W - 8.))
+            .w(px(THUMB_SIZES[self.grid_size].3 - 8.))
             .h_full()
             .flex()
             .flex_col()
@@ -2159,7 +2360,12 @@ impl Chomp {
                 window.focus(&this.list_focus);
                 this.select(ix, cx);
             }))
-            .child(div().flex_1().flex().items_center().justify_center().child(ui::icon(a.kind.icon(), 40., if sel { t.text_on_light } else { t.kind_color(a.kind) })))
+            .child(div().flex_1().min_h_0().flex().items_center().justify_center().child(
+                self.thumbnails.image(self.hits[ix]).map_or_else(
+                    || ui::icon(a.kind.icon(), 40., if sel { t.text_on_light } else { t.kind_color(a.kind) }).into_any_element(),
+                    |picture| img(picture).w_full().h_full().object_fit(gpui::ObjectFit::Contain).into_any_element(),
+                ),
+            ))
             .child(div().w_full().text_size(px(12.)).overflow_hidden().whitespace_nowrap().text_ellipsis().child(a.name.clone()))
             .child(
                 div()
@@ -2199,7 +2405,7 @@ impl Chomp {
             .flex()
             .items_center()
             .gap(px(10.))
-            .h(px(ROW_H))
+            .h(px(THUMB_SIZES[self.list_size].2))
             .px(px(12.))
             .rounded(px(2.))
             .text_color(fg)
@@ -2209,7 +2415,12 @@ impl Chomp {
                 window.focus(&this.list_focus);
                 this.select(ix, cx);
             }))
-            .child(ui::icon(a.kind.icon(), 16., if sel { t.text_on_light } else { t.kind_color(a.kind) }))
+            .child(div().w(px(THUMB_SIZES[self.list_size].1)).h(px(THUMB_SIZES[self.list_size].2 - 10.)).flex_none().flex().items_center().justify_center().child(
+                self.thumbnails.image(self.hits[ix]).map_or_else(
+                    || ui::icon(a.kind.icon(), 16., if sel { t.text_on_light } else { t.kind_color(a.kind) }).into_any_element(),
+                    |picture| img(picture).w_full().h_full().object_fit(gpui::ObjectFit::Contain).into_any_element(),
+                ),
+            ))
             .child(
                 div()
                     .flex_1()
@@ -2880,10 +3091,11 @@ impl Chomp {
     }
 
     fn settings(&self, t: &Theme, cx: &mut Context<Self>) -> Div {
-        let folder: SharedString = match (&self.lib, &self.folder_error) {
-            (Some(lib), _) => lib.install.root.display().to_string().into(),
-            (None, Some(e)) => e.clone(),
-            (None, None) => tr("None").into(),
+        let folder: SharedString = match (&self.indexing, &self.lib, &self.folder_error) {
+            (Some(job), _, _) => job.dir.display().to_string().into(),
+            (None, Some(lib), _) => lib.install.root.display().to_string().into(),
+            (None, None, Some(e)) => e.clone(),
+            (None, None, None) => tr("None").into(),
         };
         div()
             .flex_1()
@@ -2896,7 +3108,7 @@ impl Chomp {
             .child(
                 div()
                     .flex()
-                    .items_center()
+                    .flex_col()
                     .gap(px(12.))
                     .max_w(px(820.))
                     .p(px(16.))
@@ -2905,16 +3117,21 @@ impl Chomp {
                     .border_1()
                     .border_color(t.border)
                     .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(ui::display(t, tr("Game folder"), 18.))
-                            .child(ui::mono(t, folder).text_color(t.text_faint).mt(px(6.)).overflow_hidden().whitespace_nowrap().text_ellipsis()),
+                        div().flex().items_center().gap(px(12.))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(ui::display(t, if self.indexing.is_some() { tr("Indexing game files…") } else { tr("Game folder") }, 18.))
+                                    .child(ui::mono(t, folder).text_color(t.text_faint).mt(px(6.)).overflow_hidden().whitespace_nowrap().text_ellipsis()),
+                            )
+                            .children(self.indexing.as_ref().map(|_| cancel_index_button(t, "settings-cancel-indexing", cx)))
+                            .child(
+                                ui::button(t, "settings-choose", tr("Choose folder…"), Variant::Secondary)
+                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.choose_folder(cx))),
+                            ),
                     )
-                    .child(
-                        ui::button(t, "settings-choose", tr("Choose folder…"), Variant::Secondary)
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.choose_folder(cx))),
-                    ),
+                    .children(self.indexing.as_ref().map(|_| indexing_track(t))),
             )
             .child(div().mt(px(14.)).max_w(px(820.)).text_size(px(12.)).text_color(t.text_faint).child(
                 tr("Chomp only reads the chosen folder. Plain indexes of signed archives can go in %LOCALAPPDATA%\\chomp\\toc."),
@@ -3075,13 +3292,15 @@ fn load_model(lib: &Library, a: &Asset) -> Result<(chomp_render::Model, Vec<Mode
     let raw = chomp_vfs::read_stored(&lib.file_path(a), a.offset, a.stored).map_err(|e| e.to_string())?;
     let b = chomp_vfs::decode(&raw, a.size).map_err(|e| tr_error(&e.0))?;
     let m = if a.format.contains("fragment") { chomp_vfs::mesh::fragment(&b, a.size as usize) } else { chomp_vfs::mesh::drawable(&b, a.size as usize) }.map_err(|e| tr_error(&e))?;
-    let textures = m.materials.iter().map(|mat| color_texture(lib, &mat.textures)).collect();
+    let ttdb = lib.ttdb.unopened();
+    let mut decoded = HashMap::new();
+    let textures = m.materials.iter().map(|mat| color_texture(lib, &ttdb, &mat.textures, &mut decoded)).collect();
     let mut used: Vec<ModelTex> = Vec::new();
     for &h in m.materials.iter().flat_map(|mat| mat.textures.iter()) {
         if h == 0 || used.iter().any(|t| t.hash == h) {
             continue;
         }
-        let Some((store, i)) = lib.ttdb.find(h) else { continue };
+        let Some((store, i)) = ttdb.find(h) else { continue };
         let t = store.texture(i);
         let format = chomp_vfs::texture::Codec::of(t.format).map_or("?", |c| c.name());
         used.push(ModelTex { hash: h, width: t.width, height: t.height, format, color: is_srgb(t.format), readable: store.readable(i) });
@@ -3102,21 +3321,23 @@ const MODEL_TEXTURE_SIDE: u32 = 2048;
 /// A material's color texture: the first of its textures stored in sRGB.
 /// The others are normals and packed masks, not color; a material without
 /// one takes its color from elsewhere (its parameters).
-fn color_texture(lib: &Library, slots: &[u64]) -> Option<Arc<chomp_render::Image>> {
-    let found: Vec<(u64, &chomp_vfs::ttdb::Store, usize)> = slots.iter().filter(|&&h| h != 0).filter_map(|&h| lib.ttdb.find(h).map(|(s, i)| (h, s, i))).collect();
+fn color_texture(
+    lib: &Library,
+    ttdb: &chomp_vfs::ttdb::Database,
+    slots: &[u64],
+    decoded: &mut HashMap<u64, Option<Arc<chomp_render::Image>>>,
+) -> Option<Arc<chomp_render::Image>> {
+    let found: Vec<(u64, &chomp_vfs::ttdb::Store, usize)> = slots.iter().filter(|&&h| h != 0).filter_map(|&h| ttdb.find(h).map(|(s, i)| (h, s, i))).collect();
     let &(hash, store, i) = found.iter().find(|(_, s, i)| is_srgb(s.texture(*i).format))?;
-    if let Some(img) = lib.model_textures.lock().unwrap().get(&hash) {
-        return img.clone();
-    }
-    let picture = lib.mod_pictures.lock().unwrap().get(&hash).cloned();
-    let t = store.texture(i);
-    let img = match picture.and_then(|p| mods::picture(&p, t.width, t.height).ok()) {
-        Some((rgba, _)) => Some(shrink(rgba, t.width, t.height)),
-        None => decode_model_texture(store, i),
-    }
-    .map(Arc::new);
-    lib.model_textures.lock().unwrap().insert(hash, img.clone());
-    img
+    decoded.entry(hash).or_insert_with(|| {
+        let picture = lib.mod_pictures.lock().unwrap().get(&hash).cloned();
+        let t = store.texture(i);
+        match picture.and_then(|p| mods::picture(&p, t.width, t.height).ok()) {
+            Some((rgba, _)) => Some(shrink(rgba, t.width, t.height)),
+            None => decode_model_texture(store, i),
+        }
+        .map(Arc::new)
+    }).clone()
 }
 
 fn decode_model_texture(store: &chomp_vfs::ttdb::Store, i: usize) -> Option<chomp_render::Image> {
@@ -3150,6 +3371,7 @@ impl Chomp {
     /// Decodes the model off the UI thread, hands it to the renderer, then
     /// keeps the renderer told of the view and takes its pictures.
     fn start_model(&mut self, id: u32, lib: Arc<Library>, cx: &mut Context<Self>) {
+        let area = Rc::new(Cell::new(Default::default()));
         self.model = Some(ModelView {
             id,
             info: None,
@@ -3159,7 +3381,7 @@ impl Chomp {
             image: None,
             ms: 0.,
             error: None,
-            area: Default::default(),
+            area: area.clone(),
             drag: None,
             textures: Vec::new(),
             tex_sel: 0,
@@ -3169,7 +3391,7 @@ impl Chomp {
             let decoded = cx.background_executor().spawn(async move { load_model(&lib, &a) }).await;
             let ok = this
                 .update(cx, |this, cx| {
-                    let Some(m) = this.model.as_mut().filter(|m| m.id == id) else { return false };
+                    let Some(m) = this.model.as_mut().filter(|m| Rc::ptr_eq(&m.area, &area)) else { return false };
                     let ok = decoded.is_ok();
                     match decoded {
                         Ok((model, used)) => {
@@ -3188,7 +3410,9 @@ impl Chomp {
             }
             loop {
                 cx.background_executor().timer(std::time::Duration::from_millis(8)).await;
-                if !this.update(cx, |this, cx| this.poll_model(id, cx)).unwrap_or(false) {
+                if !this.update(cx, |this, cx| {
+                    this.model.as_ref().is_some_and(|m| Rc::ptr_eq(&m.area, &area)) && this.poll_model(id, cx)
+                }).unwrap_or(false) {
                     break;
                 }
             }
@@ -3619,6 +3843,35 @@ impl Chomp {
                     .text_color(t.text_faint),
             )
     }
+}
+
+fn cancel_index_button(t: &Theme, id: &'static str, cx: &mut Context<Chomp>) -> Stateful<Div> {
+    ui::button(t, id, tr("Cancel indexing"), Variant::Secondary)
+        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.cancel_indexing(cx)))
+}
+
+fn indexing_track(t: &Theme) -> Div {
+    div()
+        .relative()
+        .w_full()
+        .h(px(6.))
+        .rounded(px(3.))
+        .overflow_hidden()
+        .bg(t.border)
+        .child(
+            div()
+                .absolute()
+                .top_0()
+                .h_full()
+                .w(relative(0.24))
+                .rounded(px(3.))
+                .bg(t.accent)
+                .with_animation(
+                    "indexing-progress",
+                    Animation::new(Duration::from_millis(1550)).repeat(),
+                    |bar, progress| bar.left(relative(progress * 1.24 - 0.24)),
+                ),
+        )
 }
 
 fn empty(t: &Theme, icon: &'static str, title: &str, body: &str) -> Div {

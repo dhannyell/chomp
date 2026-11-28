@@ -30,6 +30,12 @@ pub struct Asset {
     pub modified: bool,
 }
 
+impl Asset {
+    pub fn sort_name(&self) -> &str {
+        self.lower_name.as_deref().unwrap_or(&self.name)
+    }
+}
+
 /// A short name for what a format is, for tags and filters: "XML",
 /// "drawable", "resource 0x49", "binary". In English; the screens show it
 /// in the interface's language.
@@ -99,9 +105,6 @@ pub struct Library {
     format_search: Vec<Box<str>>,
     /// The models' textures, outside the archives.
     pub ttdb: chomp_vfs::ttdb::Database,
-    /// Textures already decoded for models, by hash (None: not found or
-    /// not decodable).
-    pub model_textures: std::sync::Mutex<std::collections::HashMap<u64, Option<std::sync::Arc<chomp_render::Image>>>>,
     /// The mod's pictures by texture hash: the 3D view shows these instead.
     pub mod_pictures: std::sync::Mutex<std::collections::HashMap<u64, std::path::PathBuf>>,
 }
@@ -112,7 +115,7 @@ impl Library {
     }
 
     pub fn matches_words(&self, asset: &Asset, words: &[String]) -> bool {
-        let name = asset.lower_name.as_deref().unwrap_or(&asset.name);
+        let name = asset.sort_name();
         let archive = &self.archive_search[asset.archive as usize];
         let format = &self.format_search[asset.format_id as usize];
         words.iter().all(|word| {
@@ -185,7 +188,7 @@ impl Library {
         let mut slots: Vec<Option<Family>> = families.into_iter().map(Some).collect();
         let families = order.iter().map(|&f| slots[f].take().unwrap()).collect();
         let ttdb = chomp_vfs::ttdb::Database::new(&install.root);
-        Self { install, assets, tree, captures: ix.captures, index_ms: ix.millis, indexed, families, archive_search, format_search, ttdb, model_textures: Default::default(), mod_pictures: Default::default() }
+        Self { install, assets, tree, captures: ix.captures, index_ms: ix.millis, indexed, families, archive_search, format_search, ttdb, mod_pictures: Default::default() }
     }
 }
 
