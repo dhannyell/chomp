@@ -13,13 +13,20 @@ use std::{
 };
 
 const MAX_RESOURCE: u64 = 256 << 20;
+/// An entry by its name's hash, shown as that number until a name is found.
+fn reference(lib: &Library, hash: u64, dir: &str, format: &str) -> Option<u32> {
+    let number = format!("{hash:016x}");
+    lib.assets
+        .iter()
+        .position(|a| {
+            a.dir.as_ref() == dir && a.format.contains(format) && (a.name.as_ref() == number || chomp_vfs::rpf9::hash64(&a.name) == hash)
+        })
+        .map(|i| i as u32)
+}
 pub fn human_reference(lib: &Library) -> Option<(u32, u32)> {
-    let find = |name: &str, dir: &str, format: &str| {
-        lib.assets.iter().position(|a| a.name.as_ref() == name && a.dir.as_ref() == dir && a.format.contains(format)).map(|i| i as u32)
-    };
     Some((
-        find("c9888b65009b33b7", "packs.rpf/7966580c5fe53cbd", "fragment")?,
-        find("78189d0486205147", "packs.rpf/349c9e7328f87e97", "resource 0x4")?,
+        reference(lib, 0xc9888b65009b33b7, "packs.rpf/7966580c5fe53cbd", "fragment")?,
+        reference(lib, 0x78189d0486205147, "packs.rpf/349c9e7328f87e97", "resource 0x4")?,
     ))
 }
 fn read(lib: &Library, a: &Asset) -> Result<Vec<u8>, String> {
@@ -73,17 +80,22 @@ struct SkinPart {
     range: std::ops::Range<usize>,
     palette: Vec<Option<usize>>,
 }
-struct Prepared {
-    clip: Vec<u8>,
-    dict: animation::Dictionary,
+/// The skeleton and skinned model a clip plays on: the costly part to load,
+/// the same for every clip, so it is kept between selections.
+pub struct Rig {
     bones: Vec<animation::Bone>,
-    groups: Vec<Group>,
     parents: Vec<Option<usize>>,
     rest: Vec<Mat4>,
     parts: Vec<SkinPart>,
     model: Arc<Model>,
     joints: Vec<[u8; 8]>,
     weights: Vec<[u8; 8]>,
+}
+struct Prepared {
+    clip: Vec<u8>,
+    dict: animation::Dictionary,
+    groups: Vec<Group>,
+    rig: Arc<Rig>,
 }
 fn groups(d: &animation::Dictionary) -> Vec<Group> {
     let mut groups = Vec::new();
@@ -124,48 +136,50 @@ fn groups(d: &animation::Dictionary) -> Vec<Group> {
     }
     groups
 }
-fn prepare(lib: &Library, ids: [u32; 3]) -> Result<Prepared, String> {
-    let asset = |id: u32| {
-        lib.assets
-            .get(id as usize)
-            .ok_or_else(|| "Selected asset no longer exists".to_owned())
-    };
-    let clip = read(lib, asset(ids[0])?)?;
-    let skeleton_data = read(lib, asset(ids[1])?)?;
-    let model_asset = asset(ids[2])?;
+fn asset(lib: &Library, id: u32) -> Result<&Asset, String> {
+    lib.assets.get(id as usize).ok_or_else(|| "Selected asset no longer exists".to_owned())
+}
+
+/// The skeleton and model to use: the user's picks, and the human reference
+/// for what was not picked.
+fn rig_ids(lib: &Library, chosen: [Option<u32>; 2]) -> Result<[u32; 2], String> {
+    if let [Some(skeleton), Some(model)] = chosen {
+        return Ok([skeleton, model]);
+    }
+    let (skeleton, model) = human_reference(lib).ok_or("Human reference assets not found in this installation")?;
+    Ok([chosen[0].unwrap_or(skeleton), chosen[1].unwrap_or(model)])
+}
+
+fn build_rig(lib: &Library, ids: [u32; 2]) -> Result<Rig, String> {
+    let skeleton_data = read(lib, asset(lib, ids[0])?)?;
+    let model_asset = asset(lib, ids[1])?;
     let bytes = read(lib, model_asset)?;
     let ttdb = lib.ttdb.unopened();
     let mut decoded = HashMap::new();
-    let mut prepared = prepare_decoded(
-        clip.clone(),
-        &skeleton_data,
-        &bytes,
-        model_asset.size as usize,
-        |materials| {
-            materials
-                .iter()
-                .map(|mat| crate::app::color_texture(lib, &ttdb, &mat.textures, &mut decoded))
-                .collect()
-        },
-    )?;
-    if human_reference(lib).is_some_and(|(_, model)| model == ids[2]) {
+    let mut rig = prepare_rig(&skeleton_data, &bytes, model_asset.size as usize, |materials| {
+        materials
+            .iter()
+            .map(|mat| crate::app::color_texture(lib, &ttdb, &mat.textures, &mut decoded))
+            .collect()
+    })?;
+    if human_reference(lib).is_some_and(|(_, model)| model == ids[1]) {
         for (name, dir) in [
-            ("748db300015aa1e2", "packs.rpf/747296615aa5be9d"),
-            ("f57ab0a24347706e", "packs.rpf/b8d65e5e2347505a"),
+            (0x748db300015aa1e2, "packs.rpf/747296615aa5be9d"),
+            (0xf57ab0a24347706e, "packs.rpf/b8d65e5e2347505a"),
         ] {
-            let a = lib.assets.iter().find(|a| a.name.as_ref() == name && a.dir.as_ref() == dir && a.format.contains("resource 0x4"))
-                .ok_or("Human reference assets not found in this installation")?;
+            let id = reference(lib, name, dir, "resource 0x4").ok_or("Human reference assets not found in this installation")?;
+            let a = asset(lib, id)?;
             let bytes = read(lib, a)?;
-            let next = prepare_decoded(clip.clone(), &skeleton_data, &bytes, a.size as usize, |materials| {
+            let next = prepare_rig(&skeleton_data, &bytes, a.size as usize, |materials| {
                 materials.iter().map(|mat| crate::app::color_texture(lib, &ttdb, &mat.textures, &mut decoded)).collect()
             })?;
-            merge_models(&mut prepared, next)?;
+            merge_models(&mut rig, next)?;
         }
     }
-    Ok(prepared)
+    Ok(rig)
 }
 
-fn merge_models(base: &mut Prepared, extra: Prepared) -> Result<(), String> {
+fn merge_models(base: &mut Rig, extra: Rig) -> Result<(), String> {
     let dst = Arc::get_mut(&mut base.model).ok_or("Reference model is already in use")?;
     let src = Arc::try_unwrap(extra.model).map_err(|_| "Reference model is already in use")?;
     let vertices = dst.positions.len();
@@ -185,21 +199,23 @@ fn merge_models(base: &mut Prepared, extra: Prepared) -> Result<(), String> {
     base.parts.extend(extra.parts.into_iter().map(|p| SkinPart { range: (p.range.start + vertices)..(p.range.end + vertices), palette: p.palette }));
     Ok(())
 }
-fn prepare_decoded<F>(
-    clip: Vec<u8>,
-    skeleton_data: &[u8],
-    bytes: &[u8],
-    vsize: usize,
-    textures_for: F,
-) -> Result<Prepared, String>
-where
-    F: FnOnce(&[mesh::Material]) -> Vec<Option<Arc<chomp_render::Image>>>,
-{
+fn prepare_clip(clip: Vec<u8>, rig: Arc<Rig>) -> Result<Prepared, String> {
     let dict = animation::dictionary(&clip)?;
     let groups = groups(&dict);
     if groups.is_empty() {
         return Err("No animations found in the selected dictionary".into());
     }
+    Ok(Prepared { clip, dict, groups, rig })
+}
+fn prepare_rig<F>(
+    skeleton_data: &[u8],
+    bytes: &[u8],
+    vsize: usize,
+    textures_for: F,
+) -> Result<Rig, String>
+where
+    F: FnOnce(&[mesh::Material]) -> Vec<Option<Arc<chomp_render::Image>>>,
+{
     let bones = skeleton(skeleton_data)?;
     let drawables = mesh::find_drawables(&bytes, vsize);
     let &(d, _) = drawables
@@ -287,11 +303,8 @@ where
             .collect(),
         textures,
     });
-    Ok(Prepared {
-        clip,
-        dict,
+    Ok(Rig {
         bones,
-        groups,
         parents,
         rest,
         parts,
@@ -306,11 +319,16 @@ pub struct Snapshot {
     pub name: String,
     pub time: f32,
     pub duration: f32,
+    /// The clip being shown, of how many in the dictionary.
+    pub index: usize,
+    pub count: usize,
     pub error: Option<String>,
 }
 pub enum Command {
     Pause(bool),
-    Next,
+    Step(isize),
+    /// To a fraction of the clip's length.
+    Seek(f32),
 }
 pub struct Playback {
     tx: Sender<Command>,
@@ -322,14 +340,18 @@ impl Playback {
         self.paused = !self.paused;
         let _ = self.tx.send(Command::Pause(self.paused));
     }
-    pub fn next(&self) {
-        let _ = self.tx.send(Command::Next);
+    pub fn step(&self, by: isize) {
+        let _ = self.tx.send(Command::Step(by));
+    }
+    pub fn seek(&self, fraction: f32) {
+        let _ = self.tx.send(Command::Seek(fraction));
     }
 }
 impl Prepared {
     fn frame(&self, group: usize, time: f32) -> Result<skin::Deformed, String> {
         let group = &self.groups[group];
-        let mut pose = animation::bind_pose(&self.bones);
+        let rig = &*self.rig;
+        let mut pose = animation::bind_pose(&rig.bones);
         let mut matched = 0;
         for &i in &group.members {
             let a = &self.dict.animations[i];
@@ -340,27 +362,27 @@ impl Prepared {
                 0
             };
             let f = animation::decode::frame(&self.clip, a, at)?;
-            matched += animation::apply_frame(&self.bones, &a.tracks, &f, &mut pose)?;
+            matched += animation::apply_frame(&rig.bones, &a.tracks, &f, &mut pose)?;
         }
         if matched == 0 {
             return Err("The animation does not match the selected skeleton".into());
         }
-        let world = skin::world_transforms(&local(&pose), &self.parents)?;
+        let world = skin::world_transforms(&local(&pose), &rig.parents)?;
         let mut result = skin::Deformed {
-            positions: self.model.positions.clone(),
-            normals: self.model.normals.clone(),
+            positions: rig.model.positions.clone(),
+            normals: rig.model.normals.clone(),
         };
-        for part in &self.parts {
+        for part in &rig.parts {
             if part.palette.is_empty() {
                 continue;
             }
-            let matrices = skin::palette_matrices(&self.rest, &world, &part.palette)?;
+            let matrices = skin::palette_matrices(&rig.rest, &world, &part.palette)?;
             let r = part.range.clone();
             let d = skin::deform(
-                &self.model.positions[r.clone()],
-                &self.model.normals[r.clone()],
-                &self.joints[r.clone()],
-                &self.weights[r.clone()],
+                &rig.model.positions[r.clone()],
+                &rig.model.normals[r.clone()],
+                &rig.joints[r.clone()],
+                &rig.weights[r.clone()],
                 &matrices,
             )?;
             result.positions[r.clone()].copy_from_slice(&d.positions);
@@ -369,17 +391,32 @@ impl Prepared {
         Ok(result)
     }
 }
-pub fn load(lib: &Library, ids: [u32; 3]) -> Result<(Arc<Model>, Playback), String> {
-    start(prepare(lib, ids)?)
+/// Reads the clip and, unless `cached` is it already, the skeleton and model
+/// it plays on; returns those too, to be kept for the next clip.
+pub fn load(
+    lib: &Library,
+    clip: u32,
+    chosen: [Option<u32>; 2],
+    cached: Option<([u32; 2], Arc<Rig>)>,
+) -> Result<(([u32; 2], Arc<Rig>), Arc<Model>, Playback), String> {
+    let ids = rig_ids(lib, chosen)?;
+    let rig = match cached {
+        Some((had, rig)) if had == ids => rig,
+        _ => Arc::new(build_rig(lib, ids)?),
+    };
+    let (model, player) = start(prepare_clip(read(lib, asset(lib, clip)?)?, rig.clone())?)?;
+    Ok(((ids, rig), model, player))
 }
 fn start(p: Prepared) -> Result<(Arc<Model>, Playback), String> {
-    let model = p.model.clone();
+    let model = p.rig.model.clone();
     let (tx, rx) = mpsc::channel();
     let latest = Arc::new(Mutex::new(Snapshot {
         pose: None,
         name: String::new(),
         time: 0.,
         duration: 0.,
+        index: 0,
+        count: p.groups.len(),
         error: None,
     }));
     let shared = latest.clone();
@@ -399,8 +436,14 @@ fn start(p: Prepared) -> Result<(Arc<Model>, Playback), String> {
                             playing = !pause;
                             last = Instant::now();
                         }
-                        Ok(Command::Next) => {
-                            group = (group + 1) % p.groups.len();
+                        Ok(Command::Seek(f)) => {
+                            let length = p.dict.animations[p.groups[group].body].duration.max(0.001);
+                            elapsed = Duration::from_secs_f32(length * f.clamp(0., 0.999));
+                            last = Instant::now();
+                            dirty = true;
+                        }
+                        Ok(Command::Step(by)) => {
+                            group = (group as isize + by).rem_euclid(p.groups.len() as isize) as usize;
                             elapsed = Duration::ZERO;
                             last = Instant::now();
                             rendered = Instant::now() - Duration::from_secs(1);
@@ -424,12 +467,16 @@ fn start(p: Prepared) -> Result<(Arc<Model>, Playback), String> {
                             let mut s = shared.lock().unwrap();
                             s.pose = Some(Arc::new(pose));
                             s.name = p.groups[group].name.clone();
+                            s.index = group;
                             s.time = time;
                             s.duration = duration;
                             s.error = None;
                         }
                         Err(e) => {
-                            shared.lock().unwrap().error = Some(e);
+                            let mut s = shared.lock().unwrap();
+                            s.index = group;
+                            s.name = p.groups[group].name.clone();
+                            s.error = Some(e);
                             playing = false;
                         }
                     }
@@ -468,8 +515,9 @@ mod tests {
         };
         let ids = [find("000355df", "clip_interaction_ped"), find("c9888b65009b33b7", "7966580c5fe53cbd"), find("78189d0486205147", "349c9e7328f87e97")];
         assert_eq!(human_reference(&lib), Some((ids[1], ids[2])));
-        let p = prepare(&lib, ids).unwrap();
-        assert_eq!(p.model.positions.len(), 5821 + 4103 + 8983);
+        let rig = Arc::new(build_rig(&lib, rig_ids(&lib, [None; 2]).unwrap()).unwrap());
+        let p = prepare_clip(read(&lib, asset(&lib, ids[0]).unwrap()).unwrap(), rig).unwrap();
+        assert_eq!(p.rig.model.positions.len(), 5821 + 4103 + 8983);
         let first = p.frame(0, 0.).unwrap();
         let later = p.frame(0, 1.).unwrap();
         for range in [0..5821, 5821..9924, 9924..18907] {
@@ -485,7 +533,8 @@ mod tests {
         let clip = std::fs::read(dir.join("clip_0.bin")).unwrap();
         let skeleton = std::fs::read(dir.join("skeleton_full.bin")).unwrap();
         let model = std::fs::read(dir.join("model_body.bin")).unwrap();
-        let p = prepare_decoded(clip, &skeleton, &model, 5499, |_| Vec::new()).unwrap();
+        let rig = prepare_rig(&skeleton, &model, 5499, |_| Vec::new()).unwrap();
+        let p = prepare_clip(clip, Arc::new(rig)).unwrap();
         assert!(p.groups.len() >= 2);
         let group = p
             .groups
@@ -512,7 +561,7 @@ mod tests {
         let paused_at = player.latest.lock().unwrap().time;
         std::thread::sleep(Duration::from_millis(120));
         assert_eq!(player.latest.lock().unwrap().time, paused_at);
-        player.next();
+        player.step(1);
         let until = Instant::now() + Duration::from_secs(10);
         while !player.latest.lock().unwrap().name.contains("female") && Instant::now() < until {
             std::thread::sleep(Duration::from_millis(20));

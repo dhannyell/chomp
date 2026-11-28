@@ -186,9 +186,12 @@ pub struct Chomp {
     /// (started on the first model, kept for the next ones).
     model: Option<ModelView>,
     renderer: Option<chomp_render::Viewer>,
-    /// Clip, skeleton and model selected for animation preview.
-    anim_sources: [Option<u32>; 3],
+    /// Skeleton and model picked for animations; the human reference stands
+    /// in for what was not.
+    anim_ref: [Option<u32>; 2],
     anim_setup: bool,
+    /// The last skeleton and model loaded, by their ids, for the next clip.
+    anim_rig: Option<([u32; 2], Arc<crate::animation_playback::Rig>)>,
     /// Pictures to take out of the window's atlas on the next frame.
     stale: Vec<Arc<RenderImage>>,
     extracting: usize,
@@ -276,8 +279,9 @@ impl Chomp {
             sounds: None,
             model: None,
             renderer: None,
-            anim_sources: [None; 3],
+            anim_ref: [None; 2],
             anim_setup: false,
+            anim_rig: None,
             fullscreen: false,
             stale: Vec::new(),
             extracting: 0,
@@ -380,7 +384,8 @@ impl Chomp {
                         }
                         this.clear_thumbnails();
                         this.lib = Some(Arc::new(lib));
-                        this.anim_sources = [None; 3];
+                        this.anim_ref = [None; 2];
+                        this.anim_rig = None;
                         this.sync_mod_pictures();
                         this.refs = None;
                         this.start_refs(job, cx);
@@ -1131,7 +1136,10 @@ impl Chomp {
             self.renderer = None;
             return;
         };
-        if is_model(&lib.assets[id as usize]) {
+        if is_clip(&lib.assets[id as usize]) {
+            // After a pause, so that arrowing past clips loads none of them.
+            self.start_animation(Duration::from_millis(150), cx);
+        } else if is_model(&lib.assets[id as usize]) {
             self.start_model(id, lib.clone(), cx);
         } else {
             self.renderer = None;
@@ -1317,7 +1325,11 @@ impl Chomp {
     }
 
     fn toggle_play(&mut self, cx: &mut Context<Self>) {
-        if let Some(p) = self.video.as_ref().and_then(|v| v.player.as_ref()) {
+        let current = self.current_id();
+        if let Some(p) = self.model.as_mut().filter(|m| Some(m.id) == current).and_then(|m| m.playback.as_mut()) {
+            p.toggle();
+            cx.notify();
+        } else if let Some(p) = self.video.as_ref().and_then(|v| v.player.as_ref()) {
             p.toggle();
             cx.notify();
         } else if let Some(v) = self.sounds.as_ref().and_then(|s| s.voice.as_ref()) {
@@ -1417,7 +1429,12 @@ impl Chomp {
 
     /// Left and right: through a sound bank, else across the grid.
     fn step_side(&mut self, by: isize, cx: &mut Context<Self>) {
-        if self.sounds.as_ref().is_some_and(|s| s.bank.is_some()) {
+        let current = self.current_id();
+        let clips = self.model.as_ref().filter(|m| Some(m.id) == current).and_then(|m| m.playback.as_ref());
+        if let Some(p) = clips.filter(|p| p.latest.lock().unwrap().count > 1) {
+            p.step(by);
+            cx.notify();
+        } else if self.sounds.as_ref().is_some_and(|s| s.bank.is_some()) {
             self.step_sound(by, cx);
         } else if self.tex.is_some() {
             self.step_texture(by, cx);
@@ -1871,6 +1888,31 @@ impl Chomp {
             .child(item("rail-settings", "icons/gear.svg", Screen::Settings, cx))
     }
 
+    fn selection_prompts(&self) -> Vec<(&'static str, &'static str)> {
+        let current = self.current_id();
+        let mut prompts = Vec::new();
+        if current.is_none() {
+            return prompts;
+        }
+        prompts.push((tr("Extract"), "X"));
+        let paused = if let Some(p) = self.model.as_ref().filter(|m| Some(m.id) == current).and_then(|m| m.playback.as_ref()) {
+            Some(p.paused)
+        } else if let Some(p) = self.video.as_ref().filter(|v| Some(v.id) == current).and_then(|v| v.player.as_ref()) {
+            prompts.push((tr("Full screen"), "F"));
+            Some(p.paused())
+        } else {
+            let voice = self.sounds.as_ref().filter(|s| Some(s.id) == current).and_then(|s| s.voice.as_ref());
+            voice.map(|v| v.ended() || v.paused.load(std::sync::atomic::Ordering::Relaxed))
+        };
+        if let Some(paused) = paused {
+            prompts.push((if paused { tr("Play") } else { tr("Pause") }, tr("Space")));
+        }
+        if self.replace_target().is_some() {
+            prompts.push((tr("Replace"), "R"));
+        }
+        prompts
+    }
+
     fn prompt_bar(&self, t: &Theme, l: Layout, window: &Window) -> Div {
         let mut bar = div()
             .flex()
@@ -1912,11 +1954,11 @@ impl Chomp {
                 .text_color(t.text_faint)
                 .child(left),
         );
-        let prompts: &[(&str, &str)] = match self.screen {
-            Screen::Home => &[(tr("Search"), "Ctrl K"), (tr("Open"), "⏎")],
-            Screen::Browser if self.search_focus.is_focused(window) => &[(tr("Results"), "⏎"), (tr("Clear"), "Esc")],
-            Screen::Browser => &[(tr("Replace"), "R"), (tr("Extract"), "X"), (tr("Find in game"), "G"), (tr("Open"), "⏎")],
-            _ => &[(tr("Back"), "Esc")],
+        let prompts: Vec<(&str, &str)> = match self.screen {
+            Screen::Home => vec![(tr("Search"), "Ctrl K"), (tr("Open"), "⏎")],
+            Screen::Browser if self.search_focus.is_focused(window) => vec![(tr("Results"), "⏎"), (tr("Clear"), "Esc")],
+            Screen::Browser => self.selection_prompts(),
+            _ => vec![(tr("Back"), "Esc")],
         };
         // Narrow: keys only, the labels come back when there is room.
         let labels = l.w >= 1180.;
@@ -2703,6 +2745,11 @@ impl Chomp {
         };
         let wide = l.detail >= 460.;
         let video = a.format.as_ref() == "Bink 2";
+        let replaceable = self.replace_target().is_some();
+        let replace = |cx: &mut Context<Self>| {
+            ui::button(t, "replace", tr("Replace texture…"), Variant::Primary)
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.replace_selected(cx)))
+        };
         panel
             .child(
                 div()
@@ -2752,9 +2799,8 @@ impl Chomp {
                     .border_color(t.border)
                     .child(self.extract_button(t, cx))
                     .children(video.then(|| self.mp4_button(t, cx)))
-                    .children(a.modified.then(|| ui::button(t, "revert", tr("Revert"), Variant::Ghost)))
                     .child(ui::spacer())
-                    .child(ui::button(t, "replace", tr("Replace…"), Variant::Primary).on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.replace_selected(cx))))
+                    .children(replaceable.then(|| replace(cx)))
             } else {
                 // Narrow: the main action gets its own full-width row.
                 div()
@@ -2765,50 +2811,55 @@ impl Chomp {
                     .py(px(14.))
                     .border_t_1()
                     .border_color(t.border)
-                    .child(ui::button(t, "replace", tr("Replace…"), Variant::Primary).w_full().on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.replace_selected(cx))))
+                    .children(replaceable.then(|| replace(cx).w_full()))
                     .children(video.then(|| self.mp4_button(t, cx).w_full()))
-                    .child(
-                        div()
-                            .flex()
-                            .gap(px(8.))
-                            .child(self.extract_button(t, cx).flex_1())
-                            .children(a.modified.then(|| ui::button(t, "revert", tr("Revert"), Variant::Ghost).flex_1())),
-                    )
+                    .child(div().flex().gap(px(8.)).child(self.extract_button(t, cx).flex_1()))
             })
     }
 
+    /// For clips and for what they can play on: which skeleton and model the
+    /// animations use, collapsed to one line.
     fn animation_setup(&self, t: &Theme, cx: &mut Context<Self>) -> Div {
-        let labels = [tr("Animation"), tr("Skeleton"), tr("Model")];
+        let Some(a) = self.current() else { return div() };
+        let clip = is_clip(a);
+        let skeleton_candidate = is_model(a);
+        let model_candidate = a.kind == AssetKind::Model || a.format.contains("resource 0x4 ");
+        if !(clip || skeleton_candidate || model_candidate) {
+            return div();
+        }
         let selected = self.current_id();
-        let clip = self.current().is_some_and(|a| a.format.contains("clip dictionary"));
-        let skeleton_candidate = self.current().is_some_and(|a| a.format.contains("fragment") || a.format.contains("drawable"));
-        let model_candidate = self.current().is_some_and(|a| a.kind == AssetKind::Model || a.format.contains("resource 0x4 "));
-        let names: Vec<SharedString> = self.anim_sources.iter().enumerate().map(|(i, id)| {
-            let name = id.and_then(|id| self.lib.as_ref()?.assets.get(id as usize)).map(|a| format!("{} · {}", a.name, a.dir)).unwrap_or_else(|| tr("Not selected").to_string());
-            format!("{}: {}", labels[i], name).into()
+        let custom = self.anim_ref.iter().any(Option::is_some);
+        let title = trf("Animation reference: {}", &[&if custom { tr("custom") } else { tr("human") }]);
+        let title = format!("{title} {}", if self.anim_setup { "▴" } else { "▾" });
+        let names: Vec<SharedString> = [tr("Skeleton"), tr("Model")].into_iter().zip(self.anim_ref).map(|(label, id)| {
+            let name = id.and_then(|id| self.lib.as_ref()?.assets.get(id as usize)).map(|a| format!("{} · {}", a.name, a.dir)).unwrap_or_else(|| tr("human").to_string());
+            format!("{label}: {name}").into()
         }).collect();
         let set = |index: usize, label: &'static str, id: &'static str, cx: &mut Context<Self>| {
             ui::button(t, id, label, Variant::Secondary).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                this.anim_sources[index] = selected;
+                this.anim_ref[index] = selected;
                 cx.notify();
             }))
         };
         div().px(px(16.)).pt(px(8.))
-            .when(clip, |d| d.child(ui::button(t, "animation-quick", tr("Quick preview · human reference"), Variant::Primary)
-                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.start_reference_animation(cx))))
-                .child(div().text_size(px(11.)).text_color(t.text_faint).child(tr("For compatible human animations; reference assets are loaded from your game."))))
-            .child(ui::button(t, "animation-setup-toggle", if self.anim_setup { tr("Animation setup ▴") } else { tr("Animation setup ▾") }, Variant::Ghost)
+            .child(div().id("animation-setup-toggle").cursor_pointer().text_size(px(12.)).text_color(t.text_muted)
+                .hover(|s| s.text_color(t.text))
+                .child(title)
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| { this.anim_setup = !this.anim_setup; cx.notify(); })))
             .when(self.anim_setup, |d| d
-                .child(div().mt(px(4.)).text_size(px(11.)).text_color(t.text_faint).child(tr("Select each resource in the results, then assign it below.")))
-                .children(names.into_iter().map(|name| div().text_size(px(11.)).text_color(t.text_muted).overflow_hidden().whitespace_nowrap().text_ellipsis().child(name)))
-                .child(div().mt(px(6.)).flex().gap(px(4.))
-                    .when(clip, |d| d.child(set(0, tr("Use as animation"), "animation-set-clip", cx)))
-                    .when(skeleton_candidate, |d| d.child(set(1, tr("Use as skeleton"), "animation-set-skeleton", cx))))
-                .child(div().mt(px(4.)).flex().gap(px(4.))
-                    .when(model_candidate, |d| d.child(set(2, tr("Use as model"), "animation-set-model", cx)))
-                    .when(self.anim_sources.iter().all(Option::is_some), |d| d.child(ui::button(t, "animation-open", tr("Play animation"), Variant::Primary)
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.start_animation(cx))))))
+                .children(names.into_iter().map(|name| div().mt(px(4.)).text_size(px(11.)).text_color(t.text_muted).overflow_hidden().whitespace_nowrap().text_ellipsis().child(name)))
+                .child(div().mt(px(4.)).text_size(px(11.)).text_color(t.text_faint).child(tr("To change it, select a skeleton or a model in the results and assign it here.")))
+                .child(div().mt(px(6.)).flex().flex_wrap().gap(px(4.))
+                    .when(skeleton_candidate, |d| d.child(set(0, tr("Use as skeleton"), "animation-set-skeleton", cx)))
+                    .when(model_candidate, |d| d.child(set(1, tr("Use as model"), "animation-set-model", cx)))
+                    .when(custom, |d| d.child(ui::button(t, "animation-reset", tr("Use the human reference"), Variant::Ghost)
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.anim_ref = [None; 2];
+                            if clip {
+                                this.start_animation(Duration::ZERO, cx);
+                            }
+                            cx.notify();
+                        })))))
             )
     }
 
@@ -3529,6 +3580,8 @@ struct Video {
 /// A model shown in 3D: decoded off the UI thread, drawn by the renderer's
 /// thread whenever the view changes.
 struct ModelView {
+    /// Where the animation's position bar is drawn.
+    seek: Rc<Cell<Bounds<Pixels>>>,
     id: u32,
     /// Vertices, triangles and parts once decoded, or why it was not.
     info: Option<Result<(usize, usize, usize), SharedString>>,
@@ -3568,6 +3621,10 @@ struct ModelTex {
 
 /// Bounds, scale and background (sRGB).
 type Area = (Bounds<Pixels>, f32, [f32; 3]);
+
+fn is_clip(a: &Asset) -> bool {
+    a.format.contains("clip dictionary")
+}
 
 fn is_model(a: &Asset) -> bool {
     a.format.contains("drawable") || a.format.contains("fragment")
@@ -3674,6 +3731,7 @@ impl Chomp {
             drag: None,
             textures: Vec::new(),
             tex_sel: 0,
+            seek: Default::default(),
         });
         cx.spawn(async move |this, cx| {
             let a = lib.assets[id as usize].clone();
@@ -3709,35 +3767,39 @@ impl Chomp {
         .detach();
     }
 
-    fn start_reference_animation(&mut self, cx: &mut Context<Self>) {
-        let (Some(clip), Some(lib)) = (self.current_id(), self.lib.as_ref()) else { return };
-        if let Some((skeleton, model)) = crate::animation_playback::human_reference(lib) {
-            self.anim_sources = [Some(clip), Some(skeleton), Some(model)];
-            self.start_animation(cx);
-        } else {
-            self.say(tr("Human reference assets not found in this installation"), cx);
-        }
-    }
-
-    fn start_animation(&mut self, cx: &mut Context<Self>) {
-        let (Some(id), Some(lib), [Some(clip), Some(skeleton), Some(model)]) = (self.current_id(), self.lib.clone(), self.anim_sources) else { return };
-        self.clear_media();
-        self.detail_tab = 0;
-        self.anim_setup = false;
+    /// Plays the selected clip on the reference skeleton and model, `after`
+    /// a wait that another selection cuts short.
+    fn start_animation(&mut self, after: Duration, cx: &mut Context<Self>) {
+        let (Some(id), Some(lib)) = (self.current_id(), self.lib.clone()) else { return };
+        self.drop_model();
         let area = Rc::new(Cell::new(Default::default()));
         self.model = Some(ModelView {
             id, info: None, shown: 0,
             view: chomp_render::View { zoom: 1.5, ..Default::default() },
             sent: None, image: None, ms: 0., playback: None, playback_error: None,
             error: None, area: area.clone(), drag: None, textures: Vec::new(), tex_sel: 0,
+            seek: Default::default(),
         });
+        let chosen = self.anim_ref;
         cx.spawn(async move |this, cx| {
-            let loaded = cx.background_executor().spawn(async move { crate::animation_playback::load(&lib, [clip, skeleton, model]) }).await;
+            cx.background_executor().timer(after).await;
+            // The rig is read only now: a load just finished may have left it.
+            let Ok(Some(cached)) = this.update(cx, |this, _| {
+                this.model.as_ref().is_some_and(|m| Rc::ptr_eq(&m.area, &area)).then(|| this.anim_rig.clone())
+            }) else { return };
+            let source = lib.clone();
+            let loaded = cx.background_executor().spawn(async move { crate::animation_playback::load(&source, id, chosen, cached) }).await;
             let ok = this.update(cx, |this, cx| {
+                // Kept even if the selection moved on, unless the folder changed.
+                if let Ok((rig, ..)) = &loaded
+                    && this.lib.as_ref().is_some_and(|l| Arc::ptr_eq(l, &lib))
+                {
+                    this.anim_rig = Some(rig.clone());
+                }
                 let Some(m) = this.model.as_mut().filter(|m| Rc::ptr_eq(&m.area, &area)) else { return false };
                 let ok = loaded.is_ok();
                 match loaded {
-                    Ok((model, player)) => {
+                    Ok((_, model, player)) => {
                         m.info = Some(Ok((model.positions.len(), model.indices.len()/3, model.parts.len())));
                         m.shown = this.renderer.get_or_insert_with(chomp_render::Viewer::new).show(model);
                         m.playback = Some(player);
@@ -3748,12 +3810,57 @@ impl Chomp {
             }).unwrap_or(false);
             if !ok { return; }
             loop {
-                cx.background_executor().timer(std::time::Duration::from_millis(8)).await;
+                cx.background_executor().timer(Duration::from_millis(8)).await;
                 if !this.update(cx, |this, cx| {
                     this.model.as_ref().is_some_and(|m| Rc::ptr_eq(&m.area, &area)) && this.poll_model(id, cx)
                 }).unwrap_or(false) { break; }
             }
         }).detach();
+    }
+
+    /// The clip's controls: pause, position in time, and which clip of the
+    /// dictionary.
+    fn transport(&self, t: &Theme, m: &ModelView, player: &crate::animation_playback::Playback, cx: &mut Context<Self>) -> Div {
+        let (name, time, duration, index, count, error) = {
+            let s = player.latest.lock().unwrap();
+            (s.name.clone(), s.time, s.duration, s.index, s.count, s.error.clone())
+        };
+        let frac = if duration > 0. { (time / duration).clamp(0., 1.) } else { 0. };
+        let bar = m.seek.clone();
+        let step = |id: &'static str, label: &'static str, k: &'static str, by: isize, cx: &mut Context<Self>| {
+            ui::button(t, id, label, Variant::Ghost).child(ui::key(t, k))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.step_side(by, cx)))
+        };
+        let line = |text: SharedString, color| div().text_size(px(11.)).text_color(color).overflow_hidden().whitespace_nowrap().text_ellipsis().child(text);
+        let label: SharedString = if count > 1 { trf("{} of {} · {}", &[&(index + 1), &count, &name]).into() } else { name.into() };
+        div().flex().flex_col().gap(px(6.))
+            .child(div().flex().items_center().gap(px(10.))
+                .child(ui::button(t, "animation-pause", if player.paused { tr("Play") } else { tr("Pause") }, Variant::Secondary)
+                    .child(ui::key(t, tr("Space")))
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_play(cx))))
+                .child(div().id("animation-seek").relative().flex_1().h(px(8.)).rounded(px(4.)).bg(t.bg_raised).cursor_pointer()
+                    .child(div().absolute().left_0().top_0().h_full().rounded(px(4.)).bg(t.accent).w(relative(frac)))
+                    .child({
+                        let bar = bar.clone();
+                        canvas(move |b, _, _| bar.set(b), |_, _, _, _| ()).absolute().size_full()
+                    })
+                    .on_mouse_down(gpui::MouseButton::Left, cx.listener(move |this, e: &gpui::MouseDownEvent, _, cx| {
+                        let b = bar.get();
+                        let w = f32::from(b.size.width);
+                        if w > 0. && let Some(p) = this.model.as_ref().and_then(|m| m.playback.as_ref()) {
+                            p.seek(f32::from(e.position.x - b.origin.x) / w);
+                            cx.notify();
+                        }
+                    })))
+                .child(ui::mono(t, format!("{time:.1} / {duration:.1} s")).text_size(px(11.)).text_color(t.text_faint)))
+            .child(div().flex().items_center().gap(px(6.))
+                .child(line(label, t.text_muted).flex_1().min_w_0())
+                .when(count > 1, |d| d
+                    .child(step("animation-prev", tr("Previous"), "←", -1, cx))
+                    .child(step("animation-next", tr("Next"), "→", 1, cx))))
+            .children(error.map(|e| div().flex().flex_col()
+                .child(div().text_size(px(11.)).text_color(t.danger).child(SharedString::from(tr_error(&e))))
+                .child(div().text_size(px(11.)).text_color(t.text_faint).child(tr("Another skeleton or model can be picked under Animation reference.")))))
     }
 
     /// Sends the view if it changed and takes a new picture; false once the
@@ -3927,17 +4034,7 @@ impl Chomp {
                     )
                     .child(div().flex_1().text_size(px(11.)).text_color(t.text_faint).child(tr("Drag to turn · right-drag to move · wheel to zoom"))),
             )
-            .children(m.playback.as_ref().map(|player| {
-                let state = player.latest.lock().unwrap();
-                let label: SharedString = if let Some(error) = &state.error { tr_error(error).into() } else { format!("{}  ·  {:.1} / {:.1} s", state.name, state.time, state.duration).into() };
-                div().flex().flex_col().gap(px(4.))
-                    .child(div().text_size(px(11.)).text_color(if state.error.is_some() { t.danger } else { t.text_muted }).overflow_hidden().whitespace_nowrap().text_ellipsis().child(label))
-                    .child(div().flex().gap(px(6.))
-                        .child(ui::button(t, "animation-pause", if player.paused { tr("Resume") } else { tr("Pause") }, Variant::Secondary)
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| { if let Some(p) = this.model.as_mut().and_then(|m| m.playback.as_mut()) { p.toggle(); cx.notify(); } })))
-                        .child(ui::button(t, "animation-next", tr("Next animation"), Variant::Ghost)
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| { if let Some(p) = this.model.as_ref().and_then(|m| m.playback.as_ref()) { p.next(); cx.notify(); } }))))
-            }))
+            .children(m.playback.as_ref().map(|player| self.transport(t, m, player, cx)))
             .child(
                 ui::mono(t, trf("{} vertices · {} triangles · {} parts · {} ms", &[&group(verts), &group(tris), &group(parts), &dec(m.ms as f64, 1)]))
                     .text_size(px(11.))

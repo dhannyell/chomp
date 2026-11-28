@@ -17,7 +17,15 @@ impl Chomp {
         pics.extend(self.modpack.textures.iter().map(|r| (r.hash, r.picture.clone())));
     }
 
-    /// Replace (R or the button): for now, the shown model's picked texture.
+    /// What Replace would change: for now, a readable texture picked on the
+    /// selected model.
+    pub(super) fn replace_target(&self) -> Option<ModelTex> {
+        let current = self.current_id();
+        let m = self.model.as_ref().filter(|m| Some(m.id) == current)?;
+        m.textures.get(m.tex_sel).filter(|t| t.readable).cloned()
+    }
+
+    /// Replace (R or the button).
     pub(super) fn replace_selected(&mut self, cx: &mut Context<Self>) {
         match self.model.as_ref().and_then(|m| m.textures.get(m.tex_sel).cloned()) {
             Some(t) => self.replace_texture(t, cx),
@@ -69,8 +77,12 @@ impl Chomp {
         }
         self.built = None;
         self.sync_mod_pictures();
+        // The kept animation model has the old pictures.
+        self.anim_rig = None;
         if let Some(lib) = self.lib.clone() {
-            if let Some(m) = self.model.as_ref() {
+            if self.current().is_some_and(super::is_clip) {
+                self.start_animation(std::time::Duration::ZERO, cx);
+            } else if let Some(m) = self.model.as_ref() {
                 let (id, view, sel) = (m.id, m.view, m.tex_sel);
                 self.drop_model();
                 self.start_model(id, lib, cx);
