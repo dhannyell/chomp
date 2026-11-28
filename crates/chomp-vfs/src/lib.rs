@@ -6,6 +6,7 @@
 //! cipher material read from the user's local executable.
 pub mod animation;
 pub mod awc;
+pub mod bvh;
 mod payload_cache;
 pub mod encode;
 pub mod gltf;

@@ -84,9 +84,13 @@ impl Chomp {
                 self.start_animation(std::time::Duration::ZERO, cx);
             } else if let Some(m) = self.model.as_ref() {
                 let (id, view, sel) = (m.id, m.view, m.tex_sel);
+                let boxes = m.bvh.as_ref().is_some_and(|o| o.on);
                 self.drop_model();
                 self.start_model(id, lib, cx);
                 if let Some(m) = self.model.as_mut() {
+                    if let Some(o) = m.bvh.as_mut() {
+                        o.on = boxes;
+                    }
                     m.view = view;
                     m.tex_sel = sel;
                 }

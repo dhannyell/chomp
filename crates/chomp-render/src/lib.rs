@@ -106,6 +106,7 @@ pub struct Frame {
 enum Cmd {
     Show(u64, Arc<Model>),
     Pose(u64, Arc<skin::Deformed>),
+    Lines(u64, Arc<Vec<[f32; 3]>>),
     Clear,
     View(View),
 }
@@ -152,6 +153,13 @@ impl Viewer {
         let _ = self.tx.send(Cmd::Pose(model, pose));
     }
 
+    /// Lines drawn over the shown model, as pairs of points; an empty list
+    /// removes them. Lines for an old model are ignored, and showing another
+    /// model drops them.
+    pub fn lines(&self, model: u64, points: Arc<Vec<[f32; 3]>>) {
+        let _ = self.tx.send(Cmd::Lines(model, points));
+    }
+
     /// Frees the shown model.
     pub fn clear(&self) {
         let _ = self.tx.send(Cmd::Clear);
@@ -178,12 +186,23 @@ fn run(rx: Receiver<Cmd>, shared: Arc<Mutex<Shared>>) {
     let mut view: Option<View> = None;
     let mut pending_pose: Option<Arc<skin::Deformed>> = None;
     let mut drawn: Option<(u64, View)> = None;
+    let mut lines: Arc<Vec<[f32; 3]>> = Default::default();
+    let mut new_lines = false;
     while let Ok(first) = rx.recv() {
         for cmd in std::iter::once(first).chain(rx.try_iter()) {
             match cmd {
                 Cmd::Show(id, m) => {
                     model = Some((id, m));
                     pending_pose = None;
+                    lines = Default::default();
+                    new_lines = true;
+                }
+                Cmd::Lines(id, points) => {
+                    if model.as_ref().is_some_and(|(shown, _)| *shown == id) {
+                        lines = points;
+                        new_lines = true;
+                        drawn = None;
+                    }
                 }
                 Cmd::Pose(id, pose) => {
                     if model.as_ref().is_some_and(|(shown, m)| *shown == id && pose.positions.len() == m.positions.len() && pose.normals.len() == m.positions.len()) {
@@ -217,6 +236,10 @@ fn run(rx: Receiver<Cmd>, shared: Arc<Mutex<Shared>>) {
         let g = gpu.as_mut().unwrap();
         if g.mesh.as_ref().is_none_or(|(mid, _)| mid != id) {
             g.upload(*id, m);
+            new_lines = true;
+        }
+        if std::mem::take(&mut new_lines) {
+            g.set_lines(&lines);
         }
         if let Some(pose) = pending_pose.take() {
             g.update_pose(m, &pose);
@@ -287,6 +310,14 @@ struct VOut { @builtin(position) pos: vec4<f32>, @location(0) n: vec3<f32>, @loc
 }
 "#;
 
+/// Overlay lines, one flat color (linear values).
+const LINE_SHADER: &str = r#"
+struct U { mvp: mat4x4<f32>, light: vec4<f32>, eye: vec4<f32> };
+@group(0) @binding(0) var<uniform> u: U;
+@vertex fn vs(@location(0) p: vec3<f32>) -> @builtin(position) vec4<f32> { return u.mvp * vec4<f32>(p, 1.0); }
+@fragment fn fs() -> @location(0) vec4<f32> { return vec4<f32>(0.99, 0.53, 0.05, 1.0); }
+"#;
+
 const COLOR: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8UnormSrgb;
 const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 const SAMPLES: u32 = 4;
@@ -308,6 +339,8 @@ struct Mesh {
     /// (start, count, its tint, its texture if it has one)
     parts: Vec<(u32, u32, wgpu::BindGroup, Option<wgpu::BindGroup>)>,
     plain: wgpu::BindGroup,
+    /// Overlay lines: their points and how many.
+    lines: Option<(wgpu::Buffer, u32)>,
     sphere: (Vec3, f32),
 }
 
@@ -315,6 +348,7 @@ struct Gpu {
     device: wgpu::Device,
     queue: wgpu::Queue,
     pipeline: wgpu::RenderPipeline,
+    line_pipeline: wgpu::RenderPipeline,
     uniform: wgpu::Buffer,
     globals: wgpu::BindGroup,
     tint_layout: wgpu::BindGroupLayout,
@@ -412,6 +446,31 @@ impl Gpu {
             multiview_mask: None,
             cache: None,
         });
+        let line_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("lines"), source: wgpu::ShaderSource::Wgsl(LINE_SHADER.into()) });
+        let line_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(&global_layout)], ..Default::default() });
+        let line_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("lines"),
+            layout: Some(&line_layout),
+            vertex: wgpu::VertexState {
+                module: &line_shader,
+                entry_point: Some("vs"),
+                compilation_options: Default::default(),
+                buffers: &[Some(wgpu::VertexBufferLayout { array_stride: 12, step_mode: wgpu::VertexStepMode::Vertex, attributes: &wgpu::vertex_attr_array![0 => Float32x3] })],
+            },
+            fragment: Some(wgpu::FragmentState { module: &line_shader, entry_point: Some("fs"), compilation_options: Default::default(), targets: &[Some(COLOR.into())] }),
+            primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::LineList, ..Default::default() },
+            // Hidden behind the model, drawn over the surfaces they lie on.
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: wgpu::MultisampleState { count: SAMPLES, ..Default::default() },
+            multiview_mask: None,
+            cache: None,
+        });
         let uniform = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("uniforms"),
             size: std::mem::size_of::<Uniforms>() as u64,
@@ -434,7 +493,7 @@ impl Gpu {
             ..Default::default()
         });
         let white = upload_image(&device, &queue, &Image { width: 1, height: 1, rgba: vec![255; 4] });
-        Ok(Self { device, queue, pipeline, uniform, globals, tint_layout, sampler, white, target: None, mesh: None })
+        Ok(Self { device, queue, pipeline, line_pipeline, uniform, globals, tint_layout, sampler, white, target: None, mesh: None })
     }
 
     /// A part's look: a color, times the texture when one is given.
@@ -496,7 +555,19 @@ impl Gpu {
             })
             .collect();
         let plain = self.tint(CLAY, None);
-        self.mesh = Some((id, Mesh { vbuf, ibuf, parts, plain, sphere: m.sphere() }));
+        self.mesh = Some((id, Mesh { vbuf, ibuf, parts, plain, lines: None, sphere: m.sphere() }));
+    }
+
+    fn set_lines(&mut self, points: &[[f32; 3]]) {
+        use wgpu::util::DeviceExt;
+        let Some((_, mesh)) = self.mesh.as_mut() else { return };
+        // As many as one buffer holds, in whole segments.
+        let most = (self.device.limits().max_buffer_size / 12).min(u32::MAX as u64) as usize;
+        let n = points.len().min(most) & !1;
+        mesh.lines = (n > 0).then(|| {
+            let buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("lines"), contents: bytemuck::cast_slice(&points[..n]), usage: wgpu::BufferUsages::VERTEX });
+            (buf, n as u32)
+        });
     }
 
     fn update_pose(&mut self, model: &Model, pose: &skin::Deformed) {
@@ -589,6 +660,12 @@ impl Gpu {
                 };
                 pass.set_bind_group(1, look, &[]);
                 pass.draw_indexed(*start..start + count, 0, 0..1);
+            }
+            if let Some((points, n)) = &mesh.lines {
+                pass.set_pipeline(&self.line_pipeline);
+                pass.set_bind_group(0, &self.globals, &[]);
+                pass.set_vertex_buffer(0, points.slice(..));
+                pass.draw(0..*n, 0..1);
             }
         }
         enc.copy_texture_to_buffer(
@@ -760,5 +837,13 @@ mod tests {
         };
         assert_eq!(moved.model, id);
         assert_ne!(moved.bgra, f.bgra, "pose should change the rendered picture");
+        v.lines(id, Arc::new(vec![[-1., -0.5, 0.9], [1., -0.5, 0.9]]));
+        let t = std::time::Instant::now();
+        let lined = loop {
+            if let Some(f) = v.take_frame() { break f; }
+            assert!(t.elapsed().as_secs() <= 20, "lines were not rendered");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        assert_ne!(lined.bgra, moved.bgra, "lines should change the rendered picture");
     }
 }

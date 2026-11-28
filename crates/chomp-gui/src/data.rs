@@ -96,6 +96,8 @@ pub struct Library {
     pub install: Install,
     pub assets: Vec<Asset>,
     pub tree: Tree,
+    /// Each model and the BVH built over it (the same path hash), both ways.
+    pub bvh: std::collections::HashMap<u32, u32>,
     pub captures: usize,
     pub index_ms: f64,
     pub indexed: usize,
@@ -129,6 +131,7 @@ impl Library {
         let indexed = ix.indexed_archives();
         let archive_labels: Vec<SharedString> = ix.archives.iter().map(|a| a.path.clone().into()).collect();
         let archive_search = archive_labels.iter().map(|path| path.to_lowercase().into_boxed_str()).collect();
+        let bvh = bvh_links(&ix);
         let mut formats = HashMap::new();
         let mut format_search = Vec::new();
         let mut assets = ix
@@ -188,8 +191,29 @@ impl Library {
         let mut slots: Vec<Option<Family>> = families.into_iter().map(Some).collect();
         let families = order.iter().map(|&f| slots[f].take().unwrap()).collect();
         let ttdb = chomp_vfs::ttdb::Database::new(&install.root);
-        Self { install, assets, tree, captures: ix.captures, index_ms: ix.millis, indexed, families, archive_search, format_search, ttdb, mod_pictures: Default::default() }
+        Self { install, assets, tree, bvh, captures: ix.captures, index_ms: ix.millis, indexed, families, archive_search, format_search, ttdb, mod_pictures: Default::default() }
     }
+}
+
+fn bvh_links(ix: &Index) -> std::collections::HashMap<u32, u32> {
+    let mut models = std::collections::HashMap::new();
+    for (id, i) in ix.items.iter().enumerate() {
+        if let Some(hash) = i.hash64
+            && (i.format.contains("drawable") || i.format.contains("fragment"))
+        {
+            models.entry(hash).or_insert(id as u32);
+        }
+    }
+    let mut links = std::collections::HashMap::new();
+    for (id, i) in ix.items.iter().enumerate() {
+        if i.format.contains("BVH v6")
+            && let Some(&model) = i.hash64.and_then(|h| models.get(&h))
+        {
+            links.insert(id as u32, model);
+            links.entry(model).or_insert(id as u32);
+        }
+    }
+    links
 }
 
 fn asset_kind(k: Kind, format: &str) -> AssetKind {

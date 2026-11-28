@@ -25,6 +25,7 @@ use crate::theme::{ActiveTheme, AssetKind, Theme};
 use crate::ui::{self, Variant};
 use crate::mods::Mod;
 
+mod bvh_ui;
 mod mods_ui;
 mod thumbnails;
 
@@ -1145,7 +1146,7 @@ impl Chomp {
         if is_clip(&lib.assets[id as usize]) {
             // After a pause, so that arrowing past clips loads none of them.
             self.start_animation(Duration::from_millis(150), cx);
-        } else if is_model(&lib.assets[id as usize]) {
+        } else if is_model(&lib.assets[id as usize]) || (bvh_ui::is_bvh(&lib.assets[id as usize]) && lib.bvh.contains_key(&id)) {
             self.start_model(id, lib.clone(), cx);
         } else {
             self.renderer = None;
@@ -3088,10 +3089,16 @@ impl Chomp {
     fn relations_view(&self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let frame = div().flex_1().min_h(px(160.)).rounded(px(2.)).bg(t.bg_raised).overflow_hidden();
         let (Some(id), Some(lib)) = (self.current_id(), self.lib.as_ref()) else { return frame.into_any_element() };
-        let Some(refs) = &self.refs else {
-            let msg = if self.refs_busy { tr("Finding the relations between files… (only the first time is slow)") } else { tr("Relations unavailable") };
-            return frame.p(px(12.)).text_size(px(12.)).text_color(t.text_faint).child(msg).into_any_element();
-        };
+        // The model and BVH link comes from the index: it shows without the scan.
+        let linked: Vec<u32> = lib.bvh.get(&id).copied().into_iter().collect();
+        let linked_title = if bvh_ui::is_bvh(&lib.assets[id as usize]) { tr("Linked model") } else { tr("Linked BVH") };
+        let waiting = self.refs.is_none().then(|| if self.refs_busy { tr("Finding the relations between files… (only the first time is slow)") } else { tr("Relations unavailable") });
+        let note = |msg: &'static str| div().p(px(12.)).text_size(px(12.)).text_color(t.text_faint).child(msg);
+        if let Some(msg) = waiting
+            && linked.is_empty()
+        {
+            return frame.child(note(msg)).into_any_element();
+        }
         const MAX: usize = 300;
         let section = |title: &str, items: &[u32], key: &'static str, cx: &mut Context<Self>| {
             div()
@@ -3129,8 +3136,11 @@ impl Chomp {
                     .size_full()
                     .overflow_y_scroll()
                     .pb(px(10.))
-                    .child(section(tr("Used by"), refs.used_by(id), "used-by", cx))
-                    .child(section(tr("Uses"), refs.uses(id), "uses", cx)),
+                    .children((!linked.is_empty()).then(|| section(linked_title, &linked, "linked", cx)))
+                    .children(waiting.map(note))
+                    .children(self.refs.as_ref().map(|refs| {
+                        div().flex().flex_col().child(section(tr("Used by"), refs.used_by(id), "used-by", cx)).child(section(tr("Uses"), refs.uses(id), "uses", cx))
+                    })),
             )
             .into_any_element()
     }
@@ -3638,6 +3648,9 @@ struct ModelView {
     /// The textures its materials use, and the one picked in the list.
     textures: Vec<ModelTex>,
     tex_sel: usize,
+    /// The decoded geometry, kept when a BVH can be drawn over it.
+    mesh: Option<Arc<chomp_render::Model>>,
+    bvh: Option<bvh_ui::Overlay>,
 }
 
 /// A texture a model's materials use, from the texture database.
@@ -3750,11 +3763,20 @@ impl Chomp {
     /// keeps the renderer told of the view and takes its pictures.
     fn start_model(&mut self, id: u32, lib: Arc<Library>, cx: &mut Context<Self>) {
         let area = Rc::new(Cell::new(Default::default()));
+        // For a BVH, the view keeps its id and decodes the model it covers.
+        let (source, bvh) = bvh_ui::open(&lib, id);
+        let reference = source != id;
+        let mut view = chomp_render::View::default();
+        if reference {
+            view.shading = chomp_render::Shading::Clay;
+        }
         self.model = Some(ModelView {
+            mesh: None,
+            bvh,
             id,
             info: None,
             shown: 0,
-            view: Default::default(),
+            view,
             sent: None,
             image: None,
             ms: 0.,
@@ -3768,7 +3790,7 @@ impl Chomp {
             seek: Default::default(),
         });
         cx.spawn(async move |this, cx| {
-            let a = lib.assets[id as usize].clone();
+            let a = lib.assets[source as usize].clone();
             let decoded = cx.background_executor().spawn(async move { load_model(&lib, &a) }).await;
             let ok = this
                 .update(cx, |this, cx| {
@@ -3776,9 +3798,15 @@ impl Chomp {
                     let ok = decoded.is_ok();
                     match decoded {
                         Ok((model, used)) => {
-                            m.textures = used;
+                            // A reference model's textures are not for replacing from here.
+                            m.textures = if reference { Vec::new() } else { used };
                             m.info = Some(Ok((model.positions.len(), model.indices.len() / 3, model.parts.len())));
-                            m.shown = this.renderer.get_or_insert_with(chomp_render::Viewer::new).show(Arc::new(model));
+                            let model = Arc::new(model);
+                            m.mesh = m.bvh.is_some().then(|| model.clone());
+                            m.shown = this.renderer.get_or_insert_with(chomp_render::Viewer::new).show(model);
+                            if m.bvh.as_ref().is_some_and(|o| o.on) {
+                                this.load_bvh(cx);
+                            }
                         }
                         Err(e) => m.info = Some(Err(e.into())),
                     }
@@ -3811,7 +3839,7 @@ impl Chomp {
             id, info: None, shown: 0,
             view: chomp_render::View { zoom: 1.5, ..Default::default() },
             sent: None, image: None, ms: 0., playback: None, playback_error: None,
-            error: None, area: area.clone(), drag: None, textures: Vec::new(), tex_sel: 0,
+            error: None, area: area.clone(), drag: None, textures: Vec::new(), tex_sel: 0, mesh: None, bvh: None,
             seek: Default::default(),
         });
         let chosen = self.anim_ref;
@@ -4069,6 +4097,7 @@ impl Chomp {
                     .child(div().flex_1().text_size(px(11.)).text_color(t.text_faint).child(tr("Drag to turn · right-drag to move · wheel to zoom"))),
             )
             .children(m.playback.as_ref().map(|player| self.transport(t, m, player, cx)))
+            .children(self.bvh_controls(t, m, tris, cx))
             .child(
                 ui::mono(t, trf("{} vertices · {} triangles · {} parts · {} ms", &[&group(verts), &group(tris), &group(parts), &dec(m.ms as f64, 1)]))
                     .text_size(px(11.))

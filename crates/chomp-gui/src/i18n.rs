@@ -175,6 +175,18 @@ fn matches<'a>(template: &str, s: &'a str) -> Option<Vec<&'a str>> {
 
 /// chomp-vfs's error messages, `{}` where they vary.
 static ERRORS: &[(&str, &str)] = &[
+    ("BVH: no data block", "BVH: sem bloco de dados"),
+    ("BVH: unknown layout", "BVH: estrutura desconhecida"),
+    ("BVH: data ends early", "BVH: os dados terminam antes do esperado"),
+    ("BVH: bad leaf count", "BVH: número de folhas inválido"),
+    ("BVH: bad tree table", "BVH: tabela da árvore inválida"),
+    ("BVH: bad level count", "BVH: número de níveis inválido"),
+    ("BVH: bad tree section", "BVH: seção da árvore inválida"),
+    ("BVH: bad child count", "BVH: número de filhos inválido"),
+    ("BVH: leaf lists end early", "BVH: as listas de folhas terminam antes do esperado"),
+    ("BVH: bad leaf list", "BVH: lista de folhas inválida"),
+    ("BVH: its triangles do not match the model's", "BVH: os triângulos não correspondem aos do modelo"),
+    ("BVH: broken tree", "BVH: árvore corrompida"),
     ("The animation does not match the selected skeleton", "A animação não é compatível com o esqueleto selecionado"),
     ("Resource is too large for animation preview", "O recurso é grande demais para a prévia de animação"),
     ("Selected asset no longer exists", "O recurso selecionado não está mais disponível"),
@@ -325,6 +337,16 @@ static PT: &[(&str, &str)] = &[
     ("Animation details could not be read; see Hex", "Não foi possível ler os detalhes da animação; veja Hex"),
     ("Load the complete file to inspect animations", "Carregue o arquivo completo para examinar as animações"),
     ("Reading model…", "Lendo modelo…"),
+    ("Show BVH", "Mostrar BVH"),
+    ("Hide BVH", "Ocultar BVH"),
+    ("Reading BVH…", "Lendo BVH…"),
+    ("Level {} of {}", "Nível {} de {}"),
+    ("{} leaves · {} of {} triangles covered", "{} folhas · {} de {} triângulos cobertos"),
+    ("The outer box differs from the one stored in the BVH.", "A caixa externa difere da armazenada na BVH."),
+    ("Reference model: {}", "Modelo de referência: {}"),
+    ("View model", "Ver modelo"),
+    ("Linked model", "Modelo vinculado"),
+    ("Linked BVH", "BVH vinculada"),
     ("Reset view", "Redefinir vista"),
     ("Plain", "Liso"),
     ("Textures", "Texturas"),
@@ -550,6 +572,7 @@ mod tests {
             include_str!("player.rs"),
             include_str!("sound.rs"),
             include_str!("data.rs"),
+            include_str!("app/bvh_ui.rs"),
             include_str!("ui/mod.rs"),
         ];
         let mut missing = Vec::new();
@@ -578,6 +601,7 @@ mod tests {
     fn errors_cover_chomp_vfs() {
         let srcs = [
             include_str!("../../chomp-vfs/src/awc.rs"),
+            include_str!("../../chomp-vfs/src/bvh.rs"),
             include_str!("../../chomp-vfs/src/lib.rs"),
             include_str!("../../chomp-vfs/src/pamh.rs"),
             include_str!("../../chomp-vfs/src/pso.rs"),
