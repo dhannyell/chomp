@@ -15,7 +15,15 @@ Chomp is a Windows desktop tool for exploring RPF9 archives and previewing game 
 > Chomp is an independent project, not affiliated with Rockstar Games or Take-Two. It does not include game files, keys, or lookup tables. You choose the game installation used by the application.
 
 <p align="center">
-  <img src="docs/screenshot.png" alt="Chomp asset browser with archive tree, filtered results and texture preview">
+  <img src="docs/screenshot.png" alt="Interface mockup: Chomp asset browser with archive tree, a grid of texture thumbnails and the texture viewer">
+</p>
+
+<p align="center">
+  <img src="docs/animation-preview.gif" alt="Interface mockup: selecting clips, playback controls and turning the 3D view">
+</p>
+
+<p align="center">
+  <sub>Interface illustrations with original placeholder content. No game assets are shown.</sub>
 </p>
 
 ## Features
