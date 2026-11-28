@@ -2,9 +2,8 @@
 //! reads its RPF9 archives (nested ones too) and lists every entry with its
 //! size and type.
 //!
-//! Unsigned archives carry a plaintext index. For signed ones Chomp reads a
-//! plaintext copy of the index the user provides (see [`Captures`]); it does
-//! not decrypt archives itself.
+//! Signed archive indexes can be supplied as captures or decrypted using
+//! cipher material read from the user's local executable.
 pub mod animation;
 pub mod awc;
 mod payload_cache;
@@ -19,6 +18,8 @@ pub mod refs;
 pub mod repack;
 pub mod rpf9;
 pub mod texture;
+mod toc_cipher;
+mod toc_profile;
 
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
@@ -30,6 +31,10 @@ use std::time::Instant;
 use rayon::prelude::*;
 
 use rpf9::{HEADER, Header};
+use toc_cipher::Cipher;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TocProfile { Cached, Discovered, MissingExecutable, Unrecognized, SamplesRejected }
 
 #[cfg(windows)]
 fn read_at(f: &File, buf: &mut [u8], off: u64) -> std::io::Result<usize> {
@@ -410,6 +415,8 @@ pub fn index_cancellable(install: &Install, captures: &Captures, cancelled: &Ato
     }
     let t = Instant::now();
     let names = Names::load(&Names::default_dirs());
+    let (cipher, _) = Cipher::load(install);
+    if cancelled.load(Ordering::Relaxed) { return None; }
     let capture_stamp = payload_cache::capture_stamp(captures);
     let parts: Vec<(Vec<ArchiveNode>, Vec<Item>)> = install
         .archives
@@ -419,7 +426,7 @@ pub fn index_cancellable(install: &Install, captures: &Captures, cancelled: &Ato
             if cancelled.load(Ordering::Relaxed) {
                 return (Vec::new(), Vec::new());
             }
-            let mut w = Walker { captures, names: &names, cancelled, formats: Default::default(), file: fi as u32, archives: Vec::new(), items: Vec::new() };
+            let mut w = Walker { captures, names: &names, cipher: cipher.as_ref(), cancelled, formats: Default::default(), file: fi as u32, archives: Vec::new(), items: Vec::new() };
             let name = rel.to_string_lossy().replace('\\', "/");
             let path = install.root.join(rel);
             match File::open(&path) {
@@ -479,6 +486,7 @@ pub fn index_cancellable(install: &Install, captures: &Captures, cancelled: &Ato
 
 struct Walker<'a> {
     captures: &'a Captures,
+    cipher: Option<&'a Cipher>,
     names: &'a Names,
     cancelled: &'a AtomicBool,
     formats: payload_cache::Cache,
@@ -505,7 +513,12 @@ impl Walker<'_> {
         let toc = if rpf9::is_unsigned(&h) {
             read_toc(f, base, bytes, rpf9::index_size(&h))
         } else {
-            self.captures.index_for(&h)
+            self.captures.index_for(&h).or_else(|| {
+                let cipher = self.cipher?;
+                let mut toc = read_toc(f, base, bytes, Cipher::encrypted_len(&h)?)?;
+                cipher.decrypt(&mut toc, &h)?;
+                Some(toc)
+            })
         };
         let Some(toc) = toc else {
             self.archives[me as usize].status = Status::NoIndex;
@@ -548,6 +561,24 @@ impl Walker<'_> {
             self.items.push(Item { name, hash: r.hash, hash64: r.hash64, archive: me, file: self.file, offset: at, stored: r.stored, size: r.size, kind, format });
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires a local game installation"]
+fn indexes_signed_archive_without_captures() {
+    let root = std::env::var_os("CHOMP_GAME_ROOT").expect("CHOMP_GAME_ROOT");
+    let install = open_install(root).unwrap();
+    let (cipher, _) = Cipher::load(&install);
+    let captures = Captures::default();
+    let names = Names::default();
+    let cancelled = AtomicBool::new(false);
+    let mut walker = Walker { captures: &captures, names: &names, cipher: cipher.as_ref(), cancelled: &cancelled, formats: Default::default(), file: 0, archives: Vec::new(), items: Vec::new() };
+    let file = File::open(install.root.join("anim.rpf")).unwrap();
+    let len = file.metadata().unwrap().len();
+    walker.archive(&file, 0, len, "anim.rpf".into(), "anim.rpf".into(), None, MAX_DEPTH);
+    assert!(matches!(walker.archives[0].status, Status::Ok));
+    assert!(walker.archives[0].entries > 0);
 }
 
 fn read_toc(f: &File, base: u64, bytes: u64, len: usize) -> Option<Vec<u8>> {

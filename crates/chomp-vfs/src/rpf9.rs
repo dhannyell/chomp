@@ -64,6 +64,8 @@ pub fn index_size(h: &Header) -> usize {
     u32_at(h, 4) as usize
 }
 
+pub(crate) fn index_limit(h: &Header) -> usize { u32_at(h, 8) as usize }
+
 /// End of the aligned list of prefix descriptors.
 pub(crate) fn parameters_offset(h: &Header) -> usize {
     HEADER + (usize::from(u16_at(h, 26)) * 8).next_multiple_of(16)
