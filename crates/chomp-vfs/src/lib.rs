@@ -552,7 +552,9 @@ impl Walker<'_> {
             if r.tag != 0 && format.ends_with("00000000") {
                 (kind, format) = resource(r.tag, r.flags);
             }
-            if nested && depth < MAX_DEPTH && !self.cancelled.load(Ordering::Relaxed) {
+            // Only descend into archives fully contained within their parent.
+            let inside = r.offset > 0 && r.offset.checked_add(r.stored).is_some_and(|e| e <= bytes);
+            if nested && inside && depth < MAX_DEPTH && !self.cancelled.load(Ordering::Relaxed) {
                 let child = self.archives.len();
                 self.archive(f, at, r.stored, name.clone(), format!("{path}/{name}"), Some(me), depth + 1);
                 if let Some(node) = self.archives.get_mut(child) {
