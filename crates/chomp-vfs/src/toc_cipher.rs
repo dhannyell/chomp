@@ -30,16 +30,13 @@ pub(crate) struct Cipher {
 
 impl Cipher {
     pub(crate) fn load(install: &Install) -> (Option<Self>, TocProfile) {
-        let default = install.root.join("game_scarlett_master.exe");
-        let mut paths = vec![default.clone()];
+        let mut paths = Vec::new();
         if let Ok(entries) = std::fs::read_dir(&install.root) {
             paths.extend(entries.flatten().map(|entry| entry.path()).filter(|path| {
-                path != &default
-                    && path
-                        .extension()
-                        .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+                path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
             }));
         }
+        paths.sort_unstable();
         let mut status = TocProfile::MissingExecutable;
         for executable in paths.into_iter().filter(|path| path.is_file()) {
             match Self::load_from(&executable, install) {
@@ -319,6 +316,22 @@ mod tests {
         let install = crate::open_install(root).unwrap();
         let (cipher, _) = Cipher::load(&install);
         assert!(cipher.expect("supported executable").validates(&install));
+    }
+
+    #[test]
+    #[ignore = "requires local executable, archives and an empty cipher cache"]
+    fn discovers_local_executable_without_profile() {
+        let root = std::env::var_os("CHOMP_GAME_ROOT").expect("CHOMP_GAME_ROOT");
+        let executable = std::env::var_os("CHOMP_TEST_EXECUTABLE").expect("CHOMP_TEST_EXECUTABLE");
+        let install = crate::open_install(root).unwrap();
+        let (cipher, source) = Cipher::load_from(Path::new(&executable), &install).ok().expect("discovery must validate");
+        assert_eq!(source, TocProfile::Discovered);
+        assert!(cipher.validates(&install));
+        let (_, source) = Cipher::load_from(Path::new(&executable), &install).ok().expect("cached profile must validate");
+        assert_eq!(source, TocProfile::Cached);
+        if let Some(invalid) = std::env::var_os("CHOMP_TEST_INVALID_EXECUTABLE") {
+            assert!(Cipher::load_from(Path::new(&invalid), &install).is_err());
+        }
     }
 
     #[test]
