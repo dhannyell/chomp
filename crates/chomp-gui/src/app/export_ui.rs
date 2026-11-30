@@ -11,6 +11,7 @@ enum Choice {
     Mp4,
     Png,
     Sound(Format),
+    Channels,
     Bank(Format),
 }
 
@@ -85,11 +86,24 @@ impl Chomp {
             out.push((Choice::Png, tr("PNG image").into()));
         }
         if let Some(bank) = self.sounds.as_ref().filter(|s| Some(s.id) == id).and_then(|s| s.bank.as_ref()) {
-            out.push((Choice::Sound(Format::Wav), "WAV".into()));
-            out.push((Choice::Sound(Format::Ogg), "Ogg Opus".into()));
+            let shown = self.sounds.as_ref().and_then(|s| bank.sounds.get(s.index));
+            for &format in shown.map_or(&[][..], |s| Format::of(s.codec)) {
+                let label = match format {
+                    Format::Wav => "WAV",
+                    Format::Ogg => "Ogg Opus",
+                };
+                out.push((Choice::Sound(format), label.into()));
+            }
+            if bank.channels && bank.sounds.iter().all(|s| !Format::of(s.codec).is_empty()) {
+                out.push((Choice::Channels, tr("All tracks in one WAV").into()));
+            }
             if bank.sounds.len() > 1 && self.audio_job.is_none() {
-                out.push((Choice::Bank(Format::Wav), tr("All sounds as WAV").into()));
-                out.push((Choice::Bank(Format::Ogg), tr("All sounds as Ogg Opus").into()));
+                // A format is offered for the bank when every sound can take it.
+                for (format, label) in [(Format::Wav, "All sounds as WAV"), (Format::Ogg, "All sounds as Ogg Opus")] {
+                    if bank.sounds.iter().all(|s| Format::of(s.codec).contains(&format)) {
+                        out.push((Choice::Bank(format), crate::i18n::tr(label).into()));
+                    }
+                }
             }
         }
         out
@@ -100,6 +114,7 @@ impl Chomp {
             Choice::Mp4 => self.export_mp4(cx),
             Choice::Png => self.save_texture_png(cx),
             Choice::Sound(format) => self.export_sound(format, cx),
+            Choice::Channels => self.export_channels(cx),
             Choice::Bank(format) => self.export_bank(format, cx),
         }
     }

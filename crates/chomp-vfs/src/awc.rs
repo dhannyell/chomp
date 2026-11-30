@@ -31,6 +31,10 @@ const DATA: u8 = 0x55;
 const FORMAT: u8 = 0x76;
 const STREAM_FORMAT: u8 = 0x48;
 pub const OPUS: u8 = 11;
+/// Not samples but their spectrum, as a convolution takes it.
+pub const SPECTRUM: u8 = 2;
+/// Floats in one block of a spectrum: 1,024 complex bins, real then imaginary.
+const BLOCK: usize = 2048;
 const PAGE: usize = 2048;
 
 pub fn is_awc(b: &[u8]) -> bool {
@@ -198,8 +202,115 @@ pub fn packets<'a>(b: &'a [u8], s: &Sound) -> Vec<&'a [u8]> {
     out
 }
 
+/// The samples of a [`SPECTRUM`] sound. Each block is the transform of 2,048
+/// samples starting 1,024 after the block before, so that half of each window
+/// repeats the next one's; the last block only marks the end, with a value that
+/// is not a number. None when the data is not built this way, which that
+/// repetition makes unlikely to pass by chance.
+pub fn spectrum(b: &[u8], s: &Sound) -> Option<Vec<f32>> {
+    let n = s.samples as usize;
+    if n % BLOCK != 0 || n < 2 * BLOCK {
+        return None;
+    }
+    let data: Vec<f32> = s
+        .pages
+        .iter()
+        .flat_map(|&(at, len)| b.get(at..at + len).unwrap_or_default().chunks_exact(4))
+        .take(n)
+        .map(|v| f32::from_le_bytes([v[0], v[1], v[2], v[3]]))
+        .collect();
+    if data.len() != n || data[n - BLOCK].is_finite() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(n / 2);
+    let mut tail: Vec<f32> = Vec::new();
+    let (mut apart, mut energy) = (0f64, 0f64);
+    for block in data[..n - BLOCK].chunks_exact(BLOCK) {
+        // The first bin is the mean, which has no imaginary part.
+        if block[1] != 0. || block.iter().any(|v| !v.is_finite()) {
+            return None;
+        }
+        let window = window_of(block);
+        for (&a, &c) in tail.iter().zip(&window) {
+            apart += f64::from(a - c).powi(2);
+            energy += f64::from(a).powi(2) + f64::from(c).powi(2);
+        }
+        tail = window[BLOCK / 2..].to_vec();
+        out.extend_from_slice(&tail);
+    }
+    (apart <= energy * 0.01).then_some(out)
+}
+
+/// The inverse transform of a block: 2,048 real samples. The bin at half the
+/// sample rate is not stored, and counts as zero.
+fn window_of(block: &[f32]) -> Vec<f32> {
+    let n = block.len();
+    let (mut re, mut im) = (vec![0f64; n], vec![0f64; n]);
+    re[0] = f64::from(block[0]);
+    for k in 1..n / 2 {
+        let (r, i) = (f64::from(block[2 * k]), f64::from(block[2 * k + 1]));
+        (re[k], im[k]) = (r, i);
+        (re[n - k], im[n - k]) = (r, -i);
+    }
+    let bits = n.trailing_zeros();
+    for i in 0..n {
+        let j = i.reverse_bits() >> (usize::BITS - bits);
+        if j > i {
+            re.swap(i, j);
+            im.swap(i, j);
+        }
+    }
+    let mut len = 2;
+    while len <= n {
+        let step = std::f64::consts::TAU / len as f64;
+        for k in 0..len / 2 {
+            let (wi, wr) = (step * k as f64).sin_cos();
+            for a in (k..n).step_by(len) {
+                let b = a + len / 2;
+                let (r, i) = (re[b] * wr - im[b] * wi, re[b] * wi + im[b] * wr);
+                (re[b], im[b]) = (re[a] - r, im[a] - i);
+                re[a] += r;
+                im[a] += i;
+            }
+        }
+        len *= 2;
+    }
+    re.iter().map(|&v| (v / n as f64) as f32).collect()
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn rebuilds_a_spectrum() {
+        use super::*;
+        // A tone with nothing at half the rate, which a spectrum drops.
+        let signal: Vec<f64> = (0..2048).map(|i| 0.5 * (std::f64::consts::TAU * 32. * i as f64 / 1024.).sin()).collect();
+        // Windows over silence, then the signal.
+        let at = |i: usize| i.checked_sub(1024).and_then(|i| signal.get(i)).copied().unwrap_or(0.);
+        let mut data = Vec::new();
+        for start in [0usize, 1024] {
+            for k in 0..1024 {
+                let (mut re, mut im) = (0., 0.);
+                for t in 0..2048 {
+                    let (sin, cos) = (-std::f64::consts::TAU * (k * t % 2048) as f64 / 2048.).sin_cos();
+                    re += at(start + t) * cos;
+                    im += at(start + t) * sin;
+                }
+                data.extend([re as f32, if k == 0 { 0. } else { im as f32 }]);
+            }
+        }
+        data.extend([f32::NAN; 2048]);
+        let b: Vec<u8> = data.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let mut s = Sound { id: 1, samples: data.len() as u32, rate: 48000, codec: SPECTRUM, pages: vec![(0, b.len())] };
+        let out = spectrum(&b, &s).unwrap();
+        assert_eq!(out.len(), 2048);
+        // The sine's two windows cut it where it is zero, so nothing leaks past the last bin kept.
+        assert!(out.iter().zip(&signal).all(|(a, e)| (f64::from(*a) - e).abs() < 0.01));
+        // Plain samples are not taken for a spectrum.
+        s.samples = 4096;
+        assert!(spectrum(&b, &s).is_none());
+    }
+
     #[test]
     fn parses_a_sound() {
         let mut b = b"ADAT".to_vec();

@@ -75,6 +75,15 @@ pub fn set_width(panel: &str, w: f32) -> std::io::Result<()> {
     set(&format!("width_{panel}"), &format!("{w:.0}"))
 }
 
+/// The height the user dragged a viewer's list to.
+pub fn height(pane: &str) -> Option<f32> {
+    get(&format!("height_{pane}")).and_then(|v| v.parse().ok())
+}
+
+pub fn set_height(pane: &str, h: f32) -> std::io::Result<()> {
+    set(&format!("height_{pane}"), &format!("{h:.0}"))
+}
+
 /// The languages whose strings the text search reads: `text_langs=american,brazilian`
 /// (or CHOMP_TEXT_LANGS; "all" for every one). By default English and the
 /// interface's language. Names the game does not have are left out, and with

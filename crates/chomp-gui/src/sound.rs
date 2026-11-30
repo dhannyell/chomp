@@ -15,6 +15,9 @@ pub const MAX_BANK: u64 = 256 << 20;
 pub struct Bank {
     pub bytes: Vec<u8>,
     pub sounds: Vec<awc::Sound>,
+    /// The sounds are tracks of one recording, played together. The bank does
+    /// not say which speaker each is for, and some are separate layers.
+    pub channels: bool,
 }
 
 impl Bank {
@@ -28,13 +31,19 @@ impl Bank {
         if bank.sounds.is_empty() {
             return Err(trf("bank without sounds ({} streams)", &[&bank.streams.len()]));
         }
-        Ok(Self { sounds: bank.sounds, bytes })
+        let channels = bank.flags & 4 != 0 && are_channels(&bank.sounds);
+        Ok(Self { channels, sounds: bank.sounds, bytes })
     }
+}
+
+fn are_channels(sounds: &[awc::Sound]) -> bool {
+    sounds.len() > 1 && sounds.windows(2).all(|w| w[0].samples == w[1].samples && w[0].rate == w[1].rate)
 }
 
 pub fn codec_name(c: u8) -> String {
     match c {
         awc::OPUS => "Opus".into(),
+        awc::SPECTRUM => "FFT".into(),
         c => format!("codec {c}"),
     }
 }
@@ -66,6 +75,22 @@ impl Clip {
     }
 }
 
+/// A sound's channels and length in seconds, without decoding it.
+pub fn shape(b: &[u8], s: &awc::Sound) -> (usize, f64) {
+    let rate = f64::from(s.rate.max(1));
+    match s.codec {
+        awc::OPUS => {
+            // The first packet says mono or stereo; its length comes before it.
+            let toc = s.pages.first().and_then(|&(at, len)| (len > 2).then(|| b.get(at + 2)).flatten());
+            let channels = if toc.is_some_and(|toc| toc & 4 != 0) { 2 } else { 1 };
+            (channels, f64::from(s.samples) / channels as f64 / rate)
+        }
+        // Half the floats are samples, less the block that ends them.
+        awc::SPECTRUM => (1, f64::from((s.samples / 2).saturating_sub(1024)) / rate),
+        _ => (1, f64::from(s.samples) / rate),
+    }
+}
+
 pub fn decode(b: &[u8], s: &awc::Sound) -> Result<Clip, String> {
     match s.codec {
         awc::OPUS => {
@@ -86,8 +111,44 @@ pub fn decode(b: &[u8], s: &awc::Sound) -> Result<Clip, String> {
             }
             Ok(Clip { rate: 48000, channels, pcm })
         }
+        awc::SPECTRUM => {
+            let pcm = awc::spectrum(b, s).ok_or_else(|| trf("{} is not decoded yet", &[&codec_name(s.codec)]))?;
+            Ok(Clip { rate: s.rate, channels: 1, pcm })
+        }
         c => Err(trf("{} is not decoded yet", &[&codec_name(c)])),
     }
+}
+
+/// The sounds side by side, in the bank's order, as one clip.
+pub fn decode_channels(b: &[u8], sounds: &[awc::Sound]) -> Result<Clip, String> {
+    let clips = sounds.iter().map(|s| decode(b, s)).collect::<Result<Vec<_>, _>>()?;
+    join(clips).ok_or_else(|| tr("these sounds cannot be put together").into())
+}
+
+/// Clips of one rate with their channels side by side; as long as the
+/// shortest. A track may itself be stereo.
+fn join(clips: Vec<Clip>) -> Option<Clip> {
+    let rate = clips.first()?.rate;
+    if clips.iter().any(|c| c.rate != rate) {
+        return None;
+    }
+    let frames = clips.iter().map(Clip::frames).min()?;
+    let channels = clips.iter().map(|c| c.channels).sum();
+    let pcm = (0..frames).flat_map(|i| clips.iter().flat_map(move |c| &c.pcm[i * c.channels..(i + 1) * c.channels]).copied()).collect();
+    Some(Clip { rate, channels, pcm })
+}
+
+/// What to play for a clip of channels. Two are left and right; more, whose
+/// speakers are unknown, are all heard in both.
+pub fn for_listening(clip: Clip) -> Clip {
+    let n = clip.channels;
+    if n <= 2 {
+        return clip;
+    }
+    // Between a sum, which clips, and a mean, which is faint for separate layers.
+    let gain = 1. / (n as f32).sqrt();
+    let pcm = clip.pcm.chunks_exact(n).map(|f| f.iter().sum::<f32>() * gain).collect();
+    Clip { rate: clip.rate, channels: 1, pcm }
 }
 
 /// What a sound can be saved as.
@@ -99,6 +160,15 @@ pub enum Format {
 }
 
 impl Format {
+    /// What a sound of codec `c` can be saved as.
+    pub fn of(c: u8) -> &'static [Format] {
+        match c {
+            awc::OPUS => &[Format::Wav, Format::Ogg],
+            awc::SPECTRUM => &[Format::Wav],
+            _ => &[],
+        }
+    }
+
     pub fn extension(self) -> &'static str {
         match self {
             Format::Wav => "wav",
@@ -110,18 +180,10 @@ impl Format {
 /// The file for one sound of the bank `b`.
 pub fn export(b: &[u8], s: &awc::Sound, format: Format) -> Result<Vec<u8>, String> {
     match format {
-        Format::Wav => {
-            let clip = decode(b, s)?;
-            let data = clip.pcm.len() * 2;
-            let size = u32::try_from(data).map_err(|_| tr("sound too long for WAV"))?;
-            let mut out = Vec::with_capacity(44 + data);
-            out.extend(crate::mp4::wav_header(clip.rate, clip.channels as u16, size));
-            out.extend(clip.pcm.iter().flat_map(|v| ((v.clamp(-1., 1.) * 32767.).round() as i16).to_le_bytes()));
-            Ok(out)
-        }
+        Format::Wav => wav(&decode(b, s)?),
         Format::Ogg => {
             if s.codec != awc::OPUS {
-                return Err(trf("{} is not decoded yet", &[&codec_name(s.codec)]));
+                return Err(tr("Ogg Opus holds only Opus sounds").into());
             }
             let packets = awc::packets(b, s);
             let channels = if packets.first().and_then(|p| p.first()).is_some_and(|toc| toc & 4 != 0) { 2 } else { 1 };
@@ -129,6 +191,38 @@ pub fn export(b: &[u8], s: &awc::Sound, format: Format) -> Result<Vec<u8>, Strin
             chomp_vfs::ogg::opus(&packets, u64::from(s.samples / channels)).ok_or_else(|| tr("no packets").into())
         }
     }
+}
+
+/// All the tracks' channels in one WAV file.
+pub fn export_channels(b: &[u8], sounds: &[awc::Sound]) -> Result<Vec<u8>, String> {
+    wav(&decode_channels(b, sounds)?)
+}
+
+/// A 16-bit WAV file. Past two channels it takes the extensible header, with
+/// no speaker assigned to any of them.
+fn wav(clip: &Clip) -> Result<Vec<u8>, String> {
+    let data = clip.pcm.len() * 2;
+    let size = u32::try_from(data).ok().filter(|n| *n < u32::MAX - 60).ok_or(tr("sound too long for WAV"))?;
+    let channels = clip.channels as u16;
+    let plain = crate::mp4::wav_header(clip.rate, channels, size);
+    let mut out = Vec::with_capacity(68 + data);
+    if channels <= 2 {
+        out.extend(plain);
+    } else {
+        out.extend(b"RIFF");
+        out.extend((size + 60).to_le_bytes());
+        out.extend(b"WAVEfmt ");
+        out.extend(40u32.to_le_bytes());
+        out.extend(0xfffeu16.to_le_bytes());
+        out.extend(&plain[22..36]);
+        // The extension: its size, the bits in use, no speakers, and PCM.
+        out.extend([22u16, 16].iter().flat_map(|v| v.to_le_bytes()));
+        out.extend(0u32.to_le_bytes());
+        out.extend([1, 0, 0, 0, 0, 0, 0x10, 0, 0x80, 0, 0, 0xaa, 0, 0x38, 0x9b, 0x71]);
+        out.extend(&plain[36..]);
+    }
+    out.extend(clip.pcm.iter().flat_map(|v| ((v.clamp(-1., 1.) * 32767.).round() as i16).to_le_bytes()));
+    Ok(out)
 }
 
 /// Plays a clip on the default output, from a position that can move.
@@ -228,6 +322,23 @@ impl Voice {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn joins_channels() {
+        let mono = |v: f32| super::Clip { rate: 32000, channels: 1, pcm: vec![v; 4] };
+        let all = super::join(vec![mono(0.1), mono(0.2), mono(0.3)]).unwrap();
+        assert_eq!((all.channels, all.frames(), &all.pcm[..4]), (3, 4, &[0.1, 0.2, 0.3, 0.1][..]));
+        let wav = super::wav(&all).unwrap();
+        assert_eq!((wav.len(), &wav[20..24], &wav[60..64]), (68 + 24, &[0xfe, 0xff, 3, 0][..], &b"data"[..]));
+        assert_eq!(u32::from_le_bytes(wav[4..8].try_into().unwrap()) as usize, wav.len() - 8);
+        let heard = super::for_listening(all);
+        assert_eq!((heard.channels, heard.frames()), (1, 4));
+        assert!((heard.pcm[0] - 0.6 / 3f32.sqrt()).abs() < 1e-6);
+        assert_eq!(super::for_listening(super::join(vec![mono(0.1), mono(0.2)]).unwrap()).channels, 2);
+        let stereo = super::Clip { rate: 32000, channels: 2, pcm: [0.4, 0.5].repeat(6) };
+        let mixed = super::join(vec![stereo, mono(0.1)]).unwrap();
+        assert_eq!((mixed.channels, mixed.frames(), &mixed.pcm[..4]), (3, 4, &[0.4, 0.5, 0.1, 0.4][..]));
+    }
+
+    #[test]
     fn decodes_opus() {
         // Silent CELT frames, mono, as the banks store them.
         let mut b = vec![0u8; 16];
@@ -240,6 +351,7 @@ mod tests {
         let s = chomp_vfs::awc::Sound { id: 1, samples: 2000, rate: 48000, codec: chomp_vfs::awc::OPUS, pages: vec![(16, 2048)] };
         let c = super::decode(&b, &s).unwrap();
         assert_eq!((c.channels, c.frames(), c.rate), (1, 2000, 48000));
+        assert_eq!(super::shape(&b, &s), (1, c.secs()));
         assert!(c.pcm.iter().all(|v| v.abs() < 1e-3));
         assert_eq!(c.peaks(4).len(), 4);
         let wav = super::export(&b, &s, super::Format::Wav).unwrap();

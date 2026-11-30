@@ -61,16 +61,41 @@ impl Chomp {
                     Ok::<_, String>(bytes.len() as u64)
                 })
                 .await;
-            this.update(cx, |this, cx| {
-                let msg = match r {
-                    Ok(n) => trf("Audio saved · {} · {}", &[&human_size(n), &dest.display()]),
-                    Err(e) => trf("Audio export failed: {}", &[&e]),
-                };
-                this.say(msg, cx);
-            })
-            .ok();
+            this.update(cx, |this, cx| this.say_audio_saved(r, &dest, cx)).ok();
         })
         .detach();
+    }
+
+    /// The bank's tracks as one file.
+    pub(super) fn export_channels(&mut self, cx: &mut Context<Self>) {
+        let Some(lib) = self.lib.clone() else { return };
+        let Some(s) = self.sounds.as_ref() else { return };
+        let Some(bank) = s.bank.clone() else { return };
+        let a = lib.assets[s.id as usize].clone();
+        let file = format!("{}_all.wav", base_name(&a));
+        self.save_as(&a, file, cx, move |_, dest, cx| {
+            cx.spawn(async move |this, cx| {
+                let out = dest.clone();
+                let r = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let bytes = sound::export_channels(&bank.bytes, &bank.sounds)?;
+                        write(&out, &bytes)?;
+                        Ok::<_, String>(bytes.len() as u64)
+                    })
+                    .await;
+                this.update(cx, |this, cx| this.say_audio_saved(r, &dest, cx)).ok();
+            })
+            .detach();
+        });
+    }
+
+    fn say_audio_saved(&mut self, r: Result<u64, String>, dest: &std::path::Path, cx: &mut Context<Self>) {
+        let msg = match r {
+            Ok(n) => trf("Audio saved · {} · {}", &[&human_size(n), &dest.display()]),
+            Err(e) => trf("Audio export failed: {}", &[&e]),
+        };
+        self.say(msg, cx);
     }
 
     pub(super) fn cancel_bank_export(&self) {
