@@ -294,6 +294,7 @@ static ERRORS: &[(&str, &str)] = &[
     ("tiling mode {} not supported yet", "modo de tiling {} ainda não suportado"),
     ("invalid size", "tamanho inválido"),
     ("truncated pixel data", "dados de pixel cortados"),
+    ("volume textures are not supported yet", "texturas 3D (volume) ainda não são suportadas"),
 ];
 
 /// 34402 -> "34,402" / "34.402".
@@ -349,7 +350,10 @@ static PT: &[(&str, &str)] = &[
     ("All textures as DDS", "Todas as texturas em DDS"),
     ("DDS saved · {}", "DDS salvo · {}"),
     ("Save DDS failed: {}", "Salvar DDS falhou: {}"),
-    ("only the first layer", "só a primeira camada"),
+    ("{} of {} files saved · {}", "{} de {} arquivos salvos · {}"),
+    ("Normal map", "Mapa normal"),
+    ("Layer {} of {}", "Camada {} de {}"),
+    ("Cube {} of {} · {}", "Cubo {} de {} · {}"),
     ("{} of {} textures saved · {}", "{} de {} texturas salvas · {}"),
     ("All sounds as WAV", "Todos os sons em WAV"),
     ("All tracks in one WAV", "Todas as faixas em um WAV"),
@@ -539,7 +543,9 @@ static PT: &[(&str, &str)] = &[
     ("Save PNG failed: {}", "Salvar PNG falhou: {}"),
     ("Empty dictionary", "Dicionário vazio"),
     ("unnamed", "sem nome"),
-    (" · {} layers (showing the 1st)", " · {} camadas (mostrando a 1ª)"),
+    (" · {} layers", " · {} camadas"),
+    (" · cube map", " · cubemap"),
+    (" · volume", " · volume 3D"),
     ("Decoding…", "Decodificando…"),
     ("Click a byte to see what it stands for.", "Clique num byte para ver o que ele representa."),
     ("None", "Nenhuma"),
@@ -601,6 +607,7 @@ mod tests {
             include_str!("app/batch_ui.rs"),
             include_str!("app/texture_export_ui.rs"),
             include_str!("app/bvh_ui.rs"),
+            include_str!("app/channels_ui.rs"),
             include_str!("app/export_ui.rs"),
             include_str!("app/subs_ui.rs"),
             include_str!("ui/mod.rs"),

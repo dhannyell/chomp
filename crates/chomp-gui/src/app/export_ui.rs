@@ -90,7 +90,7 @@ impl Chomp {
         }
         if let Some(texs) = self.shown_preview().and_then(|p| p.textures.as_ref()) {
             let shown = self.tex.as_ref().filter(|t| Some(t.id) == id).and_then(|t| texs.get(t.index));
-            if shown.is_some_and(|t| chomp_vfs::texture::Codec::of(t.format).is_some()) {
+            if shown.is_some_and(|t| chomp_vfs::texture::Codec::of(t.format).is_some() && t.shape != chomp_vfs::texture::Shape::Volume) {
                 out.push((Choice::Dds, tr("DDS texture").into()));
             }
             if texs.len() > 1 && self.batch_job.is_none() {

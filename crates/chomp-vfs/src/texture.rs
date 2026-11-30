@@ -13,12 +13,29 @@
 //!
 //! Texture header (0x70 bytes, offsets from its start):
 //! - 0x18 u64 pixel data (physical pointer)
-//! - 0x38 u16 width, u16 height, u16 depth, u8 ?, u8 DXGI format
+//! - 0x38 u16 width, u16 height, u16 depth, u8 shape (1 flat, 2 cube map,
+//!   3 volume), u8 DXGI format
 //! - 0x40 u8 swizzle mode (addrlib's `ADDR_SW_*` number), 0x42 u16 mips
+//!
+//! The depth of a flat texture or cube map counts layers (six faces to a
+//! cube). Each layer holds its whole mip chain, rounded up to the tile, and
+//! the layers follow one another. Volumes are tiled in three dimensions,
+//! which is not supported.
 //!
 //! The tiled addressing follows AMD's address library (addrlib, in Mesa's
 //! `src/amd/addrlib`, `gfx10addrlib.cpp` and `gfx10SwizzlePattern.h`),
 //! MIT licensed: Copyright (C) 2007-2026 Advanced Micro Devices, Inc.
+
+/// What a texture's depth counts.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Shape {
+    /// One picture, or an array of them.
+    Flat,
+    /// Cube maps: layers are faces, six to a cube.
+    Cube,
+    /// A volume: depth is its third dimension.
+    Volume,
+}
 
 pub struct Texture {
     /// The name's hash.
@@ -26,6 +43,7 @@ pub struct Texture {
     pub width: u32,
     pub height: u32,
     pub depth: u32,
+    pub shape: Shape,
     pub mips: u32,
     pub format: u32,
     pub swizzle: u32,
@@ -67,6 +85,11 @@ pub fn dictionary(b: &[u8], virtual_size: usize) -> Result<Vec<Texture>, String>
             width: u16_at(h, 0x38).unwrap() as u32,
             height: u16_at(h, 0x3a).unwrap() as u32,
             depth: u16_at(h, 0x3c).unwrap().max(1) as u32,
+            shape: match h[0x3e] {
+                2 => Shape::Cube,
+                3 => Shape::Volume,
+                _ => Shape::Flat,
+            },
             format: h[0x3f] as u32,
             swizzle: h[0x40] as u32,
             mips: (u16_at(h, 0x42).unwrap() as u32).max(1),
@@ -169,6 +192,8 @@ pub struct Layout {
     pub element_bytes: u32,
     /// Where the mip (or the tail block holding it) starts.
     base: usize,
+    /// From one layer to the next.
+    layer_bytes: usize,
     kind: Kind,
 }
 
@@ -190,7 +215,8 @@ impl Layout {
     /// Plain rows packed one after another, mip 0 first (a guess for PC).
     pub fn linear(t: &Texture, c: Codec) -> Layout {
         let (cols, rows) = (t.width.div_ceil(c.block()), t.height.div_ceil(c.block()));
-        Layout { cols, rows, element_bytes: c.element_bytes(), base: 0, kind: Kind::Linear { pitch: (cols * c.element_bytes()) as usize } }
+        let layer_bytes = (cols * rows * c.element_bytes()) as usize;
+        Layout { cols, rows, element_bytes: c.element_bytes(), base: 0, layer_bytes, kind: Kind::Linear { pitch: (cols * c.element_bytes()) as usize } }
     }
 
     /// Mip 0 in the tiled layout `t`'s swizzle mode names.
@@ -198,7 +224,13 @@ impl Layout {
         Layout::level(t, c, 0)
     }
 
-    /// Mip `level` in that layout.
+    /// The same mip in layer `n` of an array or cube map.
+    pub fn layer(mut self, n: u32) -> Layout {
+        self.base += n as usize * self.layer_bytes;
+        self
+    }
+
+    /// Mip `level` of the first layer in that layout.
     pub fn level(t: &Texture, c: Codec, level: u32) -> Result<Layout, String> {
         let log2 = match t.swizzle {
             0 => 0,
@@ -212,14 +244,19 @@ impl Layout {
         if t.width == 0 || t.height == 0 || t.width > 16384 || t.height > 16384 || t.mips > 16 || level >= t.mips.max(1) {
             return Err("invalid size".into());
         }
+        if t.shape == Shape::Volume && log2 != 0 {
+            return Err("volume textures are not supported yet".into());
+        }
         let (cols, rows) = ((t.width >> level).max(1).div_ceil(b), (t.height >> level).max(1).div_ceil(b));
         if log2 == 0 {
             // HwlComputeSurfaceInfoLinear: rows aligned to 256 bytes, mips
             // smallest first.
             let align = 256 / eb;
             let row_bytes = |i: u32| padded(t.width, i, b).next_multiple_of(align) as usize * eb as usize;
-            let base = (level + 1..t.mips).map(|i| row_bytes(i) * padded(t.height, i, b) as usize).sum();
-            return Ok(Layout { cols, rows, element_bytes: eb, base, kind: Kind::Linear { pitch: row_bytes(level) } });
+            let bytes = |i: u32| row_bytes(i) * padded(t.height, i, b) as usize;
+            let base = (level + 1..t.mips).map(bytes).sum();
+            let layer_bytes = (0..t.mips.max(1)).map(bytes).sum();
+            return Ok(Layout { cols, rows, element_bytes: eb, base, layer_bytes, kind: Kind::Linear { pitch: row_bytes(level) } });
         }
         let e_log2 = eb.trailing_zeros();
         // ComputeThinBlockDimension, one sample.
@@ -269,7 +306,14 @@ impl Layout {
                 sizes.push(pw.next_multiple_of(dim[0]) as usize * ph.next_multiple_of(dim[1]) as usize * eb as usize);
             }
         }
-        let tiled = |base, per_row, at| Layout { cols, rows, element_bytes: eb, base, kind: Kind::Tiled { log2, dim, per_row, x_bits: x_bits.clone(), y_bits: y_bits.clone(), at } };
+        let tail = if first_tail < t.mips { 1usize << log2 } else { 0 };
+        let layer_bytes = if t.mips > 1 {
+            tail + sizes.iter().sum::<usize>()
+        } else {
+            // A lone mip has whole tiles of its own, however small.
+            padded(t.width, 0, b).next_multiple_of(dim[0]) as usize * padded(t.height, 0, b).next_multiple_of(dim[1]) as usize * eb as usize
+        };
+        let tiled = |base, per_row, at| Layout { cols, rows, element_bytes: eb, base, layer_bytes, kind: Kind::Tiled { log2, dim, per_row, x_bits: x_bits.clone(), y_bits: y_bits.clone(), at } };
         if level >= first_tail {
             // A mip in the tail: its position from the bits of its offset there.
             let m = max_in_tail - 1 - (level - first_tail);
@@ -286,7 +330,6 @@ impl Layout {
             let md = MICRO_DIM[e_log2 as usize];
             return Ok(tiled(0, 1, [x * md[0], y * md[1]]));
         }
-        let tail = if first_tail < t.mips { 1usize << log2 } else { 0 };
         let base = tail + sizes.iter().skip(level as usize + 1).sum::<usize>();
         Ok(tiled(base, padded(t.width, level, b).next_multiple_of(dim[0]) / dim[0], [0, 0]))
     }
@@ -310,6 +353,13 @@ impl Layout {
             }
         }
     }
+}
+
+/// The blue of a tangent-space normal from its red and green: what makes the
+/// vector one long, pointing out of the surface.
+pub fn normal_blue(r: u8, g: u8) -> u8 {
+    let (x, y) = (r as f32 / 127.5 - 1., g as f32 / 127.5 - 1.);
+    ((1. - x * x - y * y).max(0.).sqrt() * 127.5 + 127.5) as u8
 }
 
 /// Mip 0 as RGBA (8 bits a channel), `width` × `height`.
@@ -361,9 +411,7 @@ pub fn picture(pixels: &[u8], t: &Texture, c: Codec, layout: &Layout) -> Result<
                     for i in 0..16 {
                         // Normal maps: blue from the other two.
                         let (r, g) = (two[i * 2], two[i * 2 + 1]);
-                        let (fx, fy) = (r as f32 / 127.5 - 1., g as f32 / 127.5 - 1.);
-                        let z = ((1. - fx * fx - fy * fy).max(0.).sqrt() * 127.5 + 127.5) as u8;
-                        block[i * 4..i * 4 + 4].copy_from_slice(&[r, g, z, 255]);
+                        block[i * 4..i * 4 + 4].copy_from_slice(&[r, g, normal_blue(r, g), 255]);
                     }
                 }
                 Codec::Bc6 => {
@@ -464,6 +512,7 @@ pub fn mip(t: &Texture, level: u32) -> Texture {
         width: (t.width >> level).max(1),
         height: (t.height >> level).max(1),
         depth: t.depth,
+        shape: t.shape,
         mips: t.mips - level,
         format: t.format,
         swizzle: t.swizzle,
@@ -486,7 +535,7 @@ mod tests {
     use super::*;
 
     fn tex(w: u32, h: u32, mips: u32, swizzle: u32) -> Texture {
-        Texture { hash: None, width: w, height: h, depth: 1, mips, format: 77, swizzle, data: 0 }
+        Texture { hash: None, width: w, height: h, depth: 1, shape: Shape::Flat, mips, format: 77, swizzle, data: 0 }
     }
 
     #[test]
@@ -517,6 +566,18 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn layers_follow_one_another() {
+        // Strides as the game's data has them: width, height, mips, bytes.
+        for (w, h, mips, stride) in [(512, 512, 1, 0x40000), (512, 512, 8, 0x56000), (32, 32, 4, 0x1000), (32, 32, 1, 0x1000)] {
+            let t = tex(w, h, mips, 5);
+            let at = |n| Layout::tiled(&t, Codec::Bc3).unwrap().layer(n).address(0, 0);
+            assert_eq!((at(1) - at(0), at(5) - at(0)), (stride, 5 * stride), "{w}×{h}, {mips} mips");
+        }
+        let volume = Texture { shape: Shape::Volume, ..tex(32, 32, 1, 5) };
+        assert!(Layout::tiled(&volume, Codec::Bc3).is_err());
     }
 
     #[test]

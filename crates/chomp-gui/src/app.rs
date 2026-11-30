@@ -28,6 +28,7 @@ use crate::mods::Mod;
 mod audio_ui;
 mod batch_ui;
 mod bvh_ui;
+mod channels_ui;
 mod export_ui;
 mod mods_ui;
 mod search_ui;
@@ -275,6 +276,8 @@ pub struct Chomp {
     menu_area: Rc<Cell<Bounds<Pixels>>>,
     /// The texture shown from the selected dictionary.
     tex: Option<TexView>,
+    /// The channels textures are shown with, kept from one to the next.
+    tex_channel: channels_ui::Channel,
     /// Which entries cite which, once found.
     refs: Option<Arc<chomp_vfs::refs::Refs>>,
     refs_busy: bool,
@@ -371,6 +374,7 @@ impl Chomp {
             subtitle_menu_open: false,
             menu_area: Default::default(),
             tex: None,
+            tex_channel: channels_ui::Channel::Rgba,
             refs: None,
             refs_busy: false,
             text: None,
@@ -1262,46 +1266,14 @@ impl Chomp {
         }
     }
 
-    /// Decodes texture `index` of the shown dictionary off the UI thread.
+    /// Shows texture `index` of the shown dictionary, from its first layer.
     fn show_texture(&mut self, index: usize, cx: &mut Context<Self>) {
-        let Some((id, p)) = self.preview.as_ref() else { return };
-        let (id, bytes) = (*id, p.bytes.clone());
-        let Some(texs) = p.textures.clone() else { return };
+        let Some(texs) = self.preview.as_ref().and_then(|(_, p)| p.textures.as_ref()) else { return };
         let index = index.min(texs.len().saturating_sub(1));
         self.drop_texture();
         // The list keeps the shown texture in sight.
         self.textures_scroll.scroll_to_item(index, ScrollStrategy::Top);
-        self.tex = Some(TexView { id, index, image: None });
-        cx.spawn(async move |this, cx| {
-            let img = cx
-                .background_executor()
-                .spawn(async move {
-                    use chomp_vfs::texture::{Codec, Layout, picture};
-                    let t = &texs[index];
-                    let c = Codec::of(t.format).ok_or_else(|| trf("DXGI format {} not supported yet", &[&t.format]))?;
-                    let l = Layout::tiled(t, c)?;
-                    let mut px = picture(bytes.get(t.data..).unwrap_or_default(), t, c, &l)?;
-                    for q in px.chunks_exact_mut(4) {
-                        q.swap(0, 2); // RGBA -> BGRA
-                    }
-                    let img = image::RgbaImage::from_raw(t.width, t.height, px).ok_or(tr("invalid size"))?;
-                    Ok::<_, String>(Arc::new(RenderImage::new(vec![image::Frame::new(img)])))
-                })
-                .await;
-            this.update(cx, |this, cx| {
-                match this.tex.as_mut().filter(|t| t.id == id && t.index == index) {
-                    Some(t) => t.image = Some(img.map_err(|e| SharedString::from(tr_error(&e)))),
-                    None => {
-                        if let Ok(img) = img {
-                            this.stale.push(img);
-                        }
-                    }
-                }
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
+        self.decode_texture(index, 0, false, cx);
     }
 
     fn step_texture(&mut self, by: isize, cx: &mut Context<Self>) {
@@ -3221,7 +3193,12 @@ impl Chomp {
             .and_then(|t| t.hash)
             .map_or_else(String::new, |h| format!("_{h:08x}"));
         let base = a.name.rsplit('/').next().unwrap_or(&a.name).to_string();
-        let file = format!("{base}{hash}.png");
+        let suffix = self
+            .shown_preview()
+            .and_then(|p| p.textures.as_ref())
+            .and_then(|ts| ts.get(self.tex.as_ref().map_or(0, |t| t.index)))
+            .map_or_else(String::new, |t| self.texture_suffix(t));
+        let file = format!("{base}{hash}{suffix}.png");
         let a = a.clone();
         self.save_as(&a, file, cx, move |_, dest, cx| Self::write_png(img, dest, cx));
     }
@@ -3269,8 +3246,11 @@ impl Chomp {
         let codec = chomp_vfs::texture::Codec::of(tx.format).map_or_else(|| format!("DXGI {}", tx.format), |c| c.name().to_string());
         let hash = tx.hash.map_or_else(|| tr("unnamed").to_string(), |h| format!("{h:08x}"));
         let mut info = format!("{}×{} · {codec} · {} mips", tx.width, tx.height, tx.mips);
-        if tx.depth > 1 {
-            info += &trf(" · {} layers (showing the 1st)", &[&tx.depth]);
+        match tx.shape {
+            chomp_vfs::texture::Shape::Cube => info += tr(" · cube map"),
+            chomp_vfs::texture::Shape::Volume => info += tr(" · volume"),
+            chomp_vfs::texture::Shape::Flat if tx.depth > 1 => info += &trf(" · {} layers", &[&tx.depth]),
+            chomp_vfs::texture::Shape::Flat => {}
         }
         let arrow = |id: &'static str, icon: &'static str, by: isize, on: bool, cx: &mut Context<Self>| {
             div()
@@ -3339,6 +3319,7 @@ impl Chomp {
                     .child(ui::spacer())
                     .child(ui::mono(t, info).text_size(px(11.)).text_color(t.text_faint).overflow_hidden().whitespace_nowrap().text_ellipsis())
             )
+            .child(self.texture_controls(t, tx, cx))
             .child(picture);
         if texs.len() < 2 {
             return shown.into_any_element();
@@ -4233,6 +4214,14 @@ impl Chomp {
 struct TexView {
     id: u32,
     index: usize,
+    /// Which layer of an array or cube map.
+    layer: u32,
+    /// Blue rebuilt from red and green.
+    normal: bool,
+    /// The channel and normal map choice the picture was made with.
+    shown: (channels_ui::Channel, bool),
+    /// The decoded layer: RGBA, width, height.
+    rgba: Option<Arc<(Vec<u8>, u32, u32)>>,
     /// The picture once decoded, or why it was not.
     image: Option<Result<Arc<RenderImage>, SharedString>>,
 }

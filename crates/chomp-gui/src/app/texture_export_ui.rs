@@ -1,8 +1,8 @@
 //! Saving a dictionary's textures: the shown one as DDS, or all of them as
-//! PNG or DDS.
+//! PNG or DDS. A DDS holds every layer; PNGs are one to a layer.
 
 use super::*;
-use chomp_vfs::texture::{self, Codec, Layout, Texture};
+use chomp_vfs::texture::{self, Codec, Layout, Shape, Texture};
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Picture {
@@ -10,14 +10,15 @@ pub(super) enum Picture {
     Dds,
 }
 
-/// One texture's file, from the dictionary's decoded resource.
-fn encode(b: &[u8], t: &Texture, to: Picture) -> Result<Vec<u8>, String> {
+/// One texture's file, from the dictionary's decoded resource; a PNG shows
+/// `layer`.
+fn encode(b: &[u8], t: &Texture, to: Picture, layer: u32) -> Result<Vec<u8>, String> {
     let pixels = b.get(t.data..).unwrap_or_default();
     match to {
         Picture::Dds => chomp_vfs::dds::write(pixels, t),
         Picture::Png => {
             let c = Codec::of(t.format).ok_or_else(|| format!("DXGI format {} not supported yet", t.format))?;
-            let rgba = texture::picture(pixels, t, c, &Layout::tiled(t, c)?)?;
+            let rgba = texture::picture(pixels, t, c, &Layout::tiled(t, c)?.layer(layer))?;
             let img = image::RgbaImage::from_raw(t.width, t.height, rgba).ok_or("invalid size")?;
             let mut out = std::io::Cursor::new(Vec::new());
             img.write_to(&mut out, image::ImageFormat::Png).map_err(|e| e.to_string())?;
@@ -47,14 +48,12 @@ impl Chomp {
         self.save_as(&a, file, cx, move |_, dest, cx| {
             cx.spawn(async move |this, cx| {
                 let out = dest.clone();
-                let layered = texs[index].depth > 1;
                 let r = cx
                     .background_executor()
-                    .spawn(async move { batch_ui::write_file(&out, &encode(&bytes, &texs[index], Picture::Dds)?) })
+                    .spawn(async move { batch_ui::write_file(&out, &encode(&bytes, &texs[index], Picture::Dds, 0)?) })
                     .await;
                 this.update(cx, |this, cx| {
                     let msg = match r {
-                        Ok(()) if layered => format!("{} · {}", trf("DDS saved · {}", &[&dest.display()]), tr("only the first layer")),
                         Ok(()) => trf("DDS saved · {}", &[&dest.display()]),
                         Err(e) => trf("Save DDS failed: {}", &[&tr_error(&e)]),
                     };
@@ -76,14 +75,25 @@ impl Chomp {
         };
         // Not the dictionary's own name: Extract writes a file there.
         let name = format!("{}_{extension}", base_name(&a));
+        // A file to a texture, or to each of its layers in PNG.
+        let files: Vec<(usize, u32)> = texs
+            .iter()
+            .enumerate()
+            .flat_map(|(i, t)| {
+                let layers = if to == Picture::Png && t.shape != Shape::Volume { t.depth.max(1) } else { 1 };
+                (0..layers).map(move |layer| (i, layer))
+            })
+            .collect();
         let batch = batch_ui::Batch {
-            total: texs.len(),
-            summary: "{} of {} textures saved · {}",
-            item: Box::new(move |i| {
+            total: files.len(),
+            summary: if files.len() == texs.len() { "{} of {} textures saved · {}" } else { "{} of {} files saved · {}" },
+            item: Box::new(move |n| {
+                let (i, layer) = files[n];
                 let t = &texs[i];
                 // The position keeps unnamed and repeated ones apart, in order.
                 let hash = t.hash.map_or_else(String::new, |h| format!("_{h:08x}"));
-                Ok((format!("{:04}{hash}.{extension}", i + 1), encode(&bytes, t, to)?))
+                let part = if to == Picture::Png && t.depth > 1 { format!("_layer{:03}", layer + 1) } else { String::new() };
+                Ok((format!("{:04}{hash}{part}.{extension}", i + 1), encode(&bytes, t, to, layer)?))
             }),
         };
         self.export_batch(&a, name, batch, cx);

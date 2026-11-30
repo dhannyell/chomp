@@ -168,7 +168,7 @@ impl Store {
             Some(c) if in_tail(e.width, e.height, c) => 1,
             _ => e.mips,
         };
-        Texture { hash: None, width: e.width, height: e.height, depth: 1, mips, format: e.format, swizzle: SWIZZLE, data: 0 }
+        Texture { hash: None, width: e.width, height: e.height, depth: 1, shape: crate::texture::Shape::Flat, mips, format: e.format, swizzle: SWIZZLE, data: 0 }
     }
 
     pub fn path(&self) -> &Path {
