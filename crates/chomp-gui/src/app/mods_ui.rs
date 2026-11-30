@@ -102,10 +102,9 @@ impl Chomp {
     /// Saves a model's texture, as the game has it, as a PNG.
     fn export_model_texture(&mut self, t: ModelTex, cx: &mut Context<Self>) {
         let Some(lib) = self.lib.clone() else { return };
-        let _ = std::fs::create_dir_all(&self.extract_dir);
-        let rx = cx.prompt_for_new_path(&self.extract_dir, Some(&format!("{:016x}.png", t.hash)));
+        let chosen = super::export_ui::ask_save_path(self.extract_dir.clone(), format!("{:016x}.png", t.hash), cx);
         cx.spawn(async move |this, cx| {
-            let Ok(Ok(Some(dest))) = rx.await else { return };
+            let Some(dest) = chosen.await else { return };
             let out = dest.clone();
             let r = cx
                 .background_executor()

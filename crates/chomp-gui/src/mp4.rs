@@ -61,7 +61,7 @@ impl Drop for Encoder {
     }
 }
 
-fn wav_header(rate: u32, channels: u16, data: u32) -> [u8; 44] {
+pub(crate) fn wav_header(rate: u32, channels: u16, data: u32) -> [u8; 44] {
     let block = channels * 2;
     let mut h = [0u8; 44];
     h[..4].copy_from_slice(b"RIFF");

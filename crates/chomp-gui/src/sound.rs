@@ -90,6 +90,47 @@ pub fn decode(b: &[u8], s: &awc::Sound) -> Result<Clip, String> {
     }
 }
 
+/// What a sound can be saved as.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Format {
+    Wav,
+    /// The bank's own Opus packets, in Ogg.
+    Ogg,
+}
+
+impl Format {
+    pub fn extension(self) -> &'static str {
+        match self {
+            Format::Wav => "wav",
+            Format::Ogg => "opus",
+        }
+    }
+}
+
+/// The file for one sound of the bank `b`.
+pub fn export(b: &[u8], s: &awc::Sound, format: Format) -> Result<Vec<u8>, String> {
+    match format {
+        Format::Wav => {
+            let clip = decode(b, s)?;
+            let data = clip.pcm.len() * 2;
+            let size = u32::try_from(data).map_err(|_| tr("sound too long for WAV"))?;
+            let mut out = Vec::with_capacity(44 + data);
+            out.extend(crate::mp4::wav_header(clip.rate, clip.channels as u16, size));
+            out.extend(clip.pcm.iter().flat_map(|v| ((v.clamp(-1., 1.) * 32767.).round() as i16).to_le_bytes()));
+            Ok(out)
+        }
+        Format::Ogg => {
+            if s.codec != awc::OPUS {
+                return Err(trf("{} is not decoded yet", &[&codec_name(s.codec)]));
+            }
+            let packets = awc::packets(b, s);
+            let channels = if packets.first().and_then(|p| p.first()).is_some_and(|toc| toc & 4 != 0) { 2 } else { 1 };
+            // The bank counts both channels' samples; Ogg counts one channel's.
+            chomp_vfs::ogg::opus(&packets, u64::from(s.samples / channels)).ok_or_else(|| tr("no packets").into())
+        }
+    }
+}
+
 /// Plays a clip on the default output, from a position that can move.
 pub struct Voice {
     pub clip: Arc<Clip>,
@@ -201,6 +242,10 @@ mod tests {
         assert_eq!((c.channels, c.frames(), c.rate), (1, 2000, 48000));
         assert!(c.pcm.iter().all(|v| v.abs() < 1e-3));
         assert_eq!(c.peaks(4).len(), 4);
+        let wav = super::export(&b, &s, super::Format::Wav).unwrap();
+        assert_eq!((wav.len(), &wav[..4]), (44 + 4000, &b"RIFF"[..]));
+        let ogg = super::export(&b, &s, super::Format::Ogg).unwrap();
+        assert_eq!(&ogg[..4], b"OggS");
     }
 }
 

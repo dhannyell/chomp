@@ -25,7 +25,9 @@ use crate::theme::{ActiveTheme, AssetKind, Theme};
 use crate::ui::{self, Variant};
 use crate::mods::Mod;
 
+mod audio_ui;
 mod bvh_ui;
+mod export_ui;
 mod mods_ui;
 mod subs_ui;
 mod thumbnails;
@@ -221,6 +223,8 @@ pub struct Chomp {
     /// The format menu is open.
     formats_open: bool,
     view_options_open: bool,
+    /// The entry whose export menu is open.
+    export_menu: Option<u32>,
     /// Video subtitles: off until asked for; the language once picked.
     subtitles_on: bool,
     subtitle_lang: Option<SharedString>,
@@ -248,6 +252,8 @@ pub struct Chomp {
     view_font: f32,
     /// Extraction: ask for a path each time, else write under the folder.
     extract_asks: bool,
+    /// A whole bank being saved.
+    audio_job: Option<Arc<audio_ui::Job>>,
     extract_dir: std::path::PathBuf,
     /// The mod being made, and its last build: folder and spec.
     modpack: Mod,
@@ -312,6 +318,7 @@ impl Chomp {
             thumbnails: Default::default(),
             formats_open: false,
             view_options_open: false,
+            export_menu: None,
             subtitles_on: false,
             subtitle_lang: None,
             subtitle_menu_open: false,
@@ -328,6 +335,7 @@ impl Chomp {
             hex_sel: None,
             view_font: 12.,
             extract_asks: settings::extract_asks(),
+            audio_job: None,
             extract_dir: settings::extract_dir(),
             modpack: Mod::load(),
             built: None,
@@ -1496,21 +1504,8 @@ impl Chomp {
         let base = a.name.rsplit('/').next().unwrap_or(&a.name).to_string();
         // Names that carry their own extension keep it.
         let file = if base.contains('.') || ext.is_empty() { base } else { format!("{base}.{ext}") };
-        if self.extract_asks {
-            let _ = std::fs::create_dir_all(&self.extract_dir);
-            let rx = cx.prompt_for_new_path(&self.extract_dir, Some(&file));
-            cx.spawn(async move |this, cx| {
-                let Ok(Ok(Some(dest))) = rx.await else { return };
-                this.update(cx, |this, cx| this.write_entry(lib, id, dest, cx)).ok();
-            })
-            .detach();
-        } else {
-            let mut dest = self.extract_dir.clone();
-            dest.extend(a.dir.split('/'));
-            dest.extend(a.name.split('/').take(a.name.matches('/').count()));
-            dest.push(file);
-            self.write_entry(lib, id, dest, cx);
-        }
+        let asset = a.clone();
+        self.save_as(&asset, file, cx, move |this, dest, cx| this.write_entry(lib, id, dest, cx));
     }
 
     /// Saves the selected video as MP4; while one is being made, stops it.
@@ -1523,21 +1518,7 @@ impl Chomp {
         let a = lib.assets[id as usize].clone();
         let base = a.name.rsplit('/').next().unwrap_or(&a.name);
         let file = format!("{}.mp4", base.strip_suffix(".bk2").unwrap_or(base));
-        if self.extract_asks {
-            let _ = std::fs::create_dir_all(&self.extract_dir);
-            let rx = cx.prompt_for_new_path(&self.extract_dir, Some(&file));
-            cx.spawn(async move |this, cx| {
-                let Ok(Ok(Some(dest))) = rx.await else { return };
-                this.update(cx, |this, cx| this.write_mp4(lib, id, dest, cx)).ok();
-            })
-            .detach();
-        } else {
-            let mut dest = self.extract_dir.clone();
-            dest.extend(a.dir.split('/'));
-            dest.extend(a.name.split('/').take(a.name.matches('/').count()));
-            dest.push(file);
-            self.write_mp4(lib, id, dest, cx);
-        }
+        self.save_as(&a, file, cx, move |this, dest, cx| this.write_mp4(lib, id, dest, cx));
     }
 
     fn write_mp4(&mut self, lib: Arc<Library>, id: u32, dest: std::path::PathBuf, cx: &mut Context<Self>) {
@@ -1594,16 +1575,6 @@ impl Chomp {
             .ok();
         })
         .detach();
-    }
-
-    fn mp4_button(&self, t: &Theme, cx: &mut Context<Self>) -> Stateful<Div> {
-        let label: SharedString = match self.mp4.as_ref() {
-            Some(p) => trf("Cancel MP4 · {}%", &[&p.percent()]).into(),
-            None if self.extract_asks => tr("Export MP4…").into(),
-            None => tr("Export MP4").into(),
-        };
-        ui::button(t, "export-mp4", &label, Variant::Secondary)
-            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.export_mp4(cx)))
     }
 
     fn write_entry(&mut self, lib: Arc<Library>, id: u32, dest: std::path::PathBuf, cx: &mut Context<Self>) {
@@ -1928,7 +1899,7 @@ impl Chomp {
         if current.is_none() {
             return prompts;
         }
-        prompts.push((tr("Extract"), "X"));
+        prompts.push((tr("Export"), "X"));
         let paused = if let Some(p) = self.model.as_ref().filter(|m| Some(m.id) == current).and_then(|m| m.playback.as_ref()) {
             Some(p.paused)
         } else if let Some(p) = self.video.as_ref().filter(|v| Some(v.id) == current).and_then(|v| v.player.as_ref()) {
@@ -2806,7 +2777,6 @@ impl Chomp {
             return panel.child(empty(t, "icons/search.svg", tr("Nothing found"), tr("Try another term or remove the type filter.")));
         };
         let wide = l.detail >= 460.;
-        let video = a.format.as_ref() == "Bink 2";
         let replaceable = self.replace_target().is_some();
         let replace = |cx: &mut Context<Self>| {
             ui::button(t, "replace", tr("Replace texture…"), Variant::Primary)
@@ -2859,8 +2829,8 @@ impl Chomp {
                     .py(px(14.))
                     .border_t_1()
                     .border_color(t.border)
-                    .child(self.extract_button(t, cx))
-                    .children(video.then(|| self.mp4_button(t, cx)))
+                    .child(self.export_button(t, false, cx))
+                    .children(self.export_cancel_buttons(t, cx))
                     .child(ui::spacer())
                     .children(replaceable.then(|| replace(cx)))
             } else {
@@ -2874,8 +2844,8 @@ impl Chomp {
                     .border_t_1()
                     .border_color(t.border)
                     .children(replaceable.then(|| replace(cx).w_full()))
-                    .children(video.then(|| self.mp4_button(t, cx).w_full()))
-                    .child(div().flex().gap(px(8.)).child(self.extract_button(t, cx).flex_1()))
+                    .children(self.export_cancel_buttons(t, cx).into_iter().map(|b| b.w_full()))
+                    .child(div().flex().child(self.export_button(t, true, cx)))
             })
     }
 
@@ -2923,11 +2893,6 @@ impl Chomp {
                             cx.notify();
                         })))))
             )
-    }
-
-    fn extract_button(&self, t: &Theme, cx: &mut Context<Self>) -> Stateful<Div> {
-        ui::button(t, "extract", if self.extract_asks { tr("Extract…") } else { tr("Extract") }, Variant::Secondary)
-            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.extract(cx)))
     }
 
     /// Visualizar / Hex, the font size and the expand button.
@@ -3184,14 +3149,19 @@ impl Chomp {
             .map_or_else(String::new, |h| format!("_{h:08x}"));
         let base = a.name.rsplit('/').next().unwrap_or(&a.name).to_string();
         let file = format!("{base}{hash}.png");
-        let _ = std::fs::create_dir_all(&self.extract_dir);
-        let rx = cx.prompt_for_new_path(&self.extract_dir, Some(&file));
+        let a = a.clone();
+        self.save_as(&a, file, cx, move |_, dest, cx| Self::write_png(img, dest, cx));
+    }
+
+    fn write_png(img: Arc<RenderImage>, dest: std::path::PathBuf, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
-            let Ok(Ok(Some(dest))) = rx.await else { return };
             let out = dest.clone();
             let r = cx
                 .background_executor()
                 .spawn(async move {
+                    if let Some(d) = out.parent() {
+                        std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
+                    }
                     let sz = img.size(0);
                     let (w, h) = (i32::from(sz.width) as u32, i32::from(sz.height) as u32);
                     let mut px = img.as_bytes(0).ok_or(tr("empty image"))?.to_vec();
@@ -3295,9 +3265,6 @@ impl Chomp {
                     .child(ui::mono(t, hash).text_size(px(12.)).text_color(t.text_muted).ml(px(6.)))
                     .child(ui::spacer())
                     .child(ui::mono(t, info).text_size(px(11.)).text_color(t.text_faint).overflow_hidden().whitespace_nowrap().text_ellipsis())
-                    .children(matches!(view.and_then(|v| v.image.as_ref()), Some(Ok(_))).then(|| {
-                        ui::button(t, "tex-png", tr("Save PNG…"), Variant::Ghost).on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.save_texture_png(cx)))
-                    })),
             )
             .child(picture)
             .into_any_element()

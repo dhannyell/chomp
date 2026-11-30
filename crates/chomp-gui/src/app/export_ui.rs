@@ -1,0 +1,226 @@
+//! The detail panel's export control: a split button that saves the entry as
+//! it is stored, with a menu of the formats it converts to.
+
+use super::*;
+use crate::sound::Format;
+use raw_window_handle::{DisplayHandle, HandleError, HasDisplayHandle, HasWindowHandle, WindowHandle};
+use std::path::PathBuf;
+
+#[derive(Clone, Copy)]
+enum Choice {
+    Mp4,
+    Png,
+    Sound(Format),
+    Bank(Format),
+}
+
+/// The window a dialog opens over. GPUI panics when asked for the display on
+/// Windows, so it is answered here.
+struct Parent<'a>(&'a Window);
+
+impl HasWindowHandle for Parent<'_> {
+    fn window_handle(&self) -> Result<WindowHandle<'_>, HandleError> {
+        HasWindowHandle::window_handle(self.0)
+    }
+}
+
+impl HasDisplayHandle for Parent<'_> {
+    fn display_handle(&self) -> Result<DisplayHandle<'_>, HandleError> {
+        #[cfg(windows)]
+        return Ok(DisplayHandle::windows());
+        #[cfg(not(windows))]
+        HasDisplayHandle::display_handle(self.0)
+    }
+}
+
+/// Asks where to save `file`, offering its own type. None when cancelled.
+pub(super) fn ask_save_path(directory: PathBuf, file: String, cx: &mut Context<Chomp>) -> gpui::Task<Option<PathBuf>> {
+    let _ = std::fs::create_dir_all(&directory);
+    let window = cx.active_window();
+    cx.spawn(async move |_, cx| {
+        let mut dialog = rfd::AsyncFileDialog::new().set_directory(&directory).set_file_name(&file);
+        if let Some(extension) = std::path::Path::new(&file).extension().and_then(|e| e.to_str()) {
+            dialog = dialog.add_filter(trf("{} file", &[&extension.to_uppercase()]), &[extension]);
+        }
+        // The dialog opens over the window, on the thread that draws it.
+        let chosen = match window {
+            Some(w) => w.update(cx, |_, window, _| dialog.set_parent(&Parent(window)).save_file()).ok()?,
+            None => return None,
+        };
+        chosen.await.map(|f| f.path().to_path_buf())
+    })
+}
+
+impl Chomp {
+    /// Saves to `file` beside where the entry's own export goes, or where the
+    /// dialog says when the settings ask for one.
+    pub(super) fn save_as(&mut self, a: &Asset, file: String, cx: &mut Context<Self>, then: impl FnOnce(&mut Self, PathBuf, &mut Context<Self>) + 'static) {
+        if self.extract_asks {
+            let chosen = ask_save_path(self.extract_dir.clone(), file, cx);
+            cx.spawn(async move |this, cx| {
+                let Some(dest) = chosen.await else { return };
+                this.update(cx, |this, cx| then(this, dest, cx)).ok();
+            })
+            .detach();
+        } else {
+            let mut dest = self.extract_dir.clone();
+            dest.extend(a.dir.split('/'));
+            dest.extend(a.name.split('/').take(a.name.matches('/').count()));
+            dest.push(file);
+            then(self, dest, cx);
+        }
+    }
+
+    /// The formats the selected entry converts to, as the menu lists them.
+    /// A conversion already running is not offered again.
+    fn export_choices(&self) -> Vec<(Choice, SharedString)> {
+        let mut out: Vec<(Choice, SharedString)> = Vec::new();
+        let Some(a) = self.current() else { return out };
+        let id = self.current_id();
+        if a.format.as_ref() == "Bink 2" && self.mp4.is_none() {
+            out.push((Choice::Mp4, tr("MP4 video").into()));
+        }
+        let texture = self.shown_preview().is_some_and(|p| p.textures.is_some());
+        if texture && self.tex.as_ref().is_some_and(|t| Some(t.id) == id && matches!(t.image, Some(Ok(_)))) {
+            out.push((Choice::Png, tr("PNG image").into()));
+        }
+        if let Some(bank) = self.sounds.as_ref().filter(|s| Some(s.id) == id).and_then(|s| s.bank.as_ref()) {
+            out.push((Choice::Sound(Format::Wav), "WAV".into()));
+            out.push((Choice::Sound(Format::Ogg), "Ogg Opus".into()));
+            if bank.sounds.len() > 1 && self.audio_job.is_none() {
+                out.push((Choice::Bank(Format::Wav), tr("All sounds as WAV").into()));
+                out.push((Choice::Bank(Format::Ogg), tr("All sounds as Ogg Opus").into()));
+            }
+        }
+        out
+    }
+
+    fn export_as(&mut self, choice: Choice, cx: &mut Context<Self>) {
+        match choice {
+            Choice::Mp4 => self.export_mp4(cx),
+            Choice::Png => self.save_texture_png(cx),
+            Choice::Sound(format) => self.export_sound(format, cx),
+            Choice::Bank(format) => self.export_bank(format, cx),
+        }
+    }
+
+    /// The split button. `fill` stretches it over its row.
+    pub(super) fn export_button(&self, t: &Theme, fill: bool, cx: &mut Context<Self>) -> Stateful<Div> {
+        let choices = self.export_choices();
+        let id = self.current_id();
+        let hover = t.accent_hover;
+        let open = !choices.is_empty() && id.is_some() && self.export_menu == id;
+        let mut button = div()
+            .id("export")
+            .relative()
+            .flex()
+            .flex_none()
+            .h(px(34.))
+            .rounded(px(2.))
+            .bg(t.accent)
+            .text_color(t.text_on_light)
+            .when(fill, |d| d.flex_1())
+            .on_mouse_down_out(cx.listener(|this, e: &gpui::MouseDownEvent, _, cx| {
+                if this.export_menu.is_some() && !this.menu_area.get().contains(&e.position) {
+                    this.export_menu = None;
+                    cx.notify();
+                }
+            }))
+            .child(
+                div()
+                    .id("export-raw")
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .h_full()
+                    .px(px(16.))
+                    .rounded(px(2.))
+                    .when(fill, |d| d.flex_1())
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hover))
+                    .child(ui::display(t, if self.extract_asks { tr("Export…") } else { tr("Export") }, 15.))
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.export_menu = None;
+                        this.extract(cx);
+                    })),
+            );
+        if choices.is_empty() {
+            return button;
+        }
+        button = button.child(
+            div()
+                .id("export-formats")
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .h_full()
+                .w(px(34.))
+                .rounded(px(2.))
+                .border_l_1()
+                .border_color(t.text_on_light.opacity(0.35))
+                .cursor_pointer()
+                .when(open, |d| d.bg(hover))
+                .hover(move |s| s.bg(hover))
+                .child(ui::icon("icons/chevron-down.svg", 12., t.text_on_light))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.export_menu = if this.export_menu == id { None } else { id };
+                    cx.notify();
+                })),
+        );
+        if open {
+            // The button sits at the bottom of the panel: the menu opens upwards.
+            let menu = div()
+                .id("export-menu")
+                .occlude()
+                .absolute()
+                .bottom(px(38.))
+                .left_0()
+                .min_w(px(220.))
+                .when(fill, |d| d.right_0())
+                .p(px(4.))
+                .rounded(px(3.))
+                .border_1()
+                .border_color(t.border)
+                .bg(t.bg_surface)
+                .shadow_lg()
+                .child(self.menu_probe())
+                .child(div().px(px(8.)).py(px(4.)).text_size(px(11.)).text_color(t.text_faint).child(tr("Export as")))
+                .children(choices.into_iter().enumerate().map(|(i, (choice, label))| {
+                    div()
+                        .id(("export-format", i))
+                        .flex()
+                        .items_center()
+                        .h(px(27.))
+                        .px(px(8.))
+                        .rounded(px(2.))
+                        .cursor_pointer()
+                        .whitespace_nowrap()
+                        .text_size(px(12.))
+                        .text_color(t.text)
+                        .hover(|d| d.bg(t.bg_overlay))
+                        .child(label)
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.export_menu = None;
+                            this.export_as(choice, cx);
+                            cx.notify();
+                        }))
+                }));
+            button = button.child(gpui::deferred(menu).with_priority(1));
+        }
+        button
+    }
+
+    /// Stops the conversions running, each with how far it is.
+    pub(super) fn export_cancel_buttons(&self, t: &Theme, cx: &mut Context<Self>) -> Vec<Stateful<Div>> {
+        let video = self.mp4.as_ref().map(|p| {
+            ui::button(t, "cancel-mp4", &trf("Cancel MP4 · {}%", &[&p.percent()]), Variant::Ghost)
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.export_mp4(cx)))
+        });
+        let audio = self.audio_job.as_ref().map(|job| {
+            ui::button(t, "cancel-audio", &trf("Cancel export · {}%", &[&job.percent()]), Variant::Ghost)
+                .on_click(cx.listener(|this, _: &ClickEvent, _, _| this.cancel_bank_export()))
+        });
+        video.into_iter().chain(audio).collect()
+    }
+}

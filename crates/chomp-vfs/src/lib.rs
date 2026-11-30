@@ -12,6 +12,7 @@ pub mod encode;
 pub mod gltf;
 pub mod loctext;
 pub mod mesh;
+pub mod ogg;
 pub mod ttdb;
 pub mod pamh;
 pub mod pso;
