@@ -2,6 +2,7 @@
 //! it is stored, with a menu of the formats it converts to.
 
 use super::*;
+use super::texture_export_ui::Picture;
 use crate::sound::Format;
 use raw_window_handle::{DisplayHandle, HandleError, HasDisplayHandle, HasWindowHandle, WindowHandle};
 use std::path::PathBuf;
@@ -10,6 +11,8 @@ use std::path::PathBuf;
 enum Choice {
     Mp4,
     Png,
+    Dds,
+    Textures(Picture),
     Sound(Format),
     Channels,
     Bank(Format),
@@ -85,6 +88,16 @@ impl Chomp {
         if texture && self.tex.as_ref().is_some_and(|t| Some(t.id) == id && matches!(t.image, Some(Ok(_)))) {
             out.push((Choice::Png, tr("PNG image").into()));
         }
+        if let Some(texs) = self.shown_preview().and_then(|p| p.textures.as_ref()) {
+            let shown = self.tex.as_ref().filter(|t| Some(t.id) == id).and_then(|t| texs.get(t.index));
+            if shown.is_some_and(|t| chomp_vfs::texture::Codec::of(t.format).is_some()) {
+                out.push((Choice::Dds, tr("DDS texture").into()));
+            }
+            if texs.len() > 1 && self.batch_job.is_none() {
+                out.push((Choice::Textures(Picture::Png), tr("All textures as PNG").into()));
+                out.push((Choice::Textures(Picture::Dds), tr("All textures as DDS").into()));
+            }
+        }
         if let Some(bank) = self.sounds.as_ref().filter(|s| Some(s.id) == id).and_then(|s| s.bank.as_ref()) {
             let shown = self.sounds.as_ref().and_then(|s| bank.sounds.get(s.index));
             for &format in shown.map_or(&[][..], |s| Format::of(s.codec)) {
@@ -97,7 +110,7 @@ impl Chomp {
             if bank.channels && bank.sounds.iter().all(|s| !Format::of(s.codec).is_empty()) {
                 out.push((Choice::Channels, tr("All tracks in one WAV").into()));
             }
-            if bank.sounds.len() > 1 && self.audio_job.is_none() {
+            if bank.sounds.len() > 1 && self.batch_job.is_none() {
                 // A format is offered for the bank when every sound can take it.
                 for (format, label) in [(Format::Wav, "All sounds as WAV"), (Format::Ogg, "All sounds as Ogg Opus")] {
                     if bank.sounds.iter().all(|s| Format::of(s.codec).contains(&format)) {
@@ -113,6 +126,8 @@ impl Chomp {
         match choice {
             Choice::Mp4 => self.export_mp4(cx),
             Choice::Png => self.save_texture_png(cx),
+            Choice::Dds => self.save_texture_dds(cx),
+            Choice::Textures(to) => self.export_textures(to, cx),
             Choice::Sound(format) => self.export_sound(format, cx),
             Choice::Channels => self.export_channels(cx),
             Choice::Bank(format) => self.export_bank(format, cx),
@@ -232,10 +247,10 @@ impl Chomp {
             ui::button(t, "cancel-mp4", &trf("Cancel MP4 · {}%", &[&p.percent()]), Variant::Ghost)
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.export_mp4(cx)))
         });
-        let audio = self.audio_job.as_ref().map(|job| {
-            ui::button(t, "cancel-audio", &trf("Cancel export · {}%", &[&job.percent()]), Variant::Ghost)
-                .on_click(cx.listener(|this, _: &ClickEvent, _, _| this.cancel_bank_export()))
+        let batch = self.batch_job.as_ref().map(|job| {
+            ui::button(t, "cancel-batch", &trf("Cancel export · {}%", &[&job.percent()]), Variant::Ghost)
+                .on_click(cx.listener(|this, _: &ClickEvent, _, _| this.cancel_batch()))
         });
-        video.into_iter().chain(audio).collect()
+        video.into_iter().chain(batch).collect()
     }
 }

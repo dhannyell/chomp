@@ -7,6 +7,7 @@
 pub mod animation;
 pub mod awc;
 pub mod bvh;
+pub mod dds;
 mod payload_cache;
 pub mod encode;
 pub mod gltf;

@@ -286,7 +286,7 @@ impl Store {
         let (mut rgba, mut w, mut h) = (rgba.to_vec(), t.width, t.height);
         for level in 0..t.mips {
             let m = texture::mip(&t, level);
-            texture::write(&mut data, &m, c, &Layout::tiled(&m, c)?, &rgba)?;
+            texture::write(&mut data, &m, c, &Layout::level(&t, c, level)?, &rgba)?;
             (rgba, w, h) = texture::halve(&rgba, w, h);
         }
         Ok(data)

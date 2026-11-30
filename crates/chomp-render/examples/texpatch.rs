@@ -30,7 +30,7 @@ fn main() -> Result<(), String> {
             let data = store.pixels(i, u64::MAX)?;
             for level in 0..t.mips.min(4) {
                 let m = texture::mip(&t, level);
-                let rgba = texture::picture(&data, &m, c, &Layout::tiled(&m, c)?)?;
+                let rgba = texture::picture(&data, &m, c, &Layout::level(&t, c, level)?)?;
                 save(&out.join(format!("mip{level}.png")), m.width, m.height, rgba)?;
             }
             Ok(())

@@ -26,11 +26,13 @@ use crate::ui::{self, Variant};
 use crate::mods::Mod;
 
 mod audio_ui;
+mod batch_ui;
 mod bvh_ui;
 mod export_ui;
 mod mods_ui;
 mod search_ui;
 mod subs_ui;
+mod texture_export_ui;
 mod thumbnails;
 
 actions!(chomp, [SelectPrev, SelectNext, PageUp, PageDown, FocusSearch, Escape, Open, Replace, Extract, FindInGame, TogglePlay, ToggleFullscreen, PrevSound, NextSound]);
@@ -292,7 +294,7 @@ pub struct Chomp {
     /// Extraction: ask for a path each time, else write under the folder.
     extract_asks: bool,
     /// A whole bank being saved.
-    audio_job: Option<Arc<audio_ui::Job>>,
+    batch_job: Option<Arc<batch_ui::Job>>,
     extract_dir: std::path::PathBuf,
     /// The mod being made, and its last build: folder and spec.
     modpack: Mod,
@@ -380,7 +382,7 @@ impl Chomp {
             hex_sel: None,
             view_font: 12.,
             extract_asks: settings::extract_asks(),
-            audio_job: None,
+            batch_job: None,
             extract_dir: settings::extract_dir(),
             modpack: Mod::load(),
             built: None,

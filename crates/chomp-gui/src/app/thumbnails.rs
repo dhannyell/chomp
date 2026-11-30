@@ -222,7 +222,7 @@ fn small_texture(path: &Path, asset: &Asset) -> Option<RgbaImage> {
         let level = (0..tex.mips).find(|&i| (tex.width >> i).max(tex.height >> i) <= SIDE * 2);
         let Some(level) = level else { continue };
         let mip = texture::mip(&tex, level);
-        let Ok(layout) = texture::Layout::tiled(&mip, codec) else {
+        let Ok(layout) = texture::Layout::level(&tex, codec, level) else {
             continue;
         };
         let Some(pixels) = data.get(mip.data..) else {

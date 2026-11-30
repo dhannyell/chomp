@@ -161,13 +161,13 @@ const MICRO: [[&[u8; 16]; 5]; 2] = [
 /// 256-byte micro tile size in elements, by log2 of the element size.
 const MICRO_DIM: [[u32; 2]; 5] = [[16, 16], [16, 8], [8, 8], [8, 4], [4, 4]];
 
-/// Where mip 0's elements are in the pixel data.
+/// Where one mip's elements are in the pixel data.
 pub struct Layout {
     /// Elements across and down.
     pub cols: u32,
     pub rows: u32,
     pub element_bytes: u32,
-    /// Where mip 0 (or the tail block holding it) starts.
+    /// Where the mip (or the tail block holding it) starts.
     base: usize,
     kind: Kind,
 }
@@ -176,7 +176,7 @@ enum Kind {
     /// Plain rows, `pitch` bytes apart.
     Linear { pitch: usize },
     /// Blocks of `1 << log2` bytes, `dim` elements wide and high, `per_row`
-    /// to a row; `at` shifts mip 0 inside the mip tail.
+    /// to a row; `at` shifts a mip inside the mip tail.
     Tiled { log2: u32, dim: [u32; 2], per_row: u32, x_bits: Vec<u32>, y_bits: Vec<u32>, at: [u32; 2] },
 }
 
@@ -193,8 +193,13 @@ impl Layout {
         Layout { cols, rows, element_bytes: c.element_bytes(), base: 0, kind: Kind::Linear { pitch: (cols * c.element_bytes()) as usize } }
     }
 
-    /// The tiled layout `t`'s swizzle mode names.
+    /// Mip 0 in the tiled layout `t`'s swizzle mode names.
     pub fn tiled(t: &Texture, c: Codec) -> Result<Layout, String> {
+        Layout::level(t, c, 0)
+    }
+
+    /// Mip `level` in that layout.
+    pub fn level(t: &Texture, c: Codec, level: u32) -> Result<Layout, String> {
         let log2 = match t.swizzle {
             0 => 0,
             1 | 2 => 8,
@@ -204,17 +209,17 @@ impl Layout {
         };
         let display = matches!(t.swizzle, 2 | 6 | 10);
         let (eb, b) = (c.element_bytes(), c.block());
-        let (cols, rows) = (t.width.div_ceil(b), t.height.div_ceil(b));
-        if cols == 0 || rows == 0 || t.width > 16384 || t.height > 16384 || t.mips > 16 {
+        if t.width == 0 || t.height == 0 || t.width > 16384 || t.height > 16384 || t.mips > 16 || level >= t.mips.max(1) {
             return Err("invalid size".into());
         }
+        let (cols, rows) = ((t.width >> level).max(1).div_ceil(b), (t.height >> level).max(1).div_ceil(b));
         if log2 == 0 {
             // HwlComputeSurfaceInfoLinear: rows aligned to 256 bytes, mips
             // smallest first.
             let align = 256 / eb;
             let row_bytes = |i: u32| padded(t.width, i, b).next_multiple_of(align) as usize * eb as usize;
-            let base = (1..t.mips).map(|i| row_bytes(i) * padded(t.height, i, b) as usize).sum();
-            return Ok(Layout { cols, rows, element_bytes: eb, base, kind: Kind::Linear { pitch: row_bytes(0) } });
+            let base = (level + 1..t.mips).map(|i| row_bytes(i) * padded(t.height, i, b) as usize).sum();
+            return Ok(Layout { cols, rows, element_bytes: eb, base, kind: Kind::Linear { pitch: row_bytes(level) } });
         }
         let e_log2 = eb.trailing_zeros();
         // ComputeThinBlockDimension, one sample.
@@ -265,9 +270,9 @@ impl Layout {
             }
         }
         let tiled = |base, per_row, at| Layout { cols, rows, element_bytes: eb, base, kind: Kind::Tiled { log2, dim, per_row, x_bits: x_bits.clone(), y_bits: y_bits.clone(), at } };
-        if first_tail == 0 {
-            // Mip 0 in the tail: its position from the bits of its offset there.
-            let m = max_in_tail - 1;
+        if level >= first_tail {
+            // A mip in the tail: its position from the bits of its offset there.
+            let m = max_in_tail - 1 - (level - first_tail);
             let off = if m > 6 { 16u32 << m } else { m << 8 };
             let bits = |from: u32| -> u32 { (0..6).map(|k| ((off >> (from + 2 * k)) & 1) << k).sum() };
             let (mut x, mut y) = (bits(9), bits(8));
@@ -282,11 +287,11 @@ impl Layout {
             return Ok(tiled(0, 1, [x * md[0], y * md[1]]));
         }
         let tail = if first_tail < t.mips { 1usize << log2 } else { 0 };
-        let base = tail + sizes.iter().skip(1).sum::<usize>();
-        Ok(tiled(base, cols.next_multiple_of(dim[0]) / dim[0], [0, 0]))
+        let base = tail + sizes.iter().skip(level as usize + 1).sum::<usize>();
+        Ok(tiled(base, padded(t.width, level, b).next_multiple_of(dim[0]) / dim[0], [0, 0]))
     }
 
-    /// Byte offset of element (x, y) of mip 0 in the pixel data.
+    /// Byte offset of element (x, y) of the mip in the pixel data.
     pub fn address(&self, x: u32, y: u32) -> usize {
         match &self.kind {
             Kind::Linear { pitch } => self.base + y as usize * pitch + (x * self.element_bytes) as usize,
@@ -496,6 +501,22 @@ mod tests {
         assert_eq!(l.address(1, 0), 0x7040);
         // 4 KB block of 16×16 elements; the next block across.
         assert_eq!(l.address(16, 0), 0x8000);
+    }
+
+    #[test]
+    fn every_mip_has_its_own_place() {
+        for (w, h, mips, swizzle) in [(64, 512, 5, 5), (256, 256, 9, 5), (1024, 512, 11, 9), (64, 64, 7, 0)] {
+            let t = tex(w, h, mips, swizzle);
+            let mut taken = std::collections::HashSet::new();
+            for level in 0..mips {
+                let l = Layout::level(&t, Codec::Bc3, level).unwrap();
+                for y in 0..l.rows {
+                    for x in 0..l.cols {
+                        assert!(taken.insert(l.address(x, y)), "{w}×{h} mode {swizzle} mip {level} ({x}, {y})");
+                    }
+                }
+            }
+        }
     }
 
     #[test]
