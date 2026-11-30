@@ -27,6 +27,7 @@ use crate::mods::Mod;
 
 mod bvh_ui;
 mod mods_ui;
+mod subs_ui;
 mod thumbnails;
 
 actions!(chomp, [SelectPrev, SelectNext, PageUp, PageDown, FocusSearch, Escape, Open, Replace, Extract, FindInGame, TogglePlay, ToggleFullscreen, PrevSound, NextSound]);
@@ -220,6 +221,10 @@ pub struct Chomp {
     /// The format menu is open.
     formats_open: bool,
     view_options_open: bool,
+    /// Video subtitles: off until asked for; the language once picked.
+    subtitles_on: bool,
+    subtitle_lang: Option<SharedString>,
+    subtitle_menu_open: bool,
     /// Where the open dropdown was drawn. It hangs outside its button, so a
     /// press there is not "outside" the dropdown.
     menu_area: Rc<Cell<Bounds<Pixels>>>,
@@ -307,6 +312,9 @@ impl Chomp {
             thumbnails: Default::default(),
             formats_open: false,
             view_options_open: false,
+            subtitles_on: false,
+            subtitle_lang: None,
+            subtitle_menu_open: false,
             menu_area: Default::default(),
             tex: None,
             refs: None,
@@ -1282,8 +1290,8 @@ impl Chomp {
                         return false;
                     }
                     this.video = Some(match source {
-                        Ok(s) => Video { id, player: Some(Player::start(s)), image: None, error: None, bar: Default::default(), seen: Default::default() },
-                        Err(e) => Video { id, player: None, image: None, error: Some(e.into()), bar: Default::default(), seen: Default::default() },
+                        Ok(s) => Video { id, player: Some(Player::start(s)), image: None, error: None, bar: Default::default(), seen: Default::default(), subtitles: Vec::new() },
+                        Err(e) => Video { id, player: None, image: None, error: Some(e.into()), bar: Default::default(), seen: Default::default(), subtitles: Vec::new() },
                     });
                     cx.notify();
                     true
@@ -1292,6 +1300,25 @@ impl Chomp {
             if !ok {
                 return;
             }
+            // Beside the playback loop: the first read must not hold the pictures.
+            let source = lib.clone();
+            let read = cx.background_executor().spawn(async move { subs_ui::tracks(&source, &source.assets[id as usize]) });
+            this.update(cx, |_, cx| {
+                cx.spawn(async move |this, cx| {
+                    let tracks = read.await;
+                    this.update(cx, |this, cx| {
+                        if this.preview_generation == generation
+                            && let Some(v) = this.video.as_mut()
+                        {
+                            v.subtitles = tracks;
+                            cx.notify();
+                        }
+                    })
+                    .ok();
+                })
+                .detach();
+            })
+            .ok();
             loop {
                 cx.background_executor().timer(std::time::Duration::from_millis(8)).await;
                 let alive = this
@@ -1654,7 +1681,7 @@ impl Render for Chomp {
                     .p(px(16.))
                     .on_action(cx.listener(|this, _: &TogglePlay, _, cx| this.toggle_play(cx)))
                     .on_action(cx.listener(|this, _: &ToggleFullscreen, window, cx| this.toggle_fullscreen(window, cx)))
-                    .child(self.video_view(&t, v, (h - 92.).max(120.), true, cx))
+                    .child(self.video_view(&t, v, (h - 120.).max(120.), true, cx))
                     .into_any_element();
             }
             // The video went away: back to the window.
@@ -3619,6 +3646,8 @@ struct Video {
     bar: Rc<Cell<Bounds<Pixels>>>,
     /// Position, paused and failed as last drawn.
     seen: (u32, bool, bool),
+    /// Empty until read, and for a video without subtitles.
+    subtitles: subs_ui::Tracks,
 }
 
 /// A model shown in 3D: decoded off the UI thread, drawn by the renderer's
@@ -4185,22 +4214,13 @@ impl Chomp {
             .flex()
             .flex_col()
             .gap(px(8.))
-            .child(screen.child(picture))
+            .child(screen.relative().child(picture).children(self.subtitle_overlay(v, pos as f64 / fps, box_h)))
+            // The seek bar has its own row: the buttons would squeeze it out.
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap(px(10.))
-                    .child(
-                        ui::button(t, "play", label, Variant::Secondary)
-                            .child(ui::key(t, tr("Space")))
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_play(cx))),
-                    )
-                    .child(
-                        ui::button(t, "fullscreen", if full { tr("Exit full screen") } else { tr("Full screen") }, Variant::Ghost)
-                            .child(ui::key(t, "F"))
-                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.toggle_fullscreen(window, cx))),
-                    )
                     .child(
                         div()
                             .id("seek")
@@ -4236,6 +4256,24 @@ impl Chomp {
                             .text_size(px(11.))
                             .text_color(t.text_faint),
                     ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .flex_wrap()
+                    .gap(px(10.))
+                    .child(
+                        ui::button(t, "play", label, Variant::Secondary)
+                            .child(ui::key(t, tr("Space")))
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_play(cx))),
+                    )
+                    .child(
+                        ui::button(t, "fullscreen", if full { tr("Exit full screen") } else { tr("Full screen") }, Variant::Ghost)
+                            .child(ui::key(t, "F"))
+                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.toggle_fullscreen(window, cx))),
+                    )
+                    .children(self.subtitle_controls(t, v, cx)),
             )
             .child(
                 ui::mono(

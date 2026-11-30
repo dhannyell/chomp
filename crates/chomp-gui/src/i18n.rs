@@ -337,6 +337,8 @@ static PT: &[(&str, &str)] = &[
     ("Animation details could not be read; see Hex", "Não foi possível ler os detalhes da animação; veja Hex"),
     ("Load the complete file to inspect animations", "Carregue o arquivo completo para examinar as animações"),
     ("Reading model…", "Lendo modelo…"),
+    ("Show subtitles", "Mostrar legendas"),
+    ("Hide subtitles", "Ocultar legendas"),
     ("Show BVH", "Mostrar BVH"),
     ("Hide BVH", "Ocultar BVH"),
     ("Reading BVH…", "Lendo BVH…"),
@@ -573,6 +575,7 @@ mod tests {
             include_str!("sound.rs"),
             include_str!("data.rs"),
             include_str!("app/bvh_ui.rs"),
+            include_str!("app/subs_ui.rs"),
             include_str!("ui/mod.rs"),
         ];
         let mut missing = Vec::new();

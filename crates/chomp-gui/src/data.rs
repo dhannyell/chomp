@@ -96,6 +96,11 @@ pub struct Library {
     pub install: Install,
     pub assets: Vec<Asset>,
     pub tree: Tree,
+    /// The videos' subtitle containers, and the localized text tables by path hash.
+    pub subtitle_files: Vec<u32>,
+    pub text_tables: std::collections::HashMap<u64, Vec<u32>>,
+    /// The containers by video name, read when the first video asks.
+    pub movie_subtitles: std::sync::OnceLock<std::collections::HashMap<String, chomp_vfs::subtitles::Movie>>,
     /// Each model and the BVH built over it (the same path hash), both ways.
     pub bvh: std::collections::HashMap<u32, u32>,
     pub captures: usize,
@@ -132,6 +137,7 @@ impl Library {
         let archive_labels: Vec<SharedString> = ix.archives.iter().map(|a| a.path.clone().into()).collect();
         let archive_search = archive_labels.iter().map(|path| path.to_lowercase().into_boxed_str()).collect();
         let bvh = bvh_links(&ix);
+        let (subtitle_files, text_tables) = subtitle_sources(&ix);
         let mut formats = HashMap::new();
         let mut format_search = Vec::new();
         let mut assets = ix
@@ -191,8 +197,24 @@ impl Library {
         let mut slots: Vec<Option<Family>> = families.into_iter().map(Some).collect();
         let families = order.iter().map(|&f| slots[f].take().unwrap()).collect();
         let ttdb = chomp_vfs::ttdb::Database::new(&install.root);
-        Self { install, assets, tree, bvh, captures: ix.captures, index_ms: ix.millis, indexed, families, archive_search, format_search, ttdb, mod_pictures: Default::default() }
+        Self { install, assets, tree, bvh, subtitle_files, text_tables, movie_subtitles: Default::default(), captures: ix.captures, index_ms: ix.millis, indexed, families, archive_search, format_search, ttdb, mod_pictures: Default::default() }
     }
+}
+
+fn subtitle_sources(ix: &Index) -> (Vec<u32>, std::collections::HashMap<u64, Vec<u32>>) {
+    let mut files = Vec::new();
+    let mut tables: std::collections::HashMap<u64, Vec<u32>> = Default::default();
+    for (id, i) in ix.items.iter().enumerate() {
+        let archive = &ix.archives[i.archive as usize].path;
+        if archive.ends_with("moviesubs") && i.format.contains("RBF0") {
+            files.push(id as u32);
+        } else if let Some(hash) = i.hash64
+            && chomp_vfs::subtitles::language(archive).is_some()
+        {
+            tables.entry(hash).or_default().push(id as u32);
+        }
+    }
+    (files, tables)
 }
 
 fn bvh_links(ix: &Index) -> std::collections::HashMap<u32, u32> {

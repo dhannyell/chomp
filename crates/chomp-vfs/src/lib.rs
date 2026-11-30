@@ -18,6 +18,7 @@ pub mod pso;
 pub mod rbf;
 pub mod refs;
 pub mod repack;
+pub mod subtitles;
 pub mod rpf9;
 pub mod textindex;
 pub mod texture;
