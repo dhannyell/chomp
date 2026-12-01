@@ -1,3 +1,4 @@
+use super::world_cartography::{CartographyDetail, DetailView};
 use super::world_catalog::{WorldCatalog, navigable, terrain_path};
 use super::*;
 use chomp_render::{
@@ -1388,7 +1389,8 @@ fn travel_transition(t: &Theme) -> Div {
             .justify_center()
             .child(
                 div()
-                    .w(px(220.))
+                    .w(px(380.))
+                    .max_w_full()
                     .flex()
                     .flex_col()
                     .gap(px(12.))
@@ -1414,7 +1416,7 @@ fn world_loading(t: &Theme, progress: u8) -> Div {
         _ => tr("Preparing the first frame…"),
     };
     div()
-        .w(px(320.))
+        .w(px(460.))
         .max_w_full()
         .flex()
         .flex_col()
@@ -1519,8 +1521,14 @@ pub(super) struct WorldView {
     pub(super) viewport_expanded: bool,
     map_area: Rc<Cell<Bounds<Pixels>>>,
     map_status: Option<SharedString>,
+    travel_press: Option<gpui::Point<Pixels>>,
     map_center: Vec2,
     map_zoom: f32,
+    map_tilt: bool,
+    map_dpi: Rc<Cell<f32>>,
+    map_detail: Option<Arc<CartographyDetail>>,
+    hud_detail: Option<Arc<CartographyDetail>>,
+    detail_request: Option<DetailView>,
     search: String,
     search_caret: usize,
     search_anchor: Option<usize>,
@@ -1558,7 +1566,7 @@ pub(super) struct WorldView {
 impl Chomp {
     pub(super) fn open_world(&mut self, asset: Option<u32>, cx: &mut Context<Self>) {
         self.screen = Screen::World;
-        if self.lib.is_none() {
+        if !self.assets_ready() {
             cx.notify();
             return;
         }
@@ -1585,6 +1593,7 @@ impl Chomp {
         }
         let catalog = self.world_catalog.clone();
         let use_tiles = asset.is_none() || travel.is_some();
+        self.release_cartography_details();
         let mut previous = self.world.take();
         let retired = previous.as_mut().and_then(|w| w.viewer.take());
         let tile_reader = previous
@@ -1613,8 +1622,14 @@ impl Chomp {
             viewport_expanded: false,
             map_area: Rc::new(Cell::new(Bounds::default())),
             map_status: None,
+            travel_press: None,
             map_center: Vec2::ZERO,
             map_zoom: 1.,
+            map_tilt: true,
+            map_dpi: Rc::new(Cell::new(1.)),
+            map_detail: None,
+            hud_detail: None,
+            detail_request: None,
             search,
             search_caret,
             search_anchor,
@@ -1762,6 +1777,7 @@ impl Chomp {
                     .await;
                 if !this
                     .update(cx, |this, cx| {
+                        this.update_cartography_detail(&area, cx);
                         let Some(w) = this.world.as_mut().filter(|w| Rc::ptr_eq(&w.area, &area))
                         else {
                             return false;
@@ -2351,6 +2367,7 @@ impl Chomp {
         w.stop_moving();
         w.drag = None;
         w.map_status = None;
+        w.travel_press = None;
         if let Some(map) = &self.world_cartography
             && w.map_center == Vec2::ZERO
         {
@@ -2369,6 +2386,108 @@ impl Chomp {
         w.drag = None;
         window.focus(&w.focus);
         cx.notify();
+    }
+
+    pub(super) fn release_cartography_details(&mut self) {
+        if let Some(w) = &mut self.world {
+            for detail in [w.map_detail.take(), w.hud_detail.take()]
+                .into_iter()
+                .flatten()
+            {
+                self.stale.push(detail.image.clone());
+            }
+        }
+    }
+
+    fn update_cartography_detail(&mut self, identity: &Rc<Cell<Area>>, cx: &mut Context<Self>) {
+        let (Some(w), Some(map)) = (
+            self.world
+                .as_mut()
+                .filter(|w| Rc::ptr_eq(&w.area, identity)),
+            self.world_cartography.clone(),
+        ) else {
+            return;
+        };
+        if self.screen != Screen::World || w.detail_request.is_some() {
+            return;
+        }
+        let cartographic = w.cartographic;
+        let (center, scale, width, height, dpi, tilted) = if cartographic {
+            let bounds = w.map_area.get();
+            if w.map_zoom < 3. || bounds.size.width <= px(1.) || bounds.size.height <= px(1.) {
+                return;
+            }
+            let (_, scale) = map.layout(bounds, w.map_center, w.map_zoom);
+            (
+                w.map_center,
+                scale,
+                f32::from(bounds.size.width),
+                f32::from(bounds.size.height),
+                w.map_dpi.get(),
+                w.map_tilt && w.map_zoom >= 6.,
+            )
+        } else {
+            if w.tiled.as_ref().is_some_and(|t| !t.opening.is_empty()) || w.frame.is_none() {
+                return;
+            }
+            let Some(position) = w.world_position() else {
+                return;
+            };
+            (position.truncate(), 0.35, 188., 132., w.area.get().1, false)
+        };
+        let density = dpi.max(1.).min(1536. / width.max(height));
+        let width = (width * density).round().max(1.) as u32;
+        let height = (height * density).round().max(1.) as u32;
+        let request = DetailView {
+            center,
+            scale: scale * density,
+            width,
+            height,
+            tilted,
+        };
+        let old = if cartographic {
+            &w.map_detail
+        } else {
+            &w.hud_detail
+        };
+        if old.as_ref().is_some_and(|old| {
+            old.view.width == width
+                && old.view.height == height
+                && old.view.tilted == tilted
+                && (old.view.scale - request.scale).abs() < 0.001
+                && old.view.center.distance(center) * request.scale
+                    < if cartographic { 12. } else { 20. }
+        }) {
+            return;
+        }
+        w.detail_request = Some(request);
+        let identity = identity.clone();
+        cx.spawn(async move |this, cx| {
+            let detail = cx
+                .background_executor()
+                .spawn(async move { map.detail(request) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                let Some(w) = this
+                    .world
+                    .as_mut()
+                    .filter(|w| Rc::ptr_eq(&w.area, &identity))
+                else {
+                    return;
+                };
+                w.detail_request = None;
+                let slot = if cartographic {
+                    &mut w.map_detail
+                } else {
+                    &mut w.hud_detail
+                };
+                if let Some(old) = slot.replace(Arc::new(detail)) {
+                    this.stale.push(old.image.clone());
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn load_cartography(&mut self, cx: &mut Context<Self>) {
@@ -2426,6 +2545,27 @@ impl Chomp {
             .child(
                 ui::button(
                     t,
+                    "world-tilt",
+                    if w.map_tilt && w.map_zoom >= 6. {
+                        tr("Top view")
+                    } else {
+                        tr("Tilted view")
+                    },
+                    Variant::Secondary,
+                )
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    if let Some(w) = this.world.as_mut() {
+                        w.map_tilt = !(w.map_tilt && w.map_zoom >= 6.);
+                        if w.map_tilt {
+                            w.map_zoom = w.map_zoom.max(18.);
+                        }
+                        cx.notify();
+                    }
+                })),
+            )
+            .child(
+                ui::button(
+                    t,
                     "world-cartography-back",
                     tr("View 3D"),
                     Variant::Secondary,
@@ -2461,18 +2601,42 @@ impl Chomp {
         let forward = -look_back(w.view.yaw, w.view.pitch)
             .truncate()
             .normalize_or_zero();
+        let detail = w
+            .map_detail
+            .clone()
+            .filter(|d| w.map_zoom >= 3. && d.view.tilted == (w.map_tilt && w.map_zoom >= 6.));
+        let dpi = w.map_dpi.clone();
         let marker = t.accent;
         let marker_edge = t.bg_app;
         let map_surface = canvas(
-            move |bounds, _, _| area.set(bounds),
+            move |bounds, window, _| {
+                area.set(bounds);
+                dpi.set(window.scale_factor());
+            },
             move |bounds, _, window, _| {
                 let (layout, scale) = map.layout(bounds, center, zoom);
                 let _ = window.paint_image(layout, Corners::default(), map.image.clone(), 0, false);
+                let detail_frame = detail
+                    .as_ref()
+                    .and_then(|d| detail_layout(d, bounds, center, scale).map(|rect| (d, rect)));
+                if let Some((d, rect)) = detail_frame {
+                    let _ = window.paint_image(rect, Corners::default(), d.image.clone(), 0, false);
+                }
                 if let Some(player) = player {
-                    let p = point(
+                    let mut p = point(
                         layout.origin.x + px((player.x - map.min.x) * scale),
                         layout.origin.y + px((map.max.y - player.y) * scale),
                     );
+                    if let Some((d, rect)) = detail_frame
+                        && d.view.tilted
+                    {
+                        let projected = d.view.project(player.extend(0.));
+                        p = rect.origin
+                            + point(
+                                rect.size.width * (projected.x / d.view.width as f32),
+                                rect.size.height * (projected.y / d.view.height as f32),
+                            );
+                    }
                     paint_map_marker(window, p, forward, marker, marker_edge);
                 }
             },
@@ -2500,7 +2664,7 @@ impl Chomp {
                         else {
                             return;
                         };
-                        let Some((last, distance)) = w.drag else {
+                        let Some((last, _)) = w.drag else {
                             return;
                         };
                         let delta = Vec2::new(
@@ -2510,9 +2674,17 @@ impl Chomp {
                         let (_, scale) = map.layout(w.map_area.get(), w.map_center, w.map_zoom);
                         w.map_center = (w.map_center + Vec2::new(-delta.x, delta.y) / scale)
                             .clamp(map.min, map.max);
-                        w.drag = Some((e.position, distance + delta.length()));
+                        w.drag = Some((e.position, 0.));
                         cx.notify();
                     }))
+                    .on_mouse_up(
+                        gpui::MouseButton::Left,
+                        cx.listener(|this, _: &gpui::MouseUpEvent, _, _| {
+                            if let Some(w) = this.world.as_mut() {
+                                w.drag = None;
+                            }
+                        }),
+                    )
                     .on_mouse_up_out(
                         gpui::MouseButton::Left,
                         cx.listener(|this, _: &gpui::MouseUpEvent, _, _| {
@@ -2532,47 +2704,94 @@ impl Chomp {
                             * (f32::from(e.delta.pixel_delta(px(22.)).y) * 0.004)
                                 .clamp(-1., 1.)
                                 .exp())
-                        .clamp(1., 12.);
+                        .clamp(1., 64.);
                         let after = map.coordinate(area, w.map_center, w.map_zoom, e.position);
                         w.map_center = (w.map_center + before - after).clamp(map.min, map.max);
                         cx.notify();
                     }))
-                    .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
-                        let Some(position) = event.mouse_position() else {
-                            return;
-                        };
-                        let (Some(w), Some(map)) = (this.world.as_mut(), &this.world_cartography)
-                        else {
-                            return;
-                        };
-                        if w.drag.take().is_some_and(|(_, distance)| distance > 5.) {
-                            return;
-                        }
-                        let area = w.map_area.get();
-                        let (image, _) = map.layout(area, w.map_center, w.map_zoom);
-                        if !image.contains(&position) {
-                            return;
-                        }
-                        let xy = map.coordinate(area, w.map_center, w.map_zoom, position);
-                        let Some(catalog) = &this.world_catalog else {
-                            w.map_status = Some(tr("Indexing map destinations…").into());
-                            cx.notify();
-                            return;
-                        };
-                        let Some(center) =
-                            map.is_land(xy).then(|| catalog.travel_point(xy)).flatten()
-                        else {
-                            w.map_status = Some(tr("No 3D coverage at this point.").into());
-                            cx.notify();
-                            return;
-                        };
-                        this.close_cartography(window, cx);
-                        this.start_world(None, Some(WorldTravel { center }), cx);
-                    })),
+                    .on_mouse_down(
+                        gpui::MouseButton::Right,
+                        cx.listener(|this, event: &gpui::MouseDownEvent, _, _| {
+                            if let Some(w) = this.world.as_mut() {
+                                w.travel_press = Some(event.position);
+                            }
+                        }),
+                    )
+                    .on_mouse_up_out(
+                        gpui::MouseButton::Right,
+                        cx.listener(|this, _: &gpui::MouseUpEvent, _, _| {
+                            if let Some(w) = this.world.as_mut() {
+                                w.travel_press = None;
+                            }
+                        }),
+                    )
+                    .on_mouse_up(
+                        gpui::MouseButton::Right,
+                        cx.listener(|this, event: &gpui::MouseUpEvent, window, cx| {
+                            let position = event.position;
+                            let (Some(w), Some(map)) =
+                                (this.world.as_mut(), &this.world_cartography)
+                            else {
+                                return;
+                            };
+                            let Some(press) = w.travel_press.take() else {
+                                return;
+                            };
+                            if w.drag.is_some()
+                                || (position.x - press.x).abs() > px(5.)
+                                || (position.y - press.y).abs() > px(5.)
+                            {
+                                return;
+                            }
+                            let area = w.map_area.get();
+                            let (image, _) = map.layout(area, w.map_center, w.map_zoom);
+                            if !image.contains(&position) {
+                                return;
+                            }
+                            let (_, scale) = map.layout(area, w.map_center, w.map_zoom);
+                            let tilted = w.map_tilt && w.map_zoom >= 6.;
+                            let hit = w
+                                .map_detail
+                                .as_ref()
+                                .filter(|d| w.map_zoom >= 3. && d.view.tilted == tilted)
+                                .and_then(|d| {
+                                    let rect = detail_layout(d, area, w.map_center, scale)?;
+                                    if !rect.contains(&position) {
+                                        return None;
+                                    }
+                                    let x = f32::from(position.x - rect.origin.x)
+                                        / f32::from(rect.size.width)
+                                        * d.view.width as f32;
+                                    let y = f32::from(position.y - rect.origin.y)
+                                        / f32::from(rect.size.height)
+                                        * d.view.height as f32;
+                                    Some(d.position(Vec2::new(x, y)))
+                                });
+                            let xy = hit.unwrap_or_else(|| {
+                                Some(map.coordinate(area, w.map_center, w.map_zoom, position))
+                            });
+                            let Some(catalog) = &this.world_catalog else {
+                                w.map_status = Some(tr("Indexing map destinations…").into());
+                                cx.notify();
+                                return;
+                            };
+                            let Some(center) = xy.and_then(|xy| {
+                                (hit.is_some() || map.is_land(xy))
+                                    .then(|| catalog.travel_point(xy))
+                                    .flatten()
+                            }) else {
+                                w.map_status = Some(tr("No 3D coverage at this point.").into());
+                                cx.notify();
+                                return;
+                            };
+                            this.close_cartography(window, cx);
+                            this.start_world(None, Some(WorldTravel { center }), cx);
+                        }),
+                    ),
             )
             .child(div().text_size(px(12.)).text_color(t.text_muted).child(
                 w.map_status.clone().unwrap_or_else(|| {
-                    tr("Drag to pan · Scroll to zoom · Click to travel in 3D").into()
+                    tr("Left drag to pan · Scroll to zoom · Right-click to travel").into()
                 }),
             ));
         root.into_any_element()
@@ -2593,6 +2812,7 @@ impl Chomp {
             ["N", "NE", "E", "SE", "S", "SW", "W", "NW"][((bearing / 45.).round() as usize) % 8];
         let marker = t.accent;
         let marker_edge = t.bg_app;
+        let detail = w.hud_detail.clone();
         let mini = self.world_cartography.as_ref().map(|map| {
             let map = map.clone();
             canvas(
@@ -2602,6 +2822,17 @@ impl Chomp {
                     let layout = map.layout_at_scale(bounds, position.truncate(), 0.35);
                     let _ =
                         window.paint_image(layout, Corners::default(), map.image.clone(), 0, false);
+                    if let Some(detail) = &detail
+                        && let Some(rect) = detail_layout(detail, bounds, position.truncate(), 0.35)
+                    {
+                        let _ = window.paint_image(
+                            rect,
+                            Corners::default(),
+                            detail.image.clone(),
+                            0,
+                            false,
+                        );
+                    }
                     paint_map_marker(window, center, forward, marker, marker_edge);
                 },
             )
@@ -3055,6 +3286,31 @@ fn overview(region: &Region) -> View {
         shading: Shading::Textured,
         ..Default::default()
     }
+}
+
+fn detail_layout(
+    detail: &CartographyDetail,
+    viewport: Bounds<Pixels>,
+    center: Vec2,
+    scale: f32,
+) -> Option<Bounds<Pixels>> {
+    let view = detail.view;
+    let factor = scale / view.scale;
+    let width = view.width as f32 * factor;
+    let height = view.height as f32 * factor;
+    if width < 0.7 * f32::from(viewport.size.width)
+        || width > 1.4 * f32::from(viewport.size.width)
+        || height < 0.7 * f32::from(viewport.size.height)
+        || height > 1.4 * f32::from(viewport.size.height)
+    {
+        return None;
+    }
+    let sample = view.project(center.extend(0.));
+    let midpoint = viewport.center();
+    Some(Bounds::new(
+        midpoint - point(px(sample.x * factor), px(sample.y * factor)),
+        size(px(width), px(height)),
+    ))
 }
 
 fn paint_map_marker(

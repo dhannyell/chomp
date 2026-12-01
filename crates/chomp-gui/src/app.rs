@@ -326,15 +326,10 @@ impl Chomp {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let list_focus = cx.focus_handle();
         window.focus(&list_focus);
-        // CHOMP_SCREEN=browser opens straight on the browser (development).
-        let screen = match std::env::var("CHOMP_SCREEN").as_deref() {
-            Ok("browser") => Screen::Browser,
-            _ => Screen::Home,
-        };
         // The folder the user chose last time (CHOMP_GAME overrides it, for development).
         let start = std::env::var_os("CHOMP_GAME").map(std::path::PathBuf::from).or_else(settings::game_dir);
         let mut me = Self {
-            screen,
+            screen: Screen::Home,
             icon: Arc::new(Image::from_bytes(ImageFormat::Svg, app_icon().to_vec())),
             lib: None,
             indexing: None,
@@ -439,6 +434,11 @@ impl Chomp {
         .detach();
     }
 
+    pub(super) fn assets_ready(&self) -> bool {
+        self.indexing.is_none()
+            && self.lib.as_ref().is_some_and(|lib| lib.indexed > 0 && lib.assets.iter().any(|asset| asset.kind != AssetKind::Archive))
+    }
+
     fn cancel_indexing(&mut self, cx: &mut Context<Self>) {
         if let Some(job) = self.indexing.take() {
             job.cancelled.store(true, Ordering::Relaxed);
@@ -482,9 +482,16 @@ impl Chomp {
                             let _ = settings::set_game_dir(&lib.install.root);
                         }
                         this.clear_thumbnails();
+                        let first_installation = this.lib.is_none();
                         this.lib = Some(Arc::new(lib));
+                        if first_installation && this.assets_ready()
+                            && std::env::var("CHOMP_SCREEN").as_deref() == Ok("browser")
+                        {
+                            this.screen = Screen::Browser;
+                        }
                         this.anim_ref = [None; 2];
                         this.glb_pieces.clear();
+                        this.release_cartography_details();
                         this.world = None;
                         this.world_catalog = None;
                         this.world_catalog_loading = false;
@@ -1868,6 +1875,7 @@ impl Render for Chomp {
             .on_action(cx.listener(|this, _: &PageUp, _, cx| this.move_by(-15, cx)))
             .on_action(cx.listener(|this, _: &PageDown, _, cx| this.move_by(15, cx)))
             .on_action(cx.listener(|this, _: &FocusSearch, window, cx| {
+                if !this.assets_ready() { return; }
                 if this.screen != Screen::World || !this.focus_world_search(window) {
                     this.screen = Screen::Browser;
                     window.focus(&this.search_focus);
@@ -1895,7 +1903,7 @@ impl Render for Chomp {
                 if this.screen == Screen::Home && this.lib.is_none() {
                     this.choose_folder(cx);
                 } else if this.screen == Screen::Home {
-                    this.screen = Screen::Browser;
+                    if this.assets_ready() { this.screen = Screen::Browser; }
                 } else if this.search_focus.is_focused(window) {
                     window.focus(&this.list_focus);
                 } else if let Some(a) = this.current() {
@@ -1965,7 +1973,7 @@ impl Chomp {
                     .children((l.w >= 960. && (self.lib.is_some() || self.indexing.is_none())).then(|| ui::chip(t, &self.lib.as_ref().map_or(tr("No installation").into(), |l| l.install.build.label()), None, None)))
                     .child(ui::spacer().id("drag-left").h_full().window_control_area(WindowControlArea::Drag)),
             )
-            .child(
+            .children((self.screen == Screen::Browser && self.assets_ready()).then(||
                 div()
                     .id("search")
                     .key_context("Search")
@@ -2026,7 +2034,7 @@ impl Chomp {
                                 }))
                             }),
                     )
-                    .child(ui::key(t, "Ctrl K").rounded(px(4.))),
+                    .child(ui::key(t, "Ctrl K").rounded(px(4.)))),
             )
             .child(
                 div().flex().flex_1().min_w_0().h_full().items_center()
@@ -2040,6 +2048,8 @@ impl Chomp {
     fn rail(&self, t: &Theme, cx: &mut Context<Self>) -> Div {
         let item = |id: &'static str, path: &'static str, screen: Screen, cx: &mut Context<Self>| {
             let on = self.screen == screen;
+            let enabled = !matches!(screen, Screen::Browser | Screen::World | Screen::Mods)
+                || self.assets_ready();
             div()
                 .id(id)
                 .relative()
@@ -2048,10 +2058,8 @@ impl Chomp {
                 .justify_center()
                 .size(px(40.))
                 .rounded(px(4.))
-                .cursor_pointer()
                 .when(on, |d| d.bg(t.bg_raised))
-                .hover(|s| s.bg(t.bg_raised))
-                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                .when(enabled, |d| d.cursor_pointer().hover(|s| s.bg(t.bg_raised)).on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                     if screen == Screen::World {
                         this.open_world(None, cx);
                         if let Some(w) = &this.world { window.focus(&w.focus); }
@@ -2059,8 +2067,8 @@ impl Chomp {
                     }
                     this.screen = screen;
                     cx.notify();
-                }))
-                .child(ui::icon(path, 20., if on { t.text } else { t.text_muted }))
+                })))
+                .child(ui::icon(path, 20., if !enabled { t.text_faint } else if on { t.text } else { t.text_muted }))
                 .children(on.then(|| div().absolute().left(px(-8.)).top(px(8.)).w(px(3.)).h(px(24.)).rounded(px(2.)).bg(t.accent)))
         };
         div()
@@ -2150,7 +2158,8 @@ impl Chomp {
                 .child(left),
         );
         let prompts: Vec<(&str, &str)> = match self.screen {
-            Screen::Home => vec![(tr("Search"), "Ctrl K"), (tr("Open"), "⏎")],
+            Screen::Home if self.assets_ready() => vec![(tr("Search"), "Ctrl K"), (tr("Open"), "⏎")],
+            Screen::Home => Vec::new(),
             Screen::Browser if self.search_focus.is_focused(window) => vec![(tr("Results"), "⏎"), (tr("Clear"), "Esc")],
             Screen::Browser => self.selection_prompts(),
             Screen::World if self.world.as_ref().is_some_and(|w| w.cartographic) => vec![(tr("Map"), "M"), (tr("Back"), "Esc")],
@@ -2246,11 +2255,11 @@ impl Chomp {
                                             ),
                                     )
                                     .children(self.indexing.as_ref().map(|_| cancel_index_button(t, "home-cancel-indexing", cx)))
-                                    .children(has_lib.then(|| {
+                                    .children(self.assets_ready().then(|| {
                                         ui::button(t, "change", tr("Change folder"), Variant::Secondary)
                                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.choose_folder(cx)))
                                     }))
-                                    .child(if has_lib {
+                                    .child(if self.assets_ready() {
                                         ui::button(t, "open", tr("Open"), Variant::Primary)
                                             .child(ui::key(t, "⏎").bg(t.text_on_light).text_color(t.accent))
                                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -2258,7 +2267,7 @@ impl Chomp {
                                                 cx.notify();
                                             }))
                                     } else {
-                                        let label = if self.indexing.is_some() { tr("Change folder") } else { tr("Choose folder…") };
+                                        let label = if has_lib || self.indexing.is_some() { tr("Change folder") } else { tr("Choose folder…") };
                                         ui::button(t, "choose", label, Variant::Primary)
                                             .child(ui::key(t, "⏎").bg(t.text_on_light).text_color(t.accent))
                                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.choose_folder(cx)))
@@ -5345,8 +5354,7 @@ fn loading_track(t: &Theme, animation_id: &'static str, progress: Option<f32>) -
     let fill = progress.filter(|&value| value > 0.);
     div()
         .w_full()
-        .h(px(6.))
-        .rounded(px(3.))
+        .h(px(12.))
         .overflow_hidden()
         .bg(t.border)
         .child(
@@ -5354,7 +5362,6 @@ fn loading_track(t: &Theme, animation_id: &'static str, progress: Option<f32>) -
                 .relative()
                 .h_full()
                 .w(relative(fill.unwrap_or(1.)))
-                .rounded(px(3.))
                 .overflow_hidden()
                 .when(fill.is_some(), |bar| bar.bg(t.accent))
                 .child(
@@ -5362,13 +5369,12 @@ fn loading_track(t: &Theme, animation_id: &'static str, progress: Option<f32>) -
                         .absolute()
                         .top_0()
                         .h_full()
-                        .w(relative(0.24))
-                        .rounded(px(3.))
+                        .w(relative(0.32))
                         .bg(if fill.is_some() { t.accent_hover } else { t.accent })
                         .with_animation(
                             animation_id,
                             Animation::new(Duration::from_millis(1550)).repeat(),
-                            |bar, progress| bar.left(relative(progress * 1.24 - 0.24)),
+                            |bar, progress| bar.left(relative(progress * 1.32 - 0.32)),
                         ),
                 ),
         )

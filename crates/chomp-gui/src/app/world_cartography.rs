@@ -1,6 +1,81 @@
 use super::*;
-use glam::Vec2;
+use glam::{Vec2, Vec3};
 use std::collections::BTreeMap;
+
+// Chomp's palette, in the BGRA layout GPUI expects from the renderer.
+const COLORS: [[u8; 4]; 6] = [
+    [100, 64, 35, 255],
+    [129, 86, 46, 255],
+    [157, 127, 78, 255],
+    [106, 144, 111, 255],
+    [133, 133, 148, 255],
+    [200, 223, 230, 255],
+];
+
+struct MapMesh {
+    class: u8,
+    lo: Vec3,
+    hi: Vec3,
+    vertices: Vec<Vec3>,
+    indices: Vec<u32>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct DetailView {
+    pub center: Vec2,
+    pub scale: f32,
+    pub width: u32,
+    pub height: u32,
+    pub tilted: bool,
+}
+
+impl DetailView {
+    fn axes(self) -> (f32, f32) {
+        if self.tilted {
+            0.52f32.sin_cos()
+        } else {
+            (0., 1.)
+        }
+    }
+
+    pub fn project(self, world: Vec3) -> Vec3 {
+        let (sin, cos) = self.axes();
+        let dy = world.y - self.center.y;
+        Vec3::new(
+            (world.x - self.center.x) * self.scale + self.width as f32 * 0.5,
+            (-dy * cos - world.z * sin) * self.scale + self.height as f32 * 0.5,
+            world.z * cos - dy * sin,
+        )
+    }
+
+    fn unproject(self, pixel: Vec2, depth: f32) -> Vec2 {
+        let (sin, cos) = self.axes();
+        let relative =
+            (pixel - Vec2::new(self.width as f32, self.height as f32) * 0.5) / self.scale;
+        self.center + Vec2::new(relative.x, -relative.y * cos - depth * sin)
+    }
+}
+
+pub(super) struct CartographyDetail {
+    pub view: DetailView,
+    pub image: Arc<RenderImage>,
+    depth: Vec<f32>,
+}
+
+impl CartographyDetail {
+    pub fn position(&self, pixel: Vec2) -> Option<Vec2> {
+        let x = pixel.x.floor();
+        let y = pixel.y.floor();
+        if x < 0. || y < 0. || x >= self.view.width as f32 || y >= self.view.height as f32 {
+            return None;
+        }
+        let depth = self
+            .depth
+            .get((y as u32 * self.view.width + x as u32) as usize)
+            .copied()?;
+        depth.is_finite().then(|| self.view.unproject(pixel, depth))
+    }
+}
 
 pub(super) struct Cartography {
     pub image: Arc<RenderImage>,
@@ -8,6 +83,7 @@ pub(super) struct Cartography {
     pub max: Vec2,
     land: Vec<bool>,
     raster_width: u32,
+    meshes: Vec<MapMesh>,
     #[cfg(test)]
     triangles: usize,
 }
@@ -23,7 +99,7 @@ impl Cartography {
                 archives.entry(asset.archive).or_default().push(asset);
             }
         }
-        let mut layers = Vec::new();
+        let mut meshes = Vec::new();
         let mut min = Vec2::splat(f32::INFINITY);
         let mut max = Vec2::splat(f32::NEG_INFINITY);
         for assets in archives.into_values().filter(|assets| {
@@ -63,36 +139,49 @@ impl Cartography {
                     }) {
                         continue;
                     }
-                    let xy: Vec<_> = mesh
-                        .positions
-                        .iter()
-                        .map(|p| {
-                            let xy = Vec2::new(p[0], p[1]);
-                            min = min.min(xy);
-                            max = max.max(xy);
-                            xy
-                        })
-                        .collect();
-                    let heights: Vec<_> = mesh.positions.iter().map(|p| p[2]).collect();
-                    layers.push((class, xy, heights, mesh.indices));
+                    let vertices: Vec<_> =
+                        mesh.positions.into_iter().map(Vec3::from_array).collect();
+                    if vertices.is_empty()
+                        || vertices
+                            .iter()
+                            .any(|p| !p.z.is_finite() || p.z.abs() > 10_000.)
+                    {
+                        continue;
+                    }
+                    let (lo, hi) = vertices.iter().fold(
+                        (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY)),
+                        |(lo, hi), &p| (lo.min(p), hi.max(p)),
+                    );
+                    min = min.min(lo.truncate());
+                    max = max.max(hi.truncate());
+                    meshes.push(MapMesh {
+                        class,
+                        lo,
+                        hi,
+                        vertices,
+                        indices: mesh.indices,
+                    });
                 }
             }
         }
-        if layers.is_empty() || !min.is_finite() || !max.is_finite() || !min.cmplt(max).all() {
+        if meshes.is_empty() || !min.is_finite() || !max.is_finite() || !min.cmplt(max).all() {
             return Err(tr("Map cartography unavailable.").into());
         }
         let extent = max - min;
-        let scale = 4096. / extent.max_element();
+        let scale = 2048. / extent.max_element();
         let width = (extent.x * scale).ceil() as u32;
         let height = (extent.y * scale).ceil() as u32;
         let mut mask = vec![0u8; (width * height) as usize];
         let mut shade = vec![128u8; mask.len()];
         let mut triangles = 0;
-        for (class, points, heights, indices) in layers {
-            let points: Vec<_> = points
-                .into_iter()
+        for mesh in &meshes {
+            let class = mesh.class;
+            let points: Vec<_> = mesh
+                .vertices
+                .iter()
                 .map(|p| Vec2::new(p.x - min.x, max.y - p.y) * scale)
                 .collect();
+            let indices = &mesh.indices;
             for triangle in indices.chunks_exact(3) {
                 let [Some(&a), Some(&b), Some(&c)] = [
                     points.get(triangle[0] as usize),
@@ -106,7 +195,7 @@ impl Cartography {
                     continue;
                 }
                 let intensity = if matches!(class, 3 | 4) {
-                    let z = |i: usize| heights[triangle[i] as usize] * scale;
+                    let z = |i: usize| mesh.vertices[triangle[i] as usize].z * scale;
                     let ab = (b - a).extend(z(1) - z(0));
                     let ac = (c - a).extend(z(2) - z(0));
                     let normal = ab.cross(ac).normalize_or_zero() * area.signum();
@@ -134,21 +223,12 @@ impl Cartography {
         if triangles == 0 {
             return Err(tr("Map cartography unavailable.").into());
         }
-        // Chomp's palette, in the BGRA layout GPUI expects from the renderer.
-        let colors = [
-            [100, 64, 35, 255],
-            [129, 86, 46, 255],
-            [157, 127, 78, 255],
-            [106, 144, 111, 255],
-            [133, 133, 148, 255],
-            [200, 223, 230, 255],
-        ];
         let land = mask.iter().map(|class| *class >= 3).collect();
         let bytes: Vec<_> = mask
             .into_iter()
             .zip(shade)
             .flat_map(|(class, light)| {
-                let mut color = colors[class as usize];
+                let mut color = COLORS[class as usize];
                 for value in &mut color[..3] {
                     *value = (u16::from(*value) * u16::from(light) / 128).min(255) as u8;
                 }
@@ -163,13 +243,101 @@ impl Cartography {
             max,
             land,
             raster_width: width,
+            meshes,
             #[cfg(test)]
             triangles,
         })
     }
 
+    pub fn detail(&self, view: DetailView) -> CartographyDetail {
+        let mut pixels = vec![COLORS[0]; (view.width * view.height) as usize];
+        let mut depth = vec![f32::NEG_INFINITY; pixels.len()];
+        let mut priorities = vec![0u8; pixels.len()];
+        for mesh in &self.meshes {
+            let corners = [
+                view.project(mesh.lo),
+                view.project(mesh.hi),
+                view.project(Vec3::new(mesh.lo.x, mesh.lo.y, mesh.hi.z)),
+                view.project(Vec3::new(mesh.hi.x, mesh.hi.y, mesh.lo.z)),
+            ];
+            let (lo, hi) = corners.into_iter().fold(
+                (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY)),
+                |(lo, hi), p| (lo.min(p), hi.max(p)),
+            );
+            if hi.x < 0. || hi.y < 0. || lo.x >= view.width as f32 || lo.y >= view.height as f32 {
+                continue;
+            }
+            let points: Vec<_> = mesh.vertices.iter().map(|&p| view.project(p)).collect();
+            for tri in mesh.indices.chunks_exact(3) {
+                let [Some(&a), Some(&b), Some(&c)] = [
+                    points.get(tri[0] as usize),
+                    points.get(tri[1] as usize),
+                    points.get(tri[2] as usize),
+                ] else {
+                    continue;
+                };
+                let ab = b.truncate() - a.truncate();
+                let ac = c.truncate() - a.truncate();
+                let area = ab.perp_dot(ac);
+                if area.abs() < 0.0001 {
+                    continue;
+                }
+                let lo = a.min(b).min(c).floor();
+                let hi = a.max(b).max(c).ceil();
+                let normal = (mesh.vertices[tri[1] as usize] - mesh.vertices[tri[0] as usize])
+                    .cross(mesh.vertices[tri[2] as usize] - mesh.vertices[tri[0] as usize])
+                    .normalize_or_zero();
+                let mut color = COLORS[mesh.class as usize];
+                if matches!(mesh.class, 3 | 4) {
+                    let light = (0.63 + 0.47 * normal.dot(Vec3::new(-0.35, -0.45, 0.82)).abs())
+                        .clamp(0.63, 1.1);
+                    for channel in &mut color[..3] {
+                        *channel = (f32::from(*channel) * light) as u8;
+                    }
+                }
+                for y in lo.y.max(0.) as u32..(hi.y as u32).min(view.height) {
+                    for x in lo.x.max(0.) as u32..(hi.x as u32).min(view.width) {
+                        let p = Vec2::new(x as f32 + 0.5, y as f32 + 0.5) - a.truncate();
+                        let u = p.perp_dot(ac) / area;
+                        let v = ab.perp_dot(p) / area;
+                        if u < 0. || v < 0. || u + v > 1. {
+                            continue;
+                        }
+                        let z = a.z + u * (b.z - a.z) + v * (c.z - a.z);
+                        let i = (y * view.width + x) as usize;
+                        let bias = if mesh.class == 5 && priorities[i] <= 3 {
+                            0.65
+                        } else {
+                            0.03
+                        };
+                        if (view.tilted && z > depth[i] + 0.03)
+                            || (mesh.class >= priorities[i]
+                                && (!view.tilted || z >= depth[i] - bias))
+                        {
+                            priorities[i] = mesh.class;
+                            depth[i] = z;
+                            pixels[i] = color;
+                        }
+                    }
+                }
+            }
+        }
+        for (z, class) in depth.iter_mut().zip(priorities) {
+            if class < 3 {
+                *z = f32::NEG_INFINITY;
+            }
+        }
+        let bytes: Vec<_> = pixels.into_iter().flatten().collect();
+        let image = image::RgbaImage::from_raw(view.width, view.height, bytes).unwrap();
+        CartographyDetail {
+            view,
+            image: Arc::new(RenderImage::new(vec![image::Frame::new(image)])),
+            depth,
+        }
+    }
+
     pub fn is_land(&self, xy: Vec2) -> bool {
-        let scale = 4096. / (self.max - self.min).max_element();
+        let scale = 2048. / (self.max - self.min).max_element();
         let col = ((xy.x - self.min.x) * scale) as usize;
         let row = ((self.max.y - xy.y) * scale) as usize;
         col < self.raster_width as usize
@@ -279,6 +447,42 @@ fn map_cartography_from_install() {
         image.origin.y + px((map.max.y - world.y) * scale),
     );
     assert!(map.coordinate(viewport, center, 2., cursor).distance(world) < 0.01);
+    let neighborhood = DetailView {
+        center: Vec2::new(-1200., 175.),
+        scale: 1.9,
+        width: 900,
+        height: 600,
+        tilted: false,
+    };
+    for tilted in [false, true] {
+        let start = std::time::Instant::now();
+        let detail = map.detail(DetailView {
+            tilted,
+            ..neighborhood
+        });
+        let visible = detail.depth.iter().filter(|z| z.is_finite()).count();
+        println!(
+            "Detail tilted={tilted}: {visible} land pixels, {} ms",
+            start.elapsed().as_millis()
+        );
+        assert!(visible > 100_000);
+        assert!(detail.position(Vec2::new(450., 300.)).is_some());
+        if let Some(dir) = std::env::var_os("CHOMP_CARTOGRAPHY_DETAIL_DIR") {
+            let mut pixels = detail.image.as_bytes(0).unwrap().to_vec();
+            for pixel in pixels.chunks_exact_mut(4) {
+                pixel.swap(0, 2);
+            }
+            let output = std::path::PathBuf::from(dir).join(if tilted {
+                "map-tilted.png"
+            } else {
+                "map-detailed.png"
+            });
+            image::RgbaImage::from_raw(neighborhood.width, neighborhood.height, pixels)
+                .unwrap()
+                .save(output)
+                .unwrap();
+        }
+    }
     if let Some(path) = std::env::var_os("CHOMP_CARTOGRAPHY_IMAGE") {
         let dimensions = map.image.size(0);
         let mut rgba = pixels.to_vec();
@@ -290,4 +494,24 @@ fn map_cartography_from_install() {
             .save(path)
             .unwrap();
     }
+}
+
+#[test]
+fn tilted_projection_recovers_world_xy_at_the_surface_depth() {
+    let view = DetailView {
+        center: Vec2::new(-1200., 150.),
+        scale: 2.5,
+        width: 960,
+        height: 540,
+        tilted: true,
+    };
+    let surface = Vec3::new(-1185., 198., 75.);
+    let projected = view.project(surface);
+    assert!(
+        view.unproject(projected.truncate(), projected.z)
+            .distance(surface.truncate())
+            < 0.0001
+    );
+    let ground = view.project(surface.truncate().extend(0.));
+    assert!(projected.y < ground.y);
 }
