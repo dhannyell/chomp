@@ -267,6 +267,7 @@ pub struct Chomp {
     view_options_open: bool,
     /// The entry whose export menu is open.
     export_menu: Option<u32>,
+    glb_pieces: Vec<u32>,
     /// Video subtitles: off until asked for; the language once picked.
     subtitles_on: bool,
     subtitle_lang: Option<SharedString>,
@@ -369,6 +370,7 @@ impl Chomp {
             formats_open: false,
             view_options_open: false,
             export_menu: None,
+            glb_pieces: Vec::new(),
             subtitles_on: false,
             subtitle_lang: None,
             subtitle_menu_open: false,
@@ -459,6 +461,7 @@ impl Chomp {
                         this.clear_thumbnails();
                         this.lib = Some(Arc::new(lib));
                         this.anim_ref = [None; 2];
+                        this.glb_pieces.clear();
                         this.anim_rig = None;
                         this.sync_mod_pictures();
                         this.refs = None;
@@ -1539,6 +1542,75 @@ impl Chomp {
         let file = if base.contains('.') || ext.is_empty() { base } else { format!("{base}.{ext}") };
         let asset = a.clone();
         self.save_as(&asset, file, cx, move |this, dest, cx| this.write_entry(lib, id, dest, cx));
+    }
+
+    fn export_glb(&mut self, assembled: bool, cx: &mut Context<Self>) {
+        let (Some(id), Some(lib)) = (self.current_id(), self.lib.clone()) else { return };
+        let skeleton_id = self.anim_ref[0].or_else(|| crate::animation_playback::human_reference(&lib).map(|x| x.0));
+        let a = lib.assets[id as usize].clone();
+        let mut ids = if assembled { self.glb_pieces.clone() } else { Vec::new() };
+        if !ids.contains(&id) { ids.push(id); }
+        let pieces: Vec<_> = ids.into_iter().map(|id| lib.assets[id as usize].clone()).collect();
+        let suffix = if assembled { "-assembled" } else { "" };
+        let file = format!("{}{suffix}.glb", a.name.rsplit('/').next().unwrap_or(&a.name));
+        let asset = a.clone();
+        self.save_as(&asset, file, cx, move |_, dest, cx| Self::write_glb(lib, a, pieces, skeleton_id, None, dest, cx));
+    }
+
+    /// Saves every part of the character the current entry belongs to, each
+    /// its own object, on the character's own skeleton when it has one.
+    fn export_character_glb(&mut self, cx: &mut Context<Self>) {
+        let (Some(id), Some(lib)) = (self.current_id(), self.lib.clone()) else { return };
+        let Some(c) = lib.characters.of(id) else { return };
+        // The character's rig is looked for when writing (see write_glb).
+        let skeleton_id = self.anim_ref[0].or_else(|| crate::animation_playback::human_reference(&lib).map(|x| x.0));
+        // Each part's finest drawable is picked when writing.
+        let parts = character_parts(&lib, c);
+        let pieces: Vec<Asset> = parts.iter().flat_map(|p| p.0.iter().filter_map(|&l| lib.assets.get(l as usize).cloned())).collect();
+        let groups: Vec<usize> = parts.iter().map(|p| p.0.iter().filter(|&&l| (l as usize) < lib.assets.len()).count()).collect();
+        let hidden: Vec<Option<[u8; 32]>> = parts.iter().map(|p| p.1).collect();
+        let file = format!("{}.glb", c.name);
+        let a = lib.assets[id as usize].clone();
+        let mut named = a.clone();
+        named.name = c.name.clone().into();
+        self.save_as(&a, file, cx, move |_, dest, cx| Self::write_glb(lib, named, pieces, skeleton_id, Some((groups, hidden)), dest, cx));
+    }
+
+    /// With `groups` (a whole character), `pieces` holds each part's levels
+    /// of detail, `groups` how many each and the body regions hidden in
+    /// each; the finest of each is written, as its own object.
+    fn write_glb(lib: Arc<Library>, a: Asset, pieces: Vec<Asset>, skeleton_id: Option<u32>, groups: Option<(Vec<usize>, Vec<Option<[u8; 32]>>)>, dest: std::path::PathBuf, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let out = dest.clone();
+            let result = cx.background_executor().spawn(async move {
+                let separate = groups.is_some();
+                let pieces = match &groups {
+                    Some((groups, _)) => finest(&lib, &pieces, groups),
+                    None => pieces,
+                };
+                let hidden = groups.map(|g| g.1).unwrap_or_default();
+                let skeleton_id = if separate { character_skeleton(&lib, &a.name, &pieces).or(skeleton_id) } else { skeleton_id };
+                let (bytes, missing) = encode_glb(&lib, &a.name, &pieces, skeleton_id, separate, &hidden)?;
+                if let Some(d) = out.parent() {
+                    std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
+                }
+                std::fs::write(out, bytes).map_err(|e| e.to_string())?;
+                Ok::<usize, String>(missing)
+            }).await;
+            this.update(cx, |this, cx| {
+                let message = match result {
+                    Ok(missing) => {
+                        let mut message = trf("GLB saved · {}", &[&dest.display()]);
+                        if missing > 0 {
+                            message += &trf(" · {} bones not found in any skeleton, placed by their vertices", &[&missing]);
+                        }
+                        message
+                    }
+                    Err(e) => trf("GLB export failed: {}", &[&tr_error(&e)]),
+                };
+                this.say(message, cx);
+            }).ok();
+        }).detach();
     }
 
     /// Saves the selected video as MP4; while one is being made, stops it.
@@ -3774,6 +3846,374 @@ type Area = (Bounds<Pixels>, f32, [f32; 3]);
 
 fn is_clip(a: &Asset) -> bool {
     a.format.contains("clip dictionary")
+}
+
+/// An asset's decoded resource.
+fn decoded_resource(lib: &Library, a: &Asset) -> Result<Vec<u8>, String> {
+    let raw = chomp_vfs::read_stored(&lib.file_path(a), a.offset, a.stored).map_err(|e| e.to_string())?;
+    chomp_vfs::decode(&raw, a.size).map_err(|e| e.0)
+}
+
+/// Where the drawables to export are: the one the viewer shows, or every one
+/// of a dictionary.
+fn glb_drawables(data: &[u8], a: &Asset) -> Result<Vec<usize>, String> {
+    let size = a.size as usize;
+    if !a.format.contains("resource 0x4 ") {
+        let main = chomp_vfs::mesh::layout(data, size, a.format.contains("fragment")).ok().and_then(|l| l.first().map(|g| g.drawable));
+        if let Some(at) = main {
+            return Ok(vec![at]);
+        }
+    }
+    let found: Vec<usize> = chomp_vfs::mesh::find_drawables(data, size).into_iter().map(|f| f.0).collect();
+    if found.is_empty() {
+        return Err("No supported drawable in this asset".into());
+    }
+    Ok(found)
+}
+
+/// The .glb of `pieces` (one asset, or those picked for an assembly) and how
+/// many of its bones no skeleton had.
+///
+/// With `separate`, each piece stays its own object, named after it (a whole
+/// character: the user picks which parts to show). `hidden` holds, per
+/// piece, the body regions its clothes hide (none past its end).
+fn encode_glb(lib: &Library, name: &str, pieces: &[Asset], skeleton_id: Option<u32>, separate: bool, hidden: &[Option<[u8; 32]>]) -> Result<(Vec<u8>, usize), String> {
+    use chomp_vfs::skin::{Joints, Skeleton};
+    let mut skeleton = Skeleton::default();
+    let mut reference = None;
+    let mut meshes: Vec<chomp_vfs::mesh::Mesh> = Vec::new();
+    let mut mapped: Vec<Option<Vec<[u16; 8]>>> = Vec::new();
+    // The piece each mesh came from.
+    let mut owner: Vec<usize> = Vec::new();
+    for (piece, a) in pieces.iter().enumerate() {
+        let data = decoded_resource(lib, a)?;
+        let size = a.size as usize;
+        let fragment = a.format.contains("fragment");
+        let first = meshes.len();
+        for drawable in glb_drawables(&data, a)? {
+            let mut mesh = chomp_vfs::mesh::drawable_in(&data, size, drawable)?;
+            if let Some(Some(h)) = hidden.get(piece) {
+                mesh.hide_regions(h);
+            }
+            mesh.repair_normals();
+            // In an assembly, a single triangle is a placeholder (hair and
+            // brows drawn by other means), not a surface.
+            if pieces.len() > 1 && mesh.indices.len() <= 3 {
+                continue;
+            }
+            // A dictionary may point at the same model more than once.
+            if meshes[first..].iter().any(|m| m.positions == mesh.positions && m.indices == mesh.indices) {
+                continue;
+            }
+            let joints = if mesh.weights.iter().any(|w| w.iter().any(|&x| x != 0)) {
+                if reference.is_none() {
+                    if let Some(id) = skeleton_id {
+                        let asset = lib.assets.get(id as usize).ok_or("Skeleton not found")?;
+                        reference = Some(crate::animation_playback::skeleton(&decoded_resource(lib, asset)?)?);
+                    }
+                }
+                let layouts = chomp_vfs::mesh::layout_in(&data, size, drawable)?;
+                let own = layouts
+                    .first()
+                    .and_then(|l| l.skeleton.checked_sub(0x5000_0000))
+                    .and_then(|at| chomp_vfs::animation::skeleton_at(&data, at as usize).ok())
+                    .or_else(|| fragment.then(|| crate::animation_playback::skeleton(&data).ok()).flatten());
+                let kinds: Vec<Joints> = layouts
+                    .iter()
+                    .map(|l| match chomp_vfs::animation::model_bone_palette(&data, l.model) {
+                        // What a fragment has there is not a palette.
+                        Ok(palette) if !fragment && !palette.is_empty() => Joints::Palette(palette),
+                        _ => Joints::Own,
+                    })
+                    .collect();
+                Some(skeleton.bind(&mesh, &kinds, own.as_deref(), reference.as_deref())?)
+            } else {
+                None
+            };
+            meshes.push(mesh);
+            mapped.push(joints);
+            owner.push(piece);
+        }
+    }
+    // An assembly is one mesh, without the surfaces its pieces share.
+    if !separate && pieces.len() > 1 && meshes.len() > 1 {
+        let all: Vec<[u16; 8]> = meshes.iter().zip(&mapped).flat_map(|(m, j)| j.clone().unwrap_or_else(|| vec![[0; 8]; m.positions.len()])).collect();
+        let skinned = mapped.iter().any(Option::is_some);
+        meshes = vec![chomp_vfs::gltf::assemble(std::mem::take(&mut meshes))?];
+        mapped = vec![skinned.then_some(all)];
+    }
+    let ttdb = lib.ttdb.unopened();
+    let mut decoded = HashMap::new();
+    let mut encoded: HashMap<usize, Option<Vec<u8>>> = HashMap::new();
+    let textures: Vec<Vec<Option<Vec<u8>>>> = meshes
+        .iter()
+        .map(|mesh| {
+            mesh.materials
+                .iter()
+                .map(|mat| {
+                    let image = color_texture(lib, &ttdb, &mat.textures, &mut decoded)?;
+                    // The same picture is shared: made into PNG once.
+                    encoded
+                        .entry(Arc::as_ptr(&image) as usize)
+                        .or_insert_with(|| {
+                            let mut png = std::io::Cursor::new(Vec::new());
+                            image::DynamicImage::ImageRgba8(image::RgbaImage::from_raw(image.width, image.height, image.rgba.clone())?).write_to(&mut png, image::ImageFormat::Png).ok()?;
+                            Some(png.into_inner())
+                        })
+                        .clone()
+                })
+                .collect()
+        })
+        .collect();
+    let names: Vec<String> = if separate {
+        (0..meshes.len())
+            .map(|i| {
+                let base = pieces[owner[i]].name.rsplit('/').next().unwrap_or_default();
+                let first = owner.iter().position(|&o| o == owner[i]).unwrap_or(i);
+                if owner.iter().filter(|&&o| o == owner[i]).count() == 1 { base.to_string() } else { format!("{base}_{}", i - first) }
+            })
+            .collect()
+    } else {
+        (0..meshes.len()).map(|i| if meshes.len() == 1 { name.to_string() } else { format!("{name}_{i}") }).collect()
+    };
+    let objects: Vec<chomp_vfs::gltf::Object> = (0..meshes.len())
+        .map(|i| chomp_vfs::gltf::Object { name: &names[i], mesh: &meshes[i], textures: &textures[i], joints: mapped[i].as_deref() })
+        .collect();
+    let bound: Vec<(&chomp_vfs::mesh::Mesh, &[[u16; 8]])> = meshes.iter().zip(&mapped).filter_map(|(m, j)| Some((m, j.as_deref()?))).collect();
+    skeleton.adopt_stand_ins(&bound);
+    let bones = (!skeleton.bones.is_empty()).then_some(skeleton.bones.as_slice());
+    Ok((chomp_vfs::gltf::glb_scene(&objects, bones), skeleton.missing))
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires a local game installation and output path"]
+fn export_character_glb_from_install() {
+    let mut install = chomp_vfs::open_install(std::env::var_os("CHOMP_GAME_ROOT").unwrap()).unwrap();
+    install.archives.retain(|path| {
+        let name = path.to_string_lossy();
+        name.eq_ignore_ascii_case("packs.rpf") || name.eq_ignore_ascii_case("levels.rpf")
+    });
+    let captures = chomp_vfs::Captures::load(&chomp_vfs::Captures::default_dirs());
+    let index = chomp_vfs::index_with_saved_names(&install, &captures);
+    let lib = Library::build(install, index);
+
+    let by_name = |name: &str| {
+        lib.assets.iter().position(|a| a.name.as_ref() == name)
+            .unwrap_or_else(|| panic!("Asset missing: {name}"))
+    };
+    let pieces: Vec<_> = ["83f1857f417c05d6", "4addfa36936b157d", "8b7ffbdfcadcae91"]
+        .into_iter().map(|name| lib.assets[by_name(name)].clone()).collect();
+    let rig = |name: &str| lib.assets.iter().position(|a| a.name.as_ref() == name && a.format.contains("fragment")).unwrap() as u32;
+
+    // Another animal's skeleton: stand-ins take the bones it does not have.
+    let (_, missing) = encode_glb(&lib, "other", &pieces, Some(rig("crm_rabbit_marsh_m_00")), false, &[]).unwrap();
+    assert!(missing > 0);
+    let file = std::env::var_os("CHOMP_VERIFY_GLB").unwrap();
+    let (glb, missing) = encode_glb(&lib, "Character validation", &pieces, Some(rig("ambient_malebody")), false, &[]).unwrap();
+    assert_eq!(missing, 0);
+    let json_len = u32::from_le_bytes(glb[12..16].try_into().unwrap()) as usize;
+    let json = std::str::from_utf8(&glb[20..20 + json_len]).unwrap();
+    assert!(json.contains("SKEL_Spine_Root") && json.contains("JOINTS_0"));
+    let image_count = json.matches("image/png").count();
+    println!("Character GLB: {} bytes, {} embedded PNGs", glb.len(), image_count);
+    std::fs::write(&file, glb).unwrap();
+    if image_count == 0 {
+        let mut candidates = lib.assets.iter().filter(|a| a.dir.starts_with("levels.rpf") && is_model(a) && a.size < 2_000_000);
+        let (asset, glb) = candidates.find_map(|asset| {
+            let (glb, _) = encode_glb(&lib, &asset.name, std::slice::from_ref(asset), None, false, &[]).ok()?;
+            let size = u32::from_le_bytes(glb[12..16].try_into().ok()?) as usize;
+            let json = std::str::from_utf8(glb.get(20..20 + size)?).ok()?;
+            json.contains("image/png").then_some((asset, glb))
+        }).expect("no texture could be embedded from this installation");
+        println!("Separate texture validation: {}", asset.name);
+        std::fs::write(std::path::PathBuf::from(file).with_extension("textured.glb"), glb).unwrap();
+    }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires a local game installation and output folder"]
+fn export_found_characters_from_install() {
+    // CHOMP_CHARACTERS: names to export, separated by commas;
+    // CHOMP_VERIFY_DIR: where the .glb files go.
+    let mut install = chomp_vfs::open_install(std::env::var_os("CHOMP_GAME_ROOT").unwrap()).unwrap();
+    install.archives.retain(|path| {
+        let name = path.to_string_lossy();
+        name.eq_ignore_ascii_case("packs.rpf") || name.eq_ignore_ascii_case("levels.rpf")
+    });
+    let captures = chomp_vfs::Captures::load(&chomp_vfs::Captures::default_dirs());
+    let index = chomp_vfs::index_with_saved_names(&install, &captures);
+    let lib = Library::build(install, index);
+    let dir = std::path::PathBuf::from(std::env::var_os("CHOMP_VERIFY_DIR").unwrap());
+    println!("{} characters", lib.characters.len());
+    for name in std::env::var("CHOMP_CHARACTERS").unwrap().split(',') {
+        let c = lib.characters.list.iter().find(|c| c.name == name).unwrap_or_else(|| panic!("no character {name}"));
+        assert!(!c.pool);
+        let parts = character_parts(&lib, c);
+        println!("{name}: composition {:?}, {} parts of {} in catalogs", c.compositions.iter().map(|&k| lib.assets[k as usize].format.to_string()).collect::<Vec<_>>(), parts.len(), c.parts.len());
+        let all: Vec<Asset> = parts.iter().flat_map(|p| p.0.iter().map(|&l| lib.assets[l as usize].clone())).collect();
+        let pieces = finest(&lib, &all, &parts.iter().map(|p| p.0.len()).collect::<Vec<_>>());
+        let hidden: Vec<Option<[u8; 32]>> = parts.iter().map(|p| p.1).collect();
+        for (a, h) in pieces.iter().zip(&hidden) {
+            let Some(h) = h else { continue };
+            let data = decoded_resource(&lib, a).unwrap();
+            let (mut all, mut gone) = (0, 0);
+            for d in glb_drawables(&data, a).unwrap_or_default() {
+                let mut m = chomp_vfs::mesh::drawable_in(&data, a.size as usize, d).unwrap();
+                all += m.indices.len() / 3;
+                gone += m.hide_regions(h);
+            }
+            println!("  {}: {gone} of {all} triangles hidden", a.name);
+        }
+        let started = std::time::Instant::now();
+        let skeleton = character_skeleton(&lib, name, &pieces).or_else(|| crate::animation_playback::human_reference(&lib).map(|x| x.0));
+        if std::env::var_os("CHOMP_PER_PART").is_some() {
+            for p in &c.parts {
+                println!("  {}", p.kind);
+                for &l in &p.lods {
+                    let a = &lib.assets[l as usize];
+                    let data = decoded_resource(&lib, a).unwrap();
+                    let counts: Vec<(usize, usize)> = glb_drawables(&data, a).unwrap_or_default().iter().filter_map(|&d| chomp_vfs::mesh::drawable_in(&data, a.size as usize, d).ok()).map(|m| (m.positions.len(), m.indices.len() / 3)).collect();
+                    println!("    {} {} {} bytes, (vertices, triangles) {:?}", a.name, a.format, a.size, counts);
+                }
+            }
+        }
+        let (glb, missing) = encode_glb(&lib, name, &pieces, skeleton, true, &hidden).unwrap();
+        let json_len = u32::from_le_bytes(glb[12..16].try_into().unwrap()) as usize;
+        let json = std::str::from_utf8(&glb[20..20 + json_len]).unwrap();
+        for p in &pieces {
+            // Single-triangle placeholders are left out.
+            let data = decoded_resource(&lib, p).unwrap();
+            if glb_drawables(&data, p).unwrap_or_default().iter().filter_map(|&d| chomp_vfs::mesh::drawable_in(&data, p.size as usize, d).ok()).all(|m| m.indices.len() <= 3) {
+                continue;
+            }
+            assert!(json.contains(p.name.rsplit('/').next().unwrap()), "{}: no object", p.name);
+        }
+        println!(
+            "{name}: {} parts, skeleton {} ({:.1} s), {} bones missing, {} bytes, {} PNGs",
+            pieces.len(),
+            skeleton.map_or("none".into(), |k| lib.assets[k as usize].name.to_string()),
+            started.elapsed().as_secs_f64(),
+            missing,
+            glb.len(),
+            json.matches("image/png").count()
+        );
+        std::fs::write(dir.join(format!("{name}.glb")), glb).unwrap();
+    }
+}
+
+/// Of each run of `groups` pieces (one part's levels of detail), the one
+/// with the most triangles.
+/// A character's parts, each as its drawables and the body regions its
+/// clothes hide in it: its default outfit when it has a composition, else
+/// every part its catalogs name.
+fn character_parts(lib: &Library, c: &chomp_vfs::characters::Character) -> Vec<(Vec<u32>, Option<[u8; 32]>)> {
+    use chomp_vfs::characters::{hidden, outfit};
+    let worn = c.compositions.iter().filter_map(|&k| lib.assets.get(k as usize)).filter_map(|a| decoded_resource(lib, a).ok()).map(|d| outfit(&d)).find(|o| !o.is_empty()).unwrap_or_default();
+    // The first-person body stands in for the full one; it is not worn too.
+    let worn: Vec<_> = worn.into_iter().filter(|w| !w.first_person).collect();
+    let hides = hidden(&worn);
+    let parts: Vec<(Vec<u32>, Option<[u8; 32]>)> = worn.iter().filter_map(|w| Some((lib.characters.entry(w.key)?.1.to_vec(), hides.get(&w.group).copied().filter(|_| w.group != 0)))).collect();
+    if parts.is_empty() {
+        c.parts.iter().map(|p| (p.lods.clone(), None)).collect()
+    } else {
+        parts
+    }
+}
+
+fn finest(lib: &Library, pieces: &[Asset], groups: &[usize]) -> Vec<Asset> {
+    let triangles = |a: &Asset| -> usize {
+        let Ok(data) = decoded_resource(lib, a) else { return 0 };
+        glb_drawables(&data, a).unwrap_or_default().iter().filter_map(|&d| chomp_vfs::mesh::drawable_in(&data, a.size as usize, d).ok()).map(|m| m.indices.len() / 3).sum()
+    };
+    let mut out = Vec::new();
+    let mut at = 0;
+    for &n in groups {
+        if let Some(best) = pieces[at..at + n].iter().max_by_key(|a| triangles(a)) {
+            // Named as the part is (only its first drawable has a name).
+            let mut best = best.clone();
+            best.name = pieces[at].name.clone();
+            out.push(best);
+        }
+        at += n;
+    }
+    out
+}
+
+/// The rig the pieces were made on: of the rigs with the fewest of the
+/// bones their palettes name left out, the one whose bones sit closest to
+/// the vertices they move (a woman's clothes against a man's rig of the
+/// same bone names are off by inches), then one named after the character.
+fn character_skeleton(lib: &Library, character: &str, pieces: &[Asset]) -> Option<u32> {
+    use rayon::prelude::*;
+    let mut wanted: HashSet<u32> = HashSet::new();
+    // (bone, vertex) for vertices moved mostly by one bone.
+    let mut samples: Vec<(u32, glam::Vec3)> = Vec::new();
+    for a in pieces {
+        let Ok(data) = decoded_resource(lib, a) else { continue };
+        for drawable in glb_drawables(&data, a).unwrap_or_default() {
+            let layouts = chomp_vfs::mesh::layout_in(&data, a.size as usize, drawable).unwrap_or_default();
+            let palettes: Vec<Vec<u32>> = layouts.iter().map(|l| chomp_vfs::animation::model_bone_palette(&data, l.model).unwrap_or_default()).collect();
+            palettes.iter().for_each(|p| wanted.extend(p));
+            let Ok(mesh) = chomp_vfs::mesh::drawable_in(&data, a.size as usize, drawable) else { continue };
+            if mesh.parts.len() != palettes.len() {
+                continue;
+            }
+            for (part, palette) in mesh.parts.iter().zip(&palettes) {
+                let Some(indices) = mesh.indices.get(part.start as usize..(part.start + part.count) as usize) else { continue };
+                let step = (indices.len() / 200).max(1);
+                for &v in indices.iter().step_by(step) {
+                    let v = v as usize;
+                    let (Some(w), Some(j), Some(p)) = (mesh.weights.get(v), mesh.joints.get(v), mesh.positions.get(v)) else { continue };
+                    let k = (0..8).max_by_key(|&k| w[k]).unwrap_or(0);
+                    if w[k] >= 200 {
+                        if let Some(&bone) = palette.get(j[k] as usize) {
+                            samples.push((bone, glam::Vec3::from_array(*p)));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if wanted.is_empty() {
+        return None;
+    }
+    let rigs = lib.rigs.get_or_init(|| {
+        let ids: Vec<u32> = lib.assets.iter().enumerate().filter(|(_, a)| a.format.contains("fragment") && a.size <= 64 << 20).map(|(k, _)| k as u32).collect();
+        ids.into_par_iter()
+            .filter_map(|id| {
+                let data = decoded_resource(lib, &lib.assets[id as usize]).ok()?;
+                let bones = crate::animation_playback::skeleton(&data).ok()?;
+                Some((id, bones.iter().map(|b| chomp_vfs::rpf9::joaat(&b.name)).collect()))
+            })
+            .collect()
+    });
+    let left_out = |bones: &HashSet<u32>| wanted.iter().filter(|h| !bones.contains(h)).count();
+    let fewest = rigs.iter().map(|(_, b)| left_out(b)).min()?;
+    let mut tied: Vec<(usize, u32)> = rigs.iter().filter(|(_, b)| left_out(b) == fewest).map(|(id, b)| (b.len(), *id)).collect();
+    tied.sort();
+    tied.truncate(64);
+    let prefix = format!("{character}_");
+    tied.par_iter()
+        .filter_map(|&(size, id)| {
+            let a = &lib.assets[id as usize];
+            let bones = crate::animation_playback::skeleton(&decoded_resource(lib, a).ok()?).ok()?;
+            // Each bone's place in the model, from the root down.
+            let mut world: Vec<glam::Mat4> = Vec::with_capacity(bones.len());
+            for b in &bones {
+                let local = glam::Mat4::from_scale_rotation_translation(glam::Vec3::from_array(b.scale), glam::Quat::from_array(b.rotation), glam::Vec3::from_array(b.translation));
+                let parent = b.parent.and_then(|p| world.get(p).copied()).unwrap_or(glam::Mat4::IDENTITY);
+                world.push(parent * local);
+            }
+            let at: HashMap<u32, glam::Vec3> = bones.iter().zip(&world).map(|(b, m)| (chomp_vfs::rpf9::joaat(&b.name), m.w_axis.truncate())).collect();
+            let near: Vec<f32> = samples.iter().filter_map(|(bone, p)| at.get(bone).map(|b| b.distance(*p))).collect();
+            let fit = if near.is_empty() { f32::MAX } else { near.iter().sum::<f32>() / near.len() as f32 };
+            let own = a.name.as_ref() == character || a.name.starts_with(&prefix);
+            Some(((fit * 1000.0) as u32, !own, size, id))
+        })
+        .min()
+        .map(|x| x.3)
 }
 
 fn is_model(a: &Asset) -> bool {

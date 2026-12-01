@@ -43,7 +43,7 @@ fn ptr(b: &[u8], at: usize) -> Option<usize> {
         .filter(|&v| v < 0x1000_0000 && v < b.len() as u64)
         .map(|v| v as usize)
 }
-fn skeleton(b: &[u8]) -> Result<Vec<animation::Bone>, String> {
+pub(crate) fn skeleton(b: &[u8]) -> Result<Vec<animation::Bone>, String> {
     let drawable = ptr(b, 0x18);
     let mut attempts = Vec::new();
     if let Some(d) = drawable {

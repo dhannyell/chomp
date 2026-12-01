@@ -13,6 +13,11 @@ enum Choice {
     Png,
     Dds,
     Textures(Picture),
+    Glb,
+    ToggleGlbPiece,
+    AssembledGlb,
+    CharacterGlb,
+    ClearGlbPieces,
     Sound(Format),
     Channels,
     Bank(Format),
@@ -98,6 +103,22 @@ impl Chomp {
                 out.push((Choice::Textures(Picture::Dds), tr("All textures as DDS").into()));
             }
         }
+        if is_model(a) || a.format.contains("resource 0x4 ") {
+            out.push((Choice::Glb, tr("GLB model").into()));
+            let included = id.is_some_and(|id| self.glb_pieces.contains(&id));
+            let label = if included { tr("Remove from GLB assembly") } else { tr("Add to GLB assembly") };
+            out.push((Choice::ToggleGlbPiece, label.into()));
+            let count = self.glb_pieces.len() + usize::from(!included);
+            if count > 1 {
+                out.push((Choice::AssembledGlb, trf("GLB assembly ({} pieces)", &[&count]).into()));
+            }
+            if let Some(c) = id.zip(self.lib.as_ref()).and_then(|(id, lib)| lib.characters.of(id)).filter(|c| !c.pool) {
+                out.push((Choice::CharacterGlb, trf("Character {} as GLB", &[&c.name]).into()));
+            }
+            if !self.glb_pieces.is_empty() {
+                out.push((Choice::ClearGlbPieces, tr("Clear GLB assembly").into()));
+            }
+        }
         if let Some(bank) = self.sounds.as_ref().filter(|s| Some(s.id) == id).and_then(|s| s.bank.as_ref()) {
             let shown = self.sounds.as_ref().and_then(|s| bank.sounds.get(s.index));
             for &format in shown.map_or(&[][..], |s| Format::of(s.codec)) {
@@ -128,6 +149,19 @@ impl Chomp {
             Choice::Png => self.save_texture_png(cx),
             Choice::Dds => self.save_texture_dds(cx),
             Choice::Textures(to) => self.export_textures(to, cx),
+            Choice::Glb => self.export_glb(false, cx),
+            Choice::AssembledGlb => self.export_glb(true, cx),
+            Choice::CharacterGlb => self.export_character_glb(cx),
+            Choice::ClearGlbPieces => self.glb_pieces.clear(),
+            Choice::ToggleGlbPiece => {
+                if let Some(id) = self.current_id() {
+                    if let Some(at) = self.glb_pieces.iter().position(|&piece| piece == id) {
+                        self.glb_pieces.remove(at);
+                    } else {
+                        self.glb_pieces.push(id);
+                    }
+                }
+            }
             Choice::Sound(format) => self.export_sound(format, cx),
             Choice::Channels => self.export_channels(cx),
             Choice::Bank(format) => self.export_bank(format, cx),

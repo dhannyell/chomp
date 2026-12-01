@@ -72,6 +72,10 @@ pub struct Mesh {
     /// [`Part::bones`], and their weights, which add up to 255.
     pub joints: Vec<[u8; 8]>,
     pub weights: Vec<[u8; 8]>,
+    /// The body region of each position (slot 13, format 0x26, its first
+    /// byte; 0 when the geometry has none): what clothes hide by
+    /// ([`crate::characters`]). A triangle's corners share one.
+    pub regions: Vec<u8>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -92,6 +96,103 @@ pub struct Part {
 }
 
 impl Mesh {
+    /// Drops the triangles in the regions `hidden` has bits for (bit `b`
+    /// hides region `b + 1`). Returns how many were dropped.
+    pub fn hide_regions(&mut self, hidden: &[u8; 32]) -> usize {
+        let regions = &self.regions;
+        // Bit b of the set hides region b + 1; region 0 is never hidden.
+        let shown = |t: &[u32]| {
+            regions.get(t[0] as usize).is_none_or(|&r| r == 0 || hidden[(r as usize - 1) / 8] >> ((r - 1) % 8) & 1 == 0)
+        };
+        let mut kept = Vec::with_capacity(self.indices.len());
+        let mut dropped = 0;
+        for p in &mut self.parts {
+            let (start, count) = (p.start as usize, p.count as usize);
+            p.start = kept.len() as u32;
+            for t in self.indices[start..start + count].chunks(3) {
+                if shown(t) {
+                    kept.extend_from_slice(t);
+                } else {
+                    dropped += 1;
+                }
+            }
+            p.count = kept.len() as u32 - p.start;
+        }
+        self.indices = kept;
+        if dropped > 0 {
+            self.drop_unused_vertices();
+        }
+        dropped
+    }
+
+    /// Replaces the normals that point away from the faces around their
+    /// vertex (more than ~75 degrees from the faces' area-weighted mean) with
+    /// that mean. A few vertices in the game's models carry such normals;
+    /// they show as dark spots under smooth shading. Returns how many changed.
+    pub fn repair_normals(&mut self) -> usize {
+        if self.normals.len() != self.positions.len() {
+            return 0;
+        }
+        let mut acc = vec![[0f32; 3]; self.positions.len()];
+        for t in self.indices.chunks(3) {
+            let Some(&[a, b, c]) = t.iter().map(|&i| self.positions.get(i as usize)).collect::<Option<Vec<_>>>().as_deref() else { continue };
+            let (u, w) = ([b[0] - a[0], b[1] - a[1], b[2] - a[2]], [c[0] - a[0], c[1] - a[1], c[2] - a[2]]);
+            let x = [u[1] * w[2] - u[2] * w[1], u[2] * w[0] - u[0] * w[2], u[0] * w[1] - u[1] * w[0]];
+            for &i in t {
+                for k in 0..3 {
+                    acc[i as usize][k] += x[k];
+                }
+            }
+        }
+        let mut changed = 0;
+        for (n, a) in self.normals.iter_mut().zip(acc) {
+            if a.iter().all(|&x| x == 0.) {
+                continue;
+            }
+            let f = normalize(a);
+            if n[0] * f[0] + n[1] * f[1] + n[2] * f[2] < 0.25 {
+                *n = f;
+                changed += 1;
+            }
+        }
+        changed
+    }
+
+    /// Removes the vertices no triangle uses, keeping the others in order.
+    fn drop_unused_vertices(&mut self) {
+        let n = self.positions.len();
+        let mut used = vec![false; n];
+        for &i in &self.indices {
+            if let Some(u) = used.get_mut(i as usize) {
+                *u = true;
+            }
+        }
+        let mut map = vec![0u32; n];
+        let mut next = 0u32;
+        for (i, &u) in used.iter().enumerate() {
+            map[i] = next;
+            next += u as u32;
+        }
+        fn keep<T>(v: &mut Vec<T>, used: &[bool]) {
+            if v.len() == used.len() {
+                let mut k = 0;
+                v.retain(|_| (used[k], k += 1).0);
+            }
+        }
+        keep(&mut self.positions, &used);
+        keep(&mut self.normals, &used);
+        keep(&mut self.uvs, &used);
+        for s in &mut self.uv_sets {
+            keep(s, &used);
+        }
+        keep(&mut self.joints, &used);
+        keep(&mut self.weights, &used);
+        keep(&mut self.regions, &used);
+        for i in &mut self.indices {
+            *i = map[*i as usize];
+        }
+    }
+
     pub fn bounds(&self) -> Option<([f32; 3], [f32; 3])> {
         let mut it = self.positions.iter();
         let first = *it.next()?;
@@ -442,6 +543,10 @@ fn geometry(r: &Res, at: usize, shader: u16, mesh: &mut Mesh) -> Result<(), Stri
         }
         mesh.joints.push(j);
         mesh.weights.push(w);
+    }
+    let region = slot(13).filter(|&(at, f)| f == 0x26 && need(at, 4).is_ok());
+    for i in 0..nverts {
+        mesh.regions.push(region.map_or(0, |(at, _)| r.u32(at + 4 * i).unwrap_or(0) as u8));
     }
     Ok(())
 }
@@ -875,6 +980,9 @@ pub fn write_geometry(b: &mut [u8], virtual_size: usize, l: &Layout, new: &NewGe
                 }
                 _ => {}
             }
+            // The stream's unused room is zeroed: it compresses better, and
+            // the new stream must not outgrow the old one.
+            data.resize(size * room, 0);
             writes.push((at, data));
         }
 
@@ -1036,7 +1144,15 @@ fn uv_tangents(positions: &[[f32; 3]], normals: &[[f32; 3]], uvs: &[[f32; 2]], t
             let nn = normals[i];
             let t = tan[i];
             let d = t[0] * nn[0] + t[1] * nn[1] + t[2] * nn[2];
-            let t = normalize([t[0] - nn[0] * d, t[1] - nn[1] * d, t[2] - nn[2] * d]);
+            let mut t = [t[0] - nn[0] * d, t[1] - nn[1] * d, t[2] - nn[2] * d];
+            if t[0] * t[0] + t[1] * t[1] + t[2] * t[2] < 1e-20 {
+                // No texture direction here (flat texture coordinates): any
+                // tangent perpendicular to the normal.
+                let a = if nn[0].abs() < 0.9 { [1., 0., 0.] } else { [0., 1., 0.] };
+                let d = a[0] * nn[0] + a[1] * nn[1] + a[2] * nn[2];
+                t = [a[0] - nn[0] * d, a[1] - nn[1] * d, a[2] - nn[2] * d];
+            }
+            let t = normalize(t);
             let c = [nn[1] * t[2] - nn[2] * t[1], nn[2] * t[0] - nn[0] * t[2], nn[0] * t[1] - nn[1] * t[0]];
             let w = if c[0] * bit[i][0] + c[1] * bit[i][1] + c[2] * bit[i][2] < 0. { -1. } else { 1. };
             [t[0], t[1], t[2], w]
@@ -1165,6 +1281,19 @@ mod tests {
             }
         }
         assert_eq!(back, tris);
+    }
+
+    #[test]
+    fn repairs_normals_that_face_away() {
+        let mut m = Mesh {
+            positions: vec![[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]],
+            normals: vec![[0., 0., 1.], [0., 0., -1.], [0.3, 0., 0.95]],
+            indices: vec![0, 1, 2],
+            ..Default::default()
+        };
+        assert_eq!(m.repair_normals(), 1);
+        assert_eq!(m.normals[1], [0., 0., 1.]);
+        assert_eq!(m.normals[2], [0.3, 0., 0.95]);
     }
 
     #[test]

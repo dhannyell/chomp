@@ -103,6 +103,11 @@ pub struct Library {
     pub movie_subtitles: std::sync::OnceLock<std::collections::HashMap<String, chomp_vfs::subtitles::Movie>>,
     /// Each model and the BVH built over it (the same path hash), both ways.
     pub bvh: std::collections::HashMap<u32, u32>,
+    /// Characters found in the part catalogs, by entry.
+    pub characters: chomp_vfs::characters::Characters,
+    /// Every rig (fragment) and the JOAATs of its bones' names, read once
+    /// when a character is first exported.
+    pub rigs: std::sync::OnceLock<Vec<(u32, std::collections::HashSet<u32>)>>,
     pub captures: usize,
     pub index_ms: f64,
     pub indexed: usize,
@@ -137,6 +142,7 @@ impl Library {
         let archive_labels: Vec<SharedString> = ix.archives.iter().map(|a| a.path.clone().into()).collect();
         let archive_search = archive_labels.iter().map(|path| path.to_lowercase().into_boxed_str()).collect();
         let bvh = bvh_links(&ix);
+        let characters = chomp_vfs::characters::find(&ix);
         let (subtitle_files, text_tables) = subtitle_sources(&ix);
         let mut formats = HashMap::new();
         let mut format_search = Vec::new();
@@ -197,7 +203,7 @@ impl Library {
         let mut slots: Vec<Option<Family>> = families.into_iter().map(Some).collect();
         let families = order.iter().map(|&f| slots[f].take().unwrap()).collect();
         let ttdb = chomp_vfs::ttdb::Database::new(&install.root);
-        Self { install, assets, tree, bvh, subtitle_files, text_tables, movie_subtitles: Default::default(), captures: ix.captures, index_ms: ix.millis, indexed, families, archive_search, format_search, ttdb, mod_pictures: Default::default() }
+        Self { install, assets, tree, bvh, characters, rigs: Default::default(), subtitle_files, text_tables, movie_subtitles: Default::default(), captures: ix.captures, index_ms: ix.millis, indexed, families, archive_search, format_search, ttdb, mod_pictures: Default::default() }
     }
 }
 

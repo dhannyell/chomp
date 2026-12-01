@@ -904,6 +904,7 @@ dependencies = [
  "memmap2",
  "opus-pure",
  "raw-window-handle",
+ "rayon",
  "rfd",
  "winresource",
 ]
@@ -926,6 +927,7 @@ version = "0.1.0"
 dependencies = [
  "bcdec_rs",
  "flate2",
+ "glam",
  "memchr",
  "rayon",
  "sha2 0.10.9",

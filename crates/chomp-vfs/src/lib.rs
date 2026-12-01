@@ -7,6 +7,7 @@
 pub mod animation;
 pub mod awc;
 pub mod bvh;
+pub mod characters;
 pub mod dds;
 mod payload_cache;
 pub mod encode;
@@ -22,6 +23,7 @@ pub mod refs;
 pub mod repack;
 pub mod subtitles;
 pub mod rpf9;
+pub mod skin;
 pub mod textindex;
 pub mod texture;
 mod toc_cipher;

@@ -14,10 +14,206 @@ fn y_up(p: [f32; 3]) -> [f32; 3] {
     [p[0], p[2], -p[1]]
 }
 
+/// Repair imported normals that point away from every incident face in a
+/// locally smooth patch. Leave hard edges, seams and ambiguous corners alone.
+fn export_normals(mesh: &Mesh) -> Vec<[f32; 3]> {
+    use glam::Vec3;
+
+    let mut area_sum = vec![Vec3::ZERO; mesh.positions.len()];
+    let mut incident = vec![0u32; mesh.positions.len()];
+    let mut opposed = vec![true; mesh.positions.len()];
+    let mut faces = Vec::with_capacity(mesh.indices.len() / 3);
+
+    for triangle in mesh.indices.chunks_exact(3) {
+        let ids = [triangle[0], triangle[1], triangle[2]].map(|i| i as usize);
+        let [a, b, c] = ids.map(|i| Vec3::from(mesh.positions[i]));
+        let cross = (b - a).cross(c - a);
+        let Some(normal) = cross.try_normalize() else { continue };
+        faces.push((ids, normal));
+        for i in ids {
+            area_sum[i] += cross;
+            incident[i] += 1;
+            opposed[i] &= normal.dot(Vec3::from(mesh.normals[i])) < 0.;
+        }
+    }
+
+    let reference: Vec<_> = area_sum.into_iter().map(Vec3::normalize_or_zero).collect();
+    for (ids, normal) in faces {
+        for i in ids {
+            let agreement = if incident[i] == 2 { 0.95 } else { 0.7 };
+            opposed[i] &= normal.dot(reference[i]) > agreement;
+        }
+    }
+    mesh.normals.iter().enumerate().map(|(i, &original)| {
+        if incident[i] >= 2 && opposed[i] {
+            reference[i].to_array()
+        } else {
+            original
+        }
+    }).collect()
+}
+
+/// Assemble pieces in selection order. The first piece owns coincident
+/// surfaces. Match oriented triangles at 10 micrometre precision.
+pub fn assemble(pieces: Vec<Mesh>) -> Result<Mesh, String> {
+    use std::collections::HashSet;
+    let face_key = |positions: &[[f32; 3]], triangle: &[u32]| {
+        let point = |i: u32| positions[i as usize].map(|x| (f64::from(x) * 100_000.).round() as i64);
+        let [a, b, c] = [point(triangle[0]), point(triangle[1]), point(triangle[2])];
+        [[a, b, c], [b, c, a], [c, a, b]].into_iter().min().unwrap()
+    };
+    let mut out = Mesh::default();
+    let mut occupied = HashSet::new();
+    for piece in pieces {
+        let vertex_base = u32::try_from(out.positions.len()).map_err(|_| "Too many vertices")?;
+        let shader_base = u16::try_from(out.materials.len()).map_err(|_| "Too many materials")?;
+        let mut added = HashSet::new();
+        for mut part in piece.parts {
+            let indices = &piece.indices[part.start as usize..(part.start + part.count) as usize];
+            part.start = u32::try_from(out.indices.len()).map_err(|_| "Too many indices")?;
+            for triangle in indices.chunks_exact(3) {
+                let key = face_key(&piece.positions, triangle);
+                if !occupied.contains(&key) {
+                    added.insert(key);
+                    for &index in triangle {
+                        out.indices.push(vertex_base.checked_add(index).ok_or("Too many vertices")?);
+                    }
+                }
+            }
+            part.count = u32::try_from(out.indices.len()).map_err(|_| "Too many indices")? - part.start;
+            if part.count > 0 {
+                part.shader = shader_base.checked_add(part.shader).ok_or("Too many materials")?;
+                out.parts.push(part);
+            }
+        }
+        occupied.extend(added);
+        out.regions.resize(out.positions.len(), 0);
+        out.regions.extend(piece.regions);
+        out.positions.extend(piece.positions);
+        out.regions.resize(out.positions.len(), 0);
+        out.normals.extend(piece.normals);
+        out.uvs.extend(piece.uvs);
+        for (out, input) in out.uv_sets.iter_mut().zip(piece.uv_sets) {
+            out.extend(input);
+        }
+        out.joints.extend(piece.joints);
+        out.weights.extend(piece.weights);
+        let slots = out.parts.iter().map(|p| usize::from(p.shader) + 1).max().unwrap_or(0);
+        out.materials.extend(piece.materials);
+        out.materials.resize_with(slots.max(out.materials.len()), Default::default);
+    }
+    Ok(out)
+}
+
 /// The .glb bytes of `mesh`, its mesh and node named `name`.
 pub fn glb(mesh: &Mesh, name: &str) -> Vec<u8> {
-    let n = mesh.positions.len();
-    let skinned = mesh.weights.len() == n && mesh.weights.iter().any(|w| w.iter().any(|&x| x != 0));
+    glb_textured(mesh, name, &[])
+}
+
+/// Exports optional PNG base-color images indexed by shader.
+pub fn glb_textured(mesh: &Mesh, name: &str, textures: &[Option<Vec<u8>>]) -> Vec<u8> {
+    glb_with_skeleton(mesh, name, textures, None)
+}
+
+/// Export with a validated skeleton and globally remapped joints.
+pub fn glb_with_skeleton(mesh: &Mesh, name: &str, textures: &[Option<Vec<u8>>], skeleton: Option<&[crate::animation::Bone]>) -> Vec<u8> {
+    glb_with_joints(mesh, name, textures, skeleton, None)
+}
+
+/// Export with skeleton indices remapped to 16-bit joint indices.
+pub fn glb_with_joints(mesh: &Mesh, name: &str, textures: &[Option<Vec<u8>>], skeleton: Option<&[crate::animation::Bone]>, mapped: Option<&[[u16; 8]]>) -> Vec<u8> {
+    glb_scene(&[Object { name, mesh, textures, joints: mapped }], skeleton)
+}
+
+/// One mesh of a scene, with its own node.
+pub struct Object<'a> {
+    pub name: &'a str,
+    pub mesh: &'a Mesh,
+    /// PNG base-color images, indexed by shader.
+    pub textures: &'a [Option<Vec<u8>>],
+    /// The mesh's joint numbers as numbers into the scene's skeleton.
+    pub joints: Option<&'a [[u16; 8]]>,
+}
+
+fn is_skinned(mesh: &Mesh) -> bool {
+    mesh.weights.len() == mesh.positions.len() && mesh.weights.iter().any(|w| w.iter().any(|&x| x != 0))
+}
+
+/// A vertex's weights as glTF wants them: no joint twice, adding up to one,
+/// joint 0 where there is no weight.
+fn tidy_weights(joints: &mut [u16; 8], weights: &mut [u8; 8]) {
+    let total: u32 = weights.iter().map(|&x| u32::from(x)).sum();
+    if total == 0 {
+        // A vertex left unskinned goes to joint 0.
+        (*joints, *weights) = ([0; 8], [255, 0, 0, 0, 0, 0, 0, 0]);
+        return;
+    }
+    let repeated = (1..8).any(|k| weights[k] > 0 && (0..k).any(|i| weights[i] > 0 && joints[i] == joints[k]));
+    for k in 0..8 {
+        if weights[k] == 0 {
+            joints[k] = 0;
+        }
+    }
+    if total == 255 && !repeated {
+        return;
+    }
+    let mut pairs: Vec<(f32, u16)> = Vec::new();
+    for k in 0..8 {
+        if weights[k] > 0 {
+            match pairs.iter_mut().find(|p| p.1 == joints[k]) {
+                Some(p) => p.0 += f32::from(weights[k]),
+                None => pairs.push((f32::from(weights[k]), joints[k])),
+            }
+        }
+    }
+    pairs.sort_by(|a, b| b.0.total_cmp(&a.0));
+    (*joints, *weights) = quantize_weights(&pairs);
+}
+
+/// The bones that move vertices and the bones above them, with the skins'
+/// joints renumbered into that list. The rig's other bones (helpers such as
+/// aim directions or look targets, metres away from the body) move nothing,
+/// and would only clutter the skeleton in a modelling program.
+fn keep_moving_bones(bones: &[crate::animation::Bone], skins: &mut [Option<(Vec<[u16; 8]>, Vec<[u8; 8]>)>]) -> Vec<crate::animation::Bone> {
+    let mut keep = vec![false; bones.len()];
+    for (joints, weights) in skins.iter().flatten() {
+        for (j, w) in joints.iter().zip(weights) {
+            for k in 0..8 {
+                if w[k] > 0 {
+                    let mut at = Some(j[k] as usize);
+                    while let Some(i) = at.filter(|&i| i < bones.len()) {
+                        keep[i] = true;
+                        at = bones[i].parent;
+                    }
+                }
+            }
+        }
+    }
+    let mut number = vec![0u16; bones.len()];
+    let mut out = Vec::new();
+    for (i, bone) in bones.iter().enumerate() {
+        if keep[i] {
+            number[i] = out.len() as u16;
+            out.push(bone.clone());
+        }
+    }
+    for bone in &mut out {
+        bone.parent = bone.parent.map(|p| number[p] as usize);
+    }
+    for (joints, weights) in skins.iter_mut().flatten() {
+        for (j, w) in joints.iter_mut().zip(weights.iter()) {
+            for k in 0..8 {
+                j[k] = if w[k] > 0 { number.get(j[k] as usize).copied().unwrap_or(0) } else { 0 };
+            }
+        }
+    }
+    out
+}
+
+/// The .glb bytes of several meshes sharing a skeleton. Without one, joints
+/// named by number are placed where the vertices they move are.
+pub fn glb_scene(objects: &[Object], skeleton: Option<&[crate::animation::Bone]>) -> Vec<u8> {
+    let objects: Vec<&Object> = objects.iter().filter(|o| !o.mesh.parts.is_empty()).collect();
     let mut bin: Vec<u8> = Vec::new();
     let mut views = String::new();
     let mut accessors = String::new();
@@ -35,134 +231,216 @@ pub fn glb(mesh: &Mesh, name: &str) -> Vec<u8> {
     };
     let f32s = |v: &mut Vec<u8>, x: f32| v.extend_from_slice(&x.to_le_bytes());
 
-    // Positions, with bounds (glTF needs them).
-    let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
-    let mut buf = Vec::with_capacity(12 * n);
-    for &p in &mesh.positions {
-        let p = y_up(p);
-        for k in 0..3 {
-            lo[k] = lo[k].min(p[k]);
-            hi[k] = hi[k].max(p[k]);
-            f32s(&mut buf, p[k]);
+    // The skinned objects' joints and weights.
+    let skins: Vec<Option<(Vec<[u16; 8]>, Vec<[u8; 8]>)>> = objects
+        .iter()
+        .map(|o| {
+            is_skinned(o.mesh).then(|| {
+                let mut weights = o.mesh.weights.clone();
+                let mut joints: Vec<[u16; 8]> = o.joints.map_or_else(|| o.mesh.joints.iter().map(|j| j.map(u16::from)).collect(), |j| j.to_vec());
+                for (j, w) in joints.iter_mut().zip(weights.iter_mut()) {
+                    tidy_weights(j, w);
+                }
+                (joints, weights)
+            })
+        })
+        .collect();
+    let skinned = skins.iter().any(Option::is_some);
+    let mut skins = skins;
+    let kept = skeleton.filter(|_| skinned).map(|bones| keep_moving_bones(bones, &mut skins));
+    let skeleton = kept.as_deref().or(skeleton);
+    let joints_used = match skeleton {
+        _ if !skinned => 0,
+        Some(bones) => bones.len(),
+        None => {
+            let weighted = skins.iter().flatten().flat_map(|(j, w)| j.iter().zip(w)).flat_map(|(j, w)| j.iter().zip(w).filter(|x| *x.1 > 0).map(|x| *x.0 as usize + 1)).max().unwrap_or(1);
+            weighted.max(objects.iter().flat_map(|o| &o.mesh.parts).map(|p| p.bones as usize).max().unwrap_or(0))
         }
-    }
-    if n == 0 {
-        (lo, hi) = ([0.; 3], [0.; 3]);
-    }
-    let pos = add(&mut bin, &buf, format!("\"componentType\":5126,\"count\":{n},\"type\":\"VEC3\",\"min\":[{},{},{}],\"max\":[{},{},{}]", lo[0], lo[1], lo[2], hi[0], hi[1], hi[2]));
-    let mut attrs = format!("\"POSITION\":{pos}");
-    if mesh.normals.len() == n {
-        buf.clear();
-        for &v in &mesh.normals {
-            for x in y_up(v) {
-                f32s(&mut buf, x);
+    };
+
+    let mut meshes = Vec::new();
+    let mut materials: Vec<String> = Vec::new();
+    // Each image once, however many materials use it; materials name them.
+    let mut pictures: Vec<&Vec<u8>> = Vec::new();
+    for (object, skin) in objects.iter().zip(&skins) {
+        let mesh = object.mesh;
+        let n = mesh.positions.len();
+        // Positions, with bounds (glTF needs them).
+        let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
+        let mut buf = Vec::with_capacity(12 * n);
+        for &p in &mesh.positions {
+            let p = y_up(p);
+            for k in 0..3 {
+                lo[k] = lo[k].min(p[k]);
+                hi[k] = hi[k].max(p[k]);
+                f32s(&mut buf, p[k]);
             }
         }
-        let a = add(&mut bin, &buf, format!("\"componentType\":5126,\"count\":{n},\"type\":\"VEC3\""));
-        let _ = write!(attrs, ",\"NORMAL\":{a}");
-    }
-    // Texture coordinates: every set ([`crate::mesh::UV_SLOTS`]) when the
-    // mesh has them, so that they come back from Blender in order; else the
-    // one set.
-    let sets: Vec<&Vec<[f32; 2]>> = if mesh.uv_sets.iter().all(|s| s.len() == n) && n > 0 { mesh.uv_sets.iter().collect() } else if mesh.uvs.len() == n { vec![&mesh.uvs] } else { Vec::new() };
-    for (k, set) in sets.into_iter().enumerate() {
-        buf.clear();
-        for &[u, v] in set {
-            f32s(&mut buf, u);
-            f32s(&mut buf, v);
+        if n == 0 {
+            (lo, hi) = ([0.; 3], [0.; 3]);
         }
-        let a = add(&mut bin, &buf, format!("\"componentType\":5126,\"count\":{n},\"type\":\"VEC2\""));
-        let _ = write!(attrs, ",\"TEXCOORD_{k}\":{a}");
+        let pos = add(&mut bin, &buf, format!("\"componentType\":5126,\"count\":{n},\"type\":\"VEC3\",\"min\":[{},{},{}],\"max\":[{},{},{}]", lo[0], lo[1], lo[2], hi[0], hi[1], hi[2]));
+        let mut attrs = format!("\"POSITION\":{pos}");
+        if mesh.normals.len() == n {
+            buf.clear();
+            for v in export_normals(mesh) {
+                for x in y_up(v) {
+                    f32s(&mut buf, x);
+                }
+            }
+            let a = add(&mut bin, &buf, format!("\"componentType\":5126,\"count\":{n},\"type\":\"VEC3\""));
+            let _ = write!(attrs, ",\"NORMAL\":{a}");
+        }
+        // Texture coordinates: every set ([`crate::mesh::UV_SLOTS`]) when
+        // the mesh has them, so that they come back from Blender in order;
+        // else the one set.
+        let sets: Vec<&Vec<[f32; 2]>> = if mesh.uv_sets.iter().all(|s| s.len() == n) && n > 0 { mesh.uv_sets.iter().collect() } else if mesh.uvs.len() == n { vec![&mesh.uvs] } else { Vec::new() };
+        for (k, set) in sets.into_iter().enumerate() {
+            buf.clear();
+            for &[u, v] in set {
+                f32s(&mut buf, u);
+                f32s(&mut buf, v);
+            }
+            let a = add(&mut bin, &buf, format!("\"componentType\":5126,\"count\":{n},\"type\":\"VEC2\""));
+            let _ = write!(attrs, ",\"TEXCOORD_{k}\":{a}");
+        }
+        // Skin: two sets of four joints and weights.
+        if let Some((joints, weights)) = skin {
+            for set in 0..2 {
+                let jb: Vec<u8> = joints.iter().flat_map(|j| j[4 * set..4 * set + 4].iter().flat_map(|v| v.to_le_bytes())).collect();
+                let a = add(&mut bin, &jb, format!("\"componentType\":5123,\"count\":{n},\"type\":\"VEC4\""));
+                let _ = write!(attrs, ",\"JOINTS_{set}\":{a}");
+                let wb: Vec<u8> = weights.iter().flat_map(|w| w[4 * set..4 * set + 4].to_vec()).collect();
+                let a = add(&mut bin, &wb, format!("\"componentType\":5121,\"normalized\":true,\"count\":{n},\"type\":\"VEC4\""));
+                let _ = write!(attrs, ",\"WEIGHTS_{set}\":{a}");
+            }
+        }
+        // One primitive per geometry, sharing the vertices.
+        let mut prims = String::new();
+        let mut shaders: Vec<(u16, usize)> = Vec::new();
+        for part in &mesh.parts {
+            let ib: Vec<u8> = mesh.indices[part.start as usize..(part.start + part.count) as usize].iter().flat_map(|i| i.to_le_bytes()).collect();
+            let a = add(&mut bin, &ib, format!("\"componentType\":5125,\"count\":{},\"type\":\"SCALAR\"", part.count));
+            let m = shaders.iter().find(|s| s.0 == part.shader).map(|s| s.1).unwrap_or_else(|| {
+                let texture = object.textures.get(part.shader as usize).and_then(|x| x.as_ref());
+                let index = texture.map(|png| {
+                    pictures.iter().position(|&p| p == png).unwrap_or_else(|| {
+                        pictures.push(png);
+                        pictures.len() - 1
+                    })
+                });
+                let color = index.map(|i| format!(",\"pbrMetallicRoughness\":{{\"baseColorTexture\":{{\"index\":{i}}},\"metallicFactor\":0}}")).unwrap_or_default();
+                materials.push(format!("{{\"name\":\"shader{}\"{color}}}", part.shader));
+                shaders.push((part.shader, materials.len() - 1));
+                materials.len() - 1
+            });
+            let _ = write!(prims, "{}{{\"attributes\":{{{attrs}}},\"indices\":{a},\"material\":{m}}}", if prims.is_empty() { "" } else { "," });
+        }
+        let name = object.name.replace(['"', '\\'], "_");
+        meshes.push(format!("{{\"name\":\"{name}\",\"primitives\":[{prims}]}}"));
     }
 
-    // Skin: two sets of four joints and weights.
-    let mut joints_used = 0usize;
+    // Nodes: one per object, then the skeleton's root, then the joints.
+    let root = objects.len();
+    let node_of = |joint: usize| (root + 1 + joint).to_string();
     let mut skin_json = String::new();
     let mut joint_nodes = String::new();
     if skinned {
-        let mut weights = mesh.weights.clone();
-        let mut joints = mesh.joints.clone();
-        for (w, j) in weights.iter_mut().zip(joints.iter_mut()) {
-            // glTF wants weights that add up to one: a vertex left unskinned goes to joint 0.
-            if w.iter().all(|&x| x == 0) {
-                *w = [255, 0, 0, 0, 0, 0, 0, 0];
-                *j = [0; 8];
+        let mut buf = Vec::new();
+        if let Some(bones) = skeleton {
+            use glam::{Mat4, Quat, Vec3};
+            let axis = Mat4::from_rotation_x(-std::f32::consts::FRAC_PI_2);
+            let local: Vec<Mat4> = bones.iter().map(|b| axis * Mat4::from_scale_rotation_translation(Vec3::from(b.scale), Quat::from_array(b.rotation), Vec3::from(b.translation)) * axis.inverse()).collect();
+            fn world(i: usize, bones: &[crate::animation::Bone], local: &[Mat4], done: &mut [Option<Mat4>]) -> Mat4 {
+                if let Some(m) = done[i] { return m; }
+                let m = bones[i].parent.map_or(local[i], |p| world(p, bones, local, done) * local[i]);
+                done[i] = Some(m); m
             }
-            for k in 0..8 {
-                if w[k] == 0 {
-                    j[k] = 0;
-                }
+            let mut transforms = vec![None; bones.len()];
+            for i in 0..bones.len() {
+                for v in world(i, bones, &local, &mut transforms).inverse().to_cols_array() { f32s(&mut buf, v); }
             }
-        }
-        joints_used = joints.iter().zip(&weights).flat_map(|(j, w)| j.iter().zip(w).filter(|x| *x.1 > 0).map(|x| *x.0 as usize + 1)).max().unwrap_or(1);
-        joints_used = joints_used.max(mesh.parts.iter().map(|p| p.bones as usize).max().unwrap_or(0));
-        for set in 0..2 {
-            let jb: Vec<u8> = joints.iter().flat_map(|j| j[4 * set..4 * set + 4].to_vec()).collect();
-            let a = add(&mut bin, &jb, format!("\"componentType\":5121,\"count\":{n},\"type\":\"VEC4\""));
-            let _ = write!(attrs, ",\"JOINTS_{set}\":{a}");
-            let wb: Vec<u8> = weights.iter().flat_map(|w| w[4 * set..4 * set + 4].to_vec()).collect();
-            let a = add(&mut bin, &wb, format!("\"componentType\":5121,\"normalized\":true,\"count\":{n},\"type\":\"VEC4\""));
-            let _ = write!(attrs, ",\"WEIGHTS_{set}\":{a}");
-        }
-        // Joint positions: the weighted mean of the vertices each one moves.
-        let mut sum = vec![([0f64; 3], 0f64); joints_used];
-        for ((p, j), w) in mesh.positions.iter().zip(&joints).zip(&weights) {
-            let p = y_up(*p);
-            for k in 0..8 {
-                if w[k] > 0 {
-                    let e = &mut sum[j[k] as usize];
-                    let f = w[k] as f64;
-                    for c in 0..3 {
-                        e.0[c] += p[c] as f64 * f;
+            for (k, bone) in bones.iter().enumerate() {
+                let (scale, rot, trans) = local[k].to_scale_rotation_translation();
+                let children: Vec<String> = bones.iter().enumerate().filter_map(|(i, b)| (b.parent == Some(k)).then(|| node_of(i))).collect();
+                let name = bone.name.replace(['"', '\\'], "_");
+                // glTF has no empty lists.
+                let children = if children.is_empty() { String::new() } else { format!(",\"children\":[{}]", children.join(",")) };
+                let _ = write!(joint_nodes, ",{{\"name\":\"{}\",\"translation\":[{},{},{}],\"rotation\":[{},{},{},{}],\"scale\":[{},{},{}]{children}}}", name, trans.x, trans.y, trans.z, rot.x, rot.y, rot.z, rot.w, scale.x, scale.y, scale.z);
+            }
+        } else {
+            // Joint positions: the weighted mean of the vertices each one moves.
+            let mut sum = vec![([0f64; 3], 0f64); joints_used];
+            for (object, skin) in objects.iter().zip(&skins) {
+                let Some((joints, weights)) = skin else { continue };
+                for ((p, j), w) in object.mesh.positions.iter().zip(joints).zip(weights) {
+                    let p = y_up(*p);
+                    for k in 0..8 {
+                        if w[k] > 0 {
+                            let e = &mut sum[j[k] as usize];
+                            let f = w[k] as f64;
+                            for c in 0..3 {
+                                e.0[c] += p[c] as f64 * f;
+                            }
+                            e.1 += f;
+                        }
                     }
-                    e.1 += f;
                 }
             }
-        }
-        let at: Vec<[f32; 3]> = sum.iter().map(|(s, w)| if *w > 0. { [(s[0] / w) as f32, (s[1] / w) as f32, (s[2] / w) as f32] } else { [0.; 3] }).collect();
-        buf.clear();
-        for p in &at {
-            for x in [1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., -p[0], -p[1], -p[2], 1.] {
-                f32s(&mut buf, x);
+            let at: Vec<[f32; 3]> = sum.iter().map(|(s, w)| if *w > 0. { [(s[0] / w) as f32, (s[1] / w) as f32, (s[2] / w) as f32] } else { [0.; 3] }).collect();
+            for p in &at {
+                for x in [1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., -p[0], -p[1], -p[2], 1.] {
+                    f32s(&mut buf, x);
+                }
+            }
+            for (k, p) in at.iter().enumerate() {
+                let _ = write!(joint_nodes, ",{{\"name\":\"b{k}\",\"translation\":[{},{},{}]}}", p[0], p[1], p[2]);
             }
         }
         let ibm = add(&mut bin, &buf, format!("\"componentType\":5126,\"count\":{joints_used},\"type\":\"MAT4\""));
-        // Nodes: 0 the mesh, 1 the root, 2.. the joints.
-        let list: Vec<String> = (0..joints_used).map(|k| (k + 2).to_string()).collect();
-        skin_json = format!(",\"skins\":[{{\"inverseBindMatrices\":{ibm},\"skeleton\":1,\"joints\":[{}]}}]", list.join(","));
-        for (k, p) in at.iter().enumerate() {
-            let _ = write!(joint_nodes, ",{{\"name\":\"b{k}\",\"translation\":[{},{},{}]}}", p[0], p[1], p[2]);
-        }
+        let list: Vec<String> = (0..joints_used).map(node_of).collect();
+        skin_json = format!(",\"skins\":[{{\"inverseBindMatrices\":{ibm},\"skeleton\":{root},\"joints\":[{}]}}]", list.join(","));
     }
 
-    // One primitive per geometry, sharing the vertices.
-    let mut prims = String::new();
-    let mut materials = String::new();
-    let mut shaders: Vec<u16> = Vec::new();
-    for part in &mesh.parts {
-        let ib: Vec<u8> = mesh.indices[part.start as usize..(part.start + part.count) as usize].iter().flat_map(|i| i.to_le_bytes()).collect();
-        let a = add(&mut bin, &ib, format!("\"componentType\":5125,\"count\":{},\"type\":\"SCALAR\"", part.count));
-        let m = shaders.iter().position(|&s| s == part.shader).unwrap_or_else(|| {
-            shaders.push(part.shader);
-            let _ = write!(materials, "{}{{\"name\":\"shader{}\"}}", if shaders.len() > 1 { "," } else { "" }, part.shader);
-            shaders.len() - 1
-        });
-        let _ = write!(prims, "{}{{\"attributes\":{{{attrs}}},\"indices\":{a},\"material\":{m}}}", if prims.is_empty() { "" } else { "," });
+    drop(add);
+    let mut images = Vec::new();
+    for png in pictures {
+        while bin.len() % 4 != 0 { bin.push(0); }
+        let view = nviews;
+        let _ = write!(views, ",{{\"buffer\":0,\"byteOffset\":{},\"byteLength\":{}}}", bin.len(), png.len());
+        bin.extend_from_slice(png);
+        nviews += 1;
+        images.push(format!("{{\"bufferView\":{view},\"mimeType\":\"image/png\"}}"));
     }
-
-    let name = name.replace(['"', '\\'], "_");
-    let nodes = if skinned {
-        let children: Vec<String> = (0..joints_used).map(|k| (k + 2).to_string()).collect();
-        format!("{{\"name\":\"{name}\",\"mesh\":0,\"skin\":0}},{{\"name\":\"skeleton\",\"children\":[{}]}}{joint_nodes}", children.join(","))
-    } else {
-        format!("{{\"name\":\"{name}\",\"mesh\":0}}")
+    let texture_json = if images.is_empty() { String::new() } else {
+        let items: Vec<String> = (0..images.len()).map(|i| format!("{{\"source\":{i}}}")).collect();
+        format!(",\"images\":[{}],\"textures\":[{}]", images.join(","), items.join(","))
     };
-    let roots = if skinned { "[0,1]" } else { "[0]" };
+    let mut nodes: Vec<String> = objects
+        .iter()
+        .zip(&skins)
+        .enumerate()
+        .map(|(i, (o, skin))| {
+            let name = o.name.replace(['"', '\\'], "_");
+            let skin = if skin.is_some() { ",\"skin\":0" } else { "" };
+            format!("{{\"name\":\"{name}\",\"mesh\":{i}{skin}}}")
+        })
+        .collect();
+    let mut roots: Vec<String> = (0..objects.len()).map(|i| i.to_string()).collect();
+    if skinned {
+        let children: Vec<String> = (0..joints_used).filter(|&k| skeleton.is_none_or(|bones| bones[k].parent.is_none())).map(node_of).collect();
+        nodes.push(format!("{{\"name\":\"skeleton\",\"children\":[{}]}}{joint_nodes}", children.join(",")));
+        roots.push(root.to_string());
+    }
     while bin.len() % 4 != 0 {
         bin.push(0);
     }
+    let materials = if materials.is_empty() { String::new() } else { format!(",\"materials\":[{}]", materials.join(",")) };
     let json = format!(
-        "{{\"asset\":{{\"version\":\"2.0\",\"generator\":\"Chomp\"}},\"scene\":0,\"scenes\":[{{\"nodes\":{roots}}}],\"nodes\":[{nodes}],\"meshes\":[{{\"name\":\"{name}\",\"primitives\":[{prims}]}}],\"materials\":[{materials}]{skin_json},\"buffers\":[{{\"byteLength\":{}}}],\"bufferViews\":[{views}],\"accessors\":[{accessors}]}}",
+        "{{\"asset\":{{\"version\":\"2.0\",\"generator\":\"Chomp\"}},\"scene\":0,\"scenes\":[{{\"nodes\":[{}]}}],\"nodes\":[{}],\"meshes\":[{}]{materials}{skin_json}{texture_json},\"buffers\":[{{\"byteLength\":{}}}],\"bufferViews\":[{views}],\"accessors\":[{accessors}]}}",
+        roots.join(","),
+        nodes.join(","),
+        meshes.join(","),
         bin.len()
     );
     let mut js = json.into_bytes();
@@ -454,8 +732,8 @@ pub fn read(glb: &[u8]) -> Result<Vec<Primitive>, String> {
 
 /// Weights (largest first) as bytes adding up to 255, rounded by largest
 /// remainder; all zero when there is no weight.
-fn quantize_weights(pairs: &[(f32, u8)]) -> ([u8; 8], [u8; 8]) {
-    let (mut j, mut w) = ([0u8; 8], [0u8; 8]);
+fn quantize_weights<J: Copy + Default>(pairs: &[(f32, J)]) -> ([J; 8], [u8; 8]) {
+    let (mut j, mut w) = ([J::default(); 8], [0u8; 8]);
     let sum: f32 = pairs.iter().map(|p| p.0).sum();
     if sum <= 0. {
         return (j, w);
@@ -468,7 +746,7 @@ fn quantize_weights(pairs: &[(f32, u8)]) -> ([u8; 8], [u8; 8]) {
     for &k in order.iter().cycle().take(left) {
         q[k] += 1;
     }
-    let mut kept: Vec<(u32, u8)> = q.into_iter().zip(pairs.iter().map(|p| p.1)).filter(|p| p.0 > 0).collect();
+    let mut kept: Vec<(u32, J)> = q.into_iter().zip(pairs.iter().map(|p| p.1)).filter(|p| p.0 > 0).collect();
     kept.sort_by(|a, b| b.0.cmp(&a.0));
     for (k, (x, b)) in kept.into_iter().enumerate() {
         w[k] = x as u8;
@@ -652,6 +930,42 @@ mod tests {
     use crate::mesh::Part;
 
     #[test]
+    fn assembly_keeps_the_first_surface_and_preserves_opposite_winding() {
+        let piece = |indices: Vec<u32>, offset: f32| Mesh {
+            positions: vec![[offset, 0., 0.], [1., 0., 0.], [0., 1., 0.]],
+            parts: vec![Part { start: 0, count: indices.len() as u32, shader: 0, bones: 0 }],
+            indices,
+            materials: vec![Default::default()],
+            ..Default::default()
+        };
+        let mesh = assemble(vec![
+            piece(vec![0, 1, 2], 0.),
+            piece(vec![1, 2, 0, 0, 2, 1], 0.000001),
+        ]).unwrap();
+        assert_eq!(mesh.indices, [0, 1, 2, 3, 5, 4]);
+        assert_eq!(mesh.positions.len(), 6);
+        assert_eq!(mesh.parts[1].shader, 1);
+    }
+
+    #[test]
+    fn repairs_only_normals_opposed_to_the_surrounding_surface() {
+        let mesh = Mesh {
+            positions: vec![
+                [0., 0., 0.], [1., 0., 0.], [0., 1., 0.],
+                [-1., 0., 0.], [0., -1., 0.], [1., 0., 0.],
+            ],
+            normals: vec![[0., 0., -1.], [0., 0., -1.], [0., 0., -1.], [0., 0., 1.], [0., 0., 1.], [0., 0., 1.]],
+            indices: vec![0, 1, 2, 0, 2, 3, 0, 3, 4, 0, 4, 5],
+            ..Default::default()
+        };
+        let normals = export_normals(&mesh);
+        assert_eq!(normals[0], [0., 0., 1.]);
+        assert_eq!(normals[2], [0., 0., 1.]);
+        assert_eq!(normals[1], mesh.normals[1]);
+        assert_eq!(normals[3..], mesh.normals[3..]);
+    }
+
+    #[test]
     fn writes_a_skinned_triangle() {
         let mesh = Mesh {
             positions: vec![[0., 0., 0.], [1., 0., 0.], [0., 0., 1.]],
@@ -696,6 +1010,62 @@ mod tests {
         assert_eq!(&g.uvs[0][..], &mesh.uvs[..3]);
         assert_eq!(&g.joints[..], &mesh.joints[..3]);
         assert_eq!(&g.weights[..], &mesh.weights[..3]);
+    }
+
+    #[test]
+    fn preserves_joint_indices_above_255() {
+        let mesh = Mesh {
+            positions: vec![[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]],
+            indices: vec![0, 1, 2],
+            parts: vec![Part { start: 0, count: 3, shader: 0, bones: 1 }],
+            joints: vec![[0; 8]; 3],
+            weights: vec![[255, 0, 0, 0, 0, 0, 0, 0]; 3],
+            ..Default::default()
+        };
+        // A chain, so every bone is above bone 300; bone 301 moves nothing.
+        let bones: Vec<_> = (0..302).map(|i| crate::animation::Bone {
+            name: format!("bone{i}"), parent: (i > 0).then(|| if i == 301 { 0 } else { i - 1 }),
+            rotation: [0., 0., 0., 1.], translation: [0.; 3], scale: [1.; 3],
+        }).collect();
+        let joints = vec![[300, 0, 0, 0, 0, 0, 0, 0]; 3];
+        let glb = glb_with_joints(&mesh, "tri", &[], Some(&bones), Some(&joints));
+        let json_len = u32::from_le_bytes(glb[12..16].try_into().unwrap()) as usize;
+        let json = std::str::from_utf8(&glb[20..20 + json_len]).unwrap();
+        assert!(json.contains("\"componentType\":5123"));
+        assert!(json.contains("\"name\":\"bone300\""));
+        assert!(!json.contains("\"name\":\"bone301\""));
+        assert!(glb[28 + json_len..].windows(8).any(|v| v == [44, 1, 0, 0, 0, 0, 0, 0]));
+    }
+
+    #[test]
+    fn tidies_short_and_repeated_weights() {
+        let (mut j, mut w) = ([7, 9, 7, 3, 0, 0, 0, 0], [100, 80, 40, 7, 0, 0, 0, 0]);
+        tidy_weights(&mut j, &mut w);
+        assert_eq!(w.iter().map(|&x| u32::from(x)).sum::<u32>(), 255);
+        assert_eq!((&j[..3], w[3]), (&[7u16, 9, 3][..], 0));
+    }
+
+    #[test]
+    fn writes_several_objects_over_one_skeleton() {
+        let mesh = Mesh {
+            positions: vec![[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]],
+            indices: vec![0, 1, 2],
+            parts: vec![Part { start: 0, count: 3, shader: 0, bones: 1 }],
+            joints: vec![[0; 8]; 3],
+            weights: vec![[255, 0, 0, 0, 0, 0, 0, 0]; 3],
+            ..Default::default()
+        };
+        let png = [Some(vec![1u8, 2, 3, 4])];
+        let bones = [crate::animation::Bone { name: "root".into(), parent: None, rotation: [0., 0., 0., 1.], translation: [0.; 3], scale: [1.; 3] }];
+        let objects = ["a", "b"].map(|name| Object { name, mesh: &mesh, textures: &png, joints: None });
+        let g = glb_scene(&objects, Some(&bones));
+        let len = u32::from_le_bytes(g[12..16].try_into().unwrap()) as usize;
+        let doc = Json::parse(std::str::from_utf8(&g[20..20 + len]).unwrap().trim_end()).unwrap();
+        let count = |k: &str| doc.get(k).and_then(Json::array).unwrap().len();
+        // Two meshes, their nodes, the skeleton's root and its one bone; the
+        // shared picture once.
+        assert_eq!((count("meshes"), count("nodes"), count("materials"), count("images")), (2, 4, 2, 1));
+        assert_eq!(read(&g).unwrap_err(), "joint 0 is not named b<number>");
     }
 
     #[test]
