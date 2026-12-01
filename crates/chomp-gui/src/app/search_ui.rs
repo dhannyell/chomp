@@ -5,24 +5,24 @@ use super::*;
 
 /// The text being edited. The selection goes from `anchor` to `caret`, both
 /// byte offsets.
-struct Line<'a> {
-    text: &'a mut String,
-    caret: usize,
-    anchor: Option<usize>,
+pub(super) struct Line<'a> {
+    pub(super) text: &'a mut String,
+    pub(super) caret: usize,
+    pub(super) anchor: Option<usize>,
 }
 
 /// What a key did.
 #[derive(Default, Debug, PartialEq)]
-struct Done {
+pub(super) struct Done {
     /// The key was the box's, whether or not anything moved.
-    used: bool,
+    pub(super) used: bool,
     changed: bool,
     /// Text for the clipboard.
-    copy: Option<String>,
+    pub(super) copy: Option<String>,
 }
 
 impl Line<'_> {
-    fn selection(&self) -> std::ops::Range<usize> {
+    pub(super) fn selection(&self) -> std::ops::Range<usize> {
         let a = self.anchor.unwrap_or(self.caret);
         a.min(self.caret)..a.max(self.caret)
     }
@@ -41,7 +41,7 @@ impl Line<'_> {
         changed
     }
 
-    fn key(&mut self, key: &str, ctrl: bool, shift: bool, typed: Option<&str>, paste: impl FnOnce() -> Option<String>) -> Done {
+    pub(super) fn key(&mut self, key: &str, ctrl: bool, shift: bool, typed: Option<&str>, paste: impl FnOnce() -> Option<String>) -> Done {
         let (at, selected) = (self.caret, self.selection());
         // A letter away, or a word with ctrl.
         let left = if ctrl { word_start(self.text, at) } else { self.text[..at].chars().next_back().map_or(at, |c| at - c.len_utf8()) };

@@ -18,6 +18,7 @@ embedded!(
     "chomp-mark.svg",
     "icons/library.svg",
     "icons/layers.svg",
+    "icons/map.svg",
     "icons/live.svg",
     "icons/gear.svg",
     "icons/search.svg",

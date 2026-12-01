@@ -26,6 +26,9 @@ use crate::ui::{self, Variant};
 use crate::mods::Mod;
 
 mod audio_ui;
+mod world_ui;
+mod world_catalog;
+mod world_cartography;
 mod batch_ui;
 mod bvh_ui;
 mod channels_ui;
@@ -36,7 +39,7 @@ mod subs_ui;
 mod texture_export_ui;
 mod thumbnails;
 
-actions!(chomp, [SelectPrev, SelectNext, PageUp, PageDown, FocusSearch, Escape, Open, Replace, Extract, FindInGame, TogglePlay, ToggleFullscreen, PrevSound, NextSound]);
+actions!(chomp, [SelectPrev, SelectNext, PageUp, PageDown, FocusSearch, Escape, Open, Replace, Extract, FindInGame, TogglePlay, ToggleFullscreen, WorldFullscreen, WorldMap, PrevSound, NextSound]);
 
 pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
@@ -52,6 +55,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("x", Extract, Some("Results")),
         KeyBinding::new("g", FindInGame, Some("Results")),
         KeyBinding::new("space", TogglePlay, Some("Results")),
+        KeyBinding::new("f", WorldFullscreen, Some("World")),
+        KeyBinding::new("m", WorldMap, Some("World")),
         KeyBinding::new("f", ToggleFullscreen, Some("Results")),
         KeyBinding::new("left", PrevSound, Some("Results")),
         KeyBinding::new("right", NextSound, Some("Results")),
@@ -65,6 +70,7 @@ pub fn bind_keys(cx: &mut App) {
 enum Screen {
     Home,
     Browser,
+    World,
     Mods,
     Live,
     Settings,
@@ -272,6 +278,12 @@ pub struct Chomp {
     /// The entry whose export menu is open.
     export_menu: Option<u32>,
     glb_pieces: Vec<u32>,
+    world: Option<world_ui::WorldView>,
+    world_catalog: Option<Arc<world_catalog::WorldCatalog>>,
+    world_catalog_loading: bool,
+    world_cartography: Option<Arc<world_cartography::Cartography>>,
+    world_cartography_loading: bool,
+    world_cartography_error: Option<String>,
     /// Video subtitles: off until asked for; the language once picked.
     subtitles_on: bool,
     subtitle_lang: Option<SharedString>,
@@ -376,6 +388,12 @@ impl Chomp {
             view_options_open: false,
             export_menu: None,
             glb_pieces: Vec::new(),
+            world: None,
+            world_catalog: None,
+            world_catalog_loading: false,
+            world_cartography: None,
+            world_cartography_loading: false,
+            world_cartography_error: None,
             subtitles_on: false,
             subtitle_lang: None,
             subtitle_menu_open: false,
@@ -467,6 +485,14 @@ impl Chomp {
                         this.lib = Some(Arc::new(lib));
                         this.anim_ref = [None; 2];
                         this.glb_pieces.clear();
+                        this.world = None;
+                        this.world_catalog = None;
+                        this.world_catalog_loading = false;
+                        if let Some(previous) = this.world_cartography.take() {
+                            this.stale.push(previous.image.clone());
+                        }
+                        this.world_cartography_loading = false;
+                        this.world_cartography_error = None;
                         this.anim_rig = None;
                         this.sync_mod_pictures();
                         this.refs = None;
@@ -555,7 +581,7 @@ impl Chomp {
         self.query.clear();
         self.tree_sel = None;
         self.refilter();
-        if let Ok(ix) = self.hits.binary_search(&id) {
+        if let Some(ix) = self.hits.iter().position(|&hit| hit == id) {
             self.select(ix, cx);
         }
         cx.notify();
@@ -1791,16 +1817,33 @@ impl Render for Chomp {
                 window.toggle_fullscreen();
             }
         }
+        if self.screen == Screen::World && let Some(w) = self.world.as_ref().filter(|w| w.viewport_expanded && !w.cartographic) {
+            return div().key_context("Chomp World").track_focus(&w.focus).size_full().flex().flex_col()
+                .bg(t.bg_app).text_color(t.text).font_family(t.font_ui.clone()).text_size(px(14.))
+                .on_action(cx.listener(|this, _: &Escape, window, cx| this.toggle_world_fullscreen(window, cx)))
+                .on_action(cx.listener(|this, _: &FocusSearch, window, cx| {
+                    this.focus_world_search(window);
+                    cx.notify();
+                }))
+                .on_action(cx.listener(|this, _: &WorldFullscreen, window, cx| this.toggle_world_fullscreen(window, cx)))
+                .on_action(cx.listener(|this, _: &WorldMap, window, cx| this.toggle_world_map(window, cx)))
+                .child(self.world_screen(&t, window, cx))
+                .child(self.prompt_bar(&t, l, window)).into_any_element();
+        }
         let body = match self.screen {
             Screen::Home => self.home(&t, l, cx).into_any_element(),
             Screen::Browser => self.browser(&t, l, cx).into_any_element(),
+            Screen::World => div().key_context("World").flex().flex_1().min_h_0()
+                .on_action(cx.listener(|this, _: &WorldFullscreen, window, cx| this.toggle_world_fullscreen(window, cx)))
+                .on_action(cx.listener(|this, _: &WorldMap, window, cx| this.toggle_world_map(window, cx)))
+                .child(self.world_screen(&t, window, cx)).into_any_element(),
             Screen::Mods => self.mods_screen(&t, cx),
             Screen::Live => empty(&t, "icons/live.svg", tr("Game not connected"), tr("The live bridge comes in a later phase.")).into_any_element(),
             Screen::Settings => self.settings(&t, cx).into_any_element(),
         };
         self.cols = self.grid_cols(l);
         div()
-            .key_context("Chomp")
+            .key_context(if self.screen == Screen::World { "Chomp World" } else { "Chomp" })
             .size_full()
             .when(matches!(self.drag, Some(Drag::Tree | Drag::Detail)), |d| d.cursor_col_resize())
             .when(matches!(self.drag, Some(Drag::Pane(..))), |d| d.cursor_row_resize())
@@ -1825,13 +1868,17 @@ impl Render for Chomp {
             .on_action(cx.listener(|this, _: &PageUp, _, cx| this.move_by(-15, cx)))
             .on_action(cx.listener(|this, _: &PageDown, _, cx| this.move_by(15, cx)))
             .on_action(cx.listener(|this, _: &FocusSearch, window, cx| {
-                this.screen = Screen::Browser;
-                window.focus(&this.search_focus);
+                if this.screen != Screen::World || !this.focus_world_search(window) {
+                    this.screen = Screen::Browser;
+                    window.focus(&this.search_focus);
+                }
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &Escape, window, cx| {
                 if this.viewer_full {
                     this.viewer_full = false;
+                } else if this.screen == Screen::World && this.world.as_ref().is_some_and(|w| w.cartographic) {
+                    this.close_cartography(window, cx);
                 } else if this.search_focus.is_focused(window) {
                     if this.query.is_empty() {
                         window.focus(&this.list_focus);
@@ -2004,7 +2051,12 @@ impl Chomp {
                 .cursor_pointer()
                 .when(on, |d| d.bg(t.bg_raised))
                 .hover(|s| s.bg(t.bg_raised))
-                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    if screen == Screen::World {
+                        this.open_world(None, cx);
+                        if let Some(w) = &this.world { window.focus(&w.focus); }
+                        return;
+                    }
                     this.screen = screen;
                     cx.notify();
                 }))
@@ -2024,6 +2076,7 @@ impl Chomp {
             .border_color(t.border)
             .child(item("rail-home", "icons/library.svg", Screen::Home, cx))
             .child(item("rail-browser", "icons/search.svg", Screen::Browser, cx))
+            .child(item("rail-world", "icons/map.svg", Screen::World, cx))
             .child(item("rail-mods", "icons/layers.svg", Screen::Mods, cx))
             .child(item("rail-live", "icons/live.svg", Screen::Live, cx))
             .child(ui::spacer())
@@ -2100,6 +2153,8 @@ impl Chomp {
             Screen::Home => vec![(tr("Search"), "Ctrl K"), (tr("Open"), "⏎")],
             Screen::Browser if self.search_focus.is_focused(window) => vec![(tr("Results"), "⏎"), (tr("Clear"), "Esc")],
             Screen::Browser => self.selection_prompts(),
+            Screen::World if self.world.as_ref().is_some_and(|w| w.cartographic) => vec![(tr("Map"), "M"), (tr("Back"), "Esc")],
+            Screen::World => vec![(tr("Fullscreen"), "F"), (tr("Map"), "M"), (tr("Back"), "Esc")],
             _ => vec![(tr("Back"), "Esc")],
         };
         // Narrow: keys only, the labels come back when there is room.
@@ -2209,7 +2264,7 @@ impl Chomp {
                                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.choose_folder(cx)))
                                     }),
                             )
-                            .when(self.indexing.is_some(), |card| card.child(indexing_track(t)))
+                            .when(self.indexing.is_some(), |card| card.child(loading_track(t, "indexing-progress", None)))
                             .when(self.indexing.is_none(), |card| {
                                 card.child(div().text_size(px(12.)).text_color(t.text_muted).child(index_line))
                                     .child(ui::meter(t, "icons/search.svg", index_frac, t.accent, &format!("{:.0}%", index_frac * 100.)))
@@ -2946,6 +3001,12 @@ impl Chomp {
                             .text_ellipsis(),
                     ),
             )
+            .children(self.current_id().filter(|_| world_ui::is_map(a)).map(|id| {
+                div().px(px(16.)).pt(px(7.)).child(
+                    ui::button(t, "open-world-region", tr("Open map region"), Variant::Secondary)
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.open_world(Some(id), cx)))
+                )
+            }))
             .child(self.animation_setup(t, cx))
             .child(self.viewer_tabs(t, false, cx))
             .child(div().flex_1().min_h_0().flex().flex_col().px(px(16.)).py(px(12.)).child(self.viewer(t, l.detail - 32., false, cx)))
@@ -3723,7 +3784,7 @@ impl Chomp {
                                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.choose_folder(cx))),
                             ),
                     )
-                    .children(self.indexing.as_ref().map(|_| indexing_track(t))),
+                    .children(self.indexing.as_ref().map(|_| loading_track(t, "indexing-progress", None))),
             )
             .child(div().mt(px(14.)).max_w(px(820.)).text_size(px(12.)).text_color(t.text_faint).child(
                 tr("Chomp only reads the chosen folder. Plain indexes of signed archives can go in %LOCALAPPDATA%\\chomp\\toc."),
@@ -5280,9 +5341,9 @@ fn cancel_index_button(t: &Theme, id: &'static str, cx: &mut Context<Chomp>) -> 
         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.cancel_indexing(cx)))
 }
 
-fn indexing_track(t: &Theme) -> Div {
+fn loading_track(t: &Theme, animation_id: &'static str, progress: Option<f32>) -> Div {
+    let fill = progress.filter(|&value| value > 0.);
     div()
-        .relative()
         .w_full()
         .h(px(6.))
         .rounded(px(3.))
@@ -5290,16 +5351,25 @@ fn indexing_track(t: &Theme) -> Div {
         .bg(t.border)
         .child(
             div()
-                .absolute()
-                .top_0()
+                .relative()
                 .h_full()
-                .w(relative(0.24))
+                .w(relative(fill.unwrap_or(1.)))
                 .rounded(px(3.))
-                .bg(t.accent)
-                .with_animation(
-                    "indexing-progress",
-                    Animation::new(Duration::from_millis(1550)).repeat(),
-                    |bar, progress| bar.left(relative(progress * 1.24 - 0.24)),
+                .overflow_hidden()
+                .when(fill.is_some(), |bar| bar.bg(t.accent))
+                .child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .h_full()
+                        .w(relative(0.24))
+                        .rounded(px(3.))
+                        .bg(if fill.is_some() { t.accent_hover } else { t.accent })
+                        .with_animation(
+                            animation_id,
+                            Animation::new(Duration::from_millis(1550)).repeat(),
+                            |bar, progress| bar.left(relative(progress * 1.24 - 0.24)),
+                        ),
                 ),
         )
 }

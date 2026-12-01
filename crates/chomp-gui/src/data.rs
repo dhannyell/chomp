@@ -12,6 +12,8 @@ use crate::theme::AssetKind;
 #[derive(Clone)]
 pub struct Asset {
     pub name: SharedString,
+    pub hash: Option<u32>,
+    pub hash64: Option<u64>,
     /// Present when lowercasing changes the display name.
     lower_name: Option<Box<str>>,
     format_id: u32,
@@ -199,6 +201,8 @@ impl Library {
                 let lower_name = (lower != i.name).then(|| lower.into_boxed_str());
                 Asset {
                     name: i.name.into(),
+                    hash: i.hash,
+                    hash64: i.hash64,
                     lower_name,
                     format_id: *format_id,
                     dir: archive_labels[i.archive as usize].clone(),
