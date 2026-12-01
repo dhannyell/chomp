@@ -1568,7 +1568,7 @@ impl Chomp {
         let suffix = if assembled { "-assembled" } else { "" };
         let file = format!("{}{suffix}.glb", a.name.rsplit('/').next().unwrap_or(&a.name));
         let asset = a.clone();
-        self.save_as(&asset, file, cx, move |_, dest, cx| Self::write_glb(lib, a, pieces, skeleton_id, None, dest, cx));
+        self.save_as(&asset, file, cx, move |_, dest, cx| Self::write_glb(lib, a, pieces, skeleton_id, None, None, dest, cx));
     }
 
     /// Saves every part of the character the current entry belongs to, each
@@ -1582,18 +1582,19 @@ impl Chomp {
         let parts = character_parts(&lib, c);
         let pieces: Vec<Asset> = parts.iter().flat_map(|p| p.0.iter().filter_map(|&l| lib.assets.get(l as usize).cloned())).collect();
         let groups: Vec<usize> = parts.iter().map(|p| p.0.iter().filter(|&&l| (l as usize) < lib.assets.len()).count()).collect();
-        let hidden: Vec<Option<[u8; 32]>> = parts.iter().map(|p| p.1).collect();
+        let looks: Vec<Look> = parts.iter().map(|p| p.1.clone()).collect();
+        let grooms = character_grooms(&lib, &parts);
         let file = format!("{}.glb", c.name);
         let a = lib.assets[id as usize].clone();
         let mut named = a.clone();
         named.name = c.name.clone().into();
-        self.save_as(&a, file, cx, move |_, dest, cx| Self::write_glb(lib, named, pieces, skeleton_id, Some((groups, hidden)), dest, cx));
+        self.save_as(&a, file, cx, move |_, dest, cx| Self::write_glb(lib, named, pieces, skeleton_id, Some((groups, looks)), Some(grooms), dest, cx));
     }
 
     /// With `groups` (a whole character), `pieces` holds each part's levels
-    /// of detail, `groups` how many each and the body regions hidden in
-    /// each; the finest of each is written, as its own object.
-    fn write_glb(lib: Arc<Library>, a: Asset, pieces: Vec<Asset>, skeleton_id: Option<u32>, groups: Option<(Vec<usize>, Vec<Option<[u8; 32]>>)>, dest: std::path::PathBuf, cx: &mut Context<Self>) {
+    /// of detail, `groups` how many each and how each looks (the body
+    /// regions hidden in it, its hue); the finest of each is written, as its own object.
+    fn write_glb(lib: Arc<Library>, a: Asset, pieces: Vec<Asset>, skeleton_id: Option<u32>, groups: Option<(Vec<usize>, Vec<Look>)>, grooms: Option<Vec<u32>>, dest: std::path::PathBuf, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
             let out = dest.clone();
             let result = cx.background_executor().spawn(async move {
@@ -1602,9 +1603,9 @@ impl Chomp {
                     Some((groups, _)) => finest(&lib, &pieces, groups),
                     None => pieces,
                 };
-                let hidden = groups.map(|g| g.1).unwrap_or_default();
+                let looks = groups.map(|g| g.1).unwrap_or_default();
                 let skeleton_id = if separate { character_skeleton(&lib, &a.name, &pieces).or(skeleton_id) } else { skeleton_id };
-                let (bytes, missing) = encode_glb(&lib, &a.name, &pieces, skeleton_id, separate, &hidden)?;
+                let (bytes, missing) = encode_glb(&lib, &a.name, &pieces, skeleton_id, separate, &looks, grooms.and_then(|g| hair_mesh(&lib, &g)))?;
                 if let Some(d) = out.parent() {
                     std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
                 }
@@ -3896,20 +3897,19 @@ fn glb_drawables(data: &[u8], a: &Asset) -> Result<Vec<usize>, String> {
     Ok(found)
 }
 
-/// The .glb of `pieces` (one asset, or those picked for an assembly) and how
-/// many of its bones no skeleton had.
-///
-/// With `separate`, each piece stays its own object, named after it (a whole
-/// character: the user picks which parts to show). `hidden` holds, per
-/// piece, the body regions its clothes hide (none past its end).
 /// A drawable as an assembly shows it: without the body regions its
 /// clothes hide, normals that face away repaired, and none for a lone
 /// triangle among other pieces (a placeholder for hair and brows drawn by
 /// other means, not a surface).
-fn shown_mesh(data: &[u8], size: usize, drawable: usize, hidden: Option<[u8; 32]>, among_others: bool) -> Result<Option<chomp_vfs::mesh::Mesh>, String> {
+fn shown_mesh(data: &[u8], size: usize, drawable: usize, look: &Look, among_others: bool) -> Result<Option<chomp_vfs::mesh::Mesh>, String> {
     let mut mesh = chomp_vfs::mesh::drawable_in(data, size, drawable)?;
-    if let Some(h) = hidden {
+    if let Some(h) = look.hidden {
         mesh.hide_regions(&h);
+    }
+    // The outfit's textures come first: a colour one among them wins.
+    for m in &mut mesh.materials {
+        m.textures.splice(0..0, look.textures.iter().copied());
+        m.tint = m.tint.or(look.tint);
     }
     mesh.repair_normals();
     Ok((!(among_others && mesh.indices.len() <= 3)).then_some(mesh))
@@ -3929,7 +3929,7 @@ fn load_assembly(lib: &Library, asm: &chomp_vfs::assembly::Assembly) -> Result<(
         let Ok(data) = decoded_resource(lib, a) else { continue };
         let first = meshes.len();
         for drawable in glb_drawables(&data, a).unwrap_or_default() {
-            let Ok(Some(mesh)) = shown_mesh(&data, a.size as usize, drawable, parts.get(piece).and_then(|p| p.1), pieces.len() > 1) else { continue };
+            let Ok(Some(mesh)) = shown_mesh(&data, a.size as usize, drawable, &parts.get(piece).map_or_else(Look::default, |p| p.1.clone()), pieces.len() > 1) else { continue };
             if !meshes[first..].iter().any(|m| m.positions == mesh.positions && m.indices == mesh.indices) {
                 meshes.push(mesh);
             }
@@ -3938,10 +3938,18 @@ fn load_assembly(lib: &Library, asm: &chomp_vfs::assembly::Assembly) -> Result<(
     if meshes.is_empty() {
         return Err(tr("No part could be read").into());
     }
+    meshes.extend(hair_mesh(lib, &character_grooms(lib, &parts)));
     Ok(render_model(lib, chomp_vfs::gltf::assemble(meshes)?))
 }
 
-fn encode_glb(lib: &Library, name: &str, pieces: &[Asset], skeleton_id: Option<u32>, separate: bool, hidden: &[Option<[u8; 32]>]) -> Result<(Vec<u8>, usize), String> {
+/// The .glb of `pieces` (one asset, or those picked for an assembly) and how
+/// many of its bones no skeleton had.
+///
+/// With `separate`, each piece stays its own object, named after it (a whole
+/// character: the user picks which parts to show). `looks` holds, per
+/// piece, the body regions its clothes hide and its hue (none past its end).
+/// `hair`, when given, is its own object, "hair", on no bones.
+fn encode_glb(lib: &Library, name: &str, pieces: &[Asset], skeleton_id: Option<u32>, separate: bool, looks: &[Look], hair: Option<chomp_vfs::mesh::Mesh>) -> Result<(Vec<u8>, usize), String> {
     use chomp_vfs::skin::{Joints, Skeleton};
     let mut skeleton = Skeleton::default();
     let mut reference = None;
@@ -3955,7 +3963,7 @@ fn encode_glb(lib: &Library, name: &str, pieces: &[Asset], skeleton_id: Option<u
         let fragment = a.format.contains("fragment");
         let first = meshes.len();
         for drawable in glb_drawables(&data, a)? {
-            let Some(mesh) = shown_mesh(&data, size, drawable, hidden.get(piece).copied().flatten(), pieces.len() > 1)? else { continue };
+            let Some(mesh) = shown_mesh(&data, size, drawable, &looks.get(piece).cloned().unwrap_or_default(), pieces.len() > 1)? else { continue };
             // A dictionary may point at the same model more than once.
             if meshes[first..].iter().any(|m| m.positions == mesh.positions && m.indices == mesh.indices) {
                 continue;
@@ -3990,6 +3998,11 @@ fn encode_glb(lib: &Library, name: &str, pieces: &[Asset], skeleton_id: Option<u
             owner.push(piece);
         }
     }
+    if let Some(hair) = hair {
+        meshes.push(hair);
+        mapped.push(None);
+        owner.push(usize::MAX);
+    }
     // An assembly is one mesh, without the surfaces its pieces share.
     if !separate && pieces.len() > 1 && meshes.len() > 1 {
         let all: Vec<[u16; 8]> = meshes.iter().zip(&mapped).flat_map(|(m, j)| j.clone().unwrap_or_else(|| vec![[0; 8]; m.positions.len()])).collect();
@@ -4023,7 +4036,8 @@ fn encode_glb(lib: &Library, name: &str, pieces: &[Asset], skeleton_id: Option<u
     let names: Vec<String> = if separate {
         (0..meshes.len())
             .map(|i| {
-                let base = pieces[owner[i]].name.rsplit('/').next().unwrap_or_default();
+                let Some(piece) = pieces.get(owner[i]) else { return "hair".to_string() };
+                let base = piece.name.rsplit('/').next().unwrap_or_default();
                 let first = owner.iter().position(|&o| o == owner[i]).unwrap_or(i);
                 if owner.iter().filter(|&&o| o == owner[i]).count() == 1 { base.to_string() } else { format!("{base}_{}", i - first) }
             })
@@ -4062,10 +4076,10 @@ fn export_character_glb_from_install() {
     let rig = |name: &str| lib.assets.iter().position(|a| a.name.as_ref() == name && a.format.contains("fragment")).unwrap() as u32;
 
     // Another animal's skeleton: stand-ins take the bones it does not have.
-    let (_, missing) = encode_glb(&lib, "other", &pieces, Some(rig("crm_rabbit_marsh_m_00")), false, &[]).unwrap();
+    let (_, missing) = encode_glb(&lib, "other", &pieces, Some(rig("crm_rabbit_marsh_m_00")), false, &[], None).unwrap();
     assert!(missing > 0);
     let file = std::env::var_os("CHOMP_VERIFY_GLB").unwrap();
-    let (glb, missing) = encode_glb(&lib, "Character validation", &pieces, Some(rig("ambient_malebody")), false, &[]).unwrap();
+    let (glb, missing) = encode_glb(&lib, "Character validation", &pieces, Some(rig("ambient_malebody")), false, &[], None).unwrap();
     assert_eq!(missing, 0);
     let json_len = u32::from_le_bytes(glb[12..16].try_into().unwrap()) as usize;
     let json = std::str::from_utf8(&glb[20..20 + json_len]).unwrap();
@@ -4076,7 +4090,7 @@ fn export_character_glb_from_install() {
     if image_count == 0 {
         let mut candidates = lib.assets.iter().filter(|a| a.dir.starts_with("levels.rpf") && is_model(a) && a.size < 2_000_000);
         let (asset, glb) = candidates.find_map(|asset| {
-            let (glb, _) = encode_glb(&lib, &asset.name, std::slice::from_ref(asset), None, false, &[]).ok()?;
+            let (glb, _) = encode_glb(&lib, &asset.name, std::slice::from_ref(asset), None, false, &[], None).ok()?;
             let size = u32::from_le_bytes(glb[12..16].try_into().ok()?) as usize;
             let json = std::str::from_utf8(glb.get(20..20 + size)?).ok()?;
             json.contains("image/png").then_some((asset, glb))
@@ -4095,7 +4109,7 @@ fn export_found_characters_from_install() {
     let mut install = chomp_vfs::open_install(std::env::var_os("CHOMP_GAME_ROOT").unwrap()).unwrap();
     install.archives.retain(|path| {
         let name = path.to_string_lossy();
-        name.eq_ignore_ascii_case("packs.rpf") || name.eq_ignore_ascii_case("levels.rpf")
+        name.eq_ignore_ascii_case("packs.rpf") || name.eq_ignore_ascii_case("levels.rpf") || name.eq_ignore_ascii_case("data.rpf")
     });
     let captures = chomp_vfs::Captures::load(&chomp_vfs::Captures::default_dirs());
     let index = chomp_vfs::index_with_saved_names(&install, &captures);
@@ -4117,7 +4131,8 @@ fn export_found_characters_from_install() {
         println!("{name}: composition {:?}, {} parts of {} in catalogs", c.compositions.iter().map(|&k| lib.assets[k as usize].format.to_string()).collect::<Vec<_>>(), parts.len(), c.parts.len());
         let all: Vec<Asset> = parts.iter().flat_map(|p| p.0.iter().map(|&l| lib.assets[l as usize].clone())).collect();
         let pieces = finest(&lib, &all, &parts.iter().map(|p| p.0.len()).collect::<Vec<_>>());
-        let hidden: Vec<Option<[u8; 32]>> = parts.iter().map(|p| p.1).collect();
+        let hidden: Vec<Option<[u8; 32]>> = parts.iter().map(|p| p.1.hidden).collect();
+        println!("{name}: tints {:?}", parts.iter().map(|p| p.1.tint.map(|[r, g, b]| format!("{r:02x}{g:02x}{b:02x}"))).collect::<Vec<_>>());
         for (a, h) in pieces.iter().zip(&hidden) {
             let Some(h) = h else { continue };
             let data = decoded_resource(&lib, a).unwrap();
@@ -4142,9 +4157,28 @@ fn export_found_characters_from_install() {
                 }
             }
         }
-        let (glb, missing) = encode_glb(&lib, name, &pieces, skeleton, true, &hidden).unwrap();
+        let grooms = character_grooms(&lib, &parts);
+        let hair = hair_mesh(&lib, &grooms);
+        let span = |m: &chomp_vfs::mesh::Mesh| [0, 1, 2].map(|c| (m.positions.iter().map(|p| p[c]).fold(f32::MAX, f32::min), m.positions.iter().map(|p| p[c]).fold(f32::MIN, f32::max)));
+        match &hair {
+            Some(h) => println!("{name}: {} grooms, hair {} triangles, bounds {:?}", grooms.len(), h.indices.len() / 3, span(h)),
+            None => println!("{name}: {} grooms, no hair read", grooms.len()),
+        }
+        for a in &pieces {
+            let data = decoded_resource(&lib, a).unwrap();
+            for d in glb_drawables(&data, a).unwrap_or_default() {
+                if let Ok(m) = chomp_vfs::mesh::drawable_in(&data, a.size as usize, d) {
+                    if m.indices.len() > 3 {
+                        println!("  {} bounds {:?}", a.name, span(&m));
+                    }
+                }
+            }
+        }
+        let has_hair = hair.is_some();
+        let (glb, missing) = encode_glb(&lib, name, &pieces, skeleton, true, &parts.iter().map(|p| p.1.clone()).collect::<Vec<_>>(), hair).unwrap();
         let json_len = u32::from_le_bytes(glb[12..16].try_into().unwrap()) as usize;
         let json = std::str::from_utf8(&glb[20..20 + json_len]).unwrap();
+        assert_eq!(json.contains("\"hair\""), has_hair);
         for p in &pieces {
             // Single-triangle placeholders are left out.
             let data = decoded_resource(&lib, p).unwrap();
@@ -4166,25 +4200,114 @@ fn export_found_characters_from_install() {
     }
 }
 
-/// Of each run of `groups` pieces (one part's levels of detail), the one
-/// with the most triangles.
-/// A character's parts, each as its drawables and the body regions its
-/// clothes hide in it: its default outfit when it has a composition, else
-/// every part its catalogs name.
-fn character_parts(lib: &Library, c: &chomp_vfs::characters::Character) -> Vec<(Vec<u32>, Option<[u8; 32]>)> {
+/// How an assembly's part is shown: the body regions its clothes hide in
+/// it, the textures its outfit puts in place of its own (a skin's colour),
+/// and its palette's hue for materials still without a colour texture.
+#[derive(Clone, Default)]
+struct Look {
+    hidden: Option<[u8; 32]>,
+    textures: Vec<u64>,
+    tint: Option<[u8; 3]>,
+}
+
+/// A character's parts, each as its drawables and how it looks: its
+/// default outfit when it has a composition, else every part its catalogs
+/// name.
+fn character_parts(lib: &Library, c: &chomp_vfs::characters::Character) -> Vec<(Vec<u32>, Look)> {
     use chomp_vfs::characters::{hidden, outfit};
     let worn = c.compositions.iter().filter_map(|&k| lib.assets.get(k as usize)).filter_map(|a| decoded_resource(lib, a).ok()).map(|d| outfit(&d)).find(|o| !o.is_empty()).unwrap_or_default();
     // The first-person body stands in for the full one; it is not worn too.
     let worn: Vec<_> = worn.into_iter().filter(|w| !w.first_person).collect();
     let hides = hidden(&worn);
-    let parts: Vec<(Vec<u32>, Option<[u8; 32]>)> = worn.iter().filter_map(|w| Some((lib.characters.entry(w.key)?.1.to_vec(), hides.get(&w.group).copied().filter(|_| w.group != 0)))).collect();
+    let palettes = worn.iter().any(|w| w.palette != 0).then(|| lib.palettes()).flatten();
+    let parts: Vec<(Vec<u32>, Look)> = worn
+        .iter()
+        .filter_map(|w| {
+            let look = Look { hidden: hides.get(&w.group).copied().filter(|_| w.group != 0), textures: w.textures.clone(), tint: palettes.and_then(|p| p.tint(w.palette)) };
+            Some((lib.characters.entry(w.key)?.1.to_vec(), look))
+        })
+        .collect();
     if parts.is_empty() {
-        c.parts.iter().map(|p| (p.lods.clone(), None)).collect()
-    } else {
-        parts
+        return c.parts.iter().map(|p| (p.lods.clone(), Look::default())).collect();
     }
+    skin_fallback(lib, parts)
 }
 
+/// Gives a part whose colour texture cannot be read (stored with BCPack)
+/// the average colour of the biggest colour texture that can, among the
+/// parts without a palette: the face's, for a body whose skin is BCPack.
+fn skin_fallback(lib: &Library, mut parts: Vec<(Vec<u32>, Look)>) -> Vec<(Vec<u32>, Look)> {
+    let ttdb = lib.ttdb.unopened();
+    let mut decoded = HashMap::new();
+    let unreadable_colour = |textures: &[u64]| {
+        textures.iter().filter_map(|&h| ttdb.find(h)).any(|(s, i)| is_srgb(s.texture(i).format) && !s.readable(i))
+    };
+    let mut best: Option<Arc<chomp_render::Image>> = None;
+    for (_, look) in parts.iter().filter(|p| p.1.tint.is_none() && !p.1.textures.is_empty()) {
+        if let Some(image) = color_texture(lib, &ttdb, &look.textures, &mut decoded) {
+            if best.as_ref().is_none_or(|b| image.width * image.height > b.width * b.height) {
+                best = Some(image);
+            }
+        }
+    }
+    let Some(image) = best else { return parts };
+    let n = (image.rgba.len() / 4).max(1) as u64;
+    let mean = |k: usize| (image.rgba.iter().skip(k).step_by(4).map(|&x| u64::from(x)).sum::<u64>() / n) as u8;
+    let skin = [mean(0), mean(1), mean(2)];
+    for (_, look) in &mut parts {
+        if look.tint.is_none() && color_texture(lib, &ttdb, &look.textures, &mut decoded).is_none() && unreadable_colour(&look.textures) {
+            look.tint = Some(skin);
+        }
+    }
+    parts
+}
+
+/// About how many hair strands a character is drawn with, all its grooms
+/// together, how wide one is and the colour hair is given (the game's
+/// own is not known yet).
+const HAIR_STRANDS: usize = 16_000;
+const HAIR_WIDTH: f32 = 0.0012;
+const HAIR_COLOUR: [u8; 3] = [0x3a, 0x2a, 0x1f];
+
+/// The strand hair (grooms) of a character's parts: for each part, that of
+/// the first of its levels of detail that has some.
+fn character_grooms(lib: &Library, parts: &[(Vec<u32>, Look)]) -> Vec<u32> {
+    let mut out: Vec<u32> = Vec::new();
+    for (lods, _) in parts {
+        for &g in lods.iter().find_map(|l| lib.grooms.get(l)).into_iter().flatten() {
+            if !out.contains(&g) {
+                out.push(g);
+            }
+        }
+    }
+    out
+}
+
+/// Grooms as one mesh: their guide strands and strands grown between them,
+/// as thin ribbons that face away from the middle of each groom's roots
+/// (a head's, an arm's). None when none can be read.
+fn hair_mesh(lib: &Library, grooms: &[u32]) -> Option<chomp_vfs::mesh::Mesh> {
+    use chomp_vfs::groom;
+    let read: Vec<groom::Groom> = grooms.iter().filter_map(|&g| groom::parse(&decoded_resource(lib, lib.assets.get(g as usize)?).ok()?)).collect();
+    let guides: usize = read.iter().map(|g| g.strands.len()).sum();
+    if guides == 0 {
+        return None;
+    }
+    let per_guide = (HAIR_STRANDS / guides).saturating_sub(1).min(12);
+    let meshes: Vec<chomp_vfs::mesh::Mesh> = read
+        .iter()
+        .filter_map(|g| {
+            let roots: Vec<[f32; 3]> = g.strands.iter().filter_map(|s| s.points.first().copied()).collect();
+            let centre = [0, 1, 2].map(|c| roots.iter().map(|p| p[c]).sum::<f32>() / roots.len().max(1) as f32);
+            let mesh = groom::ribbons(&groom::grow(g, per_guide), centre, HAIR_WIDTH, HAIR_COLOUR);
+            (!mesh.indices.is_empty()).then_some(mesh)
+        })
+        .collect();
+    chomp_vfs::gltf::assemble(meshes).ok().filter(|m| !m.indices.is_empty())
+}
+
+/// Of each run of `groups` pieces (one part's levels of detail), the one
+/// with the most triangles.
 fn finest(lib: &Library, pieces: &[Asset], groups: &[usize]) -> Vec<Asset> {
     let triangles = |a: &Asset| -> usize {
         let Ok(data) = decoded_resource(lib, a) else { return 0 };
@@ -4296,7 +4419,12 @@ fn load_model(lib: &Library, a: &Asset) -> Result<(chomp_render::Model, Vec<Mode
 fn render_model(lib: &Library, m: chomp_vfs::mesh::Mesh) -> (chomp_render::Model, Vec<ModelTex>) {
     let ttdb = lib.ttdb.unopened();
     let mut decoded = HashMap::new();
-    let textures = m.materials.iter().map(|mat| color_texture(lib, &ttdb, &mat.textures, &mut decoded)).collect();
+    // A material without a colour texture takes its tint, as a plain picture.
+    let textures = m
+        .materials
+        .iter()
+        .map(|mat| color_texture(lib, &ttdb, &mat.textures, &mut decoded).or_else(|| mat.tint.map(|[r, g, b]| Arc::new(chomp_render::Image { width: 1, height: 1, rgba: vec![r, g, b, 255] }))))
+        .collect();
     let mut used: Vec<ModelTex> = Vec::new();
     for &h in m.materials.iter().flat_map(|mat| mat.textures.iter()) {
         if h == 0 || used.iter().any(|t| t.hash == h) {

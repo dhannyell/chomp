@@ -82,6 +82,9 @@ pub struct Mesh {
 pub struct Material {
     /// The textures' hashes, one per slot, 0 for an unused slot.
     pub textures: Vec<u64>,
+    /// A colour for it when it has no colour texture (sRGB): a garment's
+    /// palette hue, set by whoever assembles it.
+    pub tint: Option<[u8; 3]>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -399,7 +402,7 @@ fn materials(r: &Res, at: usize) -> Vec<Material> {
                     name.and_then(|n| r.u64(n + 8)).unwrap_or(0)
                 })
                 .collect();
-            Material { textures }
+            Material { textures, tint: None }
         })
         .collect()
 }

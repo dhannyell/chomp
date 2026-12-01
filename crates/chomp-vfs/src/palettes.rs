@@ -1,0 +1,127 @@
+//! Clothing colours. Ped garments carry no colour texture: their hue comes
+//! from palettes, which an outfit's slots name (see
+//! [`crate::characters::Worn::palette`]). A palette lists, per variant (8),
+//! a preset, and its own colours; a preset holds more colours and its
+//! print textures. A colour parameter is a name, an ARGB value, a layer and
+//! the variant it applies to (all when 0xff).
+//!
+//! What is not known yet: which variant a ped wears, and which of a
+//! texture's mask channels picks each layer. [`Palettes::tint`] gives
+//! variant 0's first layer, a fair whole-garment hue.
+
+use crate::pso::{Document, Value};
+use std::collections::HashMap;
+
+// The layout the palette PSO describes.
+const PRESETS: u32 = 0x4a1e_bc36;
+const COLOURS: u32 = 0xfc24_d9c5;
+const NAME: u32 = 0xacec_22be;
+const VALUE: u32 = 0xf4e5_3011;
+const LAYER: u32 = 0x3dbc_f2f4;
+const VARIANT: u32 = 0xaade_b53e;
+/// The garment's main colours, by layer (0-3).
+const MAIN: u32 = 0xf574_261b;
+const ALL: u8 = 0xff;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Colour {
+    pub name: u32,
+    pub argb: u32,
+    pub layer: u8,
+    pub variant: u8,
+}
+
+#[derive(Debug, Default)]
+pub struct Palettes {
+    /// Each palette's presets (by variant) and own colours.
+    palettes: HashMap<u32, (Vec<u32>, Vec<Colour>)>,
+    /// Each preset's colours.
+    presets: HashMap<u32, Vec<Colour>>,
+}
+
+impl Palettes {
+    /// Reads a decoded PSO, when it is the palettes' (its layout has a
+    /// structure with presets and colours).
+    pub fn parse(data: &[u8]) -> Option<Self> {
+        let doc = Document::parse(data)?;
+        let fits = doc.structures.values().any(|s| s.fields.iter().any(|f| f.name == PRESETS) && s.fields.iter().any(|f| f.name == COLOURS));
+        if !fits {
+            return None;
+        }
+        let Value::Struct(_, maps) = doc.root()? else { return None };
+        let mut out = Palettes::default();
+        for (_, map) in &maps {
+            for (key, v) in map.map() {
+                let Some(key) = key.int() else { continue };
+                let colours = v.get(COLOURS).map(Value::list).unwrap_or_default().iter().filter_map(colour).collect();
+                match v.get(PRESETS) {
+                    Some(p) => {
+                        let presets = p.list().iter().map(|x| x.int().unwrap_or(0) as u32).collect();
+                        out.palettes.insert(key as u32, (presets, colours));
+                    }
+                    None => {
+                        out.presets.insert(key as u32, colours);
+                    }
+                }
+            }
+        }
+        (!out.palettes.is_empty()).then_some(out)
+    }
+
+    pub fn len(&self) -> usize {
+        self.palettes.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.palettes.is_empty()
+    }
+
+    /// A main colour of a palette: its own for the variant, then its own
+    /// for all variants, then the variant's preset's. RGB.
+    pub fn colour(&self, palette: u32, variant: u8, layer: u8) -> Option<[u8; 3]> {
+        let (presets, own) = self.palettes.get(&palette)?;
+        let pick = |list: &[Colour], v: u8| list.iter().find(|c| c.name == MAIN && c.layer == layer && c.variant == v && c.argb >> 24 != 0).map(|c| c.argb);
+        let preset = presets.get(variant as usize).and_then(|p| self.presets.get(p));
+        let argb = pick(own, variant)
+            .or_else(|| pick(own, ALL))
+            .or_else(|| preset.and_then(|p| pick(p, variant).or_else(|| pick(p, ALL))))?;
+        Some([(argb >> 16) as u8, (argb >> 8) as u8, argb as u8])
+    }
+
+    /// The hue a garment is drawn with until variants and layers are
+    /// known: variant 0's first layer.
+    pub fn tint(&self, palette: u32) -> Option<[u8; 3]> {
+        self.colour(palette, 0, 0)
+    }
+}
+
+fn colour(v: &Value) -> Option<Colour> {
+    let argb = match v.get(VALUE)? {
+        Value::Float(x) => x.to_bits(),
+        Value::Int(i) => *i as u32,
+        _ => return None,
+    };
+    Some(Colour { name: v.get(NAME)?.int()? as u32, argb, layer: v.get(LAYER)?.int()? as u8, variant: v.get(VARIANT)?.int()? as u8 })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn c(name: u32, argb: u32, layer: u8, variant: u8) -> Colour {
+        Colour { name, argb, layer, variant }
+    }
+
+    #[test]
+    fn own_colours_win_over_the_preset() {
+        let mut p = Palettes::default();
+        p.presets.insert(7, vec![c(MAIN, 0xff00_00ff, 0, ALL)]);
+        p.presets.insert(8, vec![c(MAIN, 0xff00_ff00, 0, ALL)]);
+        p.palettes.insert(1, (vec![7, 8], vec![c(MAIN, 0xffff_0000, 0, 1), c(MAIN, 0x0012_3456, 0, 0)]));
+        // Variant 1 has its own; variant 0's own is transparent, so its preset.
+        assert_eq!(p.colour(1, 1, 0), Some([0xff, 0, 0]));
+        assert_eq!(p.colour(1, 0, 0), Some([0, 0, 0xff]));
+        assert_eq!(p.colour(1, 0, 1), None);
+        assert_eq!(p.colour(2, 0, 0), None);
+    }
+}

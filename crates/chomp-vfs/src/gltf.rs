@@ -135,6 +135,11 @@ pub struct Object<'a> {
     pub joints: Option<&'a [[u16; 8]]>,
 }
 
+fn srgb_to_linear(c: u8) -> f32 {
+    let c = f32::from(c) / 255.;
+    if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+}
+
 fn is_skinned(mesh: &Mesh) -> bool {
     mesh.weights.len() == mesh.positions.len() && mesh.weights.iter().any(|w| w.iter().any(|&x| x != 0))
 }
@@ -329,7 +334,16 @@ pub fn glb_scene(objects: &[Object], skeleton: Option<&[crate::animation::Bone]>
                         pictures.len() - 1
                     })
                 });
-                let color = index.map(|i| format!(",\"pbrMetallicRoughness\":{{\"baseColorTexture\":{{\"index\":{i}}},\"metallicFactor\":0}}")).unwrap_or_default();
+                let tint = object.mesh.materials.get(part.shader as usize).and_then(|m| m.tint);
+                let color = match (index, tint) {
+                    (Some(i), _) => format!(",\"pbrMetallicRoughness\":{{\"baseColorTexture\":{{\"index\":{i}}},\"metallicFactor\":0}}"),
+                    // glTF factors are linear; the tint is sRGB.
+                    (None, Some(rgb)) => {
+                        let [r, g, b] = rgb.map(srgb_to_linear);
+                        format!(",\"pbrMetallicRoughness\":{{\"baseColorFactor\":[{r:.4},{g:.4},{b:.4},1],\"metallicFactor\":0}}")
+                    }
+                    (None, None) => String::new(),
+                };
                 materials.push(format!("{{\"name\":\"shader{}\"{color}}}", part.shader));
                 shaders.push((part.shader, materials.len() - 1));
                 materials.len() - 1

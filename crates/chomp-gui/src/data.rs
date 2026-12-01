@@ -105,12 +105,16 @@ pub struct Library {
     pub bvh: std::collections::HashMap<u32, u32>,
     /// Characters found in the part catalogs, by entry.
     pub characters: chomp_vfs::characters::Characters,
+    /// The strand hair (grooms) of each model that has some, by entry.
+    pub grooms: std::collections::HashMap<u32, Vec<u32>>,
     /// What the game puts together from several entries; each is also an
     /// asset, from `first_assembly` on.
     pub assemblies: Vec<chomp_vfs::assembly::Assembly>,
     pub first_assembly: u32,
     /// Every rig (fragment) and the JOAATs of its bones' names, read once
     /// when a character is first exported.
+    /// The clothing palettes, found when a character is first shown.
+    palettes: std::sync::OnceLock<Option<chomp_vfs::palettes::Palettes>>,
     pub rigs: std::sync::OnceLock<Vec<(u32, std::collections::HashSet<u32>)>>,
     pub captures: usize,
     pub index_ms: f64,
@@ -128,6 +132,21 @@ pub struct Library {
 impl Library {
     pub fn file_path(&self, a: &Asset) -> std::path::PathBuf {
         self.install.root.join(&self.install.archives[a.file as usize])
+    }
+
+    /// The clothing palettes: the PSO whose layout is theirs. It is among
+    /// the biggest, so the biggest are looked at first.
+    pub fn palettes(&self) -> Option<&chomp_vfs::palettes::Palettes> {
+        self.palettes
+            .get_or_init(|| {
+                let mut psos: Vec<&Asset> = self.assets.iter().filter(|a| a.kind == AssetKind::Data && a.format.contains("PSO")).collect();
+                psos.sort_by_key(|a| std::cmp::Reverse(a.size));
+                psos.into_iter().find_map(|a| {
+                    let raw = chomp_vfs::read_stored(&self.file_path(a), a.offset, a.stored).ok()?;
+                    chomp_vfs::palettes::Palettes::parse(&chomp_vfs::decode(&raw, a.size).ok()?)
+                })
+            })
+            .as_ref()
     }
 
     /// The assembly an asset stands for.
@@ -159,7 +178,7 @@ impl Library {
         let archive_labels: Vec<SharedString> = ix.archives.iter().map(|a| a.path.clone().into()).collect();
         let archive_search = archive_labels.iter().map(|path| path.to_lowercase().into_boxed_str()).collect();
         let bvh = bvh_links(&ix);
-        let characters = chomp_vfs::characters::find(&ix);
+        let (characters, grooms) = rayon::join(|| chomp_vfs::characters::find(&ix), || chomp_vfs::groom::links(&ix));
         let (subtitle_files, text_tables) = subtitle_sources(&ix);
         let mut formats = HashMap::new();
         let mut format_search = Vec::new();
@@ -246,7 +265,7 @@ impl Library {
         let mut slots: Vec<Option<Family>> = families.into_iter().map(Some).collect();
         let families = order.iter().map(|&f| slots[f].take().unwrap()).collect();
         let ttdb = chomp_vfs::ttdb::Database::new(&install.root);
-        Self { install, assets, tree, bvh, characters, assemblies, first_assembly, rigs: Default::default(), subtitle_files, text_tables, movie_subtitles: Default::default(), captures: ix.captures, index_ms: ix.millis, indexed, families, archive_search, format_search, ttdb, mod_pictures: Default::default() }
+        Self { install, assets, tree, bvh, characters, grooms, assemblies, first_assembly, palettes: Default::default(), rigs: Default::default(), subtitle_files, text_tables, movie_subtitles: Default::default(), captures: ix.captures, index_ms: ix.millis, indexed, families, archive_search, format_search, ttdb, mod_pictures: Default::default() }
     }
 }
 

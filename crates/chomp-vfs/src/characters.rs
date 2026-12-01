@@ -205,6 +205,11 @@ pub struct Worn {
     pub group: u32,
     /// The regions it hides, per group: bit `b` of the set hides region `b + 1`.
     pub hides: Vec<(u32, [u8; 32])>,
+    /// The colour palette its slot names (see [`crate::palettes`]); 0: none.
+    pub palette: u32,
+    /// Textures its record puts in place of the drawable's own (a skin's
+    /// colour, normals), by hash.
+    pub textures: Vec<u64>,
 }
 
 /// What a slot's record says, in one state.
@@ -214,6 +219,7 @@ struct Record {
     key: u64,
     group: u32,
     hides: Vec<(u32, [u8; 32])>,
+    textures: Vec<u64>,
 }
 
 /// The parts of a composition's default outfit, each once, in order.
@@ -225,7 +231,7 @@ pub fn outfit(data: &[u8]) -> Vec<Worn> {
     doc.structures.entry(MEMBER).or_insert(Structure { size: 8, fields: vec![field(ID, 0, 0x4a, 0, 0), field(STATE, 4, 0x4a, 0, 0)] });
     let Some(root) = doc.root() else { return Vec::new() };
     // Lists of lists of structures of one type, wherever the root keeps them.
-    let mut slots: HashMap<u32, (u32, Vec<Record>, bool)> = HashMap::new();
+    let mut slots: HashMap<u32, (u32, Vec<Record>, bool, u32)> = HashMap::new();
     let mut outfits: Vec<(u32, Vec<(u32, u32)>)> = Vec::new();
     fn walk<'v>(v: &'v Value, out: &mut Vec<&'v Value>) {
         match v {
@@ -251,6 +257,7 @@ pub fn outfit(data: &[u8]) -> Vec<Worn> {
                     .map(|r| Record {
                         state: int(r, RECORD_STATE) as u32,
                         key: r.get(USE).map_or(0, |u| int(u, KEY)),
+                        textures: r.get(USE).map_or_else(Vec::new, |u| TEXTURES.iter().map(|&f| int(u, f)).filter(|&t| t != 0).collect()),
                         group: int(r, GROUP) as u32,
                         hides: r
                             .get(HIDES)
@@ -268,7 +275,7 @@ pub fn outfit(data: &[u8]) -> Vec<Worn> {
                 let first_person = v.get(ATTRIBUTES).map(Value::map).unwrap_or_default().iter().any(|(k, values)| {
                     k.int() == Some(u64::from(IS_FP_ASSET)) && values.list().iter().any(|x| x.int() == Some(u64::from(TRUE)))
                 });
-                slots.insert(int(v, SLOT_ID) as u32, (int(v, OVERRIDES) as u32, records, first_person));
+                slots.insert(int(v, SLOT_ID) as u32, (int(v, OVERRIDES) as u32, records, first_person, int(v, PALETTE) as u32));
             }
             Some(OUTFIT) => outfits.push((int(v, ID) as u32, v.get(MEMBERS).map(Value::list).unwrap_or_default().iter().map(|m| (int(m, ID) as u32, int(m, STATE) as u32)).collect())),
             _ => {}
@@ -292,10 +299,14 @@ pub fn outfit(data: &[u8]) -> Vec<Worn> {
         // overrides gives.
         let mut got = Record::default();
         let mut got_fp = false;
+        let mut palette = 0;
         let mut slot = id;
         for _ in 0..16 {
-            let Some((overrides, records, fp)) = slots.get(&slot) else { break };
+            let Some((overrides, records, fp, pal)) = slots.get(&slot) else { break };
             got_fp |= *fp;
+            if palette == 0 {
+                palette = *pal;
+            }
             if let Some(r) = records.iter().find(|r| r.state == state) {
                 if got.key == 0 {
                     got.key = r.key;
@@ -306,11 +317,14 @@ pub fn outfit(data: &[u8]) -> Vec<Worn> {
                 if got.hides.is_empty() {
                     got.hides = r.hides.clone();
                 }
+                if got.textures.is_empty() {
+                    got.textures = r.textures.clone();
+                }
             }
             slot = *overrides;
         }
         if got.key != 0 && !worn.iter().any(|w| w.key == got.key) {
-            worn.push(Worn { key: got.key, slot: id, state, first_person: got_fp, group: got.group, hides: got.hides });
+            worn.push(Worn { key: got.key, slot: id, state, first_person: got_fp, group: got.group, hides: got.hides, palette, textures: got.textures });
         }
     }
     worn
@@ -337,6 +351,9 @@ const KEY: u32 = 0x41ac_f8eb;
 const GROUP: u32 = 0x1d52_bc91;
 const HIDES: u32 = 0x35ff_19d7;
 const ATTRIBUTES: u32 = 0x12f8_5293;
+const PALETTE: u32 = 0xe13e_baf8;
+/// A record's textures for its drawable: colour, normals, and a third.
+const TEXTURES: [u32; 3] = [0xead7_33fc, 0xd689_b17f, 0x9d10_00d8];
 /// joaat("isfpasset") and joaat("true"), an attribute and its value.
 const IS_FP_ASSET: u32 = 0x8617_a3cf;
 const TRUE: u32 = 0xb2f3_5c25;
