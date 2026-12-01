@@ -174,6 +174,8 @@ pub fn find(ix: &Index) -> Characters {
         if let Some(&c) = i.hash.and_then(|h| by_hash.get(&h)) {
             if i.format.starts_with("resource ") && !is_drawable(&i.format) {
                 out.list[c].compositions.push(k as u32);
+                // Found by its composition too, not only by its parts.
+                out.by_item.entry(k as u32).or_insert(c as u32);
             }
         }
     }

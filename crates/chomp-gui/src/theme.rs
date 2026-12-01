@@ -83,6 +83,7 @@ impl Theme {
             AssetKind::Video => rgb(0xff9a76).into(),
             AssetKind::Data => rgb(0x8ea2ff).into(),
             AssetKind::Archive => self.text_muted,
+            AssetKind::Assembly => rgb(0x7fd4e8).into(),
         }
     }
 }
@@ -96,6 +97,8 @@ pub enum AssetKind {
     Data,
     Archive,
     Animation,
+    /// Several entries the game puts together (a character).
+    Assembly,
 }
 
 impl AssetKind {
@@ -108,6 +111,7 @@ impl AssetKind {
             AssetKind::Video => tr("VIDEO"),
             AssetKind::Data => tr("DATA"),
             AssetKind::Archive => "ARCHIVE",
+            AssetKind::Assembly => tr("ASSEMBLY"),
         }
     }
 
@@ -120,6 +124,7 @@ impl AssetKind {
             AssetKind::Video => "icons/film.svg",
             AssetKind::Data => "icons/doc.svg",
             AssetKind::Archive => "icons/rpf.svg",
+            AssetKind::Assembly => "icons/layers.svg",
         }
     }
 }

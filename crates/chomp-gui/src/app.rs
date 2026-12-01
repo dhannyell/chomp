@@ -928,7 +928,7 @@ struct Preview {
     textures: Option<Arc<Vec<chomp_vfs::texture::Texture>>>,
 }
 
-const KINDS: [AssetKind; 7] = [AssetKind::Texture, AssetKind::Model, AssetKind::Animation, AssetKind::Audio, AssetKind::Video, AssetKind::Data, AssetKind::Archive];
+const KINDS: [AssetKind; 8] = [AssetKind::Texture, AssetKind::Model, AssetKind::Assembly, AssetKind::Animation, AssetKind::Audio, AssetKind::Video, AssetKind::Data, AssetKind::Archive];
 
 /// The query's filter words, "type:texture" and "format:clip-dictionary",
 /// read in either language and written in the interface's.
@@ -968,6 +968,7 @@ fn kind_word(k: AssetKind) -> &'static str {
         AssetKind::Video => tr("video"),
         AssetKind::Data => tr("data"),
         AssetKind::Archive => "archive",
+        AssetKind::Assembly => tr("assembly"),
     }
 }
 
@@ -980,6 +981,7 @@ fn kind_of_word(w: &str) -> Option<AssetKind> {
         "video" | "vídeo" => AssetKind::Video,
         "data" | "dados" => AssetKind::Data,
         "archive" | "rpf" => AssetKind::Archive,
+        "assembly" | "conjunto" => AssetKind::Assembly,
         _ => return None,
     })
 }
@@ -988,7 +990,7 @@ fn kind_of_word(w: &str) -> Option<AssetKind> {
 #[derive(Default)]
 struct Counts {
     /// Per type, in the scope, with the other filters.
-    kinds: [u32; 7],
+    kinds: [u32; 8],
     /// Per format family, in the scope, with the other filters.
     families: Vec<u32>,
     /// Running totals over the archive tree (an archive's subtree is a
@@ -1214,6 +1216,11 @@ impl Chomp {
             self.renderer = None;
             return;
         };
+        // An assembly has no bytes of its own to show.
+        if lib.assembly(id).is_some() {
+            self.renderer = None;
+            return;
+        }
         if is_clip(&lib.assets[id as usize]) {
             // After a pause, so that arrowing past clips loads none of them.
             self.start_animation(Duration::from_millis(150), cx);
@@ -1561,7 +1568,7 @@ impl Chomp {
     /// its own object, on the character's own skeleton when it has one.
     fn export_character_glb(&mut self, cx: &mut Context<Self>) {
         let (Some(id), Some(lib)) = (self.current_id(), self.lib.clone()) else { return };
-        let Some(c) = lib.characters.of(id) else { return };
+        let Some(c) = lib.character_of(id) else { return };
         // The character's rig is looked for when writing (see write_glb).
         let skeleton_id = self.anim_ref[0].or_else(|| crate::animation_playback::human_reference(&lib).map(|x| x.0));
         // Each part's finest drawable is picked when writing.
@@ -3095,6 +3102,9 @@ impl Chomp {
         let box_h = (width * 9. / 16.).clamp(180., 640.);
         let frame = || div().flex_1().min_h(px(160.)).rounded(px(2.)).bg(t.bg_raised).overflow_hidden();
         let note = |text: SharedString, color| frame().p(px(12.)).child(div().text_color(color).text_size(px(12.)).child(text)).into_any_element();
+        if let Some(asm) = id.and_then(|id| self.lib.as_ref()?.assembly(id)) {
+            return note(trf("{} parts · {} compositions. Relations lists them; Export GLB puts them together, as the default outfit wears them.", &[&asm.parts.len(), &asm.plans.len()]).into(), t.text_muted);
+        }
         if self.detail_tab == 0 && !full {
             if let Some(v) = self.video.as_ref().filter(|v| Some(v.id) == id) {
                 return self.video_view(t, v, box_h, false, cx).into_any_element();
@@ -3184,6 +3194,9 @@ impl Chomp {
     }
 
     fn relations_label(&self) -> SharedString {
+        if let Some(asm) = self.current_id().and_then(|id| self.lib.as_ref()?.assembly(id)) {
+            return trf("Relations {}", &[&short_count(asm.parts.len() + asm.plans.len())]).into();
+        }
         match (&self.refs, self.current_id()) {
             (Some(r), Some(id)) => {
                 let n = r.used_by(id).len() + r.uses(id).len();
@@ -3199,9 +3212,10 @@ impl Chomp {
         let frame = div().flex_1().min_h(px(160.)).rounded(px(2.)).bg(t.bg_raised).overflow_hidden();
         let (Some(id), Some(lib)) = (self.current_id(), self.lib.as_ref()) else { return frame.into_any_element() };
         // The model and BVH link comes from the index: it shows without the scan.
+        let assembly = lib.assembly(id);
         let linked: Vec<u32> = lib.bvh.get(&id).copied().into_iter().collect();
         let linked_title = if bvh_ui::is_bvh(&lib.assets[id as usize]) { tr("Linked model") } else { tr("Linked BVH") };
-        let waiting = self.refs.is_none().then(|| if self.refs_busy { tr("Finding the relations between files… (only the first time is slow)") } else { tr("Relations unavailable") });
+        let waiting = (self.refs.is_none() && assembly.is_none()).then(|| if self.refs_busy { tr("Finding the relations between files… (only the first time is slow)") } else { tr("Relations unavailable") });
         let note = |msg: &'static str| div().p(px(12.)).text_size(px(12.)).text_color(t.text_faint).child(msg);
         if let Some(msg) = waiting
             && linked.is_empty()
@@ -3246,8 +3260,9 @@ impl Chomp {
                     .overflow_y_scroll()
                     .pb(px(10.))
                     .children((!linked.is_empty()).then(|| section(linked_title, &linked, "linked", cx)))
+                    .children(assembly.map(|asm| div().flex().flex_col().child(section(tr("Parts"), &asm.parts, "parts", cx)).child(section(tr("Compositions"), &asm.plans, "plans", cx))))
                     .children(waiting.map(note))
-                    .children(self.refs.as_ref().map(|refs| {
+                    .children(self.refs.as_ref().filter(|_| assembly.is_none()).map(|refs| {
                         div().flex().flex_col().child(section(tr("Used by"), refs.used_by(id), "used-by", cx)).child(section(tr("Uses"), refs.uses(id), "uses", cx))
                     })),
             )
@@ -4046,10 +4061,15 @@ fn export_found_characters_from_install() {
     let index = chomp_vfs::index_with_saved_names(&install, &captures);
     let lib = Library::build(install, index);
     let dir = std::path::PathBuf::from(std::env::var_os("CHOMP_VERIFY_DIR").unwrap());
-    println!("{} characters", lib.characters.len());
+    println!("{} characters, {} assemblies", lib.characters.len(), lib.assemblies.len());
     for name in std::env::var("CHOMP_CHARACTERS").unwrap().split(',') {
         let c = lib.characters.list.iter().find(|c| c.name == name).unwrap_or_else(|| panic!("no character {name}"));
         assert!(!c.pool);
+        // Its own row in the search, as an assembly, standing for it.
+        let row = (lib.first_assembly as usize..lib.assets.len()).find(|&k| lib.assets[k].name.as_ref() == name).unwrap_or_else(|| panic!("no assembly {name}")) as u32;
+        assert_eq!(lib.assets[row as usize].kind, AssetKind::Assembly);
+        assert_eq!(lib.character_of(row).map(|x| x.name.as_str()), Some(name));
+        println!("{name}: assembly row {} · {}", lib.assets[row as usize].format, lib.assets[row as usize].dir);
         let parts = character_parts(&lib, c);
         println!("{name}: composition {:?}, {} parts of {} in catalogs", c.compositions.iter().map(|&k| lib.assets[k as usize].format.to_string()).collect::<Vec<_>>(), parts.len(), c.parts.len());
         let all: Vec<Asset> = parts.iter().flat_map(|p| p.0.iter().map(|&l| lib.assets[l as usize].clone())).collect();

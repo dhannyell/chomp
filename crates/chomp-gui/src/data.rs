@@ -105,6 +105,10 @@ pub struct Library {
     pub bvh: std::collections::HashMap<u32, u32>,
     /// Characters found in the part catalogs, by entry.
     pub characters: chomp_vfs::characters::Characters,
+    /// What the game puts together from several entries; each is also an
+    /// asset, from `first_assembly` on.
+    pub assemblies: Vec<chomp_vfs::assembly::Assembly>,
+    pub first_assembly: u32,
     /// Every rig (fragment) and the JOAATs of its bones' names, read once
     /// when a character is first exported.
     pub rigs: std::sync::OnceLock<Vec<(u32, std::collections::HashSet<u32>)>>,
@@ -124,6 +128,19 @@ pub struct Library {
 impl Library {
     pub fn file_path(&self, a: &Asset) -> std::path::PathBuf {
         self.install.root.join(&self.install.archives[a.file as usize])
+    }
+
+    /// The assembly an asset stands for.
+    pub fn assembly(&self, id: u32) -> Option<&chomp_vfs::assembly::Assembly> {
+        self.assemblies.get(id.checked_sub(self.first_assembly)? as usize)
+    }
+
+    /// The character an entry is a part, a composition or the assembly of.
+    pub fn character_of(&self, id: u32) -> Option<&chomp_vfs::characters::Character> {
+        match self.assembly(id).map(|a| a.source) {
+            Some(chomp_vfs::assembly::Source::Character(c)) => self.characters.list.get(c as usize),
+            None => self.characters.of(id),
+        }
     }
 
     pub fn matches_words(&self, asset: &Asset, words: &[String]) -> bool {
@@ -175,6 +192,32 @@ impl Library {
                 }
             })
             .collect::<Vec<_>>();
+        // Each assembly is a row of its own, filed beside its anchor entry.
+        let mut assemblies = chomp_vfs::assembly::find(&characters);
+        assemblies.retain(|a| a.anchor().is_some_and(|k| (k as usize) < assets.len()));
+        let first_assembly = assets.len() as u32;
+        for a in &assemblies {
+            let Some(anchor) = a.anchor().and_then(|k| assets.get(k as usize)) else { continue };
+            let label = format!("assembly · {}", a.kind());
+            let (format, format_id) = formats.entry(label).or_insert_with_key(|label| {
+                let translated = crate::i18n::tr_label_in(crate::i18n::Lang::Pt, label);
+                let id = format_search.len() as u32;
+                format_search.push(format!("{label} {translated}").to_lowercase().into_boxed_str());
+                (SharedString::from(label.clone()), id)
+            });
+            let lower = a.name.to_lowercase();
+            let row = Asset {
+                name: a.name.clone().into(),
+                lower_name: (lower != a.name).then(|| lower.into_boxed_str()),
+                format_id: *format_id,
+                format: format.clone(),
+                kind: AssetKind::Assembly,
+                family: 0,
+                modified: false,
+                ..anchor.clone()
+            };
+            assets.push(row);
+        }
         // Families: one name per distinct format, counted, most common first.
         let mut by_format: std::collections::HashMap<SharedString, usize> = Default::default();
         let mut by_name: std::collections::HashMap<String, usize> = Default::default();
@@ -203,7 +246,7 @@ impl Library {
         let mut slots: Vec<Option<Family>> = families.into_iter().map(Some).collect();
         let families = order.iter().map(|&f| slots[f].take().unwrap()).collect();
         let ttdb = chomp_vfs::ttdb::Database::new(&install.root);
-        Self { install, assets, tree, bvh, characters, rigs: Default::default(), subtitle_files, text_tables, movie_subtitles: Default::default(), captures: ix.captures, index_ms: ix.millis, indexed, families, archive_search, format_search, ttdb, mod_pictures: Default::default() }
+        Self { install, assets, tree, bvh, characters, assemblies, first_assembly, rigs: Default::default(), subtitle_files, text_tables, movie_subtitles: Default::default(), captures: ix.captures, index_ms: ix.millis, indexed, families, archive_search, format_search, ttdb, mod_pictures: Default::default() }
     }
 }
 

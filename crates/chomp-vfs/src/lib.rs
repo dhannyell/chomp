@@ -5,6 +5,7 @@
 //! Signed archive indexes can be supplied as captures or decrypted using
 //! cipher material read from the user's local executable.
 pub mod animation;
+pub mod assembly;
 pub mod awc;
 pub mod bvh;
 pub mod characters;

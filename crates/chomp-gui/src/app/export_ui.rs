@@ -112,12 +112,13 @@ impl Chomp {
             if count > 1 {
                 out.push((Choice::AssembledGlb, trf("GLB assembly ({} pieces)", &[&count]).into()));
             }
-            if let Some(c) = id.zip(self.lib.as_ref()).and_then(|(id, lib)| lib.characters.of(id)).filter(|c| !c.pool) {
-                out.push((Choice::CharacterGlb, trf("Character {} as GLB", &[&c.name]).into()));
-            }
             if !self.glb_pieces.is_empty() {
                 out.push((Choice::ClearGlbPieces, tr("Clear GLB assembly").into()));
             }
+        }
+        // From any of a character's parts, or its composition.
+        if let Some(c) = id.zip(self.lib.as_ref()).and_then(|(id, lib)| lib.character_of(id)).filter(|c| !c.pool) {
+            out.push((Choice::CharacterGlb, trf("Character {} as GLB", &[&c.name]).into()));
         }
         if let Some(bank) = self.sounds.as_ref().filter(|s| Some(s.id) == id).and_then(|s| s.bank.as_ref()) {
             let shown = self.sounds.as_ref().and_then(|s| bank.sounds.get(s.index));
@@ -173,6 +174,8 @@ impl Chomp {
         let choices = self.export_choices();
         let id = self.current_id();
         let hover = t.accent_hover;
+        let assembly = self.current().is_some_and(|a| a.kind == AssetKind::Assembly);
+        let choices = if assembly { Vec::new() } else { choices };
         let open = !choices.is_empty() && id.is_some() && self.export_menu == id;
         let mut button = div()
             .id("export")
@@ -202,10 +205,20 @@ impl Chomp {
                     .when(fill, |d| d.flex_1())
                     .cursor_pointer()
                     .hover(move |s| s.bg(hover))
-                    .child(ui::display(t, if self.extract_asks { tr("Export…") } else { tr("Export") }, 15.))
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    .child(ui::display(t, match (assembly, self.extract_asks) {
+                        (true, true) => tr("Export GLB…"),
+                        (true, false) => tr("Export GLB"),
+                        (false, true) => tr("Export…"),
+                        (false, false) => tr("Export"),
+                    }, 15.))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.export_menu = None;
-                        this.extract(cx);
+                        // An assembly has no bytes of its own: it is exported put together.
+                        if assembly {
+                            this.export_character_glb(cx);
+                        } else {
+                            this.extract(cx);
+                        }
                     })),
             );
         if choices.is_empty() {
