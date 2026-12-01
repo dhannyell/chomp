@@ -105,6 +105,8 @@ pub struct Library {
     pub bvh: std::collections::HashMap<u32, u32>,
     /// Characters found in the part catalogs, by entry.
     pub characters: chomp_vfs::characters::Characters,
+    /// Vehicles found in the category catalogs.
+    pub vehicles: Vec<chomp_vfs::vehicles::Vehicle>,
     /// The strand hair (grooms) of each model that has some, by entry.
     pub grooms: std::collections::HashMap<u32, Vec<u32>>,
     /// What the game puts together from several entries; each is also an
@@ -158,6 +160,7 @@ impl Library {
     pub fn character_of(&self, id: u32) -> Option<&chomp_vfs::characters::Character> {
         match self.assembly(id).map(|a| a.source) {
             Some(chomp_vfs::assembly::Source::Character(c)) => self.characters.list.get(c as usize),
+            Some(chomp_vfs::assembly::Source::Vehicle(_)) => None,
             None => self.characters.of(id),
         }
     }
@@ -178,7 +181,7 @@ impl Library {
         let archive_labels: Vec<SharedString> = ix.archives.iter().map(|a| a.path.clone().into()).collect();
         let archive_search = archive_labels.iter().map(|path| path.to_lowercase().into_boxed_str()).collect();
         let bvh = bvh_links(&ix);
-        let (characters, grooms) = rayon::join(|| chomp_vfs::characters::find(&ix), || chomp_vfs::groom::links(&ix));
+        let ((characters, grooms), vehicles) = rayon::join(|| rayon::join(|| chomp_vfs::characters::find(&ix), || chomp_vfs::groom::links(&ix)), || chomp_vfs::vehicles::find(&ix));
         let (subtitle_files, text_tables) = subtitle_sources(&ix);
         let mut formats = HashMap::new();
         let mut format_search = Vec::new();
@@ -212,7 +215,7 @@ impl Library {
             })
             .collect::<Vec<_>>();
         // Each assembly is a row of its own, filed beside its anchor entry.
-        let mut assemblies = chomp_vfs::assembly::find(&characters);
+        let mut assemblies = chomp_vfs::assembly::find(&characters, &vehicles);
         assemblies.retain(|a| a.anchor().is_some_and(|k| (k as usize) < assets.len()));
         let first_assembly = assets.len() as u32;
         for a in &assemblies {
@@ -265,7 +268,7 @@ impl Library {
         let mut slots: Vec<Option<Family>> = families.into_iter().map(Some).collect();
         let families = order.iter().map(|&f| slots[f].take().unwrap()).collect();
         let ttdb = chomp_vfs::ttdb::Database::new(&install.root);
-        Self { install, assets, tree, bvh, characters, grooms, assemblies, first_assembly, palettes: Default::default(), rigs: Default::default(), subtitle_files, text_tables, movie_subtitles: Default::default(), captures: ix.captures, index_ms: ix.millis, indexed, families, archive_search, format_search, ttdb, mod_pictures: Default::default() }
+        Self { install, assets, tree, bvh, characters, vehicles, grooms, assemblies, first_assembly, palettes: Default::default(), rigs: Default::default(), subtitle_files, text_tables, movie_subtitles: Default::default(), captures: ix.captures, index_ms: ix.millis, indexed, families, archive_search, format_search, ttdb, mod_pictures: Default::default() }
     }
 }
 

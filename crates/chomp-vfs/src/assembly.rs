@@ -1,14 +1,18 @@
 //! Things the game builds from several entries: a character from its parts,
-//! later others. Each assembly names its parts and the entries that say how
-//! they go together, all found in the game's own data.
+//! a vehicle from its body (its wheels and parts come later). Each assembly
+//! names its parts and the entries that say how they go together, all found
+//! in the game's own data.
 
 use crate::characters::Characters;
+use crate::vehicles::Vehicle;
 
 /// Where an assembly comes from, and so how it is put together.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Source {
     /// A character of the part catalogs, by its index in their list.
     Character(u32),
+    /// A vehicle of the category catalogs, by its index in their list.
+    Vehicle(u32),
 }
 
 #[derive(Debug, Clone)]
@@ -26,17 +30,22 @@ impl Assembly {
     pub fn kind(&self) -> &'static str {
         match self.source {
             Source::Character(_) => "character",
+            Source::Vehicle(_) => "vehicle",
         }
     }
 
-    /// The entry it is filed beside: its first plan, else its first part.
+    /// The entry it is filed beside: a character's first plan, else its
+    /// first part (a vehicle's body).
     pub fn anchor(&self) -> Option<u32> {
-        self.plans.first().or(self.parts.first()).copied()
+        match self.source {
+            Source::Character(_) => self.plans.first().or(self.parts.first()).copied(),
+            Source::Vehicle(_) => self.parts.first().copied(),
+        }
     }
 }
 
 /// Every assembly the sources describe, by name.
-pub fn find(characters: &Characters) -> Vec<Assembly> {
+pub fn find(characters: &Characters, vehicles: &[Vehicle]) -> Vec<Assembly> {
     let mut out: Vec<Assembly> = characters
         .list
         .iter()
@@ -48,6 +57,12 @@ pub fn find(characters: &Characters) -> Vec<Assembly> {
             parts: c.parts.iter().filter_map(|p| p.lods.first().copied()).collect(),
             plans: c.compositions.clone(),
         })
+        .chain(vehicles.iter().enumerate().map(|(k, v)| Assembly {
+            name: v.name.clone(),
+            source: Source::Vehicle(k as u32),
+            parts: v.lods.first().copied().into_iter().collect(),
+            plans: vec![v.catalog],
+        }))
         .filter(|a| a.anchor().is_some())
         .collect();
     out.sort_by(|a, b| a.name.cmp(&b.name));

@@ -160,7 +160,9 @@ fn scalar_size(kind: u8) -> Option<usize> {
         0x01 | 0x11 => 1,
         0x14 => 2,
         0x15 | 0x21 | 0x4a | 0x4d | 0x62 => 4,
-        0x16 | 0x4f => 8,
+        0x07 | 0x16 | 0x4f => 8,
+        0x13 => 4,
+        0x17 | 0x34 => 16,
         0x52 | 0x5c | 0x75 => 16,
         0x71 => 0x18,
         _ => return None,
@@ -340,7 +342,16 @@ impl<'a> Document<'a> {
             0x21 | 0x4a | 0x4d | 0x62 => Value::Int(u32_at(d, at)? as u64),
             0x16 | 0x4f => Value::Int(u64_at(d, at)?),
             0x15 => Value::Float(f32::from_bits(u32_at(d, at)?)),
-            0x65 => Value::Bytes(d.get(at..at + self.size(&f))?.to_vec()),
+            // Bit sets, and vectors and pairs this reader keeps as bytes.
+            0x13 | 0x17 | 0x34 | 0x65 => Value::Bytes(d.get(at..at + self.size(&f))?.to_vec()),
+            // A pointer to a structure, whose type is its block's.
+            0x07 => match u64_at(d, at)? {
+                0 => Value::List(Vec::new()),
+                p => {
+                    let (kind, _, _) = *self.blocks.get(((p & 0xfff) as usize).checked_sub(1)?)?;
+                    self.structure(kind, self.pointer(p)?, depth)
+                }
+            },
             0x05 => self.structure(f.reference, at, depth),
             0x5c => self.list(fields, f.aux as usize, self.pointer(u64_at(d, at + 8)?), u32_at(d, at)? as usize, depth)?,
             0x52 => self.list(fields, f.aux as usize, self.pointer(u64_at(d, at)?), u16_at(d, at + 8)? as usize, depth)?,

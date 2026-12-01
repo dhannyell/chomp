@@ -1575,6 +1575,16 @@ impl Chomp {
     /// its own object, on the character's own skeleton when it has one.
     fn export_character_glb(&mut self, cx: &mut Context<Self>) {
         let (Some(id), Some(lib)) = (self.current_id(), self.lib.clone()) else { return };
+        // A vehicle: its body, named after it.
+        if let Some(asm) = lib.assembly(id).filter(|a| matches!(a.source, chomp_vfs::assembly::Source::Vehicle(_))) {
+            let pieces: Vec<Asset> = asm.parts.iter().filter_map(|&k| lib.assets.get(k as usize).cloned()).collect();
+            let Some(mut named) = pieces.first().cloned() else { return };
+            named.name = asm.name.clone().into();
+            let a = lib.assets[id as usize].clone();
+            let file = format!("{}.glb", asm.name);
+            self.save_as(&a, file, cx, move |_, dest, cx| Self::write_glb(lib, named, pieces, None, None, None, dest, cx));
+            return;
+        }
         let Some(c) = lib.character_of(id) else { return };
         // The character's rig is looked for when writing (see write_glb).
         let skeleton_id = self.anim_ref[0].or_else(|| crate::animation_playback::human_reference(&lib).map(|x| x.0));
@@ -3114,6 +3124,9 @@ impl Chomp {
             if let Some(m) = self.model.as_ref().filter(|m| Some(m.id) == id && self.detail_tab == 0) {
                 return self.model_view(t, m, cx);
             }
+            if matches!(asm.source, chomp_vfs::assembly::Source::Vehicle(_)) {
+                return note(tr("A vehicle's body, from its category's catalog. Relations lists both; Export GLB saves the body. Wheels and parts are not placed yet.").into(), t.text_muted);
+            }
             return note(trf("{} parts · {} compositions. Relations lists them; Export GLB puts them together, as the default outfit wears them.", &[&asm.parts.len(), &asm.plans.len()]).into(), t.text_muted);
         }
         if self.detail_tab == 0 && !full {
@@ -3916,9 +3929,15 @@ fn shown_mesh(data: &[u8], size: usize, drawable: usize, look: &Look, among_othe
 }
 
 /// An assembly put together as one model, in its parts' shared space: a
-/// character in its default outfit.
+/// character in its default outfit, a vehicle's body.
 fn load_assembly(lib: &Library, asm: &chomp_vfs::assembly::Assembly) -> Result<(chomp_render::Model, Vec<ModelTex>), String> {
-    let chomp_vfs::assembly::Source::Character(c) = asm.source;
+    let c = match asm.source {
+        chomp_vfs::assembly::Source::Character(c) => c,
+        chomp_vfs::assembly::Source::Vehicle(v) => {
+            let body = lib.vehicles.get(v as usize).and_then(|v| v.lods.first()).and_then(|&k| lib.assets.get(k as usize)).ok_or("Vehicle not found")?;
+            return load_model(lib, body);
+        }
+    };
     let c = lib.characters.list.get(c as usize).ok_or("Character not found")?;
     let parts = character_parts(lib, c);
     let all: Vec<Asset> = parts.iter().flat_map(|p| p.0.iter().filter_map(|&l| lib.assets.get(l as usize).cloned())).collect();
@@ -4101,6 +4120,37 @@ fn export_character_glb_from_install() {
         }).expect("no texture could be embedded from this installation");
         println!("Separate texture validation: {}", asset.name);
         std::fs::write(std::path::PathBuf::from(file).with_extension("textured.glb"), glb).unwrap();
+    }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires a local game installation and output folder"]
+fn export_found_vehicles_from_install() {
+    // CHOMP_VEHICLES: names to export, separated by commas;
+    // CHOMP_VERIFY_DIR: where the .glb files go.
+    let mut install = chomp_vfs::open_install(std::env::var_os("CHOMP_GAME_ROOT").unwrap()).unwrap();
+    install.archives.retain(|path| path.to_string_lossy().eq_ignore_ascii_case("levels.rpf"));
+    let captures = chomp_vfs::Captures::load(&chomp_vfs::Captures::default_dirs());
+    let index = chomp_vfs::index_with_saved_names(&install, &captures);
+    let lib = Library::build(install, index);
+    let dir = std::path::PathBuf::from(std::env::var_os("CHOMP_VERIFY_DIR").unwrap());
+    println!("{} vehicles, {} assemblies", lib.vehicles.len(), lib.assemblies.len());
+    assert!(lib.vehicles.iter().all(|v| !v.lods.is_empty()));
+    println!("{} with wheels", lib.vehicles.iter().filter(|v| !v.wheels.is_empty()).count());
+    for name in std::env::var("CHOMP_VEHICLES").unwrap().split(',') {
+        let row = (lib.first_assembly as usize..lib.assets.len()).find(|&k| lib.assets[k].name.as_ref() == name).unwrap_or_else(|| panic!("no assembly {name}")) as u32;
+        let asm = lib.assembly(row).unwrap();
+        assert_eq!(asm.kind(), "vehicle");
+        let body = &lib.assets[asm.parts[0] as usize];
+        println!("{name}: {} · {} ({}), catalog {}", lib.assets[row as usize].format, body.name, body.dir, lib.assets[asm.plans[0] as usize].name);
+        let (model, _) = load_assembly(&lib, asm).unwrap();
+        assert!(!model.indices.is_empty());
+        println!("{name}: {} vertices, {} triangles, {} parts", model.positions.len(), model.indices.len() / 3, model.parts.len());
+        let (glb, _) = encode_glb(&lib, name, std::slice::from_ref(body), None, false, &[], None).unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(format!("{name}.glb")), &glb).unwrap();
+        println!("{name}: GLB {} bytes", glb.len());
     }
 }
 
