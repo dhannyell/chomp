@@ -157,8 +157,17 @@ pub fn grow(groom: &Groom, per_guide: usize) -> Vec<Strand> {
         return out;
     }
     for (i, g) in s.iter().enumerate() {
-        let mut near: Vec<(f32, usize)> = s.iter().enumerate().filter(|(j, _)| *j != i).map(|(j, o)| (dist(g.points[0], o.points[0]), j)).collect();
-        near.sort_by(|a, b| a.0.total_cmp(&b.0));
+        // The two nearest roots.
+        let mut near = [(f32::MAX, 0usize); 2];
+        for (j, o) in s.iter().enumerate().filter(|(j, _)| *j != i) {
+            let d = dist(g.points[0], o.points[0]);
+            if d < near[1].0 {
+                near[1] = (d, j);
+                if d < near[0].0 {
+                    near.swap(0, 1);
+                }
+            }
+        }
         let (a, b) = (&s[near[0].1], &s[near[1].1]);
         for k in 0..per_guide {
             let r1 = noise(i as u32, 2 * k as u32).sqrt();
@@ -172,12 +181,41 @@ pub fn grow(groom: &Groom, per_guide: usize) -> Vec<Strand> {
     out
 }
 
-/// Strands as flat ribbons `width` wide, lying across the direction away
-/// from `centre` (the head's middle), so they face out; one material with
-/// the colour `tint`.
-pub fn ribbons(strands: &[Strand], centre: [f32; 3], width: f32, tint: [u8; 3]) -> mesh::Mesh {
+impl Strand {
+    /// The strand with at most `segments` segments, its points spread evenly
+    /// along it.
+    pub fn resampled(&self, segments: usize) -> Strand {
+        let p = &self.points;
+        if p.len() <= segments + 1 || segments == 0 {
+            return self.clone();
+        }
+        let mut along = vec![0.0f32; p.len()];
+        for k in 1..p.len() {
+            along[k] = along[k - 1] + dist(p[k - 1], p[k]);
+        }
+        let total = along[p.len() - 1];
+        let mut k = 0;
+        let points = (0..=segments)
+            .map(|i| {
+                let at = total * i as f32 / segments as f32;
+                while k + 2 < p.len() && along[k + 1] < at {
+                    k += 1;
+                }
+                let span = (along[k + 1] - along[k]).max(1e-9);
+                let t = ((at - along[k]) / span).clamp(0.0, 1.0);
+                [0, 1, 2].map(|c| p[k][c] + t * (p[k + 1][c] - p[k][c]))
+            })
+            .collect();
+        Strand { points }
+    }
+}
+
+/// Strands as flat ribbons `width` wide, each lying across the direction
+/// away from its group's centre (the middle of a head, an arm), so they face
+/// out; one material with the colour `tint`.
+pub fn ribbons(groups: &[(Vec<Strand>, [f32; 3])], width: f32, tint: [u8; 3]) -> mesh::Mesh {
     let mut m = mesh::Mesh::default();
-    for s in strands {
+    for (s, centre) in groups.iter().flat_map(|(g, c)| g.iter().map(move |s| (s, *c))) {
         let n = s.points.len();
         if n < 2 {
             continue;
@@ -253,8 +291,10 @@ mod tests {
         assert_eq!(g.strands.len(), 2);
         assert_eq!(g.strands[0].points, vec![[0.0, 0.0, 0.5], [0.0, 0.0, f16(0x37d7)]]);
         assert_eq!(g.strands[1].points.len(), 3);
-        let m = ribbons(&g.strands, [0.0, 1.0, 0.0], 0.01, [1, 2, 3]);
+        let m = ribbons(&[(g.strands.clone(), [0.0, 1.0, 0.0])], 0.01, [1, 2, 3]);
         assert_eq!(m.positions.len(), 10);
         assert_eq!(m.indices.len(), 18);
+        let long = Strand { points: (0..9).map(|k| [0.0, 0.0, k as f32]).collect() };
+        assert_eq!(long.resampled(4).points, (0..5).map(|k| [0.0, 0.0, 2.0 * k as f32]).collect::<Vec<_>>());
     }
 }

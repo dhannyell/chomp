@@ -3938,8 +3938,12 @@ fn load_assembly(lib: &Library, asm: &chomp_vfs::assembly::Assembly) -> Result<(
     if meshes.is_empty() {
         return Err(tr("No part could be read").into());
     }
-    meshes.extend(hair_mesh(lib, &character_grooms(lib, &parts)));
-    Ok(render_model(lib, chomp_vfs::gltf::assemble(meshes)?))
+    let mut m = chomp_vfs::gltf::assemble(meshes)?;
+    // Hair shares no surface with anything: put after, not assembled.
+    if let Some(hair) = hair_mesh(lib, &character_grooms(lib, &parts)) {
+        append(&mut m, hair);
+    }
+    Ok(render_model(lib, m))
 }
 
 /// The .glb of `pieces` (one asset, or those picked for an assembly) and how
@@ -4265,8 +4269,10 @@ fn skin_fallback(lib: &Library, mut parts: Vec<(Vec<u32>, Look)>) -> Vec<(Vec<u3
 /// About how many hair strands a character is drawn with, all its grooms
 /// together, how wide one is and the colour hair is given (the game's
 /// own is not known yet).
-const HAIR_STRANDS: usize = 16_000;
-const HAIR_WIDTH: f32 = 0.0012;
+const HAIR_STRANDS: usize = 25_000;
+const HAIR_WIDTH: f32 = 0.0016;
+/// Segments a strand is drawn with, at most.
+const HAIR_SEGMENTS: usize = 12;
 const HAIR_COLOUR: [u8; 3] = [0x3a, 0x2a, 0x1f];
 
 /// The strand hair (grooms) of a character's parts: for each part, that of
@@ -4293,17 +4299,36 @@ fn hair_mesh(lib: &Library, grooms: &[u32]) -> Option<chomp_vfs::mesh::Mesh> {
     if guides == 0 {
         return None;
     }
-    let per_guide = (HAIR_STRANDS / guides).saturating_sub(1).min(12);
-    let meshes: Vec<chomp_vfs::mesh::Mesh> = read
+    let per_guide = (HAIR_STRANDS / guides).saturating_sub(1).min(40);
+    let groups: Vec<(Vec<groom::Strand>, [f32; 3])> = read
         .iter()
-        .filter_map(|g| {
+        .map(|g| {
             let roots: Vec<[f32; 3]> = g.strands.iter().filter_map(|s| s.points.first().copied()).collect();
             let centre = [0, 1, 2].map(|c| roots.iter().map(|p| p[c]).sum::<f32>() / roots.len().max(1) as f32);
-            let mesh = groom::ribbons(&groom::grow(g, per_guide), centre, HAIR_WIDTH, HAIR_COLOUR);
-            (!mesh.indices.is_empty()).then_some(mesh)
+            let short = groom::Groom { strands: g.strands.iter().map(|s| s.resampled(HAIR_SEGMENTS)).collect() };
+            (groom::grow(&short, per_guide), centre)
         })
         .collect();
-    chomp_vfs::gltf::assemble(meshes).ok().filter(|m| !m.indices.is_empty())
+    Some(groom::ribbons(&groups, HAIR_WIDTH, HAIR_COLOUR)).filter(|m| !m.indices.is_empty())
+}
+
+/// `other`'s geometry and materials added to `m`'s.
+fn append(m: &mut chomp_vfs::mesh::Mesh, other: chomp_vfs::mesh::Mesh) {
+    let base = m.positions.len() as u32;
+    let start = m.indices.len() as u32;
+    let shader = m.materials.len() as u16;
+    m.positions.extend(other.positions);
+    m.normals.extend(other.normals);
+    m.uvs.extend(other.uvs);
+    for (set, more) in m.uv_sets.iter_mut().zip(other.uv_sets) {
+        set.extend(more);
+    }
+    m.joints.extend(other.joints);
+    m.weights.extend(other.weights);
+    m.regions.extend(other.regions);
+    m.indices.extend(other.indices.iter().map(|i| i + base));
+    m.parts.extend(other.parts.into_iter().map(|p| chomp_vfs::mesh::Part { start: p.start + start, shader: p.shader + shader, ..p }));
+    m.materials.extend(other.materials);
 }
 
 /// Of each run of `groups` pieces (one part's levels of detail), the one

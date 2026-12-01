@@ -23,6 +23,10 @@ opt-level = 3
 [profile.dev.package.chomp-gui]
 opt-level = 2
 
+# Decoding (meshes, hair, textures) is too slow to use unoptimised.
+[profile.dev.package.chomp-vfs]
+opt-level = 2
+
 [profile.dist]
 inherits = "release"
 debug = false
