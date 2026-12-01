@@ -1,8 +1,8 @@
 //! The mod screen, and replacing a model's textures from the 3D view.
 
-use gpui::{ClickEvent, Context, Div, div, img, prelude::*, px};
+use gpui::{AnyElement, ClickEvent, Context, div, img, prelude::*, px, uniform_list};
 
-use super::{Chomp, ModelTex, ModelView, empty};
+use super::{Chomp, ModelTex, ModelView, Pane, empty};
 use crate::i18n::{group, tr, tr_error, trf};
 use crate::mods;
 use crate::theme::Theme;
@@ -172,58 +172,75 @@ impl Chomp {
         .detach();
     }
 
-    /// The model's textures under the 3D view: pick one, save it, replace it.
-    pub(super) fn model_textures(&self, t: &Theme, m: &ModelView, cx: &mut Context<Self>) -> Div {
+    /// The model's textures under the 3D view, in a list whose height drags:
+    /// pick one, save it, replace it.
+    pub(super) fn model_textures(&self, t: &Theme, m: &ModelView, cx: &mut Context<Self>) -> Vec<AnyElement> {
         if m.textures.is_empty() {
-            return div();
+            return Vec::new();
         }
-        let rows = m.textures.iter().enumerate().map(|(k, tx)| {
-            let on = k == m.tex_sel;
-            let replaced = self.modpack.get(tx.hash).is_some();
-            let (a, b, hash) = (tx.clone(), tx.clone(), tx.hash);
-            div()
-                .id(("model-tex", k))
-                .flex()
-                .items_center()
-                .gap(px(8.))
-                .px(px(8.))
-                .py(px(4.))
-                .rounded(px(2.))
-                .when(on, |d| d.bg(t.bg_raised))
-                .cursor_pointer()
-                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    if let Some(m) = this.model.as_mut() {
-                        m.tex_sel = k;
-                    }
-                    cx.notify();
-                }))
-                .child(div().w(px(8.)).h(px(8.)).rounded(px(4.)).flex_none().bg(if tx.color { t.accent } else { t.border }))
-                .child(
-                    ui::mono(t, format!("{:016x} · {}x{} · {}", tx.hash, tx.width, tx.height, tx.format))
-                        .flex_1()
-                        .min_w_0()
-                        .text_size(px(11.))
-                        .text_color(if tx.readable { t.text_muted } else { t.text_faint })
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_ellipsis(),
-                )
-                .children(replaced.then(|| ui::tag(t, tr("Replaced"), t.accent)))
-                .when(on, |d| {
-                    d.child(ui::button(t, ("model-tex-png", k), tr("PNG…"), Variant::Ghost).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.export_model_texture(a.clone(), cx))))
-                        .child(if replaced {
-                            ui::button(t, ("model-tex-revert", k), tr("Revert"), Variant::Ghost).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.revert_texture(hash, cx)))
-                        } else {
-                            ui::button(t, ("model-tex-replace", k), tr("Replace…"), Variant::Secondary).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.replace_texture(b.clone(), cx)))
-                        })
-                })
-        });
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(2.))
-            .child(div().text_size(px(11.)).text_color(t.text_faint).mb(px(2.)).child(trf("Textures · {}", &[&m.textures.len().to_string()])))
-            .children(rows)
+        let theme = t.clone();
+        let list = uniform_list(
+            "model-textures",
+            m.textures.len(),
+            cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
+                let t = &theme;
+                let Some(m) = this.model.as_ref() else { return Vec::new() };
+                range
+                    .filter_map(|k| {
+                        let tx = m.textures.get(k)?;
+                        let on = k == m.tex_sel;
+                        let replaced = this.modpack.get(tx.hash).is_some();
+                        let (a, b, hash) = (tx.clone(), tx.clone(), tx.hash);
+                        Some(
+                            div()
+                                .id(("model-tex", k))
+                                .flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .h(px(36.))
+                                .px(px(8.))
+                                .rounded(px(2.))
+                                .when(on, |d| d.bg(t.bg_raised))
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                    if let Some(m) = this.model.as_mut() {
+                                        m.tex_sel = k;
+                                    }
+                                    cx.notify();
+                                }))
+                                .child(div().w(px(8.)).h(px(8.)).rounded(px(4.)).flex_none().bg(if tx.color { t.accent } else { t.border }))
+                                .child(
+                                    ui::mono(t, format!("{:016x} · {}x{} · {}", tx.hash, tx.width, tx.height, tx.format))
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_size(px(11.))
+                                        .text_color(if tx.readable { t.text_muted } else { t.text_faint })
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_ellipsis(),
+                                )
+                                .children(replaced.then(|| ui::tag(t, tr("Replaced"), t.accent)))
+                                .when(on, |d| {
+                                    d.child(ui::button(t, ("model-tex-png", k), tr("PNG…"), Variant::Ghost).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.export_model_texture(a.clone(), cx))))
+                                        .child(if replaced {
+                                            ui::button(t, ("model-tex-revert", k), tr("Revert"), Variant::Ghost).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.revert_texture(hash, cx)))
+                                        } else {
+                                            ui::button(t, ("model-tex-replace", k), tr("Replace…"), Variant::Secondary).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.replace_texture(b.clone(), cx)))
+                                        })
+                                }),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            }),
+        )
+        .track_scroll(self.model_textures_scroll.clone())
+        .size_full()
+        .p(px(4.))
+        .pr(px(12.));
+        let title = div().text_size(px(11.)).text_color(t.text_faint).child(trf("Textures · {}", &[&m.textures.len().to_string()])).into_any_element();
+        // Five rows until dragged: the model matters more.
+        let [edge, body] = self.pane(t, Pane::ModelTextures, Some(190.), list, cx);
+        vec![edge, title, body]
     }
 
     /// The mod being made: what it replaces, and building it.

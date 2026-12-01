@@ -355,6 +355,7 @@ static PT: &[(&str, &str)] = &[
     ("Export GLB…", "Exportar GLB…"),
     ("Parts", "Partes"),
     ("Compositions", "Composições"),
+    ("No part could be read", "Nenhuma parte pôde ser lida"),
     ("{} parts · {} compositions. Relations lists them; Export GLB puts them together, as the default outfit wears them.", "{} partes · {} composições. Relações lista cada uma; Exportar GLB monta o conjunto, com a roupa padrão."),
     ("Export as", "Exportar como"),
     ("{} file", "Arquivo {}"),

@@ -109,6 +109,8 @@ enum Pane {
     Tracks,
     /// A dictionary's textures.
     Textures,
+    /// The textures a model in the 3D view uses.
+    ModelTextures,
 }
 
 impl Pane {
@@ -117,6 +119,7 @@ impl Pane {
         match self {
             Pane::Tracks => "tracks",
             Pane::Textures => "textures",
+            Pane::ModelTextures => "model-textures",
         }
     }
 }
@@ -226,10 +229,11 @@ pub struct Chomp {
     sounds: Option<Sounds>,
     tracks_scroll: UniformListScrollHandle,
     textures_scroll: UniformListScrollHandle,
+    model_textures_scroll: UniformListScrollHandle,
     /// The heights the user dragged the viewers' lists to, and where each
     /// list was last painted.
-    pane_h: [Option<f32>; 2],
-    pane_box: [Rc<Cell<Bounds<Pixels>>>; 2],
+    pane_h: [Option<f32>; 3],
+    pane_box: [Rc<Cell<Bounds<Pixels>>>; 3],
     /// The selected model's 3D view, and the GPU thread that draws it
     /// (started on the first model, kept for the next ones).
     model: Option<ModelView>,
@@ -343,7 +347,8 @@ impl Chomp {
             sounds: None,
             tracks_scroll: UniformListScrollHandle::new(),
             textures_scroll: UniformListScrollHandle::new(),
-            pane_h: [Pane::Tracks, Pane::Textures].map(|p| settings::height(p.name())),
+            model_textures_scroll: UniformListScrollHandle::new(),
+            pane_h: [Pane::Tracks, Pane::Textures, Pane::ModelTextures].map(|p| settings::height(p.name())),
             pane_box: Default::default(),
             model: None,
             renderer: None,
@@ -756,6 +761,7 @@ impl Chomp {
             Bar::Viewer => &self.viewer_scroll,
             Bar::Pane(Pane::Tracks) => &self.tracks_scroll,
             Bar::Pane(Pane::Textures) => &self.textures_scroll,
+            Bar::Pane(Pane::ModelTextures) => &self.model_textures_scroll,
         }
     }
 
@@ -797,6 +803,7 @@ impl Chomp {
                 Bar::Viewer => "bar-viewer",
                 Bar::Pane(Pane::Tracks) => "bar-tracks",
                 Bar::Pane(Pane::Textures) => "bar-textures",
+                Bar::Pane(Pane::ModelTextures) => "bar-model-textures",
             })
             .absolute()
             .top_0()
@@ -1216,9 +1223,9 @@ impl Chomp {
             self.renderer = None;
             return;
         };
-        // An assembly has no bytes of its own to show.
+        // An assembly has no bytes of its own: it is shown put together.
         if lib.assembly(id).is_some() {
-            self.renderer = None;
+            self.start_model(id, lib, cx);
             return;
         }
         if is_clip(&lib.assets[id as usize]) {
@@ -3103,6 +3110,9 @@ impl Chomp {
         let frame = || div().flex_1().min_h(px(160.)).rounded(px(2.)).bg(t.bg_raised).overflow_hidden();
         let note = |text: SharedString, color| frame().p(px(12.)).child(div().text_color(color).text_size(px(12.)).child(text)).into_any_element();
         if let Some(asm) = id.and_then(|id| self.lib.as_ref()?.assembly(id)) {
+            if let Some(m) = self.model.as_ref().filter(|m| Some(m.id) == id && self.detail_tab == 0) {
+                return self.model_view(t, m, cx);
+            }
             return note(trf("{} parts · {} compositions. Relations lists them; Export GLB puts them together, as the default outfit wears them.", &[&asm.parts.len(), &asm.plans.len()]).into(), t.text_muted);
         }
         if self.detail_tab == 0 && !full {
@@ -3892,6 +3902,45 @@ fn glb_drawables(data: &[u8], a: &Asset) -> Result<Vec<usize>, String> {
 /// With `separate`, each piece stays its own object, named after it (a whole
 /// character: the user picks which parts to show). `hidden` holds, per
 /// piece, the body regions its clothes hide (none past its end).
+/// A drawable as an assembly shows it: without the body regions its
+/// clothes hide, normals that face away repaired, and none for a lone
+/// triangle among other pieces (a placeholder for hair and brows drawn by
+/// other means, not a surface).
+fn shown_mesh(data: &[u8], size: usize, drawable: usize, hidden: Option<[u8; 32]>, among_others: bool) -> Result<Option<chomp_vfs::mesh::Mesh>, String> {
+    let mut mesh = chomp_vfs::mesh::drawable_in(data, size, drawable)?;
+    if let Some(h) = hidden {
+        mesh.hide_regions(&h);
+    }
+    mesh.repair_normals();
+    Ok((!(among_others && mesh.indices.len() <= 3)).then_some(mesh))
+}
+
+/// An assembly put together as one model, in its parts' shared space: a
+/// character in its default outfit.
+fn load_assembly(lib: &Library, asm: &chomp_vfs::assembly::Assembly) -> Result<(chomp_render::Model, Vec<ModelTex>), String> {
+    let chomp_vfs::assembly::Source::Character(c) = asm.source;
+    let c = lib.characters.list.get(c as usize).ok_or("Character not found")?;
+    let parts = character_parts(lib, c);
+    let all: Vec<Asset> = parts.iter().flat_map(|p| p.0.iter().filter_map(|&l| lib.assets.get(l as usize).cloned())).collect();
+    let groups: Vec<usize> = parts.iter().map(|p| p.0.iter().filter(|&&l| (l as usize) < lib.assets.len()).count()).collect();
+    let pieces = finest(lib, &all, &groups);
+    let mut meshes: Vec<chomp_vfs::mesh::Mesh> = Vec::new();
+    for (piece, a) in pieces.iter().enumerate() {
+        let Ok(data) = decoded_resource(lib, a) else { continue };
+        let first = meshes.len();
+        for drawable in glb_drawables(&data, a).unwrap_or_default() {
+            let Ok(Some(mesh)) = shown_mesh(&data, a.size as usize, drawable, parts.get(piece).and_then(|p| p.1), pieces.len() > 1) else { continue };
+            if !meshes[first..].iter().any(|m| m.positions == mesh.positions && m.indices == mesh.indices) {
+                meshes.push(mesh);
+            }
+        }
+    }
+    if meshes.is_empty() {
+        return Err(tr("No part could be read").into());
+    }
+    Ok(render_model(lib, chomp_vfs::gltf::assemble(meshes)?))
+}
+
 fn encode_glb(lib: &Library, name: &str, pieces: &[Asset], skeleton_id: Option<u32>, separate: bool, hidden: &[Option<[u8; 32]>]) -> Result<(Vec<u8>, usize), String> {
     use chomp_vfs::skin::{Joints, Skeleton};
     let mut skeleton = Skeleton::default();
@@ -3906,16 +3955,7 @@ fn encode_glb(lib: &Library, name: &str, pieces: &[Asset], skeleton_id: Option<u
         let fragment = a.format.contains("fragment");
         let first = meshes.len();
         for drawable in glb_drawables(&data, a)? {
-            let mut mesh = chomp_vfs::mesh::drawable_in(&data, size, drawable)?;
-            if let Some(Some(h)) = hidden.get(piece) {
-                mesh.hide_regions(h);
-            }
-            mesh.repair_normals();
-            // In an assembly, a single triangle is a placeholder (hair and
-            // brows drawn by other means), not a surface.
-            if pieces.len() > 1 && mesh.indices.len() <= 3 {
-                continue;
-            }
+            let Some(mesh) = shown_mesh(&data, size, drawable, hidden.get(piece).copied().flatten(), pieces.len() > 1)? else { continue };
             // A dictionary may point at the same model more than once.
             if meshes[first..].iter().any(|m| m.positions == mesh.positions && m.indices == mesh.indices) {
                 continue;
@@ -4070,6 +4110,9 @@ fn export_found_characters_from_install() {
         assert_eq!(lib.assets[row as usize].kind, AssetKind::Assembly);
         assert_eq!(lib.character_of(row).map(|x| x.name.as_str()), Some(name));
         println!("{name}: assembly row {} · {}", lib.assets[row as usize].format, lib.assets[row as usize].dir);
+        let (model, _) = load_assembly(&lib, lib.assembly(row).unwrap()).unwrap();
+        assert!(!model.indices.is_empty());
+        println!("{name}: assembled view {} vertices, {} triangles, {} parts", model.positions.len(), model.indices.len() / 3, model.parts.len());
         let parts = character_parts(&lib, c);
         println!("{name}: composition {:?}, {} parts of {} in catalogs", c.compositions.iter().map(|&k| lib.assets[k as usize].format.to_string()).collect::<Vec<_>>(), parts.len(), c.parts.len());
         let all: Vec<Asset> = parts.iter().flat_map(|p| p.0.iter().map(|&l| lib.assets[l as usize].clone())).collect();
@@ -4246,6 +4289,11 @@ fn load_model(lib: &Library, a: &Asset) -> Result<(chomp_render::Model, Vec<Mode
     let raw = chomp_vfs::read_stored(&lib.file_path(a), a.offset, a.stored).map_err(|e| e.to_string())?;
     let b = chomp_vfs::decode(&raw, a.size).map_err(|e| tr_error(&e.0))?;
     let m = if a.format.contains("fragment") { chomp_vfs::mesh::fragment(&b, a.size as usize) } else { chomp_vfs::mesh::drawable(&b, a.size as usize) }.map_err(|e| tr_error(&e))?;
+    Ok(render_model(lib, m))
+}
+
+/// A mesh as the viewer draws it, and the textures it uses.
+fn render_model(lib: &Library, m: chomp_vfs::mesh::Mesh) -> (chomp_render::Model, Vec<ModelTex>) {
     let ttdb = lib.ttdb.unopened();
     let mut decoded = HashMap::new();
     let textures = m.materials.iter().map(|mat| color_texture(lib, &ttdb, &mat.textures, &mut decoded)).collect();
@@ -4262,7 +4310,7 @@ fn load_model(lib: &Library, a: &Asset) -> Result<(chomp_render::Model, Vec<Mode
     // Color textures first, the biggest first.
     used.sort_by_key(|t| (!t.color, std::cmp::Reverse(t.width as u64 * t.height as u64)));
     let model = chomp_render::Model { positions: m.positions, normals: m.normals, uvs: m.uvs, indices: m.indices, parts: m.parts.iter().map(|p| (p.start, p.count, p.shader)).collect(), textures };
-    Ok((model, used))
+    (model, used)
 }
 
 fn is_srgb(format: u32) -> bool {
@@ -4354,7 +4402,12 @@ impl Chomp {
         });
         cx.spawn(async move |this, cx| {
             let a = lib.assets[source as usize].clone();
-            let decoded = cx.background_executor().spawn(async move { load_model(&lib, &a) }).await;
+            let decoded = cx.background_executor().spawn(async move {
+                match lib.assembly(source) {
+                    Some(asm) => load_assembly(&lib, asm),
+                    None => load_model(&lib, &a),
+                }
+            }).await;
             let ok = this
                 .update(cx, |this, cx| {
                     let Some(m) = this.model.as_mut().filter(|m| Rc::ptr_eq(&m.area, &area)) else { return false };
@@ -4666,7 +4719,7 @@ impl Chomp {
                     .text_size(px(11.))
                     .text_color(t.text_faint),
             )
-            .child(self.model_textures(t, m, cx))
+            .children(self.model_textures(t, m, cx))
             .into_any_element()
     }
 }
