@@ -523,6 +523,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8d521509f38a9ab0fce76656a0416161ee5d42c1eab6672b958391e2ac7a0e31"
 
 [[package]]
+name = "bcpack-rs"
+version = "0.2.0"
+source = "git+https://github.com/Ahmet-Dedeler/bcpack-rs?rev=c23cf5cef7e4aa94f505734a76ebb25c42dc5621#c23cf5cef7e4aa94f505734a76ebb25c42dc5621"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
 name = "bindgen"
 version = "0.71.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -926,6 +934,7 @@ name = "chomp-vfs"
 version = "0.1.0"
 dependencies = [
  "bcdec_rs",
+ "bcpack-rs",
  "flate2",
  "glam",
  "memchr",

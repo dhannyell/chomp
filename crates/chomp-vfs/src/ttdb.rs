@@ -8,15 +8,15 @@
 //!   ETPF block starts;
 //! - 0x18 the chunk table, u64 each until a zero: bits 0..26 the chunk's
 //!   offset in the file (256-byte units), 26..30 its compression (8 zlib,
-//!   1, 5, 6, 7 BCPack), 30..52 the first 4 KB page it holds once
+//!   1, 3, 4, 5, 6, 7 BCPack), 30..52 the first 4 KB page it holds once
 //!   decompressed, 52..64 the bytes of padding after it (up to the next
 //!   256-byte boundary and beyond); each chunk holds whole pages, and is
 //!   read and decompressed in one DirectStorage request;
 //! - the ETPF block: "ETPF", u32 ?, u32 texture count n, u32 ?; then n
 //!   descriptors of 16 bytes, then the n textures' hashes, sorted;
 //! - a descriptor: u64 bits 0..14 width - 1, 14..28 height - 1, 28..32 mip
-//!   count - 1, 35..42 DXGI format; u64 bits 0..20 the first page of the
-//!   pixels (tiled in the GPU's 4 KB layout, `ADDR_SW_4KB_S`).
+//!   count - 1, 35..42 DXGI format, 56..60 tile mode; u64 bits 0..21
+//!   the first page of the pixels.
 //!
 //! [`Store::replace`] writes a texture back: its chunks are recompressed and
 //! must fit where they were, so the file keeps its layout and the change is
@@ -35,6 +35,7 @@ struct Entry {
     height: u32,
     mips: u32,
     format: u32,
+    tile_mode: u32,
     /// First page and the next texture's (the end of its pixels).
     page: u64,
     end: u64,
@@ -51,6 +52,7 @@ struct Chunk {
     /// Its compressed bytes, and the room up to the next chunk.
     size: u64,
     room: u64,
+    decoded: u64,
 }
 
 const ZLIB: u8 = 8;
@@ -104,14 +106,22 @@ impl Store {
         let table = read(0x18, etpf - 0x18)?;
         let raw: Vec<u64> = table.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).take_while(|&x| x != 0).collect();
         let at = |x: u64| (x & 0x3ff_ffff) << 8;
+        let page = |x: u64| (x >> 30) & 0x3f_ffff;
+        let virtual_size = u64::from(u32_at(&head, 8).unwrap())
+            | (u64::from(head[12]) << 32);
         let chunks = raw
             .iter()
             .enumerate()
             .map(|(k, &x)| {
-                let next = raw.get(k + 1).map_or(len, |&n| at(n)).max(at(x));
-                let room = next.min(len) - at(x).min(len);
-                Chunk { raw: x, at: at(x), page: (x >> 30) & 0x3f_ffff, codec: ((x >> 26) & 0xf) as u8, size: room.saturating_sub(x >> 52), room }
+                let next = raw.get(k + 1).copied();
+                let end_offset = next.map_or(len, at).max(at(x));
+                let end_page = next.map_or(virtual_size.div_ceil(PAGE), page);
+                let room = end_offset.min(len) - at(x).min(len);
+                Chunk { raw: x, at: at(x), page: page(x), codec: ((x >> 26) & 0xf) as u8,
+                    size: room.saturating_sub(x >> 52), room,
+                    decoded: end_page.saturating_sub(page(x)) * PAGE }
             })
+            .filter(|c| c.decoded != 0)
             .collect();
         let block = read(etpf, 0x10)?;
         if !block.starts_with(b"ETPF") {
@@ -131,7 +141,8 @@ impl Store {
                     height: ((a >> 14) & 0x3fff) as u32 + 1,
                     mips: ((a >> 28) & 0xf) as u32 + 1,
                     format: ((a >> 35) & 0x7f) as u32,
-                    page: c & 0xf_ffff,
+                    tile_mode: ((a >> 56) & 0xf) as u32,
+                    page: c & 0x1f_ffff,
                     end: u64::MAX,
                 }
             })
@@ -140,7 +151,7 @@ impl Store {
         starts.sort_unstable();
         starts.dedup();
         for e in &mut entries {
-            e.end = starts.get(starts.partition_point(|&p| p <= e.page)).copied().unwrap_or(u64::MAX);
+            e.end = starts.get(starts.partition_point(|&p| p <= e.page)).copied().unwrap_or(virtual_size.div_ceil(PAGE));
         }
         Ok(Store { path: path.to_path_buf(), chunks, hashes, entries })
     }
@@ -161,14 +172,57 @@ impl Store {
     /// Its header, for [`crate::texture::picture`] over [`Store::pixels`].
     pub fn texture(&self, i: usize) -> Texture {
         let e = &self.entries[i];
-        // Laid out as in the archives (the mip tail first, mip 0 last),
-        // except a texture small enough for mip 0 to sit in the tail: that
-        // one starts the pixels, as if it had no other mips.
-        let mips = match Codec::of(e.format) {
-            Some(c) if in_tail(e.width, e.height, c) => 1,
-            _ => e.mips,
-        };
-        Texture { hash: None, width: e.width, height: e.height, depth: 1, shape: crate::texture::Shape::Flat, mips, format: e.format, swizzle: SWIZZLE, data: 0 }
+        let swizzle = if e.tile_mode == 0 { 10 } else { SWIZZLE };
+        let mut t = Texture { hash: None, width: e.width, height: e.height, depth: 1,
+            shape: crate::texture::Shape::Flat, mips: e.mips, format: e.format, swizzle, data: 0 };
+        let Some(codec) = Codec::of(e.format) else { return t };
+        if (e.tile_mode == 1 && t.mips == 2) || (swizzle == SWIZZLE && in_tail(e.width, e.height, codec)) {
+            t.mips = 1;
+            return t;
+        }
+        // The descriptor occasionally undercounts mips. A unique fit to the
+        // next 4 KiB page can recover the count for an ordinary 2D texture.
+        let spacing = e.end.saturating_sub(e.page).saturating_mul(PAGE);
+        let fits = |texture: &Texture| crate::texture::Layout::tiled(texture, codec)
+            .is_ok_and(|layout| (layout.byte_len() as u64).next_multiple_of(PAGE) == spacing);
+        if e.tile_mode <= 3 && spacing <= 128 << 20 && !fits(&t) {
+            let max_mips = (32 - t.width.max(t.height).leading_zeros()).min(16);
+            let mut matches = (1..=max_mips).filter(|&mips| {
+                fits(&Texture { mips, ..t })
+            });
+            if let Some(mips) = matches.next() && matches.next().is_none() {
+                t.mips = mips;
+            }
+        }
+        t
+    }
+
+    /// The chunk at file offset `offset`.
+    fn chunk_by_offset(&self, offset: u64) -> Option<&Chunk> {
+        match self.chunks.binary_search_by_key(&offset, |c| c.at) {
+            Ok(i) => self.chunks.get(i),
+            Err(_) => self.chunks.iter().find(|c| c.at == offset),
+        }
+    }
+
+    /// Where every chunk starts in the file.
+    pub fn chunk_offsets(&self) -> Vec<u64> {
+        self.chunks.iter().map(|c| c.at).collect()
+    }
+
+    /// The decoded pages of the chunk at file offset `offset`.
+    pub fn chunk_at(&self, offset: u64) -> Option<Vec<u8>> {
+        let c = self.chunk_by_offset(offset)?;
+        let mut f = std::fs::File::open(&self.path).ok()?;
+        self.inflate(&mut f, c).ok()
+    }
+
+    /// The texture holding byte `delta` of the chunk the game reads at file
+    /// offset `offset` (a live read of this store).
+    pub fn texture_at(&self, offset: u64, delta: u64) -> Option<usize> {
+        let c = self.chunk_by_offset(offset)?;
+        let page = c.page + delta / PAGE;
+        self.entries.iter().position(|e| e.page <= page && page < e.end)
     }
 
     pub fn path(&self) -> &Path {
@@ -192,9 +246,9 @@ impl Store {
         Ok(first..last.max(first + 1))
     }
 
-    /// Whether its chunks are zlib (the others, BCPack, are not read yet).
+    /// Whether every chunk holding this texture uses a supported decoder.
     pub fn readable(&self, i: usize) -> bool {
-        self.span(i).is_ok_and(|r| self.chunks[r].iter().all(|c| c.codec == ZLIB))
+        self.span(i).is_ok_and(|r| self.chunks[r].iter().all(|c| matches!(c.codec, 0 | 1 | 3 | 4 | 5 | 7 | ZLIB)))
     }
 
     /// How many chunks hold it.
@@ -209,22 +263,56 @@ impl Store {
 
     /// A chunk's pages, decompressed.
     fn inflate(&self, f: &mut std::fs::File, c: &Chunk) -> Result<Vec<u8>, String> {
-        if c.codec != ZLIB {
-            return Err("texture compressed with BCPack, not supported yet".into());
+        const LIMIT: u64 = 32 << 20;
+        if c.size == 0 || c.size > LIMIT {
+            return Err("invalid texture chunk length".into());
         }
         let mut raw = vec![0; c.size as usize];
         f.seek(SeekFrom::Start(c.at)).and_then(|_| f.read_exact(&mut raw)).map_err(|e| e.to_string())?;
-        let mut out = Vec::new();
-        flate2::read::ZlibDecoder::new(&raw[..]).read_to_end(&mut out).map_err(|_| "corrupt texture chunk".to_string())?;
-        Ok(out)
+        match c.codec {
+            0 => Ok(raw),
+            ZLIB => {
+                let mut out = Vec::new();
+                flate2::read::ZlibDecoder::new(&raw[..]).take(LIMIT + 1).read_to_end(&mut out)
+                    .map_err(|_| "corrupt texture chunk".to_string())?;
+                if out.len() as u64 > LIMIT { return Err("texture chunk exceeds the size limit".into()); }
+                Ok(out)
+            }
+            codec => {
+                let mode = bcpack::format::Mode::from_codec(codec << 2)
+                    .filter(|&mode| mode != bcpack::format::Mode::Bc6h)
+                    .ok_or_else(|| format!("unsupported texture chunk codec {codec:#x}"))?;
+                let block_bytes = mode.block_bytes() as u64;
+                if c.decoded == 0 || c.decoded > LIMIT || c.decoded % block_bytes != 0 {
+                    return Err("invalid BCPack chunk length".into());
+                }
+                static WINDOW: OnceLock<bcpack::bc1::Window> = OnceLock::new();
+                static QUADS: OnceLock<bcpack::bc1::QuadTable> = OnceLock::new();
+                let window = WINDOW.get_or_init(bcpack::bc1::Window::default_table);
+                let quads = QUADS.get_or_init(bcpack::bc1::QuadTable::default_table);
+                let pictures = bcpack::decode_chunk(mode, &raw, (c.decoded / block_bytes) as usize, window, quads)
+                    .map_err(|e| e.to_string())?;
+                Ok(pictures.blocks)
+            }
+        }
     }
 
     /// The texture's pixel data, decompressed from its chunks; `limit`
     /// bounds what is read, for big textures.
     pub fn pixels(&self, i: usize, limit: u64) -> Result<Vec<u8>, String> {
         let e = &self.entries[i];
-        let span = self.span(i)?;
         let want = e.end.saturating_sub(e.page).saturating_mul(PAGE).min(limit);
+        self.pixels_prefix(i, want)
+    }
+
+    /// Reads a prefix whose length is known from the texture's swizzle and
+    /// mip layout, even if another descriptor lies in the chain's padding.
+    pub fn pixels_prefix(&self, i: usize, want: u64) -> Result<Vec<u8>, String> {
+        let e = &self.entries[i];
+        let first = self.span(i)?.start;
+        let end = e.page.saturating_add(want.div_ceil(PAGE));
+        let last = self.chunks.partition_point(|c| c.page < end).max(first + 1);
+        let span = first..last;
         let mut f = std::fs::File::open(&self.path).map_err(|e| e.to_string())?;
         let skip = ((e.page - self.chunks[span.start].page) * PAGE) as usize;
         let mut out = Vec::new();
@@ -255,6 +343,9 @@ impl Store {
         let mut patches = Vec::new();
         for k in chunks {
             let c = self.chunks[k];
+            if c.codec != ZLIB {
+                return Err("only zlib texture chunks support replacement".into());
+            }
             let mut plain = self.inflate(&mut f, &c)?;
             let (lo, hi) = (c.page * PAGE, c.page * PAGE + plain.len() as u64);
             for &(i, data) in textures {
@@ -324,17 +415,15 @@ impl Database {
     /// Finds the stores under `root` (the game folder).
     pub fn new(root: &Path) -> Database {
         let mut files = Vec::new();
-        let mut dirs = vec![root.join("data").join("ttdb")];
-        if let Ok(packs) = std::fs::read_dir(root.join("pack")) {
-            dirs.extend(packs.flatten().map(|p| p.path().join("data").join("ttdb")));
-        }
+        let mut dirs = vec![root.to_path_buf()];
         while let Some(d) = dirs.pop() {
             let Ok(rd) = std::fs::read_dir(&d) else { continue };
             for e in rd.flatten() {
+                let Ok(kind) = e.file_type() else { continue };
                 let p = e.path();
-                if p.is_dir() {
+                if kind.is_dir() {
                     dirs.push(p);
-                } else if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("ttpf")) {
+                } else if kind.is_file() && p.extension().is_some_and(|x| x.eq_ignore_ascii_case("ttpf")) {
                     files.push(p);
                 }
             }
@@ -350,6 +439,17 @@ impl Database {
 
     pub fn files(&self) -> usize {
         self.stores.len()
+    }
+
+    /// The stores' file names.
+    pub fn names(&self) -> Vec<String> {
+        self.stores.iter().filter_map(|(p, _)| Some(p.file_name()?.to_string_lossy().into_owned())).collect()
+    }
+
+    /// The store whose file has this name (case-insensitive).
+    pub fn store_named(&self, name: &str) -> Option<&Store> {
+        let (p, s) = self.stores.iter().find(|(p, _)| p.file_name().is_some_and(|f| f.to_string_lossy().eq_ignore_ascii_case(name)))?;
+        s.get_or_init(|| Store::open(p).ok()).as_ref()
     }
 
     /// The store holding the texture with this hash, and its number there.
@@ -401,4 +501,47 @@ pub fn write_patches(patches: &[Patch], dir: &Path) -> Result<String, String> {
         spec.push(format!("{base}@{:#x}={}", p.offset, f.display()));
     }
     Ok(spec.join(";"))
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn reads_bcpack_from_a_texture_page_above_four_gib() {
+        let tex_page = 0x10_0001_u64;
+        let (packed, _) = bcpack::encode::synthetic_bc1(41, 512, 12);
+        let payload_at = 0x200_usize;
+        let end_at = (payload_at + packed.len()).next_multiple_of(256);
+        let pad = end_at - payload_at - packed.len();
+        let virtual_end = (tex_page + 1) * PAGE;
+        let mut store = vec![0; end_at];
+        store[..4].copy_from_slice(b"RDS5");
+        store[4..8].copy_from_slice(&3u32.to_le_bytes());
+        store[8..16].copy_from_slice(&virtual_end.to_le_bytes());
+        store[16..20].copy_from_slice(&1u32.to_le_bytes());
+        let chunk = (payload_at as u64 >> 8) | (1 << 26) | (tex_page << 30) | ((pad as u64) << 52);
+        let sentinel = (end_at as u64 >> 8) | ((tex_page + 1) << 30);
+        store[0x18..0x20].copy_from_slice(&chunk.to_le_bytes());
+        store[0x20..0x28].copy_from_slice(&sentinel.to_le_bytes());
+        store[0x100..0x104].copy_from_slice(b"ETPF");
+        store[0x108..0x10c].copy_from_slice(&1u32.to_le_bytes());
+        let descriptor = 31 | (31 << 14) | (72_u64 << 35) | (1 << 56);
+        store[0x110..0x118].copy_from_slice(&descriptor.to_le_bytes());
+        store[0x118..0x120].copy_from_slice(&tex_page.to_le_bytes());
+        store[0x120..0x128].copy_from_slice(&5_u64.to_le_bytes());
+        store[payload_at..payload_at + packed.len()].copy_from_slice(&packed);
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        file.write_all(&store).unwrap();
+        file.flush().unwrap();
+
+        let store = Store::open(file.path()).unwrap();
+        assert_eq!(store.find(5), Some(0));
+        assert_eq!(store.entries[0].page, tex_page);
+        assert!(store.readable(0));
+        assert_eq!(store.pixels_prefix(0, PAGE).unwrap().len(), PAGE as usize);
+        assert!(store.replace(&[(0, &[0; 4])]).is_err());
+    }
 }

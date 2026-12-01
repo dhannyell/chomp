@@ -57,6 +57,7 @@ pub struct Mesh {
     pub normals: Vec<[f32; 3]>,
     /// One per position, (0, 0) when the geometry has none.
     pub uvs: Vec<[f32; 2]>,
+    pub world_tints: Vec<[u8; 4]>,
     /// Every texture coordinate set, by [`UV_SLOTS`], one per position
     /// ((0, 0) where a geometry lacks the set). The tangents follow the
     /// third (slot 14), the normal maps' set.
@@ -82,10 +83,32 @@ pub struct Mesh {
 pub struct Material {
     /// The textures' hashes, one per slot, 0 for an unused slot.
     pub textures: Vec<u64>,
+    pub base_color_slots: Vec<usize>,
+    pub render_bucket: u8,
+    pub shader_hash: u32,
+    pub texture_parameters: Vec<u32>,
+    pub(crate) map_palette: Vec<[u8; 4]>,
     /// A colour for it when it has no colour texture (sRGB): a garment's
     /// palette hue, set by whoever assembles it.
     pub tint: Option<[u8; 3]>,
 }
+
+impl Material {
+    pub fn sign_glyph_atlas(&self) -> Option<(u64, usize)> {
+        if self.render_bucket & 4 == 0 {
+            return None;
+        }
+        let (parameter, uv_set) = match self.shader_hash {
+            0xe05f1a42 => (0x0dbc5a4e, 0),
+            0x6161fc0c | 0x9eedd8db => (0xcdab98a0, 2),
+            _ => return None,
+        };
+        let slot = self.texture_parameters.iter().position(|&name| name == parameter)?;
+        let hash = *self.textures.get(slot)?;
+        (hash != 0).then_some((hash, uv_set))
+    }
+}
+
 
 #[derive(Debug, Clone, Copy)]
 pub struct Part {
@@ -372,22 +395,93 @@ pub fn drawable_in(b: &[u8], virtual_size: usize, at: usize) -> Result<Mesh, Str
     drawable_at(&r, at)
 }
 
+/// Maps a drawable dictionary's named members to their offsets without
+/// decoding their vertex buffers.
+pub fn named_drawables(b: &[u8], virtual_size: usize) -> Vec<(u32, usize)> {
+    named_drawable_paths(b, virtual_size).into_iter()
+        .map(|(name, at)| (crate::rpf9::joaat(name), at))
+        .collect()
+}
+
+pub fn named_drawable_paths(b: &[u8], virtual_size: usize) -> Vec<(&str, usize)> {
+    let r = Res { b, virt_end: virtual_size.min(b.len()), phys: virtual_size & !0xf };
+    let mut targets: Vec<_> = (0..r.virt_end.saturating_sub(8)).step_by(8)
+        .filter_map(|at| r.virt(at)).filter(|at| at % 16 == 0).collect();
+    targets.sort_unstable();
+    targets.dedup();
+    targets.into_iter().filter_map(|at| {
+        let offset = r.virt(at + 0xa8)?;
+        let text = b.get(offset..r.virt_end.min(offset + 256))?;
+        let name = std::str::from_utf8(text.get(..text.iter().position(|&c| c == 0)?)?).ok()?;
+        let base = name.strip_suffix(".#dr")?;
+        let base = base.rsplit(['/', '\\']).next()?;
+        if base.is_empty() || !base.bytes().all(|b| b.is_ascii_graphic()) { return None; }
+        if !(0x50..=0x68).step_by(8).any(|o| {
+            r.virt(at + o).and_then(|list| r.list(list)).is_some_and(|models| !models.is_empty())
+        }) { return None; }
+        Some((base, at))
+    }).collect()
+}
+
+/// Highest available geometry of a placed model or dictionary member.
+/// A placement may refer to a drawable that has only lower detail arrays.
+pub fn world_drawable(b: &[u8], virtual_size: usize, fragment: bool, member: Option<usize>) -> Result<Mesh, String> {
+    world_drawable_budgeted(b, virtual_size, fragment, member, usize::MAX, usize::MAX, usize::MAX)
+}
+
+/// Uses the best geometry that fits the scene cap, preferring a lighter LOD
+/// when the current model would consume a disproportionate share of a tile.
+pub fn world_drawable_budgeted(
+    b: &[u8],
+    virtual_size: usize,
+    fragment: bool,
+    member: Option<usize>,
+    preferred_vertices: usize,
+    max_vertices: usize,
+    max_indices: usize,
+) -> Result<Mesh, String> {
+    let r = Res { b, virt_end: virtual_size.min(b.len()), phys: virtual_size & !0xf };
+    let d = match (member, fragment) {
+        (Some(d), _) => d,
+        (None, true) => r.virt(0x18).ok_or("fragment without a drawable")?,
+        (None, false) => 0,
+    };
+    let mut fallback = None;
+    for o in (0x50..=0x68).step_by(8) {
+        let Ok(mesh) = drawable_lod(&r, d, o, true) else { continue };
+        if mesh.indices.is_empty() || mesh.indices.len() > max_indices || mesh.positions.len() > max_vertices {
+            continue;
+        }
+        if mesh.positions.len() <= preferred_vertices {
+            return Ok(mesh);
+        }
+        if fallback.as_ref().is_none_or(|previous: &Mesh| mesh.positions.len() < previous.positions.len()) {
+            fallback = Some(mesh);
+        }
+    }
+    fallback.ok_or_else(|| "drawable without supported models".into())
+}
+
 fn drawable_at(r: &Res, at: usize) -> Result<Mesh, String> {
-    let models = r.virt(at + 0x50).and_then(|l| r.list(l)).ok_or("drawable without models")?;
-    let mut mesh = Mesh { materials: materials(r, at), ..Default::default() };
+    drawable_lod(r, at, 0x50, false)
+}
+
+fn drawable_lod(r: &Res, at: usize, lod: usize, map_materials: bool) -> Result<Mesh, String> {
+    let models = r.virt(at + lod).and_then(|l| r.list(l)).ok_or("drawable without models")?;
+    let mut mesh = Mesh { materials: materials(r, at, map_materials), ..Default::default() };
     for m in models {
         let geoms = r.list(m + 8).ok_or("invalid model")?;
         let shaders = r.virt(m + 0x20);
         for (g, at) in geoms.into_iter().enumerate() {
             let shader = shaders.and_then(|s| r.u16(s + 2 * g)).unwrap_or(0);
-            geometry(r, at, shader, &mut mesh)?;
+            geometry(r, at, shader, &mut mesh, map_materials)?;
         }
     }
     Ok(mesh)
 }
 
 /// The shaders' texture hashes; empty when the drawable has none.
-fn materials(r: &Res, at: usize) -> Vec<Material> {
+fn materials(r: &Res, at: usize, map_materials: bool) -> Vec<Material> {
     let Some(group) = r.virt(at + 0x10) else { return Vec::new() };
     let Some(shaders) = r.list(group + 0x10) else { return Vec::new() };
     shaders
@@ -402,12 +496,59 @@ fn materials(r: &Res, at: usize) -> Vec<Material> {
                     name.and_then(|n| r.u64(n + 8)).unwrap_or(0)
                 })
                 .collect();
-            Material { textures, tint: None }
+            let mut texture_parameters = vec![0; n];
+            if let Some(params) = r.virt(s + 0x20) {
+                for i in 0..n {
+                    let record = params + 8 + i * 8;
+                    if let (Some(name), Some(slot)) = (r.u32(record), r.u32(record + 4))
+                        && slot % 4 == 0 && let Some(entry) = texture_parameters.get_mut((slot / 4) as usize)
+                    {
+                        *entry = name;
+                    }
+                }
+            }
+            let base_color_slots = r.virt(s + 0x20).map(|params| {
+                let mut base = Vec::new();
+                for name in [0xc8e8_c282, 0x3463_94ea, 0x7d4f_12e2, 0x7485_dafb, 0x0df4_7048, crate::rpf9::joaat("diffusetexture_layer0"), crate::rpf9::joaat("diffusetexture_layer1"), crate::rpf9::joaat("diffusetexture_layer2"), crate::rpf9::joaat("diffusetexture_layer3"), crate::rpf9::joaat("diffusetexture"), crate::rpf9::joaat("layerdiffusetex"), crate::rpf9::joaat("interiorlayerdiffusemap")] {
+                    base.extend((0..n).filter_map(|i| {
+                        let record = params + 8 + i * 8;
+                        let slot = r.u32(record + 4)?;
+                        (r.u32(record)? == name && slot % 4 == 0 && slot / 4 < n as u32).then_some((slot / 4) as usize)
+                    }));
+                }
+                base
+            }).unwrap_or_default();
+            let render_bucket = r.b.get(s + 0x3c).copied().unwrap_or(1);
+            let map_palette = if map_materials {
+                r.virt(s + 0x20).and_then(|params| {
+                    let k = (0..n).find_map(|i| {
+                        let record = params + 8 + i * 8;
+                        let slot = r.u32(record + 4)?;
+                        (r.u32(record)? == 0x2c8d_7182 && slot % 4 == 0 && slot / 4 < n as u32).then_some(slot / 4)
+                    })? as usize;
+                    let header = r.virt(slots? + 8 * k)?;
+                    let width = r.u16(header + 0x38)? as usize;
+                    if width == 0 || width > 8208 || r.u16(header + 0x3a)? != 1
+                        || !matches!(r.b.get(header + 0x3f), Some(28 | 29))
+                    {
+                        return None;
+                    }
+                    let bytes = r.phys(header + 0x18).or_else(|| r.virt(header + 0x18))?;
+                    let power = 1usize << width.ilog2();
+                    let row = 256usize.checked_shr((width - power) as u32).filter(|&n| n > 0).unwrap_or(width).min(width);
+                    Some(r.b.get(bytes..bytes + 4 * row)?.chunks_exact(4)
+                        .map(|p| if p[0..3] == [255, 187, 255] { [255; 4] } else { [p[0], p[1], p[2], 255] })
+                        .collect())
+                }).unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            Material { textures, base_color_slots, render_bucket, shader_hash: r.u32(s).unwrap_or(0), texture_parameters, map_palette, tint: None }
         })
         .collect()
 }
 
-fn geometry(r: &Res, at: usize, shader: u16, mesh: &mut Mesh) -> Result<(), String> {
+fn geometry(r: &Res, at: usize, shader: u16, mesh: &mut Mesh, map_materials: bool) -> Result<(), String> {
     let vb = r.virt(at + 8).ok_or("geometry without a vertex buffer")?;
     let ibr = r.virt(at + 0x40).ok_or("geometry without an index buffer")?;
     let vdata = r.phys(vb + 0x18).ok_or("vertex data outside the physical part")?;
@@ -513,6 +654,14 @@ fn geometry(r: &Res, at: usize, shader: u16, mesh: &mut Mesh) -> Result<(), Stri
         for i in 0..nverts {
             mesh.uv_sets[k].push(read_uv(set, i));
         }
+    }
+
+    if map_materials {
+        let palette = mesh.materials.get(shader as usize).map(|m| m.map_palette.as_slice()).unwrap_or_default();
+        let colors = slot(1).filter(|&(at, fmt)| fmt == 0x26 && need(at, 4).is_ok());
+        mesh.world_tints.extend((0..nverts).map(|i| {
+            colors.and_then(|(at, _)| palette.get(r.b[at + 4 * i + 2] as usize)).copied().unwrap_or([255; 4])
+        }));
     }
 
     // Skinning: weights in slots 6 and 7 (format 0x26, u8 x 4 each, largest

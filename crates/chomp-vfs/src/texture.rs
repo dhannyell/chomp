@@ -334,6 +334,8 @@ impl Layout {
         Ok(tiled(base, padded(t.width, level, b).next_multiple_of(dim[0]) / dim[0], [0, 0]))
     }
 
+    pub fn byte_len(&self) -> usize { self.layer_bytes }
+
     /// Byte offset of element (x, y) of the mip in the pixel data.
     pub fn address(&self, x: u32, y: u32) -> usize {
         match &self.kind {

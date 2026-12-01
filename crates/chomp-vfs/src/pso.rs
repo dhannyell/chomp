@@ -228,12 +228,26 @@ impl<'a> Document<'a> {
     /// a block 16 (type, size, pointer). Fields and in-data pointers are
     /// as above.
     pub fn resident(data: &'a [u8]) -> Option<Self> {
-        const VIRTUAL: u64 = 0x5000_0000;
-        let at = |p: u64| -> Option<usize> { usize::try_from(p.checked_sub(VIRTUAL)?).ok().filter(|&o| o < data.len()) };
+        Self::resident_tables(data, u32_at(data, 0x20)? as usize, None)
+    }
+
+    /// Headerless RBM maps store their class count separately from the root ID.
+    pub(crate) fn resident_map(data: &'a [u8], virtual_size: usize) -> Option<Self> {
+        Self::resident_tables(data, u16_at(data, 0x48)? as usize, Some(virtual_size))
+    }
+
+    fn resident_tables(data: &'a [u8], count: usize, physical: Option<usize>) -> Option<Self> {
+        let at = |p: u64| -> Option<usize> {
+            let offset = (p & 0x0fff_ffff) as usize;
+            match p >> 28 {
+                5 => (offset < physical.unwrap_or(data.len()).min(data.len())).then_some(offset),
+                6 => physical?.checked_add(offset).filter(|&o| o < data.len()),
+                _ => None,
+            }
+        };
         if data.get(0x10..0x14)? != b"0DRP" {
             return None;
         }
-        let count = u32_at(data, 0x20)? as usize;
         let directory = at(u64_at(data, 0x28)?)?;
         let table = at(u64_at(data, 0x38)?)?;
         let block_count = u16_at(data, 0x4c)? as usize;
@@ -241,7 +255,7 @@ impl<'a> Document<'a> {
         for k in 0..block_count {
             let o = table + k * 16;
             let (kind, size) = (u32_at(data, o)?, u32_at(data, o + 4)? as usize);
-            let start = at(u64_at(data, o + 8)?)?;
+            let start = if size == 0 && physical.is_some() { 0 } else { at(u64_at(data, o + 8)?)? };
             if start + size > data.len() {
                 return None;
             }
@@ -251,7 +265,7 @@ impl<'a> Document<'a> {
         for k in 0..count {
             let o = directory + k * 32;
             let (name, size, n) = (u32_at(data, o)?, u32_at(data, o + 0x18)?, u16_at(data, o + 0x1e)? as usize);
-            let f0 = at(u64_at(data, o + 0x10)?)?;
+            let f0 = if n == 0 && physical.is_some() { 0 } else { at(u64_at(data, o + 0x10)?)? };
             let mut fields = Vec::with_capacity(n);
             for i in 0..n {
                 let f = f0 + i * 16;
