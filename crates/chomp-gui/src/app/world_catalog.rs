@@ -50,12 +50,67 @@ impl CatalogInterior {
     }
 }
 
+pub(super) struct DecodedMeshCache {
+    map: HashMap<(u32, Option<usize>, bool), Arc<chomp_vfs::mesh::Mesh>>,
+    order: std::collections::VecDeque<(u32, Option<usize>, bool)>,
+    bytes: usize,
+}
+
+impl DecodedMeshCache {
+    const MAX_BYTES: usize = 64 << 20;
+    const MAX_ENTRIES: usize = 1024;
+
+    pub fn new() -> Self {
+        Self {
+            map: HashMap::new(),
+            order: std::collections::VecDeque::new(),
+            bytes: 0,
+        }
+    }
+
+    pub fn get(&self, key: (u32, Option<usize>, bool)) -> Option<Arc<chomp_vfs::mesh::Mesh>> {
+        self.map.get(&key).cloned()
+    }
+
+    pub fn insert(&mut self, key: (u32, Option<usize>, bool), mesh: Arc<chomp_vfs::mesh::Mesh>) {
+        if self.map.contains_key(&key) {
+            return;
+        }
+        let size = mesh_approx_bytes(&mesh);
+        if size > Self::MAX_BYTES / 4 {
+            return;
+        }
+        while (self.bytes + size > Self::MAX_BYTES || self.map.len() >= Self::MAX_ENTRIES)
+            && let Some(old_key) = self.order.pop_front()
+        {
+            if let Some(old) = self.map.remove(&old_key) {
+                self.bytes = self.bytes.saturating_sub(mesh_approx_bytes(&old));
+            }
+        }
+        self.bytes += size;
+        self.order.push_back(key);
+        self.map.insert(key, mesh);
+    }
+}
+
+fn mesh_approx_bytes(mesh: &chomp_vfs::mesh::Mesh) -> usize {
+    mesh.positions.len() * 12
+        + mesh.normals.len() * 12
+        + mesh.uvs.len() * 8
+        + mesh.uv_sets.iter().map(|s| s.len() * 8).sum::<usize>()
+        + mesh.world_tints.len() * 4
+        + mesh.terrain_weights.len() * 4
+        + mesh.indices.len() * 4
+        + 512
+}
+
 pub(super) struct WorldCatalog {
     pub cells: Vec<CellBounds>,
     pub textures: Arc<chomp_vfs::ttdb::Database>,
     pub aliases: HashMap<u64, u64>,
     pub archetype_aliases: HashMap<u32, u32>,
     pub interiors: Vec<CatalogInterior>,
+    pub mesh_cache: std::sync::Mutex<DecodedMeshCache>,
     navigation: Vec<usize>,
     pub destinations: Vec<Destination>,
 }
@@ -89,7 +144,13 @@ impl WorldCatalog {
         let cached = cache_path(lib, &candidates);
         let cells = cached
             .as_deref()
-            .and_then(|p| read_cache(p, lib))
+            .and_then(|p| {
+                let hit = read_cache(p, lib)?;
+                if let Some(dir) = p.parent() {
+                    prune_stale_cache(dir, "cells-", "cells-v4-");
+                }
+                Some(hit)
+            })
             .unwrap_or_else(|| {
                 let discover = || {
                     candidates
@@ -200,6 +261,7 @@ impl WorldCatalog {
             aliases,
             archetype_aliases,
             interiors,
+            mesh_cache: std::sync::Mutex::new(DecodedMeshCache::new()),
             navigation,
             textures: Arc::new(lib.ttdb.unopened()),
         }
@@ -360,10 +422,12 @@ fn load_mlo_catalog(
         .map(|&i| cells[i].asset as usize)
         .collect();
     let cache_file = mlo_cache_path(lib, &typ_candidates, map_assets.len());
-    if let Some(cached) = cache_file
-        .as_deref()
-        .and_then(|p| read_mlo_cache(p, lib))
+    if let Some(path) = cache_file.as_deref()
+        && let Some(cached) = read_mlo_cache(path, lib)
     {
+        if let Some(dir) = path.parent() {
+            prune_stale_cache(dir, "mlos-", "mlos-v2-");
+        }
         return cached;
     }
 
@@ -498,7 +562,7 @@ fn mlo_cache_path(
         PathBuf::from(std::env::var_os("LOCALAPPDATA")?)
             .join("chomp")
             .join("map")
-            .join(format!("mlos-v1-{:016x}.bin", stamp.finish())),
+            .join(format!("mlos-v2-{:016x}.bin", stamp.finish())),
     )
 }
 
@@ -555,6 +619,9 @@ fn save_mlo_cache(
         if !path.is_file() {
             return Err(err);
         }
+    }
+    if let Some(dir) = path.parent() {
+        prune_stale_cache(dir, "mlos-", "mlos-v2-");
     }
     Ok(())
 }
@@ -726,7 +793,83 @@ fn save_cache(path: &Path, cells: &[CellBounds]) -> std::io::Result<()> {
             return Err(err);
         }
     }
+    if let Some(dir) = path.parent() {
+        prune_stale_cache(dir, "cells-", "cells-v4-");
+    }
     Ok(())
+}
+
+/// Removes cache files belonging to older schema versions in `dir` while keeping `current_prefix`.
+fn prune_stale_cache(dir: &Path, family_prefix: &str, current_prefix: &str) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if name.starts_with(family_prefix) && !name.starts_with(current_prefix) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// Clears all regenerable caches (`map/`, `formats/`, `text/`, `refs.bin`) under `%LOCALAPPDATA%\chomp`
+/// without touching user settings, mods, harvested names, or TOC/cipher profiles.
+pub(super) fn clear_all_caches() -> (usize, u64) {
+    let Some(base) = std::env::var_os("LOCALAPPDATA") else {
+        return (0, 0);
+    };
+    let root = PathBuf::from(base).join("chomp");
+    let mut files = 0usize;
+    let mut bytes = 0u64;
+    for dir_name in ["map", "formats", "text"] {
+        let dir = root.join(dir_name);
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if let Ok(meta) = entry.metadata()
+                    && meta.is_file()
+                    && std::fs::remove_file(&path).is_ok()
+                {
+                    files += 1;
+                    bytes = bytes.saturating_add(meta.len());
+                }
+            }
+        }
+    }
+    let refs = root.join("refs.bin");
+    if let Ok(meta) = std::fs::metadata(&refs)
+        && meta.is_file()
+        && std::fs::remove_file(&refs).is_ok()
+    {
+        files += 1;
+        bytes = bytes.saturating_add(meta.len());
+    }
+    (files, bytes)
+}
+
+#[test]
+fn prune_stale_cache_removes_old_versions_only() {
+    let dir = std::env::temp_dir().join(format!("chomp-prune-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    for name in [
+        "cells-v3-1111.bin",
+        "cells-v4-2222.bin",
+        "mlos-v1-3333.bin",
+        "mlos-v2-4444.bin",
+        "other.bin",
+    ] {
+        std::fs::write(dir.join(name), b"x").unwrap();
+    }
+    prune_stale_cache(&dir, "cells-", "cells-v4-");
+    prune_stale_cache(&dir, "mlos-", "mlos-v2-");
+    assert!(!dir.join("cells-v3-1111.bin").exists());
+    assert!(dir.join("cells-v4-2222.bin").exists());
+    assert!(!dir.join("mlos-v1-3333.bin").exists());
+    assert!(dir.join("mlos-v2-4444.bin").exists());
+    assert!(dir.join("other.bin").exists());
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -754,6 +897,7 @@ fn travel_resolves_inside_and_nearby_cells_and_rejects_unknown_points() {
         aliases: HashMap::new(),
         archetype_aliases: HashMap::new(),
         interiors: Vec::new(),
+        mesh_cache: std::sync::Mutex::new(DecodedMeshCache::new()),
         destinations: Vec::new(),
     };
     assert_eq!(

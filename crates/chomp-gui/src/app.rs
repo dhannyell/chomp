@@ -322,6 +322,7 @@ pub struct Chomp {
     modpack: Mod,
     built: Option<(std::path::PathBuf, String)>,
     building: bool,
+    cache_status: Option<SharedString>,
 }
 
 impl Chomp {
@@ -415,6 +416,7 @@ impl Chomp {
             modpack: Mod::load(),
             built: None,
             building: false,
+            cache_status: None,
         };
         if let Some(dir) = start {
             me.open_folder(dir, false, cx);
@@ -3789,7 +3791,7 @@ impl Chomp {
             }))
     }
 
-    fn settings(&self, t: &Theme, cx: &mut Context<Self>) -> Div {
+    fn settings(&self, t: &Theme, cx: &mut Context<Self>) -> Stateful<Div> {
         let folder: SharedString = match (&self.indexing, &self.lib, &self.folder_error) {
             (Some(job), _, _) => job.dir.display().to_string().into(),
             (None, Some(lib), _) => lib.install.root.display().to_string().into(),
@@ -3797,7 +3799,9 @@ impl Chomp {
             (None, None, None) => tr("None").into(),
         };
         div()
+            .id("settings-scroll")
             .flex_1()
+            .overflow_y_scroll()
             .flex()
             .flex_col()
             .px(px(56.))
@@ -3930,6 +3934,57 @@ impl Chomp {
                             ),
                     ),
             )
+            .child(
+                div()
+                    .mt(px(22.))
+                    .max_w(px(820.))
+                    .p(px(16.))
+                    .bg(t.bg_surface)
+                    .rounded(px(4.))
+                    .border_1()
+                    .border_color(t.border)
+                    .flex()
+                    .items_center()
+                    .gap(px(12.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(ui::display(t, tr("Cache"), 18.))
+                            .child(
+                                div()
+                                    .mt(px(6.))
+                                    .text_size(px(12.))
+                                    .text_color(t.text_faint)
+                                    .child(tr("Map indexes, file format caches, text search and references. Settings, mods and name lists are kept.")),
+                            )
+                            .children(self.cache_status.as_ref().map(|status| {
+                                ui::mono(t, status.clone())
+                                    .text_color(t.text_muted)
+                                    .mt(px(6.))
+                            })),
+                    )
+                    .child(
+                        ui::button(t, "settings-clear-cache", tr("Clear cache"), Variant::Secondary)
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                let (files, bytes) = world_catalog::clear_all_caches();
+                                this.world = None;
+                                this.refs = None;
+                                this.text = None;
+                                this.text_hits.clear();
+                                this.cache_status = Some(if files == 0 {
+                                    tr("Cache is already empty.").into()
+                                } else {
+                                    trf(
+                                        "Cleared {} files ({}). Caches will rebuild automatically as needed.",
+                                        &[&files.to_string(), &crate::data::human_size(bytes)],
+                                    )
+                                    .into()
+                                });
+                                cx.notify();
+                            })),
+                    ),
+            )
     }
 }
 
@@ -3956,6 +4011,7 @@ struct ModelView {
     info: Option<Result<(usize, usize, usize), SharedString>>,
     /// The renderer's number for it.
     shown: u64,
+    billboard_yaw: Option<f32>,
     view: chomp_render::View,
     /// What the renderer was last asked to draw.
     sent: Option<chomp_render::View>,
@@ -4087,7 +4143,7 @@ fn load_assembly(lib: &Library, asm: &chomp_vfs::assembly::Assembly) -> Result<(
     if let Some(hair) = hair_mesh(lib, &character_grooms(lib, &parts)) {
         append(&mut m, hair);
     }
-    Ok(render_model(lib, m))
+    Ok(render_model(lib, m, None))
 }
 
 /// The .glb of `pieces` (one asset, or those picked for an assembly) and how
@@ -4611,21 +4667,91 @@ fn load_model(lib: &Library, a: &Asset) -> Result<(chomp_render::Model, Vec<Mode
     let raw = chomp_vfs::read_stored(&lib.file_path(a), a.offset, a.stored).map_err(|e| e.to_string())?;
     let b = chomp_vfs::decode(&raw, a.size).map_err(|e| tr_error(&e.0))?;
     let m = if a.format.contains("fragment") { chomp_vfs::mesh::fragment(&b, a.size as usize) } else { chomp_vfs::mesh::drawable(&b, a.size as usize) }.map_err(|e| tr_error(&e))?;
-    Ok(render_model(lib, m))
+    Ok(render_model(lib, m, Some(&a.name)))
+}
+
+fn billboard_view_yaw(model: &chomp_render::Model) -> Option<f32> {
+    use glam::{Vec2, Vec3};
+    model.indices.chunks_exact(3).filter_map(|triangle| {
+        let [i, j, k] = [triangle[0] as usize, triangle[1] as usize, triangle[2] as usize];
+        let p = Vec3::from(*model.positions.get(i)?);
+        let a = Vec3::from(*model.positions.get(j)?) - p;
+        let b = Vec3::from(*model.positions.get(k)?) - p;
+        let uv = Vec2::from(*model.uvs.get(i)?);
+        let x = Vec2::from(*model.uvs.get(j)?) - uv;
+        let y = Vec2::from(*model.uvs.get(k)?) - uv;
+        let determinant = x.perp_dot(y);
+        if determinant.abs() < 1e-8 {
+            return None;
+        }
+        let right = ((a * y.y - b * x.y) / determinant).truncate().try_normalize()?;
+        Some((a.cross(b).length_squared(), (-right.x).atan2(right.y)))
+    }).max_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, yaw)| yaw)
+}
+#[test]
+#[ignore = "requires a local installation containing the billboard and a GPU"]
+fn billboard_art_in_model_preview() {
+    let root = std::env::var_os("CHOMP_GAME_ROOT").expect("CHOMP_GAME_ROOT");
+    let install = chomp_vfs::open_install(root).unwrap();
+    let captures = chomp_vfs::Captures::load(&chomp_vfs::Captures::default_dirs());
+    let index = chomp_vfs::index_with_saved_names(&install, &captures);
+    let lib = Library::build(install, index);
+    let asset = lib.assets.iter().find(|a| a.name.as_ref() == "ss_03_bbd_01b" && is_model(a)).unwrap();
+    let (model, _) = load_model(&lib, asset).unwrap();
+    let picture = model.textures[model.parts[0].2 as usize].as_ref().expect("billboard artwork");
+    assert!(picture.width >= 128 && picture.height >= 64);
+    assert!(picture.rgba.chunks_exact(4).any(|p| p[0].abs_diff(p[2]) > 40));
+    let yaw = billboard_view_yaw(&model).expect("nondegenerate billboard UVs");
+    let mut viewer = chomp_render::Viewer::new();
+    let id = viewer.show(Arc::new(model));
+    viewer.view(chomp_render::View { width: 1024, height: 640, yaw, pitch: 0., ..Default::default() });
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    let frame = loop {
+        if let Some(frame) = viewer.take_frame().filter(|f| f.model == id) { break frame; }
+        assert!(std::time::Instant::now() < deadline && viewer.error().is_none(), "{:?}", viewer.error());
+        std::thread::sleep(Duration::from_millis(8));
+    };
+    if let Some(output) = std::env::var_os("CHOMP_BILLBOARD_CAPTURE") {
+        let mut rgba = frame.bgra;
+        rgba.chunks_exact_mut(4).for_each(|p| p.swap(0, 2));
+        image::save_buffer(output, &rgba, frame.width, frame.height, image::ColorType::Rgba8).unwrap();
+    }
 }
 
 /// A mesh as the viewer draws it, and the textures it uses.
-fn render_model(lib: &Library, m: chomp_vfs::mesh::Mesh) -> (chomp_render::Model, Vec<ModelTex>) {
+fn render_model(lib: &Library, mut m: chomp_vfs::mesh::Mesh, asset_name: Option<&str>) -> (chomp_render::Model, Vec<ModelTex>) {
     let ttdb = lib.ttdb.unopened();
     let mut decoded = HashMap::new();
     let fidelity = settings::fidelity("model_fidelity");
     let side = model_texture_side(fidelity);
+    let billboard: HashMap<_, _> = asset_name.into_iter().flat_map(|name| {
+        m.materials.iter().enumerate().filter_map(move |(slot, material)| {
+            material.billboard_art(name).map(|(hash, uv)| (slot, (hash, uv)))
+        })
+    }).filter_map(|(slot, (hash, uv))| {
+        let (store, index) = ttdb.find(hash)?;
+        let picture = model_color_image(lib, hash, store, index, &mut decoded, side)?;
+        Some((slot, (picture, uv)))
+    }).collect();
+    for part in &m.parts {
+        let Some((_, uv)) = billboard.get(&(part.shader as usize)) else { continue };
+        let indices = &m.indices[part.start as usize..(part.start + part.count) as usize];
+        for &index in indices {
+            if let (Some(target), Some(&source)) =
+                (m.uvs.get_mut(index as usize), m.uv_sets[*uv].get(index as usize))
+            {
+                *target = source;
+            }
+        }
+    }
     // A material without a colour texture takes its tint, as a plain picture.
     let textures = m
         .materials
         .iter()
-        .map(|mat| {
-            preview_color_texture(lib, &ttdb, mat, &mut decoded, side)
+        .enumerate()
+        .map(|(slot, mat)| {
+            billboard.get(&slot).map(|(picture, _)| picture.clone())
+                .or_else(|| preview_color_texture(lib, &ttdb, mat, &mut decoded, side))
                 .or_else(|| mat.tint.map(|[r, g, b]| Arc::new(chomp_render::Image {
                     width: 1,
                     height: 1,
@@ -4838,6 +4964,7 @@ impl Chomp {
             id,
             info: None,
             shown: 0,
+            billboard_yaw: None,
             view,
             sent: None,
             image: None,
@@ -4854,6 +4981,7 @@ impl Chomp {
         });
         cx.spawn(async move |this, cx| {
             let a = lib.assets[source as usize].clone();
+            let billboard = a.name.contains("_bbd_");
             let decoded = cx.background_executor().spawn(async move {
                 match lib.assembly(source) {
                     Some(asm) => load_assembly(&lib, asm),
@@ -4869,6 +4997,11 @@ impl Chomp {
                             // A reference model's textures are not for replacing from here.
                             m.textures = if reference { Vec::new() } else { used };
                             m.info = Some(Ok((model.positions.len(), model.indices.len() / 3, model.parts.len())));
+                            if billboard && let Some(yaw) = billboard_view_yaw(&model) {
+                                m.billboard_yaw = Some(yaw);
+                                m.view.yaw = yaw;
+                                m.view.pitch = 0.;
+                            }
                             let model = Arc::new(model);
                             m.mesh = m.bvh.is_some().then(|| model.clone());
                             m.shown = this.renderer.get_or_insert_with(chomp_render::Viewer::new).show(model);
@@ -4905,6 +5038,7 @@ impl Chomp {
         let area = Rc::new(Cell::new(Default::default()));
         self.model = Some(ModelView {
             id, info: None, shown: 0,
+            billboard_yaw: None,
             view: chomp_render::View { zoom: 1.5, ..Default::default() },
             sent: None, image: None, ms: 0., playback: None, playback_error: None,
             error: None, area: area.clone(), drag: None, textures: Vec::new(), tex_sel: 0, tex_inspection: None, tex_previews: Default::default(), tex_previews_busy: false, tex_override: Vec::new(), tex_request: 0, mesh: None, bvh: None,
@@ -5149,6 +5283,10 @@ impl Chomp {
                     .child(ui::button(t, "model-reset", tr("Reset view"), Variant::Secondary).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         if let Some(m) = this.model.as_mut() {
                             m.view = chomp_render::View { shading: m.view.shading, ..Default::default() };
+                            if let Some(yaw) = m.billboard_yaw {
+                                m.view.yaw = yaw;
+                                m.view.pitch = 0.;
+                            }
                             let id = m.id;
                             this.poll_model(id, cx);
                         }

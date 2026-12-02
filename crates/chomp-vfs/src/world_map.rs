@@ -51,6 +51,22 @@ pub struct MloInstance {
     pub default_entity_sets: Vec<u32>,
 }
 
+#[derive(Clone, Debug)]
+pub struct MloRoomInfo {
+    pub bb_min: [f32; 3],
+    pub bb_max: [f32; 3],
+    pub attached_objects: Vec<u32>,
+}
+
+#[derive(Clone, Debug)]
+pub struct MloPortalInfo {
+    pub room_from: i32,
+    pub room_to: i32,
+    pub flags: u32,
+    pub corners: [[f32; 3]; 4],
+    pub attached_objects: Vec<u32>,
+}
+
 fn word<const N: usize>(b: &[u8], at: usize) -> Option<[u8; N]> {
     b.get(at..at.checked_add(N)?)?.try_into().ok()
 }
@@ -79,6 +95,8 @@ const MAP: u32 = 0xd359_3fa6; // CMapData
 const ENTITY: u32 = 0xce50_1483; // CEntityDef
 const INTERIOR_INSTANCE: u32 = 0x09cc_28be;
 const INTERIOR_TYPE: u32 = 0x1050_6455;
+const INTERIOR_ROOM: u32 = 0x0b18_11f1; // CMloRoomDef
+const INTERIOR_PORTAL: u32 = 0x9950_72ca; // CMloPortalDef
 const INTERIOR_ENTITY_SET: u32 = 0xd6a7_99f9; // CMloEntitySet
 const MAP_TYPES: u32 = 0xd98b_b561;
 const BATCHES: u32 = 0xf14a_15be; // rage__fwInstancedMapData
@@ -185,11 +203,25 @@ impl<'a> Map<'a> {
         {
             return None;
         }
+        // RAGE stores CEntityDef quaternions inverted (-x, -y, -z, w) in both CMapData and CMapTypes,
+        // whereas CMloInstanceDef stores its orientation directly (+x, +y, +z, w).
+        let direct_quat = kind == PlacementKind::Interior;
+        let (rx, ry, rz, rw) = (
+            f32_at(record, 0x10)?,
+            f32_at(record, 0x14)?,
+            f32_at(record, 0x18)?,
+            f32_at(record, 0x1c)?,
+        );
+        let rotation = if direct_quat {
+            [rx, ry, rz, rw]
+        } else {
+            [-rx, -ry, -rz, rw]
+        };
         let pose = Placement {
             model, kind,
             name: u32_at(record, 0x44)?,
             position: vec3_at(record, 0x38)?.to_array(),
-            rotation: [-f32_at(record, 0x10)?, -f32_at(record, 0x14)?, -f32_at(record, 0x18)?, f32_at(record, 0x1c)?],
+            rotation,
             scale: [f32_at(record, 0x54)?, f32_at(record, 0x54)?, f32_at(record, 0x58)?],
             lod: *record.get(0x7e)?,
             tint: [255; 4],
@@ -582,12 +614,226 @@ pub fn mlo_instances(data: &[u8], virtual_size: usize) -> Vec<MloInstance> {
     out
 }
 
+fn visit_struct_array<'a>(
+    doc: &'a Map<'a>,
+    record: &[u8],
+    offset: usize,
+    item_class: u32,
+    min_stride: usize,
+    mut visit: impl FnMut(&'a [u8]),
+) {
+    if !doc.field(INTERIOR_TYPE, offset as u32, 0x52) {
+        return;
+    }
+    let stride = doc
+        .doc
+        .structures
+        .get(&item_class)
+        .map(|s| s.size as usize)
+        .filter(|&s| s >= min_stride)
+        .unwrap_or(min_stride);
+    if let Some((class, items)) = doc.array(record, offset, stride)
+        && class == item_class
+    {
+        for rec in items.chunks_exact(stride) {
+            visit(rec);
+        }
+    } else if let Some((_, refs)) = doc.array(record, offset, 8) {
+        for slot in refs.chunks_exact(8) {
+            let Some((class, rec)) = u64_at(slot, 0).and_then(|p| doc.resolve(p)) else {
+                continue;
+            };
+            if class == item_class
+                && let Some(rec) = rec.get(..stride)
+            {
+                visit(rec);
+            }
+        }
+    }
+}
+
+/// Reads `CMloRoomDef` (`0xd0`) and `CMloPortalDef` (`0xe0`) arrays for an MLO interior archetype.
+pub fn interior_rooms_and_portals(
+    data: &[u8],
+    virtual_size: usize,
+    instance: &MloInstance,
+) -> (Vec<MloRoomInfo>, Vec<MloPortalInfo>) {
+    let Some(doc) = Map::read_root(data, virtual_size, MAP_TYPES) else {
+        return (Vec::new(), Vec::new());
+    };
+    let Some(schema) = doc.doc.structures.get(&INTERIOR_TYPE) else {
+        return (Vec::new(), Vec::new());
+    };
+    let stride = schema.size as usize;
+    if stride < 0xf0 {
+        return (Vec::new(), Vec::new());
+    }
+    let mut rooms = Vec::new();
+    let mut portals = Vec::new();
+    for &(_, size, start) in doc.doc.blocks.iter().filter(|block| block.0 == INTERIOR_TYPE) {
+        for record in data[start..start + size].chunks_exact(stride) {
+            let model = u64_at(record, 0x08).unwrap_or(0);
+            let name = u32_at(record, 0x74).unwrap_or(0);
+            let matches = (instance.model != 0 && model == instance.model)
+                || (instance.name != 0 && name == instance.name);
+            if !matches {
+                continue;
+            }
+            visit_struct_array(&doc, record, 0xd0, INTERIOR_ROOM, 0x60, |rec| {
+                let bb_min = vec3_at(rec, 0x10).unwrap_or(Vec3::ZERO).to_array();
+                let bb_max = vec3_at(rec, 0x20).unwrap_or(Vec3::ZERO).to_array();
+                let mut attached_objects = Vec::new();
+                if let Some((_, bytes)) = doc.array(rec, 0x50, 4) {
+                    attached_objects.extend(
+                        bytes
+                            .chunks_exact(4)
+                            .filter_map(|c| u32_at(c, 0)),
+                    );
+                }
+                rooms.push(MloRoomInfo {
+                    bb_min,
+                    bb_max,
+                    attached_objects,
+                });
+            });
+            visit_struct_array(&doc, record, 0xe0, INTERIOR_PORTAL, 0x58, |rec| {
+                let room_from = u32_at(rec, 0x08).unwrap_or(0) as i32;
+                let room_to = u32_at(rec, 0x0c).unwrap_or(0) as i32;
+                let flags = u32_at(rec, 0x10).unwrap_or(0);
+                let mut corners = [[0.0; 3]; 4];
+                if let Some((_, bytes)) = doc.array(rec, 0x38, 16) {
+                    for (dst, chunk) in corners.iter_mut().zip(bytes.chunks_exact(16)) {
+                        if let Some(v) = vec3_at(chunk, 0) {
+                            *dst = v.to_array();
+                        }
+                    }
+                }
+                let mut attached_objects = Vec::new();
+                if let Some((_, bytes)) = doc.array(rec, 0x48, 4) {
+                    attached_objects.extend(
+                        bytes
+                            .chunks_exact(4)
+                            .filter_map(|c| u32_at(c, 0)),
+                    );
+                }
+                portals.push(MloPortalInfo {
+                    room_from,
+                    room_to,
+                    flags,
+                    corners,
+                    attached_objects,
+                });
+            });
+            break;
+        }
+    }
+    (rooms, portals)
+}
+
+/// Computes the camera's current room index inside a multi-room MLO (in local interior coordinates).
+/// Room 0 is the shared limbo/exterior shell; specific interior rooms start at index 1.
+pub fn interior_room_at(rooms: &[MloRoomInfo], local_eye: [f32; 3]) -> Option<usize> {
+    if rooms.len() <= 2 {
+        return None;
+    }
+    let eye = Vec3::from_array(local_eye);
+    let mut best: Option<(usize, f32)> = None;
+    for (idx, room) in rooms.iter().enumerate().skip(1) {
+        let lo = Vec3::from_array(room.bb_min);
+        let hi = Vec3::from_array(room.bb_max);
+        if lo.cmple(hi).all() && eye.cmpge(lo - Vec3::splat(0.35)).all() && eye.cmple(hi + Vec3::splat(0.35)).all() {
+            let vol = (hi - lo).max(Vec3::splat(0.01)).element_product();
+            if best.is_none_or(|(_, best_vol)| vol < best_vol) {
+                best = Some((idx, vol));
+            }
+        }
+    }
+    best.map(|(idx, _)| idx)
+}
+
+/// Returns `(visible_base_indices, claimed_base_indices)` for a multi-room MLO via 2-hop portal
+/// traversal from `current_room` (always including room 0 / shared shell).
+/// Returns `None` when the interior is small (`rooms.len() <= 2`) or no room owns entities.
+pub fn visible_interior_entities(
+    rooms: &[MloRoomInfo],
+    portals: &[MloPortalInfo],
+    current_room: usize,
+) -> Option<(std::collections::HashSet<u32>, std::collections::HashSet<u32>)> {
+    if rooms.len() <= 2 || current_room >= rooms.len() {
+        return None;
+    }
+    let mut claimed = std::collections::HashSet::new();
+    for room in rooms {
+        claimed.extend(room.attached_objects.iter().copied());
+    }
+    for portal in portals {
+        claimed.extend(portal.attached_objects.iter().copied());
+    }
+    if claimed.is_empty() {
+        return None;
+    }
+    let mut visible_rooms = std::collections::HashSet::new();
+    visible_rooms.insert(0usize);
+    visible_rooms.insert(current_room);
+    // 2-hop portal graph expansion so adjoining rooms and doorways stay populated.
+    let mut frontier = vec![current_room];
+    for _ in 0..2 {
+        let mut next = Vec::new();
+        for &room in &frontier {
+            for portal in portals {
+                let neighbor = if portal.room_from == room as i32 && portal.room_to >= 0 {
+                    Some(portal.room_to as usize)
+                } else if portal.room_to == room as i32 && portal.room_from >= 0 {
+                    Some(portal.room_from as usize)
+                } else {
+                    None
+                };
+                if let Some(n) = neighbor
+                    && n < rooms.len()
+                    && visible_rooms.insert(n)
+                {
+                    next.push(n);
+                }
+            }
+        }
+        if next.is_empty() {
+            break;
+        }
+        frontier = next;
+    }
+    let mut visible = std::collections::HashSet::new();
+    for &r in &visible_rooms {
+        visible.extend(rooms[r].attached_objects.iter().copied());
+    }
+    for portal in portals {
+        let from_vis = portal.room_from >= 0 && visible_rooms.contains(&(portal.room_from as usize));
+        let to_vis = portal.room_to >= 0 && visible_rooms.contains(&(portal.room_to as usize));
+        if from_vis || to_vis {
+            visible.extend(portal.attached_objects.iter().copied());
+        }
+    }
+    Some((visible, claimed))
+}
+
 /// Expands base entities (`0xc0`) and active `entitySets` (`0xf0`) of a placed MLO interior into world space.
 pub fn interior_entities_with_sets(
     data: &[u8],
     virtual_size: usize,
     instance: &MloInstance,
     active_sets: &std::collections::HashSet<u32>,
+) -> Vec<Placement> {
+    interior_entities_filtered(data, virtual_size, instance, active_sets, None)
+}
+
+/// Like [`interior_entities_with_sets`], optionally filtering base entities (`0xc0`) by a
+/// `(visible, claimed)` index pair produced by [`visible_interior_entities`]. Any base entity
+/// not claimed by any room/portal is always kept so outer shells never vanish.
+pub fn interior_entities_filtered(
+    data: &[u8],
+    virtual_size: usize,
+    instance: &MloInstance,
+    active_sets: &std::collections::HashSet<u32>,
+    room_filter: Option<(&std::collections::HashSet<u32>, &std::collections::HashSet<u32>)>,
 ) -> Vec<Placement> {
     let Some(doc) = Map::read_root(data, virtual_size, MAP_TYPES) else {
         return Vec::new();
@@ -623,11 +869,20 @@ pub fn interior_entities_with_sets(
                 continue;
             }
             if let Some((_, refs)) = doc.array(record, 0xc0, 8) {
-                result.extend(
-                    doc.entity_refs(refs)
-                        .filter(|child| child.kind == PlacementKind::Entity)
-                        .map(&transform),
-                );
+                for (index, slot) in refs.chunks_exact(8).enumerate() {
+                    if let Some((visible, claimed)) = room_filter {
+                        let idx = index as u32;
+                        if claimed.contains(&idx) && !visible.contains(&idx) {
+                            continue;
+                        }
+                    }
+                    if let Some((class, entity_rec)) = u64_at(slot, 0).and_then(|p| doc.resolve(p))
+                        && let Some(child) = doc.entity(class, entity_rec)
+                        && child.kind == PlacementKind::Entity
+                    {
+                        result.push(transform(child));
+                    }
+                }
             }
             if !active_sets.is_empty() {
                 visit_entity_sets(&doc, record, |set_rec| {
@@ -787,5 +1042,69 @@ mod tests {
         assert!(tint[1] > tint[0] && tint[0] > tint[2] && tint[3] == 255);
         assert!((rot * Vec3::Z).z > 0.99);
         assert!((rot * Vec3::X).y > 0.95);
+    }
+
+    #[test]
+    fn interior_room_and_portal_visibility_keeps_neighbors_and_culls_far_rooms() {
+        let rooms = vec![
+            MloRoomInfo {
+                bb_min: [-20., -20., -20.],
+                bb_max: [20., 20., 20.],
+                attached_objects: vec![0],
+            },
+            MloRoomInfo {
+                bb_min: [0., 0., 0.],
+                bb_max: [5., 5., 3.],
+                attached_objects: vec![1, 2],
+            },
+            MloRoomInfo {
+                bb_min: [5., 0., 0.],
+                bb_max: [10., 5., 3.],
+                attached_objects: vec![3],
+            },
+            MloRoomInfo {
+                bb_min: [10., 0., 0.],
+                bb_max: [15., 5., 3.],
+                attached_objects: vec![4],
+            },
+            MloRoomInfo {
+                bb_min: [15., 0., 0.],
+                bb_max: [20., 5., 3.],
+                attached_objects: vec![5],
+            },
+        ];
+        let portals = vec![
+            MloPortalInfo {
+                room_from: 1,
+                room_to: 2,
+                flags: 0,
+                corners: [[0.; 3]; 4],
+                attached_objects: vec![10],
+            },
+            MloPortalInfo {
+                room_from: 2,
+                room_to: 3,
+                flags: 0,
+                corners: [[0.; 3]; 4],
+                attached_objects: vec![11],
+            },
+            MloPortalInfo {
+                room_from: 3,
+                room_to: 4,
+                flags: 0,
+                corners: [[0.; 3]; 4],
+                attached_objects: vec![12],
+            },
+        ];
+        let room = interior_room_at(&rooms, [2.0, 2.0, 1.5]).unwrap();
+        assert_eq!(room, 1);
+        let (visible, claimed) = visible_interior_entities(&rooms, &portals, room).unwrap();
+        assert!(visible.contains(&0)); // room 0 always visible
+        assert!(visible.contains(&1)); // current room 1
+        assert!(visible.contains(&3)); // 1-hop neighbor room 2
+        assert!(visible.contains(&4)); // 2-hop neighbor room 3
+        assert!(visible.contains(&10)); // portal 1-2
+        assert!(visible.contains(&11)); // portal 2-3
+        assert!(claimed.contains(&5) && !visible.contains(&5)); // 3-hop room 4 culled!
     }
 }

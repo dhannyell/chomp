@@ -95,18 +95,30 @@ pub struct Material {
 }
 
 impl Material {
+    /// The printed layer uses UV1. UV0 tiles the billboard backing.
+    pub fn billboard_art(&self, asset_name: &str) -> Option<(u64, usize)> {
+        if self.shader_hash != 0x5129_37b5 || !asset_name.contains("_bbd_") {
+            return None;
+        }
+        let slot = self.texture_parameters.iter().position(|&name| name == 0x0df4_7048)?;
+        let hash = *self.textures.get(slot)?;
+        (hash != 0).then_some((hash, 1))
+    }
+
     pub fn sign_glyph_atlas(&self) -> Option<(u64, usize)> {
         if self.render_bucket & 4 == 0 {
             return None;
         }
-        let (parameter, uv_set) = match self.shader_hash {
-            0xe05f1a42 => (0x0dbc5a4e, 0),
-            0x6161fc0c | 0x9eedd8db => (0xcdab98a0, 2),
-            _ => return None,
-        };
-        let slot = self.texture_parameters.iter().position(|&name| name == parameter)?;
-        let hash = *self.textures.get(slot)?;
-        (hash != 0).then_some((hash, uv_set))
+        // Detect SDF / sign glyph atlases by sampler parameter signature rather than shader hash.
+        for (parameter, uv_set) in [(0xcdab_98a0, 2), (0x0dbc_5a4e, 0)] {
+            if let Some(slot) = self.texture_parameters.iter().position(|&name| name == parameter)
+                && let Some(&hash) = self.textures.get(slot)
+                && hash != 0
+            {
+                return Some((hash, uv_set));
+            }
+        }
+        None
     }
 
     /// Overhead cable / wire ribbon shader that expands zero-width vertex pairs in the vertex shader.
@@ -114,14 +126,68 @@ impl Material {
         self.shader_hash == 0x0160_5013 || self.texture_parameters.contains(&0xa539_2933)
     }
 
-    /// Normal map texture hash from standard RAGE9 bump/normal sampler parameters.
+    /// Glass / translucent surface (`render_bucket & 2 != 0`, excluding overlays/decals/cables).
+    pub fn is_translucent(&self) -> bool {
+        !self.is_cable() && self.render_bucket & (4 | 8) == 0 && self.render_bucket & 2 != 0
+    }
+
+    /// Normal map texture hash from standard and multi-layer RAGE9 bump/normal sampler parameters.
     pub fn normal_map(&self) -> Option<u64> {
         self.texture_parameters
             .iter()
             .zip(&self.textures)
             .find_map(|(&parameter, &hash)| {
-                (hash != 0 && matches!(parameter, 0x1e77_bf4c | 0xd7c3_8241)).then_some(hash)
+                (hash != 0 && matches!(parameter, 0x1e77_bf4c | 0xd7c3_8241 | 0x84c6_9350))
+                    .then_some(hash)
             })
+    }
+
+    /// PBR material map (`R`: metalness/SSS, `G`: roughness, `B`: dielectric specular F0).
+    pub fn pbr_map(&self) -> Option<u64> {
+        self.texture_parameters
+            .iter()
+            .zip(&self.textures)
+            .find_map(|(&parameter, &hash)| {
+                (hash != 0 && matches!(parameter, 0xc6f4_6e79 | 0x4d56_d7fe)).then_some(hash)
+            })
+    }
+
+    /// 4-layer splatted terrain diffuse + lookup mask textures, detected by sampler parameter signature.
+    pub fn terrain_layer_textures(&self) -> Option<[u64; 5]> {
+        const PARAMS: [u32; 5] = [
+            0xce7b_968e,
+            0xd883_aa9e,
+            0x32b9_df09,
+            0x3d10_f3b7,
+            0xc075_f9b6,
+        ];
+        let mut hashes = [0u64; 5];
+        for (dst, parameter) in hashes.iter_mut().zip(PARAMS) {
+            let slot = self.texture_parameters.iter().position(|&p| p == parameter)?;
+            let hash = *self.textures.get(slot)?;
+            if hash == 0 {
+                return None;
+            }
+            *dst = hash;
+        }
+        Some(hashes)
+    }
+
+    /// 4-layer terrain normal map hashes (0 for any layer missing a normal map).
+    pub fn terrain_layer_normals(&self) -> Option<[u64; 4]> {
+        const PARAMS: [u32; 4] = [0x27db_d2be, 0x7e1f_7f44, 0x4c75_9bf1, 0xde84_c011];
+        let mut hashes = [0u64; 4];
+        let mut any = false;
+        for (dst, parameter) in hashes.iter_mut().zip(PARAMS) {
+            if let Some(slot) = self.texture_parameters.iter().position(|&p| p == parameter)
+                && let Some(&hash) = self.textures.get(slot)
+                && hash != 0
+            {
+                *dst = hash;
+                any = true;
+            }
+        }
+        any.then_some(hashes)
     }
 }
 

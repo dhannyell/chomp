@@ -43,6 +43,7 @@ struct WorldMeshBuf {
     parts: Vec<(u32, u32, u16)>,
     textures: Vec<Option<Arc<WorldTexture>>>,
     normal_maps: Vec<Option<Arc<WorldTexture>>>,
+    pbr_maps: Vec<Option<Arc<WorldTexture>>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -176,8 +177,10 @@ struct WorldMaterials<'a> {
     base_side: u32,
     terrain_side: u32,
     normal_side: u32,
+    pbr_side: u32,
     byte_limit: usize,
     normal_byte_limit: usize,
+    pbr_byte_limit: usize,
     material_limit: usize,
     terrain_blend: Option<HashMap<[u64; 5], Option<u16>>>,
     terrain_lookup: Option<(u64, chomp_render::Image)>,
@@ -185,14 +188,17 @@ struct WorldMaterials<'a> {
     terrain_gpu: bool,
     terrain_lookup_side: u32,
     terrain_layers: HashMap<u16, [Arc<WorldTexture>; 4]>,
+    terrain_normals: HashMap<u16, [Option<Arc<WorldTexture>>; 4]>,
     terrain_images: HashMap<(u64, u32), Arc<WorldTexture>>,
     normal_cache: HashMap<u64, Option<Arc<WorldTexture>>>,
+    pbr_cache: HashMap<u64, Option<Arc<WorldTexture>>>,
     detail_limit: usize,
     database: Arc<chomp_vfs::ttdb::Database>,
     textures: HashMap<WorldTextureSource, Option<u16>>,
     shaders: HashMap<(ModelRef, u16), (u16, usize)>,
     bytes: usize,
     normal_bytes: usize,
+    pbr_bytes: usize,
     extra_bytes: usize,
     sources: HashMap<u16, WorldTextureSource>,
     #[cfg(test)]
@@ -200,11 +206,10 @@ struct WorldMaterials<'a> {
 }
 
 impl WorldMaterials<'_> {
-    fn load_normal_map(&mut self, descriptor: &chomp_vfs::mesh::Material) -> Option<Arc<WorldTexture>> {
-        if self.normal_side == 0 || self.normal_bytes >= self.normal_byte_limit {
+    fn load_normal_hash(&mut self, mut hash: u64, side: u32) -> Option<Arc<WorldTexture>> {
+        if side == 0 || hash == 0 || self.normal_bytes >= self.normal_byte_limit {
             return None;
         }
-        let mut hash = descriptor.normal_map()?;
         if let Some(alias) = self.aliases.and_then(|aliases| aliases.get(&hash)) {
             hash = *alias;
         }
@@ -213,7 +218,7 @@ impl WorldMaterials<'_> {
         }
         let loaded = (|| {
             let (store, index) = self.database.find(hash)?;
-            let (tex, _) = world_texture_gpu(hash, store, index, self.normal_side, WorldTextureKind::Color)?;
+            let (tex, _) = world_texture_gpu(hash, store, index, side, WorldTextureKind::Color)?;
             let sz = tex.byte_len();
             if self.normal_bytes.saturating_add(sz) > self.normal_byte_limit {
                 return None;
@@ -225,6 +230,49 @@ impl WorldMaterials<'_> {
         loaded
     }
 
+    fn load_normal_map(&mut self, descriptor: &chomp_vfs::mesh::Material) -> Option<Arc<WorldTexture>> {
+        let hash = descriptor.normal_map()?;
+        self.load_normal_hash(hash, self.normal_side)
+    }
+
+    fn load_pbr_map(&mut self, descriptor: &chomp_vfs::mesh::Material) -> Option<Arc<WorldTexture>> {
+        if self.pbr_side == 0 || self.pbr_bytes >= self.pbr_byte_limit {
+            return None;
+        }
+        let mut hash = descriptor.pbr_map()?;
+        if let Some(alias) = self.aliases.and_then(|aliases| aliases.get(&hash)) {
+            hash = *alias;
+        }
+        if let Some(cached) = self.pbr_cache.get(&hash) {
+            return cached.clone();
+        }
+        let loaded = (|| {
+            let (store, index) = self.database.find(hash)?;
+            let (tex, _) = world_texture_gpu(hash, store, index, self.pbr_side, WorldTextureKind::Color)?;
+            let sz = tex.byte_len();
+            if self.pbr_bytes.saturating_add(sz) > self.pbr_byte_limit {
+                return None;
+            }
+            self.pbr_bytes += sz;
+            Some(Arc::new(tex))
+        })();
+        self.pbr_cache.insert(hash, loaded.clone());
+        loaded
+    }
+
+    fn load_terrain_normals(
+        &mut self,
+        descriptor: &chomp_vfs::mesh::Material,
+    ) -> Option<[Option<Arc<WorldTexture>>; 4]> {
+        if self.normal_side == 0 || self.normal_bytes >= self.normal_byte_limit {
+            return None;
+        }
+        let hashes = descriptor.terrain_layer_normals()?;
+        let side = self.normal_side.min(self.terrain_side);
+        let maps = hashes.map(|h| self.load_normal_hash(h, side));
+        maps.iter().any(Option::is_some).then_some(maps)
+    }
+
     fn material(
         &mut self,
         mesh: &mut WorldMeshBuf,
@@ -232,7 +280,7 @@ impl WorldMaterials<'_> {
         shader: u16,
         descriptor: Option<&chomp_vfs::mesh::Material>,
         detail_side: Option<u32>,
-        advert_face: bool,
+        asset_name: &str,
         default_material: u16,
     ) -> (u16, usize) {
         if let Some(&cached) = self.shaders.get(&(id, shader)) {
@@ -243,10 +291,9 @@ impl WorldMaterials<'_> {
             let Some(descriptor) = descriptor else {
                 return fallback;
             };
-            if (descriptor.shader_hash == 0x360e_396b
-                || (self.terrain_dpm_blend && descriptor.shader_hash == 0x61e0_9df7))
-                && self.terrain_blend.is_some()
-                && let Some(hashes) = terrain_layer_hashes(descriptor)
+            if self.terrain_blend.is_some()
+                && (self.terrain_dpm_blend || descriptor.shader_hash != 0x61e0_9df7)
+                && let Some(hashes) = descriptor.terrain_layer_textures()
             {
                 let hashes = hashes.map(|hash| self.aliases.and_then(|aliases| aliases.get(&hash)).copied().unwrap_or(hash));
                 let cached = self.terrain_blend.as_ref().unwrap().get(&hashes).copied();
@@ -289,8 +336,12 @@ impl WorldMaterials<'_> {
                             self.bytes = used;
                             self.terrain_images.extend(new);
                             self.terrain_layers.insert(slot, [layer1, layer2, layer3, lookup]);
+                            if let Some(tnorms) = self.load_terrain_normals(descriptor) {
+                                self.terrain_normals.insert(slot, tnorms);
+                            }
                             mesh.textures.push(Some(base));
                             mesh.normal_maps.resize(mesh.textures.len(), None);
+                            mesh.pbr_maps.resize(mesh.textures.len(), None);
                             return Some(slot);
                         }
                         let bytes = (side * side * 4) as usize;
@@ -309,6 +360,7 @@ impl WorldMaterials<'_> {
                         self.bytes += bytes;
                         mesh.textures.push(Some(Arc::new(WorldTexture::from_image(image))));
                         mesh.normal_maps.resize(mesh.textures.len(), None);
+                        mesh.pbr_maps.resize(mesh.textures.len(), None);
                         Some(slot)
                     })();
                     self.terrain_blend.as_mut().unwrap().insert(hashes, created);
@@ -329,17 +381,7 @@ impl WorldMaterials<'_> {
                 .filter_map(|&i| descriptor.textures.get(i))
                 .chain(slots);
             let glyph = descriptor.sign_glyph_atlas();
-            // On billboard faces the second colour layer is the printed
-            // artwork. UV0 tiles the backing and UV1 fits the printed area.
-            let advert = advert_face
-                .then(|| {
-                    descriptor
-                        .texture_parameters
-                        .iter()
-                        .position(|&name| name == 0x0df4_7048)
-                })
-                .flatten()
-                .and_then(|slot| descriptor.textures.get(slot).copied());
+            let advert = descriptor.billboard_art(asset_name);
             let candidates = glyph
                 .map(|(hash, uv)| {
                     (
@@ -351,13 +393,13 @@ impl WorldMaterials<'_> {
                     )
                 })
                 .into_iter()
-                .chain(advert.map(|hash| {
+                .chain(advert.map(|(hash, uv)| {
                     (
                         WorldTextureSource {
                             hash,
                             kind: WorldTextureKind::Color,
                         },
-                        1,
+                        uv,
                     )
                 }))
                 .chain(color_hashes.copied().map(|hash| {
@@ -386,7 +428,7 @@ impl WorldMaterials<'_> {
                         }
                         let (store, index) = self.database.find(source.hash)?;
                         let t = store.texture(index);
-                        let assigned_color = !descriptor.base_color_slots.is_empty() || advert_face;
+                        let assigned_color = !descriptor.base_color_slots.is_empty() || advert.is_some();
                         let format_supported = match source.kind {
                             WorldTextureKind::Color => {
                                 is_srgb(t.format)
@@ -434,6 +476,7 @@ impl WorldMaterials<'_> {
                             self.chosen.insert(number, (source, level));
                             mesh.textures.push(Some(Arc::new(small)));
                             mesh.normal_maps.resize(mesh.textures.len(), None);
+                            mesh.pbr_maps.resize(mesh.textures.len(), None);
                             return Some(number);
                         }
                         self.bytes += pic_bytes;
@@ -447,8 +490,11 @@ impl WorldMaterials<'_> {
                         self.chosen.insert(number, (source, _level));
                         mesh.textures.push(Some(Arc::new(picture)));
                         let nm = self.load_normal_map(descriptor);
+                        let pbr = self.load_pbr_map(descriptor);
                         mesh.normal_maps.resize(mesh.textures.len(), None);
+                        mesh.pbr_maps.resize(mesh.textures.len(), None);
                         mesh.normal_maps[number as usize] = nm;
+                        mesh.pbr_maps[number as usize] = pbr;
                         Some(number)
                     })();
                     self.textures.insert(source, created);
@@ -463,16 +509,6 @@ impl WorldMaterials<'_> {
         self.shaders.insert((id, shader), result);
         result
     }
-}
-
-fn terrain_layer_hashes(material: &chomp_vfs::mesh::Material) -> Option<[u64; 5]> {
-    let parameters = [0xce7b_968e, 0xd883_aa9e, 0x32b9_df09, 0x3d10_f3b7, 0xc075_f9b6];
-    let mut hashes = [0; 5];
-    for (hash, parameter) in hashes.iter_mut().zip(parameters) {
-        let slot = material.texture_parameters.iter().position(|&name| name == parameter)?;
-        *hash = *material.textures.get(slot)?;
-    }
-    Some(hashes)
 }
 
 fn blend_terrain_layers(
@@ -1011,6 +1047,7 @@ fn read_world_area(
 
     let mut mesh = WorldMeshBuf {
         normal_maps: Vec::new(),
+        pbr_maps: Vec::new(),
         positions: Vec::new(),
         normals: Vec::new(),
         uvs: Vec::new(),
@@ -1020,6 +1057,7 @@ fn read_world_area(
     };
     mesh.textures.resize(MAP_COLORS, None);
     mesh.normal_maps.resize(MAP_COLORS, None);
+    mesh.pbr_maps.resize(MAP_COLORS, None);
     let high = fidelity.daylight();
     let low = fidelity == settings::Fidelity::Low;
     let tile_texture_bytes = if complete {
@@ -1039,8 +1077,10 @@ fn read_world_area(
         terrain_gpu: high || (!far && !low) || std::env::var_os("CHOMP_EXPERIMENTAL_TERRAIN_GPU").is_some(),
         terrain_lookup_side: if far { 128 } else { 2048 },
         terrain_layers: HashMap::new(),
+        terrain_normals: HashMap::new(),
         terrain_images: HashMap::new(),
         normal_cache: HashMap::new(),
+        pbr_cache: HashMap::new(),
         aliases: stream.map(|(catalog, _)| &catalog.aliases),
         base_side: if far {
             32
@@ -1075,6 +1115,13 @@ fn read_world_area(
         } else {
             128
         },
+        pbr_side: if far || low {
+            0
+        } else if complete {
+            256
+        } else {
+            128
+        },
         database: stream.filter(|_| tile.is_some()).map_or_else(
             || Arc::new(lib.ttdb.unopened()),
             |(catalog, _)| catalog.textures.clone(),
@@ -1098,6 +1145,15 @@ fn read_world_area(
         } else {
             24 << 20
         },
+        pbr_byte_limit: if complete {
+            usize::MAX
+        } else if far || low {
+            0
+        } else if high {
+            32 << 20
+        } else {
+            16 << 20
+        },
         detail_limit: if complete {
             usize::MAX
         } else if far {
@@ -1111,6 +1167,7 @@ fn read_world_area(
         shaders: HashMap::new(),
         bytes: 0,
         normal_bytes: 0,
+        pbr_bytes: 0,
         extra_bytes: 0,
         sources: HashMap::new(),
         #[cfg(test)]
@@ -1358,46 +1415,59 @@ fn read_world_area(
             budget += copies.len();
             continue;
         }
-        let geometry = || {
-            if !complete && (item.stored > 64 << 20 || item.size > 64 << 20) {
-                return None;
-            }
-            let data = decoded_resource(lib, item).ok()?;
-            let fragment = item.format.contains("fragment");
-            if tile.is_none() {
-                return chomp_vfs::mesh::world_drawable(
+        let cache_key = (id.entry, id.member, far);
+        let cached_part = stream.and_then(|(catalog, _)| {
+            catalog.mesh_cache.lock().unwrap().get(cache_key)
+        });
+        let part: Arc<chomp_vfs::mesh::Mesh> = if let Some(hit) = cached_part {
+            hit
+        } else {
+            let geometry = || {
+                if !complete && (item.stored > 64 << 20 || item.size > 64 << 20) {
+                    return None;
+                }
+                let data = decoded_resource(lib, item).ok()?;
+                let fragment = item.format.contains("fragment");
+                if tile.is_none() {
+                    return chomp_vfs::mesh::world_drawable(
+                        &data,
+                        item.size as usize,
+                        fragment,
+                        id.member,
+                    )
+                    .ok();
+                }
+                let preferred = if complete {
+                    if far { 0 } else { usize::MAX }
+                } else if far {
+                    280
+                } else {
+                    (available * 4 / (model_count - index)).max(2200)
+                };
+                chomp_vfs::mesh::world_drawable_budgeted(
                     &data,
                     item.size as usize,
                     fragment,
                     id.member,
+                    preferred,
+                    if ground { available.saturating_mul(2) } else { available },
+                    if ground { available_indices.saturating_mul(2) } else { available_indices },
                 )
-                .ok();
-            }
-            let preferred = if complete {
-                if far { 0 } else { usize::MAX }
-            } else if far {
-                280
-            } else {
-                (available * 4 / (model_count - index)).max(2200)
+                .ok()
             };
-            chomp_vfs::mesh::world_drawable_budgeted(
-                &data,
-                item.size as usize,
-                fragment,
-                id.member,
-                preferred,
-                if ground { available.saturating_mul(2) } else { available },
-                if ground { available_indices.saturating_mul(2) } else { available_indices },
-            )
-            .ok()
+            let Some(mut decoded) = geometry() else {
+                unreadable += copies.len();
+                continue;
+            };
+            if ground && decoded.positions.len() > 1800 {
+                simplify_distant_ground(&mut decoded);
+            }
+            let arc = Arc::new(decoded);
+            if let Some((catalog, _)) = stream {
+                catalog.mesh_cache.lock().unwrap().insert(cache_key, arc.clone());
+            }
+            arc
         };
-        let Some(mut part) = geometry() else {
-            unreadable += copies.len();
-            continue;
-        };
-        if ground && part.positions.len() > 1800 {
-            simplify_distant_ground(&mut part);
-        }
         if mesh.positions.len() + part.positions.len() > vertex_limit
             || mesh.indices.len() + part.indices.len() > index_limit
             || instances.len() + copies.len() > max_instances
@@ -1443,15 +1513,13 @@ fn read_world_area(
             .iter()
             .filter_map(|piece| {
                 let descriptor = part.materials.get(piece.shader as usize);
-                let advert_face = item.name.contains("_bbd_")
-                    && descriptor.is_some_and(|m| m.shader_hash == 0x5129_37b5);
                 let (material, uv) = materials.material(
                     &mut mesh,
                     id,
                     piece.shader,
                     descriptor,
                     detail_side,
-                    advert_face,
+                    &item.name,
                     default_material,
                 );
                 let uv = if descriptor.is_some_and(|m| m.shader_hash == 0x360e_396b)
@@ -1515,6 +1583,8 @@ fn read_world_area(
                     }
                 } else if bucket & 8 != 0 {
                     WorldSurface::Cutout
+                } else if descriptor.is_some_and(|m| m.is_translucent()) {
+                    WorldSurface::Translucent
                 } else {
                     WorldSurface::Solid
                 };
@@ -1553,19 +1623,24 @@ fn read_world_area(
             }
         }
         let base = mesh.positions.len() as u32;
-        mesh.positions.extend(part.positions);
-        mesh.normals.extend(part.normals);
-        let mut uvs = part.uvs;
-        for (piece, _, _, uv_set) in &pieces {
-            if *uv_set == 0 {
-                continue;
+        mesh.positions.extend_from_slice(&part.positions);
+        mesh.normals.extend_from_slice(&part.normals);
+        let needs_uv_remap = pieces.iter().any(|(_, _, _, uv_set)| *uv_set != 0);
+        if needs_uv_remap {
+            let mut uvs = part.uvs.clone();
+            for (piece, _, _, uv_set) in &pieces {
+                if *uv_set == 0 {
+                    continue;
+                }
+                let start = piece.start as usize;
+                for &vertex in &part.indices[start..start + piece.count as usize] {
+                    uvs[vertex as usize] = part.uv_sets[*uv_set][vertex as usize];
+                }
             }
-            let start = piece.start as usize;
-            for &vertex in &part.indices[start..start + piece.count as usize] {
-                uvs[vertex as usize] = part.uv_sets[*uv_set][vertex as usize];
-            }
+            mesh.uvs.extend(uvs);
+        } else {
+            mesh.uvs.extend_from_slice(&part.uvs);
         }
-        mesh.uvs.extend(uvs);
         for (piece, material, _, _) in &pieces {
             if !materials.terrain_layers.contains_key(material) {
                 continue;
@@ -1580,7 +1655,7 @@ fn read_world_area(
                 };
             }
         }
-        tints.extend(part.world_tints);
+        tints.extend_from_slice(&part.world_tints);
         let vertices = base..mesh.positions.len() as u32;
         let start = mesh.indices.len();
         let parts: Vec<_> = pieces
@@ -1733,7 +1808,9 @@ fn read_world_area(
         parts: mesh.parts,
         textures: mesh.textures,
         normal_maps: mesh.normal_maps,
+        pbr_maps: mesh.pbr_maps,
         terrain_layers: materials.terrain_layers,
+        terrain_normals: materials.terrain_normals,
         terrain_vertices,
         instances: WorldInstances {
             transforms,
@@ -2062,8 +2139,44 @@ struct WorldTravel {
 
 struct ActiveInterior {
     active_sets: HashSet<u32>,
+    rooms: Vec<chomp_vfs::world_map::MloRoomInfo>,
+    portals: Vec<chomp_vfs::world_map::MloPortalInfo>,
+    current_room: Option<usize>,
     region: Option<Arc<Region>>,
     dirty: bool,
+}
+
+impl ActiveInterior {
+    fn new(active_sets: HashSet<u32>) -> Self {
+        Self {
+            active_sets,
+            rooms: Vec::new(),
+            portals: Vec::new(),
+            current_room: None,
+            region: None,
+            dirty: true,
+        }
+    }
+}
+
+fn interior_local_eye(entry: &CatalogInterior, eye: Vec3) -> [f32; 3] {
+    let pos = Vec3::from_array(entry.instance.position);
+    let rot = Quat::from_array(entry.instance.rotation).normalize();
+    let scale = Vec3::from_array(entry.instance.scale);
+    let inv_scale = Vec3::new(
+        if scale.x.abs() > 1e-5 { 1.0 / scale.x } else { 1.0 },
+        if scale.y.abs() > 1e-5 { 1.0 / scale.y } else { 1.0 },
+        if scale.z.abs() > 1e-5 { 1.0 / scale.z } else { 1.0 },
+    );
+    (rot.inverse() * (eye - pos) * inv_scale).to_array()
+}
+
+struct InteriorLoadResult {
+    region: Region,
+    upload: WorldUpload,
+    rooms: Vec<chomp_vfs::world_map::MloRoomInfo>,
+    portals: Vec<chomp_vfs::world_map::MloPortalInfo>,
+    current_room: Option<usize>,
 }
 
 struct TiledWorld {
@@ -2083,24 +2196,35 @@ struct TiledWorld {
 }
 
 /// Loads a single MLO interior (`0xc0` base entities + active `entitySets`) on demand
-/// with its own independent vertex/texture budget and global cross-archive model lookup.
+/// with its own independent vertex/texture budget, room/portal culling, and global cross-archive model lookup.
 fn read_interior(
     lib: &Library,
     catalog: &WorldCatalog,
     entry: &CatalogInterior,
     active_sets: &HashSet<u32>,
+    eye: Vec3,
     fidelity: settings::Fidelity,
-) -> Result<(Region, WorldUpload), String> {
+) -> Result<InteriorLoadResult, String> {
     let typ_asset = lib
         .assets
         .get(entry.typ_asset as usize)
         .ok_or_else(|| "Missing interior archetype file.".to_string())?;
     let typ_data = decoded_resource(lib, typ_asset).map_err(|e| e.to_string())?;
-    let poses = chomp_vfs::world_map::interior_entities_with_sets(
+    let (rooms, portals) = chomp_vfs::world_map::interior_rooms_and_portals(
+        &typ_data,
+        typ_asset.size as usize,
+        &entry.instance,
+    );
+    let current_room =
+        chomp_vfs::world_map::interior_room_at(&rooms, interior_local_eye(entry, eye));
+    let room_filter = current_room
+        .and_then(|room| chomp_vfs::world_map::visible_interior_entities(&rooms, &portals, room));
+    let poses = chomp_vfs::world_map::interior_entities_filtered(
         &typ_data,
         typ_asset.size as usize,
         &entry.instance,
         active_sets,
+        room_filter.as_ref().map(|(v, c)| (v, c)),
     );
     if poses.is_empty() {
         return Err("Interior has no placements.".into());
@@ -2254,16 +2378,20 @@ fn read_interior(
         parts: Vec::new(),
         textures: Vec::new(),
         normal_maps: Vec::new(),
+        pbr_maps: Vec::new(),
     };
     mesh.textures.resize(MAP_COLORS, None);
     mesh.normal_maps.resize(MAP_COLORS, None);
+    mesh.pbr_maps.resize(MAP_COLORS, None);
     let mut materials = WorldMaterials {
         aliases: Some(&catalog.aliases),
         base_side: if low { 128 } else if high { 256 } else { 128 },
         terrain_side: 128,
         normal_side: if low { 0 } else if high { 256 } else { 128 },
+        pbr_side: if low { 0 } else { 128 },
         byte_limit: if complete { usize::MAX } else if high { 48 << 20 } else { 32 << 20 },
         normal_byte_limit: if complete { usize::MAX } else if low { 0 } else { 16 << 20 },
+        pbr_byte_limit: if complete { usize::MAX } else if low { 0 } else { 12 << 20 },
         material_limit: if complete { chomp_render::WORLD_BUILDING_MATERIAL as usize } else { 2048 },
         terrain_blend: None,
         terrain_lookup: None,
@@ -2271,14 +2399,17 @@ fn read_interior(
         terrain_gpu: false,
         terrain_lookup_side: 128,
         terrain_layers: HashMap::new(),
+        terrain_normals: HashMap::new(),
         terrain_images: HashMap::new(),
         normal_cache: HashMap::new(),
+        pbr_cache: HashMap::new(),
         detail_limit: if complete { usize::MAX } else { 12 << 20 },
         database: catalog.textures.clone(),
         textures: HashMap::new(),
         shaders: HashMap::new(),
         bytes: 0,
         normal_bytes: 0,
+        pbr_bytes: 0,
         extra_bytes: 0,
         sources: HashMap::new(),
         #[cfg(test)]
@@ -2298,23 +2429,32 @@ fn read_interior(
         if available < 3 || available_indices < 3 {
             break;
         }
-        if !complete && (item.stored > 64 << 20 || item.size > 64 << 20) {
-            continue;
-        }
-        let Ok(data) = decoded_resource(lib, item) else {
-            continue;
-        };
-        let fragment = item.format.contains("fragment");
-        let Ok(part) = chomp_vfs::mesh::world_drawable_budgeted(
-            &data,
-            item.size as usize,
-            fragment,
-            id.member,
-            if complete { usize::MAX } else { 12_000 },
-            available,
-            available_indices,
-        ) else {
-            continue;
+        let cache_key = (id.entry, id.member, false);
+        let cached_part = catalog.mesh_cache.lock().unwrap().get(cache_key);
+        let part: Arc<chomp_vfs::mesh::Mesh> = if let Some(hit) = cached_part {
+            hit
+        } else {
+            if !complete && (item.stored > 64 << 20 || item.size > 64 << 20) {
+                continue;
+            }
+            let Ok(data) = decoded_resource(lib, item) else {
+                continue;
+            };
+            let fragment = item.format.contains("fragment");
+            let Ok(decoded) = chomp_vfs::mesh::world_drawable_budgeted(
+                &data,
+                item.size as usize,
+                fragment,
+                id.member,
+                if complete { usize::MAX } else { 12_000 },
+                available,
+                available_indices,
+            ) else {
+                continue;
+            };
+            let arc = Arc::new(decoded);
+            catalog.mesh_cache.lock().unwrap().insert(cache_key, arc.clone());
+            arc
         };
         if mesh.positions.len() + part.positions.len() > max_vertices
             || mesh.indices.len() + part.indices.len() > max_indices
@@ -2339,7 +2479,7 @@ fn read_interior(
                     piece.shader,
                     descriptor,
                     detail_side,
-                    false,
+                    &item.name,
                     chomp_render::WORLD_BUILDING_MATERIAL,
                 );
                 let bucket = descriptor.map_or(1, |m| m.render_bucket);
@@ -2352,6 +2492,8 @@ fn read_interior(
                     WorldSurface::Overlay
                 } else if bucket & 8 != 0 {
                     WorldSurface::Cutout
+                } else if descriptor.is_some_and(|m| m.is_translucent()) {
+                    WorldSurface::Translucent
                 } else {
                     WorldSurface::Solid
                 };
@@ -2362,20 +2504,25 @@ fn read_interior(
             continue;
         }
         let base = mesh.positions.len() as u32;
-        mesh.positions.extend(part.positions);
-        mesh.normals.extend(part.normals);
-        let mut uvs = part.uvs;
-        for (piece, _, _, uv_set) in &pieces {
-            if *uv_set == 0 {
-                continue;
+        mesh.positions.extend_from_slice(&part.positions);
+        mesh.normals.extend_from_slice(&part.normals);
+        let needs_uv_remap = pieces.iter().any(|(_, _, _, uv_set)| *uv_set != 0);
+        if needs_uv_remap {
+            let mut uvs = part.uvs.clone();
+            for (piece, _, _, uv_set) in &pieces {
+                if *uv_set == 0 {
+                    continue;
+                }
+                let start = piece.start as usize;
+                for &vertex in &part.indices[start..start + piece.count as usize] {
+                    uvs[vertex as usize] = part.uv_sets[*uv_set][vertex as usize];
+                }
             }
-            let start = piece.start as usize;
-            for &vertex in &part.indices[start..start + piece.count as usize] {
-                uvs[vertex as usize] = part.uv_sets[*uv_set][vertex as usize];
-            }
+            mesh.uvs.extend(uvs);
+        } else {
+            mesh.uvs.extend_from_slice(&part.uvs);
         }
-        mesh.uvs.extend(uvs);
-        tints.extend(part.world_tints);
+        tints.extend_from_slice(&part.world_tints);
         let vertices = base..mesh.positions.len() as u32;
         let idx_start = mesh.indices.len();
         let parts: Vec<_> = pieces
@@ -2443,7 +2590,9 @@ fn read_interior(
         parts: mesh.parts,
         textures: mesh.textures,
         normal_maps: mesh.normal_maps,
+        pbr_maps: mesh.pbr_maps,
         terrain_layers: HashMap::new(),
+        terrain_normals: HashMap::new(),
         terrain_vertices: Vec::new(),
         instances: WorldInstances {
             transforms,
@@ -2476,7 +2625,13 @@ fn read_interior(
         distinct,
         terrain: false,
     };
-    Ok((region, upload))
+    Ok(InteriorLoadResult {
+        region,
+        upload,
+        rooms,
+        portals,
+        current_room,
+    })
 }
 
 fn read_tile(
@@ -3170,14 +3325,22 @@ impl Chomp {
                     .iter()
                     .copied()
                     .collect();
-                tiled.interiors.insert(
-                    idx,
-                    ActiveInterior {
-                        active_sets: defaults,
-                        region: None,
-                        dirty: true,
-                    },
+                tiled.interiors.insert(idx, ActiveInterior::new(defaults));
+            }
+        }
+
+        // Trigger portal-culled refresh when camera moves between rooms in a multi-room interior.
+        for (&idx, active) in tiled.interiors.iter_mut() {
+            if active.rooms.len() > 2 && !active.dirty {
+                let entry = &tiled.catalog.interiors[idx];
+                let next_room = chomp_vfs::world_map::interior_room_at(
+                    &active.rooms,
+                    interior_local_eye(entry, eye),
                 );
+                if next_room != active.current_room {
+                    active.current_room = next_room;
+                    active.dirty = true;
+                }
             }
         }
 
@@ -3206,7 +3369,7 @@ impl Chomp {
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { read_interior(&lib, &catalog, &entry, &active_sets, fidelity) })
+                .spawn(async move { read_interior(&lib, &catalog, &entry, &active_sets, eye, fidelity) })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 let Some(w) = this.world.as_mut().filter(|w| Rc::ptr_eq(&w.area, &area)) else {
@@ -3217,11 +3380,14 @@ impl Chomp {
                 };
                 tiled.interior_loading = None;
                 match result {
-                    Ok((region, upload)) => {
-                        if tiled.interiors.contains_key(&idx) {
+                    Ok(loaded) => {
+                        if let Some(active) = tiled.interiors.get_mut(&idx) {
+                            active.rooms = loaded.rooms;
+                            active.portals = loaded.portals;
+                            active.current_room = loaded.current_room;
                             let viewer = w.viewer.as_ref().unwrap();
-                            viewer.world_tile(w.shown, interior_tile_id(idx), Some(upload));
-                            tiled.interior_uploading = Some((idx, Arc::new(region)));
+                            viewer.world_tile(w.shown, interior_tile_id(idx), Some(loaded.upload));
+                            tiled.interior_uploading = Some((idx, Arc::new(loaded.region)));
                         }
                     }
                     Err(_) => {
@@ -4344,11 +4510,7 @@ impl Chomp {
                                     .child(quick_btn("hud-es-defaults", tr("Defaults")).on_click(
                                         cx.listener(move |this, _: &ClickEvent, _, cx| {
                                             if let Some(tiled) = this.world.as_mut().and_then(|w| w.tiled.as_mut()) {
-                                                let slot = tiled.interiors.entry(idx).or_insert_with(|| ActiveInterior {
-                                                    active_sets: HashSet::new(),
-                                                    region: None,
-                                                    dirty: true,
-                                                });
+                                                let slot = tiled.interiors.entry(idx).or_insert_with(|| ActiveInterior::new(HashSet::new()));
                                                 slot.active_sets = defaults.iter().copied().collect();
                                                 slot.dirty = true;
                                                 tiled.interior_empty.remove(&idx);
@@ -4359,11 +4521,7 @@ impl Chomp {
                                     .child(quick_btn("hud-es-all", tr("All")).on_click(
                                         cx.listener(move |this, _: &ClickEvent, _, cx| {
                                             if let Some(tiled) = this.world.as_mut().and_then(|w| w.tiled.as_mut()) {
-                                                let slot = tiled.interiors.entry(idx).or_insert_with(|| ActiveInterior {
-                                                    active_sets: HashSet::new(),
-                                                    region: None,
-                                                    dirty: true,
-                                                });
+                                                let slot = tiled.interiors.entry(idx).or_insert_with(|| ActiveInterior::new(HashSet::new()));
                                                 slot.active_sets = all_sets.iter().copied().collect();
                                                 slot.dirty = true;
                                                 tiled.interior_empty.remove(&idx);
@@ -4374,11 +4532,7 @@ impl Chomp {
                                     .child(quick_btn("hud-es-none", tr("Clear")).on_click(
                                         cx.listener(move |this, _: &ClickEvent, _, cx| {
                                             if let Some(tiled) = this.world.as_mut().and_then(|w| w.tiled.as_mut()) {
-                                                let slot = tiled.interiors.entry(idx).or_insert_with(|| ActiveInterior {
-                                                    active_sets: HashSet::new(),
-                                                    region: None,
-                                                    dirty: true,
-                                                });
+                                                let slot = tiled.interiors.entry(idx).or_insert_with(|| ActiveInterior::new(HashSet::new()));
                                                 slot.active_sets.clear();
                                                 slot.dirty = true;
                                                 tiled.interior_empty.remove(&idx);
@@ -4418,15 +4572,15 @@ impl Chomp {
                                     .hover(|el| el.bg(t.bg_raised))
                                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                         if let Some(tiled) = this.world.as_mut().and_then(|w| w.tiled.as_mut()) {
-                                            let slot = tiled.interiors.entry(idx).or_insert_with(|| ActiveInterior {
-                                                active_sets: tiled.catalog.interiors[idx]
-                                                    .instance
-                                                    .default_entity_sets
-                                                    .iter()
-                                                    .copied()
-                                                    .collect(),
-                                                region: None,
-                                                dirty: true,
+                                            let slot = tiled.interiors.entry(idx).or_insert_with(|| {
+                                                ActiveInterior::new(
+                                                    tiled.catalog.interiors[idx]
+                                                        .instance
+                                                        .default_entity_sets
+                                                        .iter()
+                                                        .copied()
+                                                        .collect(),
+                                                )
                                             });
                                             if !slot.active_sets.remove(&set_hash) {
                                                 slot.active_sets.insert(set_hash);
@@ -6055,6 +6209,7 @@ fn watkins_material_samples(
                 WorldSurface::Cable => "cable",
                 WorldSurface::Overlay => "overlay",
                 WorldSurface::GroundDecal => "ground decal",
+                WorldSurface::Translucent => "translucent",
                 WorldSurface::Coverage => "coverage",
             };
             let mut slots = Vec::new();
