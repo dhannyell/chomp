@@ -110,6 +110,7 @@ pub(super) struct WorldCatalog {
     pub textures: Arc<chomp_vfs::ttdb::Database>,
     pub aliases: HashMap<u64, u64>,
     pub archetype_aliases: HashMap<u32, u32>,
+    pub dictionary_members: HashMap<u32, Vec<(u32, usize)>>,
     pub interiors: Vec<CatalogInterior>,
     pub mesh_cache: std::sync::Mutex<DecodedMeshCache>,
     navigation: Vec<usize>,
@@ -136,7 +137,11 @@ fn spatial_asset(a: &Asset) -> bool {
 }
 
 fn slod_asset(a: &Asset) -> bool {
-    a.size <= 512 << 10 && a.stored <= 512 << 10 && world_ui::is_map(a)
+    a.size <= 4 << 20 && a.stored <= 4 << 20 && world_ui::is_map(a)
+}
+
+fn is_dict_asset(a: &Asset) -> bool {
+    a.format.starts_with("resource 0x4 ") && a.size <= 64 << 20 && a.stored <= 64 << 20
 }
 fn discover_world_cells(lib: &Library) -> (Vec<CellBounds>, Vec<CellBounds>) {
     let cell_candidates: Vec<_> = lib
@@ -164,7 +169,7 @@ fn discover_world_cells(lib: &Library) -> (Vec<CellBounds>, Vec<CellBounds>) {
     let slods_cache = if slod_candidates.is_empty() {
         None
     } else {
-        cache_path_named(lib, &slod_candidates, "slods-v2")
+        cache_path_named(lib, &slod_candidates, "slods-v3")
     };
     let mut slod_cells = if slod_candidates.is_empty() {
         Some(Vec::new())
@@ -172,7 +177,7 @@ fn discover_world_cells(lib: &Library) -> (Vec<CellBounds>, Vec<CellBounds>) {
         slods_cache.as_deref().and_then(|p| {
             let hit = read_cell_cache(p, lib, slod_asset)?;
             if let Some(dir) = p.parent() {
-                prune_stale_cache(dir, "slods-", "slods-v2-");
+                prune_stale_cache(dir, "slods-", "slods-v3-");
             }
             Some(hit)
         })
@@ -257,7 +262,7 @@ fn discover_world_cells(lib: &Library) -> (Vec<CellBounds>, Vec<CellBounds>) {
         if let Some(path) = &slods_cache
             && !discovered_slods.is_empty()
         {
-            let _ = save_cell_cache(path, &discovered_slods, "slods-", "slods-v2-");
+            let _ = save_cell_cache(path, &discovered_slods, "slods-", "slods-v3-");
         }
         slod_cells = Some(discovered_slods);
     }
@@ -339,12 +344,14 @@ impl WorldCatalog {
             }
         }
         let (interiors, archetype_aliases) = load_mlo_catalog(lib, &cells, &navigation);
+        let dictionary_members = load_dictionary_members(lib);
         Self {
             cells,
             slod_cells,
             destinations,
             aliases,
             archetype_aliases,
+            dictionary_members,
             interiors,
             mesh_cache: std::sync::Mutex::new(DecodedMeshCache::new()),
             navigation,
@@ -884,6 +891,108 @@ fn save_cache(path: &Path, cells: &[CellBounds]) -> std::io::Result<()> {
     Ok(())
 }
 
+fn load_dictionary_members(lib: &Library) -> HashMap<u32, Vec<(u32, usize)>> {
+    let candidates: Vec<_> = lib
+        .assets
+        .iter()
+        .enumerate()
+        .filter(|(_, asset)| is_dict_asset(asset))
+        .collect();
+    if candidates.is_empty() {
+        return HashMap::new();
+    }
+    let cached = cache_path_named(lib, &candidates, "dicts-v1");
+    if let Some(path) = cached.as_deref()
+        && let Some(hit) = read_dict_cache(path, lib)
+    {
+        if let Some(dir) = path.parent() {
+            prune_stale_cache(dir, "dicts-", "dicts-v1-");
+        }
+        return hit;
+    }
+    let scan = || {
+        candidates
+            .par_iter()
+            .filter_map(|&(id, asset)| {
+                let data = decoded_resource(lib, asset).ok()?;
+                let members = chomp_vfs::mesh::named_drawables(&data, asset.size as usize);
+                (!members.is_empty()).then_some((id as u32, members))
+            })
+            .collect::<Vec<_>>()
+    };
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(8));
+    let rows = match rayon::ThreadPoolBuilder::new().num_threads(workers).build() {
+        Ok(pool) => pool.install(scan),
+        Err(_) => scan(),
+    };
+    let mut map: HashMap<u32, Vec<(u32, usize)>> = HashMap::new();
+    for (asset_id, members) in rows {
+        for (name, offset) in members {
+            map.entry(name).or_default().push((asset_id, offset));
+        }
+    }
+    if let Some(path) = &cached
+        && !map.is_empty()
+    {
+        let _ = save_dict_cache(path, &map);
+    }
+    map
+}
+
+fn read_dict_cache(path: &Path, lib: &Library) -> Option<HashMap<u32, Vec<(u32, usize)>>> {
+    if path.metadata().ok()?.len() > 64 << 20 {
+        return None;
+    }
+    let bytes = std::fs::read(path).ok()?;
+    if bytes.get(..4)? != b"DD01" {
+        return None;
+    }
+    let body = &bytes[4..];
+    if !body.len().is_multiple_of(12) {
+        return None;
+    }
+    let mut map: HashMap<u32, Vec<(u32, usize)>> = HashMap::with_capacity(body.len() / 24);
+    for row in body.chunks_exact(12) {
+        let name = u32::from_le_bytes(row[0..4].try_into().unwrap());
+        let asset = u32::from_le_bytes(row[4..8].try_into().unwrap());
+        let offset = u32::from_le_bytes(row[8..12].try_into().unwrap()) as usize;
+        if !lib.assets.get(asset as usize).is_some_and(is_dict_asset) {
+            return None;
+        }
+        map.entry(name).or_default().push((asset, offset));
+    }
+    Some(map)
+}
+
+fn save_dict_cache(path: &Path, map: &HashMap<u32, Vec<(u32, usize)>>) -> std::io::Result<()> {
+    std::fs::create_dir_all(path.parent().unwrap())?;
+    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+    let mut file = std::io::BufWriter::new(std::fs::File::create(&tmp)?);
+    file.write_all(b"DD01")?;
+    for (&name, entries) in map {
+        for &(asset, offset) in entries {
+            if let Ok(off) = u32::try_from(offset) {
+                file.write_all(&name.to_le_bytes())?;
+                file.write_all(&asset.to_le_bytes())?;
+                file.write_all(&off.to_le_bytes())?;
+            }
+        }
+    }
+    file.into_inner()
+        .map_err(|err| err.into_error())?
+        .sync_all()?;
+    if let Err(err) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        if !path.is_file() {
+            return Err(err);
+        }
+    }
+    if let Some(dir) = path.parent() {
+        prune_stale_cache(dir, "dicts-", "dicts-v1-");
+    }
+    Ok(())
+}
+
 fn cache_path_named(lib: &Library, candidates: &[(usize, &Asset)], prefix: &str) -> Option<PathBuf> {
     let mut stamp = DefaultHasher::new();
     lib.install.root.hash(&mut stamp);
@@ -1061,6 +1170,7 @@ fn travel_resolves_inside_and_nearby_cells_and_rejects_unknown_points() {
         textures: Arc::new(chomp_vfs::ttdb::Database::new(Path::new(""))),
         aliases: HashMap::new(),
         archetype_aliases: HashMap::new(),
+        dictionary_members: HashMap::new(),
         interiors: Vec::new(),
         mesh_cache: std::sync::Mutex::new(DecodedMeshCache::new()),
         destinations: Vec::new(),

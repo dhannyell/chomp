@@ -551,13 +551,22 @@ fn drawable_at(r: &Res, at: usize) -> Result<Mesh, String> {
 fn drawable_lod(r: &Res, at: usize, lod: usize, map_materials: bool) -> Result<Mesh, String> {
     let models = r.virt(at + lod).and_then(|l| r.list(l)).ok_or("drawable without models")?;
     let mut mesh = Mesh { materials: materials(r, at, map_materials), ..Default::default() };
+    let mut last_err: Option<String> = None;
     for m in models {
-        let geoms = r.list(m + 8).ok_or("invalid model")?;
+        let Some(geoms) = r.list(m + 8) else {
+            last_err = Some("invalid model".into());
+            continue;
+        };
         let shaders = r.virt(m + 0x20);
         for (g, at) in geoms.into_iter().enumerate() {
             let shader = shaders.and_then(|s| r.u16(s + 2 * g)).unwrap_or(0);
-            geometry(r, at, shader, &mut mesh, map_materials)?;
+            if let Err(err) = geometry(r, at, shader, &mut mesh, map_materials) {
+                last_err = Some(err);
+            }
         }
+    }
+    if mesh.indices.is_empty() {
+        return Err(last_err.unwrap_or_else(|| "drawable without supported models".into()));
     }
     Ok(mesh)
 }

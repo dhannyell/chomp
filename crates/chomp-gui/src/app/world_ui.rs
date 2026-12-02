@@ -32,7 +32,7 @@ const INTERIOR_HUD_DISTANCE: f32 = 40.;
 const INTERIOR_EVICT_DISTANCE: f32 = 48.;
 const MAX_ACTIVE_INTERIORS: usize = 3;
 const HORIZON_RADIUS: f32 = 1500.;
-const HORIZON_INNER_CUTOFF: f32 = 175.;
+const HORIZON_INNER_CUTOFF: f32 = 140.;
 const HORIZON_REFRESH_DISTANCE: f32 = 250.;
 
 fn interior_tile_id(index: usize) -> u64 {
@@ -823,10 +823,14 @@ fn read_world_area(
     let far = tile.is_some_and(|(_, detail)| detail == TileDetail::Far);
     let fidelity = settings::fidelity("map_fidelity");
     let complete = fidelity == settings::Fidelity::Complete;
-    let (max_vertices, max_indices, max_instances) = if complete {
+    let (max_vertices, max_indices, max_instances) = if complete && !far {
         (usize::MAX, usize::MAX, usize::MAX)
     } else if far {
-        (100_000, 360_000, 3_600)
+        if complete {
+            (260_000, 900_000, 12_000)
+        } else {
+            (160_000, 560_000, 6_000)
+        }
     } else if tile.is_some() {
         (TILE_VERTICES, TILE_INDICES, TILE_INSTANCES)
     } else {
@@ -903,7 +907,7 @@ fn read_world_area(
         let has_detail = entries.iter().any(detailed);
         let before = poses.len();
         for p in entries {
-            if far && !complete && p.kind == chomp_vfs::world_map::PlacementKind::Grass {
+            if far && p.kind == chomp_vfs::world_map::PlacementKind::Grass {
                 continue;
             }
             let distance = xy_distance_squared(center, p.position);
@@ -946,7 +950,7 @@ fn read_world_area(
                 .cells
                 .iter()
                 .filter(|cell| {
-                    cell.intersects(center, radius + if tile.is_some() { 24. } else { 0. })
+                    cell.intersects(center, radius + if tile.is_some() { 96. } else { 0. })
                 })
                 .map(|cell| &lib.assets[cell.asset as usize])
                 .collect::<Vec<_>>()
@@ -1194,19 +1198,30 @@ fn read_world_area(
     };
     let mut aliases = std::collections::HashSet::new();
     if !missing.is_empty() {
-        for a in lib
-            .assets
-            .iter()
-            .filter(|a| local_resource(a) && a.format.starts_with("resource 0x4a "))
-        {
-            let Ok(b) = decoded_resource(lib, a) else {
-                continue;
-            };
-            aliases.extend(chomp_vfs::world_map::archetype_assets(
-                &b,
-                a.size as usize,
-                &missing,
-            ));
+        if let Some((catalog, _)) = stream {
+            for &name in &missing {
+                if let Some(&target) = catalog.archetype_aliases.get(&name)
+                    && target != 0
+                {
+                    aliases.insert((name, target));
+                }
+            }
+        }
+        if stream.is_none() || aliases.len() < missing.len() {
+            for a in lib
+                .assets
+                .iter()
+                .filter(|a| local_resource(a) && a.format.starts_with("resource 0x4a "))
+            {
+                let Ok(b) = decoded_resource(lib, a) else {
+                    continue;
+                };
+                aliases.extend(chomp_vfs::world_map::archetype_assets(
+                    &b,
+                    a.size as usize,
+                    &missing,
+                ));
+            }
         }
     }
     let mut by_alias: HashMap<u32, Vec<u32>> = HashMap::new();
@@ -1233,30 +1248,49 @@ fn read_world_area(
     }
     let mut dictionary_members: HashMap<u32, Vec<ModelRef>> = HashMap::new();
     if !dictionary_names.is_empty() {
-        for (id, a) in lib.assets.iter().enumerate().filter(|(_, a)| {
-            a.file == seed.file
-                && a.format.starts_with("resource 0x4 ")
-                && (complete || (a.stored <= 64 << 20 && a.size <= 64 << 20))
-                && (a.dir.starts_with(&district_prefix)
-                    || terrain_sectors.contains(terrain_area(a))
-                    || nearby_districts
-                        .iter()
-                        .any(|district| a.dir.starts_with(district)))
-        }) {
-            let Ok(b) = decoded_resource(lib, a) else {
-                continue;
-            };
-            for (name, offset) in chomp_vfs::mesh::named_drawables(&b, a.size as usize) {
-                if !dictionary_names.contains(&name) {
-                    continue;
+        if let Some((catalog, _)) = stream
+            && !catalog.dictionary_members.is_empty()
+        {
+            for &name in &dictionary_names {
+                if let Some(entries) = catalog.dictionary_members.get(&name) {
+                    for &(entry, offset) in entries {
+                        for key in std::iter::once(name)
+                            .chain(aliases_by_asset.get(&name).into_iter().flatten().copied())
+                        {
+                            dictionary_members.entry(key).or_default().push(ModelRef {
+                                entry,
+                                member: Some(offset),
+                            });
+                        }
+                    }
                 }
-                for name in std::iter::once(name)
-                    .chain(aliases_by_asset.get(&name).into_iter().flatten().copied())
-                {
-                    dictionary_members.entry(name).or_default().push(ModelRef {
-                        entry: id as u32,
-                        member: Some(offset),
-                    });
+            }
+        } else {
+            for (id, a) in lib.assets.iter().enumerate().filter(|(_, a)| {
+                a.file == seed.file
+                    && a.format.starts_with("resource 0x4 ")
+                    && (complete || (a.stored <= 64 << 20 && a.size <= 64 << 20))
+                    && (a.dir.starts_with(&district_prefix)
+                        || terrain_sectors.contains(terrain_area(a))
+                        || nearby_districts
+                            .iter()
+                            .any(|district| a.dir.starts_with(district)))
+            }) {
+                let Ok(b) = decoded_resource(lib, a) else {
+                    continue;
+                };
+                for (name, offset) in chomp_vfs::mesh::named_drawables(&b, a.size as usize) {
+                    if !dictionary_names.contains(&name) {
+                        continue;
+                    }
+                    for name in std::iter::once(name)
+                        .chain(aliases_by_asset.get(&name).into_iter().flatten().copied())
+                    {
+                        dictionary_members.entry(name).or_default().push(ModelRef {
+                            entry: id as u32,
+                            member: Some(offset),
+                        });
+                    }
                 }
             }
         }
@@ -2176,6 +2210,52 @@ fn interior_local_eye(entry: &CatalogInterior, eye: Vec3) -> [f32; 3] {
     (rot.inverse() * (eye - pos) * inv_scale).to_array()
 }
 
+fn interior_local_lights(tiled: &TiledWorld, eye: Vec3) -> ([[f32; 4]; 4], [[f32; 4]; 4]) {
+    let mut lights = [[0.; 4]; 4];
+    let mut colors = [[0.; 4]; 4];
+    let Some(idx) = tiled.nearby_interior else {
+        return (lights, colors);
+    };
+    let Some(active) = tiled.interiors.get(&idx) else {
+        return (lights, colors);
+    };
+    if active.rooms.is_empty() {
+        return (lights, colors);
+    }
+    let entry = &tiled.catalog.interiors[idx];
+    let pos = Vec3::from_array(entry.instance.position);
+    let rot = Quat::from_array(entry.instance.rotation).normalize();
+    let scale = Vec3::from_array(entry.instance.scale);
+    let skip_limbo = active.rooms.len() > 1;
+    let mut candidates: Vec<(f32, [f32; 4])> = active
+        .rooms
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| !(skip_limbo && *i == 0))
+        .filter_map(|(_, r)| {
+            let lo = Vec3::from_array(r.bb_min);
+            let hi = Vec3::from_array(r.bb_max);
+            if !lo.is_finite() || !hi.is_finite() || lo.cmpge(hi).any() {
+                return None;
+            }
+            let local = Vec3::new(
+                (lo.x + hi.x) * 0.5,
+                (lo.y + hi.y) * 0.5,
+                (hi.z - 0.5).max(lo.z + (hi.z - lo.z) * 0.75),
+            );
+            let world = pos + rot * (local * scale);
+            let radius = (((hi - lo) * scale).length() * 0.75).clamp(6.0, 22.0);
+            Some((world.distance_squared(eye), [world.x, world.y, world.z, radius]))
+        })
+        .collect();
+    candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
+    for (slot, (_, light)) in candidates.into_iter().take(4).enumerate() {
+        lights[slot] = light;
+        colors[slot] = [1.0, 0.90, 0.74, 1.45];
+    }
+    (lights, colors)
+}
+
 struct InteriorLoadResult {
     region: Region,
     upload: WorldUpload,
@@ -2300,41 +2380,17 @@ fn read_interior(
         .collect();
     let mut dictionary_members: HashMap<u32, Vec<ModelRef>> = HashMap::new();
     if !missing_dict.is_empty() {
-        let typ_parent = typ_asset
-            .dir
-            .rsplit_once('/')
-            .map(|(p, _)| p)
-            .unwrap_or(&typ_asset.dir);
-        let mut dict_candidates: Vec<(u32, &Asset, usize)> = lib
-            .assets
-            .iter()
-            .enumerate()
-            .filter(|(_, a)| {
-                a.format.starts_with("resource 0x4 ")
-                    && (complete || (a.stored <= 64 << 20 && a.size <= 64 << 20))
-            })
-            .filter_map(|(id, a)| {
-                let common = common_path(&typ_asset.dir, &a.dir);
-                let nearby = a.dir.starts_with(typ_parent) || (a.file == typ_asset.file && common >= 2);
-                nearby.then_some((id as u32, a, common))
-            })
-            .collect();
-        dict_candidates.sort_by_key(|&(_, a, common)| (a.file != typ_asset.file, std::cmp::Reverse(common)));
-        for (id, a, _) in dict_candidates {
-            let Ok(b) = decoded_resource(lib, a) else {
-                continue;
-            };
-            for (name, offset) in chomp_vfs::mesh::named_drawables(&b, a.size as usize) {
-                if !missing_dict.contains(&name) {
-                    continue;
-                }
-                for key in std::iter::once(name)
-                    .chain(alias_targets.get(&name).into_iter().flatten().copied())
-                {
-                    dictionary_members.entry(key).or_default().push(ModelRef {
-                        entry: id,
-                        member: Some(offset),
-                    });
+        for &name in &missing_dict {
+            if let Some(entries) = catalog.dictionary_members.get(&name) {
+                for &(entry, offset) in entries {
+                    for key in std::iter::once(name)
+                        .chain(alias_targets.get(&name).into_iter().flatten().copied())
+                    {
+                        dictionary_members.entry(key).or_default().push(ModelRef {
+                            entry,
+                            member: Some(offset),
+                        });
+                    }
                 }
             }
         }
@@ -2667,6 +2723,7 @@ fn read_horizon(
     let mut poses = Vec::new();
     let min_d2 = HORIZON_INNER_CUTOFF * HORIZON_INNER_CUTOFF;
     let max_d2 = HORIZON_RADIUS * HORIZON_RADIUS;
+    let lod1_max_d2 = 650.0 * 650.0;
     for asset_id in cells {
         let asset = &lib.assets[asset_id];
         let Ok(data) = decoded_resource(lib, asset) else {
@@ -2677,35 +2734,43 @@ fn read_horizon(
         };
         for p in list {
             let d2 = Vec2::new(p.position[0], p.position[1]).distance_squared(center);
-            if (min_d2..=max_d2).contains(&d2) {
-                poses.push((d2, p));
+            let limit_d2 = if p.lod == 1 { lod1_max_d2 } else { max_d2 };
+            if (min_d2..=limit_d2).contains(&d2) {
+                poses.push((d2, asset_id, p));
             }
         }
     }
     if poses.is_empty() {
         return Err("No distant SLOD placements in horizon ring.".into());
     }
-    let (wanted64, wanted32): (HashSet<u64>, HashSet<u32>) = poses
-        .iter()
-        .fold((HashSet::new(), HashSet::new()), |mut acc, (_, p)| {
-            if p.model != 0 {
-                acc.0.insert(p.model);
+    let mut wanted64 = HashSet::<u64>::new();
+    let mut wanted32 = HashSet::<u32>::new();
+    let mut alias_targets = HashMap::<u32, Vec<u32>>::new();
+    for (_, _, p) in &poses {
+        if p.model != 0 {
+            wanted64.insert(p.model);
+        }
+        if p.name != 0 {
+            wanted32.insert(p.name);
+            if let Some(&target) = catalog.archetype_aliases.get(&p.name)
+                && target != 0
+            {
+                wanted32.insert(target);
+                alias_targets.entry(target).or_default().push(p.name);
             }
-            if p.name != 0 {
-                acc.1.insert(p.name);
-            }
-            acc
-        });
+        }
+    }
     let mut by_hash = HashMap::<u64, Vec<u32>>::new();
     let mut by_name = HashMap::<u32, Vec<u32>>::new();
     for (id, asset) in lib.assets.iter().enumerate().filter(|(_, a)| is_model(a)) {
+        if let Some(h64) = asset.hash64
+            && wanted64.contains(&h64)
+        {
+            by_hash.entry(h64).or_default().push(id as u32);
+        }
         if let Some(h) = asset.hash {
             if wanted32.contains(&h) {
                 by_name.entry(h).or_default().push(id as u32);
-            }
-            let h64 = chomp_vfs::rpf9::hash64(&asset.name);
-            if wanted64.contains(&h64) {
-                by_hash.entry(h64).or_default().push(id as u32);
             }
         } else if !asset.name.as_bytes().iter().all(u8::is_ascii_hexdigit) {
             let base = asset.name.rsplit('/').next().unwrap_or(&asset.name);
@@ -2715,18 +2780,54 @@ fn read_horizon(
             }
         }
     }
+    let mut by_alias = HashMap::<u32, Vec<u32>>::new();
+    for (target, sources) in &alias_targets {
+        if let Some(ids) = by_name.get(target) {
+            for &src in sources {
+                by_alias.entry(src).or_default().extend_from_slice(ids);
+            }
+        }
+    }
 
-    let mut models = HashMap::<ModelRef, (f32, Vec<WorldTransform>)>::new();
-    for (d2, placement) in poses {
+    let mut models = HashMap::<ModelRef, (u8, f32, Vec<WorldTransform>)>::new();
+    for (d2, cell_id, placement) in poses {
+        let cell = &lib.assets[cell_id];
+        let rank = |id: u32| {
+            let asset = &lib.assets[id as usize];
+            (
+                asset.file != cell.file,
+                std::cmp::Reverse(common_path(&cell.dir, &asset.dir)),
+            )
+        };
         let model = by_hash
             .get(&placement.model)
             .or_else(|| by_name.get(&placement.name))
-            .and_then(|ids| ids.first().copied())
-            .map(|entry| ModelRef { entry, member: None });
+            .or_else(|| by_alias.get(&placement.name))
+            .and_then(|ids| ids.iter().copied().min_by_key(|&id| rank(id)))
+            .map(|entry| ModelRef { entry, member: None })
+            .or_else(|| {
+                let alias = catalog.archetype_aliases.get(&placement.name).copied();
+                catalog
+                    .dictionary_members
+                    .get(&placement.name)
+                    .or_else(|| alias.and_then(|a| catalog.dictionary_members.get(&a)))
+                    .and_then(|list| list.iter().copied().min_by_key(|&(id, _)| rank(id)))
+                    .map(|(entry, offset)| ModelRef {
+                        entry,
+                        member: Some(offset),
+                    })
+            });
         let Some(id) = model else { continue };
-        let entry = models.entry(id).or_insert_with(|| (d2, Vec::new()));
-        entry.0 = entry.0.min(d2);
-        entry.1.push(WorldTransform {
+        // Tier 0 = SLOD 3..=4 (giant skyline/terrain blocks), Tier 1 = SLOD 2, Tier 2 = LOD 1 mid-range.
+        let tier = match placement.lod {
+            3..=4 => 0u8,
+            2 => 1u8,
+            _ => 2u8,
+        };
+        let entry = models.entry(id).or_insert_with(|| (tier, d2, Vec::new()));
+        entry.0 = entry.0.min(tier);
+        entry.1 = entry.1.min(d2);
+        entry.2.push(WorldTransform {
             translation: placement.position,
             rotation: Quat::from_array(placement.rotation).normalize().to_array(),
             scale: placement.scale,
@@ -2736,14 +2837,14 @@ fn read_horizon(
     if models.is_empty() {
         return Err("No SLOD models resolved.".into());
     }
-    let mut ordered: Vec<(f32, ModelRef, Vec<WorldTransform>)> = models
+    let mut ordered: Vec<(u8, f32, ModelRef, Vec<WorldTransform>)> = models
         .into_iter()
-        .map(|(id, (min_d2, copies))| (min_d2, id, copies))
+        .map(|(id, (tier, min_d2, copies))| (tier, min_d2, id, copies))
         .collect();
-    ordered.sort_by(|a, b| a.0.total_cmp(&b.0));
+    ordered.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
 
-    const HORIZON_MAX_VERTICES: usize = 650_000;
-    const HORIZON_MAX_INDICES: usize = 2_200_000;
+    const HORIZON_MAX_VERTICES: usize = 1_200_000;
+    const HORIZON_MAX_INDICES: usize = 4_000_000;
     let mut mesh = WorldMeshBuf {
         positions: Vec::new(),
         normals: Vec::new(),
@@ -2795,9 +2896,13 @@ fn read_horizon(
     let mut tints = Vec::new();
     let mut draws = Vec::new();
     let mut total_instances = 0usize;
+    let mut dict_bufs: HashMap<u32, Arc<Vec<u8>>> = HashMap::new();
+    let mut dict_order: VecDeque<u32> = VecDeque::new();
+    let mut dict_bytes = 0usize;
+    const MAX_DICT_BUF_BYTES: usize = 96 << 20;
 
-    for (_, id, copies) in ordered {
-        if total_instances >= 50_000 {
+    for (_, _, id, copies) in ordered {
+        if total_instances >= 80_000 {
             break;
         }
         let item = &lib.assets[id.entry as usize];
@@ -2814,8 +2919,34 @@ fn read_horizon(
             if item.stored > 64 << 20 || item.size > 64 << 20 {
                 continue;
             }
-            let Ok(data) = decoded_resource(lib, item) else {
-                continue;
+            let data: Arc<Vec<u8>> = if id.member.is_some() {
+                if let Some(buf) = dict_bufs.get(&id.entry) {
+                    buf.clone()
+                } else {
+                    let Ok(raw) = decoded_resource(lib, item) else {
+                        continue;
+                    };
+                    let sz = raw.len();
+                    let arc = Arc::new(raw);
+                    if sz <= MAX_DICT_BUF_BYTES / 2 {
+                        while dict_bytes + sz > MAX_DICT_BUF_BYTES
+                            && let Some(old_id) = dict_order.pop_front()
+                        {
+                            if let Some(old) = dict_bufs.remove(&old_id) {
+                                dict_bytes = dict_bytes.saturating_sub(old.len());
+                            }
+                        }
+                        dict_bytes += sz;
+                        dict_order.push_back(id.entry);
+                        dict_bufs.insert(id.entry, arc.clone());
+                    }
+                    arc
+                }
+            } else {
+                let Ok(raw) = decoded_resource(lib, item) else {
+                    continue;
+                };
+                Arc::new(raw)
             };
             let fragment = item.format.contains("fragment");
             let Ok(decoded) = chomp_vfs::mesh::world_drawable_budgeted(
@@ -2823,7 +2954,7 @@ fn read_horizon(
                 item.size as usize,
                 fragment,
                 id.member,
-                600,
+                0,
                 available,
                 available_indices,
             ) else {
@@ -3314,13 +3445,21 @@ impl Chomp {
                             now.saturating_duration_since(w.last_motion)
                                 < Duration::from_millis(140),
                         );
+                        let (local_lights, local_light_colors) = match (w.tiled.as_ref(), w.view.fly_eye.map(Vec3::from)) {
+                            (Some(tiled), Some(eye)) => interior_local_lights(tiled, eye),
+                            _ => ([[0.; 4]; 4], [[0.; 4]; 4]),
+                        };
                         let v = View {
                             width,
                             height,
                             background: bg,
                             daylight: this.map_fidelity.daylight(),
                             time_of_day: this.map_time_of_day,
+                            weather: this.map_weather,
+                            water: this.map_water,
                             far_horizon: w.tiled.as_ref().is_some_and(|t| t.horizon_ready),
+                            local_lights,
+                            local_light_colors,
                             ..w.view
                         };
                         if w.sent != Some(v) {
@@ -3446,7 +3585,7 @@ impl Chomp {
             let half = Vec2::splat(TILE_SIDE * 0.5);
             near.retain(|key| {
                 let center = key.center();
-                eye.distance_squared(eye.clamp(center - half, center + half)) <= (TILE_SIDE * 0.75).powi(2)
+                eye.distance_squared(eye.clamp(center - half, center + half)) <= (TILE_SIDE * 1.15).powi(2)
             });
         }
         let far = distant_tiles(focus, -direction.truncate(), &near);
@@ -4304,36 +4443,58 @@ impl Chomp {
             .justify_between()
             .child(ui::display(t, tr("Map 2D"), 23.))
             .child(
-                ui::button(
-                    t,
-                    "world-tilt",
-                    if w.map_tilt && w.map_zoom >= 6. {
-                        tr("Top view")
-                    } else {
-                        tr("Tilted view")
-                    },
-                    Variant::Secondary,
-                )
-                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                    if let Some(w) = this.world.as_mut() {
-                        w.map_tilt = !(w.map_tilt && w.map_zoom >= 6.);
-                        if w.map_tilt {
-                            w.map_zoom = w.map_zoom.max(18.);
-                        }
-                        cx.notify();
-                    }
-                })),
-            )
-            .child(
-                ui::button(
-                    t,
-                    "world-cartography-back",
-                    tr("View 3D"),
-                    Variant::Secondary,
-                )
-                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                    this.close_cartography(window, cx)
-                })),
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        ui::button(
+                            t,
+                            "world-interiors-pins",
+                            tr("Interiors"),
+                            if self.map_show_interiors {
+                                Variant::Primary
+                            } else {
+                                Variant::Secondary
+                            },
+                        )
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.map_show_interiors = !this.map_show_interiors;
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        ui::button(
+                            t,
+                            "world-tilt",
+                            if w.map_tilt && w.map_zoom >= 6. {
+                                tr("Top view")
+                            } else {
+                                tr("Tilted view")
+                            },
+                            Variant::Secondary,
+                        )
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            if let Some(w) = this.world.as_mut() {
+                                w.map_tilt = !(w.map_tilt && w.map_zoom >= 6.);
+                                if w.map_tilt {
+                                    w.map_zoom = w.map_zoom.max(18.);
+                                }
+                                cx.notify();
+                            }
+                        })),
+                    )
+                    .child(
+                        ui::button(
+                            t,
+                            "world-cartography-back",
+                            tr("View 3D"),
+                            Variant::Secondary,
+                        )
+                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                            this.close_cartography(window, cx)
+                        })),
+                    ),
             );
         let mut root = div()
             .track_focus(&w.focus)
@@ -4369,6 +4530,14 @@ impl Chomp {
         let dpi = w.map_dpi.clone();
         let marker = t.accent;
         let marker_edge = t.bg_app;
+        let interior_pins: Vec<Vec2> = if self.map_show_interiors {
+            self.world_catalog
+                .as_ref()
+                .map(|cat| cat.interiors.iter().map(|i| i.center.truncate()).collect())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         let map_surface = canvas(
             move |bounds, window, _| {
                 area.set(bounds);
@@ -4382,6 +4551,21 @@ impl Chomp {
                     .and_then(|d| detail_layout(d, bounds, center, scale).map(|rect| (d, rect)));
                 if let Some((d, rect)) = detail_frame {
                     let _ = window.paint_image(rect, Corners::default(), d.image.clone(), 0, false);
+                }
+                for pin in &interior_pins {
+                    let p = point(
+                        layout.origin.x + px((pin.x - map.min.x) * scale),
+                        layout.origin.y + px((map.max.y - pin.y) * scale),
+                    );
+                    if bounds.contains(&p) {
+                        window.paint_quad(gpui::fill(
+                            Bounds {
+                                origin: p - point(px(3.), px(3.)),
+                                size: gpui::size(px(6.), px(6.)),
+                            },
+                            marker,
+                        ));
+                    }
                 }
                 if let Some(player) = player {
                     let mut p = point(
@@ -4843,6 +5027,109 @@ impl Chomp {
                     })),
             );
 
+        let weather_presets = [
+            (0u8, tr("Clear sky")),
+            (1u8, tr("Cloudy")),
+            (2u8, tr("Overcast")),
+        ];
+        let weather_row = div()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .pt(px(8.))
+            .border_t_1()
+            .border_color(t.border)
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(t.text_muted)
+                    .child(tr("Weather")),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap(px(2.))
+                    .p(px(2.))
+                    .rounded(px(4.))
+                    .bg(t.bg_app)
+                    .children(weather_presets.into_iter().map(|(weather, label)| {
+                        let active = weather == self.map_weather;
+                        div()
+                            .id(("hud-weather", weather as usize))
+                            .flex_1()
+                            .py(px(4.))
+                            .px(px(4.))
+                            .rounded(px(3.))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(11.))
+                            .bg(if active { t.accent } else { gpui::transparent_black() })
+                            .text_color(if active { t.text_on_light } else { t.text_muted })
+                            .hover(|el| if active { el } else { el.bg(t.bg_raised).text_color(t.text) })
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                if this.map_weather != weather {
+                                    this.map_weather = weather;
+                                    if let Some(w) = this.world.as_mut() {
+                                        w.view.weather = weather;
+                                    }
+                                    cx.notify();
+                                }
+                            }))
+                            .child(label)
+                    })),
+            );
+
+        let water_row = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.))
+            .pt(px(8.))
+            .border_t_1()
+            .border_color(t.border)
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(t.text_muted)
+                    .child(tr("Water")),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap(px(2.))
+                    .p(px(2.))
+                    .rounded(px(4.))
+                    .bg(t.bg_app)
+                    .children([(true, tr("On")), (false, tr("Off"))].into_iter().enumerate().map(|(i, (enabled, label))| {
+                        let active = enabled == self.map_water;
+                        div()
+                            .id(("hud-water", i))
+                            .py(px(3.))
+                            .px(px(10.))
+                            .rounded(px(3.))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(11.))
+                            .bg(if active { t.accent } else { gpui::transparent_black() })
+                            .text_color(if active { t.text_on_light } else { t.text_muted })
+                            .hover(|el| if active { el } else { el.bg(t.bg_raised).text_color(t.text) })
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                if this.map_water != enabled {
+                                    this.map_water = enabled;
+                                    if let Some(w) = this.world.as_mut() {
+                                        w.view.water = enabled;
+                                    }
+                                    cx.notify();
+                                }
+                            }))
+                            .child(label)
+                    })),
+            );
+
         let interior_section = if let Some((idx, entry, active, dist)) = nearby {
             let status_badge = if dist <= 0.5 {
                 tr("Inside").to_string()
@@ -5131,6 +5418,8 @@ impl Chomp {
             )
             .child(fidelity_row)
             .child(time_row)
+            .child(weather_row)
+            .child(water_row)
             .child(interior_section)
     }
 
@@ -6392,6 +6681,7 @@ fn watkins_rendering_baseline() {
     } else {
         Vec3::new(-6466., 3304., 10.)
     };
+    let capture_horizon = std::env::var_os("CHOMP_CAPTURE_HORIZON").is_some();
     let view = View {
         width: 1920,
         height: 1080,
@@ -6399,6 +6689,7 @@ fn watkins_rendering_baseline() {
         pitch: if overhead { 1.05 } else { 0.035 },
         background: [0.153, 0.157, 0.204],
         daylight: std::env::var_os("CHOMP_CAPTURE_DAYLIGHT").is_some(),
+        far_horizon: capture_horizon,
         fly_eye: Some(eye.to_array()),
         ..View::default()
     };
@@ -6468,6 +6759,31 @@ fn watkins_rendering_baseline() {
             std::thread::sleep(Duration::from_millis(5));
         }
         tiles.push((key, region));
+    }
+    if capture_horizon {
+        let hstart = Instant::now();
+        match read_horizon(&lib, &catalog, eye.truncate(), settings::fidelity("map_fidelity")) {
+            Ok(upload) => {
+                println!(
+                    "Horizon built in {} ms: {} verts, {} indices, {} draws",
+                    hstart.elapsed().as_millis(),
+                    upload.geometry.positions.len(),
+                    upload.geometry.indices.len(),
+                    upload.instances.draws.len(),
+                );
+                viewer.world_tile(scene, HORIZON_TILE_ID, Some(upload));
+                let deadline = Instant::now() + Duration::from_secs(30);
+                while viewer.take_uploaded_tile() != Some((scene, HORIZON_TILE_ID)) {
+                    assert!(
+                        Instant::now() < deadline && viewer.error().is_none(),
+                        "{:?}",
+                        viewer.error()
+                    );
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+            Err(err) => println!("Horizon unavailable: {err}"),
+        }
     }
     let capture = |revision: f32, name: &str| {
         // Pan is ignored by the fly camera. This value forces a fresh draw.

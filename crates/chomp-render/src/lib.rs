@@ -211,6 +211,14 @@ pub struct View {
     pub time_of_day: u8,
     /// Extends far clip, tile range, and atmospheric fog for distant SLOD horizons.
     pub far_horizon: bool,
+    /// Renders the global sea-level ocean surface.
+    pub water: bool,
+    /// Atmosphere/cloud coverage preset: 0 = Clear, 1 = Cloudy, 2 = Overcast.
+    pub weather: u8,
+    /// Up to 4 active local point lights: XYZ world position, W = radius (<= 0 disables).
+    pub local_lights: [[f32; 4]; 4],
+    /// Linear RGB color in XYZ and intensity in W for each local point light.
+    pub local_light_colors: [[f32; 4]; 4],
     /// World-space eye for free flight. None uses the orbit camera.
     pub fly_eye: Option<[f32; 3]>,
 }
@@ -229,6 +237,10 @@ impl Default for View {
             daylight: false,
             time_of_day: 0,
             far_horizon: false,
+            water: true,
+            weather: 0,
+            local_lights: [[0.; 4]; 4],
+            local_light_colors: [[0.; 4]; 4],
             fly_eye: None,
         }
     }
@@ -584,6 +596,10 @@ struct Uniforms {
     sun_clip: [[[f32; 4]; 4]; 3],
     /// [cascade_index_or_unused, width, time_of_day, texel_size]
     sun_params: [f32; 4],
+    /// [weather, water_level, water_enabled, unused]
+    env_params: [f32; 4],
+    local_lights: [[f32; 4]; 4],
+    local_light_colors: [[f32; 4]; 4],
 }
 
 #[repr(C)]
@@ -605,6 +621,9 @@ struct U {
     sky_zenith: vec4<f32>,
     sun_clip: array<mat4x4<f32>, 3>,
     sun_params: vec4<f32>,
+    env_params: vec4<f32>,
+    local_lights: array<vec4<f32>, 4>,
+    local_light_colors: array<vec4<f32>, 4>,
 };
 @group(0) @binding(0) var<uniform> u: U;
 @group(1) @binding(0) var<uniform> tint: vec4<f32>;
@@ -818,7 +837,12 @@ fn hemisphere_skylight(n: vec3<f32>) -> vec3<f32> {
 
 fn distance_haze(world: vec3<f32>) -> f32 {
     let distance = length(world.xy - u.camera_position.xy);
-    return smoothstep(240.0, max(u.sun_color.w, 378.0), distance) * u.fog_color.w;
+    let weather = clamp(u.env_params.x, 0.0, 2.0);
+    let near = mix(240.0, 115.0, weather * 0.5);
+    let far = max(u.sun_color.w, 378.0);
+    let base = smoothstep(near, far, distance);
+    let overcast_haze = weather * 0.14 * smoothstep(28.0, 220.0, distance);
+    return clamp(base + overcast_haze, 0.0, 0.94) * u.fog_color.w;
 }
 
 fn shaded(i: VOut, front: bool, is_cutout: bool) -> vec4<f32> {
@@ -914,7 +938,24 @@ fn shaded(i: VOut, front: bool, is_cutout: bool) -> vec4<f32> {
             let wrap = max(dot(-n, l) * 0.5 + 0.5, 0.0);
             sss_light = base_color * u.sun_color.rgb * (back * 0.36 + wrap * 0.10) * sss * sun_vis * ao;
         }
-        c = ambient_diff + env_spec + diffuse_direct + spec_direct + sss_light;
+        var local_diffuse = vec3<f32>(0.0);
+        for (var li = 0; li < 4; li = li + 1) {
+            let lp = u.local_lights[li];
+            if (lp.w > 0.0) {
+                let to_light = lp.xyz - i.world;
+                let d2 = dot(to_light, to_light);
+                let r2 = lp.w * lp.w;
+                if (d2 < r2 && d2 > 1e-5) {
+                    let d = sqrt(d2);
+                    let att = pow(1.0 - d / lp.w, 2.0);
+                    let l_dir = to_light / d;
+                    let l_ndotl = max(dot(n, l_dir), 0.0);
+                    let lc = u.local_light_colors[li];
+                    local_diffuse += kd * base_color * l_ndotl * lc.rgb * (lc.w * att);
+                }
+            }
+        }
+        c = ambient_diff + env_spec + diffuse_direct + spec_direct + sss_light + local_diffuse;
     } else {
         let key = max(dot(n, u.light.xyz), 0.0);
         let fill = max(dot(n, u.eye.xyz), 0.0);
@@ -1008,12 +1049,39 @@ struct U {
     sky_zenith: vec4<f32>,
     sun_clip: array<mat4x4<f32>, 3>,
     sun_params: vec4<f32>,
+    env_params: vec4<f32>,
+    local_lights: array<vec4<f32>, 4>,
+    local_light_colors: array<vec4<f32>, 4>,
 };
 @group(0) @binding(0) var<uniform> u: U;
 struct SkyVertex { @builtin(position) pos: vec4<f32>, @location(0) ndc: vec2<f32> };
 @vertex fn vs(@builtin(vertex_index) index: u32) -> SkyVertex {
     let p = array(vec2<f32>(-1.0,-1.0), vec2<f32>(3.0,-1.0), vec2<f32>(-1.0,3.0))[index];
     return SkyVertex(vec4<f32>(p, 0.0, 1.0), p);
+}
+fn cloud_hash(p: vec2<f32>) -> f32 {
+    return fract(sin(dot(p, vec2<f32>(127.1, 311.7))) * 43758.5453123);
+}
+fn cloud_noise(p: vec2<f32>) -> f32 {
+    let i = floor(p);
+    let f = fract(p);
+    let u2 = f * f * (3.0 - 2.0 * f);
+    let a = cloud_hash(i);
+    let b = cloud_hash(i + vec2<f32>(1.0, 0.0));
+    let c = cloud_hash(i + vec2<f32>(0.0, 1.0));
+    let d = cloud_hash(i + vec2<f32>(1.0, 1.0));
+    return mix(mix(a, b, u2.x), mix(c, d, u2.x), u2.y);
+}
+fn cloud_fbm(p_in: vec2<f32>) -> f32 {
+    var p = p_in;
+    var acc = 0.0;
+    var amp = 0.5;
+    for (var k = 0; k < 3; k = k + 1) {
+        acc += amp * cloud_noise(p);
+        p = p * 2.07 + vec2<f32>(17.3, 9.1);
+        amp *= 0.5;
+    }
+    return acc;
 }
 @fragment fn fs(v: SkyVertex) -> @location(0) vec4<f32> {
     let pt = u.inv_mvp * vec4<f32>(v.ndc, 0.5, 1.0);
@@ -1022,11 +1090,83 @@ struct SkyVertex { @builtin(position) pos: vec4<f32>, @location(0) ndc: vec2<f32
     let zenith = u.sky_zenith.rgb;
     var sky = mix(horizon, zenith, smoothstep(0.0, 0.52, ray.z));
     let sun_cos = max(dot(ray, normalize(u.light.xyz)), 0.0);
+    let weather = clamp(u.env_params.x, 0.0, 2.0);
+    let sun_att = 1.0 - weather * 0.35;
     let mie = pow(sun_cos, 14.0) * 0.18 + pow(sun_cos, 96.0) * 0.45;
-    let disc = smoothstep(0.9994, 0.9998, sun_cos) * 3.5;
-    sky += u.sun_color.rgb * (mie + disc) * smoothstep(-0.08, 0.12, ray.z);
+    let disc = smoothstep(0.9994, 0.9998, sun_cos) * 3.5 * (1.0 - smoothstep(1.0, 2.0, weather));
+    sky += u.sun_color.rgb * (mie * sun_att + disc) * smoothstep(-0.08, 0.12, ray.z);
+    if (ray.z > 0.01) {
+        let dome_uv = ray.xy / (ray.z + 0.16) * 1.45;
+        let f = cloud_fbm(dome_uv + vec2<f32>(0.42, 0.19));
+        let cover_lo = mix(0.56, 0.28, weather * 0.5);
+        let cover_hi = mix(0.78, 0.56, weather * 0.5);
+        let density = smoothstep(cover_lo, cover_hi, f) * smoothstep(0.01, 0.22, ray.z);
+        let cloud_base = zenith * 0.72 + horizon * 0.55;
+        let cloud_lit = u.sun_color.rgb * (0.48 + 0.32 * pow(sun_cos, 6.0));
+        let cloud_color = mix(cloud_base, cloud_lit, smoothstep(0.35, 0.85, f));
+        sky = mix(sky, cloud_color, clamp(density * (0.62 + weather * 0.16), 0.0, 0.92));
+    }
     let ground = vec3<f32>(0.10, 0.12, 0.13);
     return vec4<f32>(mix(sky, ground, smoothstep(0.08, 0.35, -ray.z)), 1.0);
+}
+"#;
+
+const WATER_SHADER: &str = r#"
+struct U {
+    mvp: mat4x4<f32>,
+    inv_mvp: mat4x4<f32>,
+    light: vec4<f32>,
+    eye: vec4<f32>,
+    fog_color: vec4<f32>,
+    camera_position: vec4<f32>,
+    sun_color: vec4<f32>,
+    sky_zenith: vec4<f32>,
+    sun_clip: array<mat4x4<f32>, 3>,
+    sun_params: vec4<f32>,
+    env_params: vec4<f32>,
+    local_lights: array<vec4<f32>, 4>,
+    local_light_colors: array<vec4<f32>, 4>,
+};
+@group(0) @binding(0) var<uniform> u: U;
+struct WaterOut { @builtin(position) pos: vec4<f32>, @location(0) world: vec3<f32> };
+@vertex fn vs(@builtin(vertex_index) index: u32) -> WaterOut {
+    let corners = array(
+        vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, -1.0), vec2<f32>(1.0, 1.0),
+        vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, 1.0), vec2<f32>(-1.0, 1.0),
+    );
+    let span = max(u.sun_color.w, 600.0) * 1.45;
+    let world = vec3<f32>(
+        u.camera_position.x + corners[index].x * span,
+        u.camera_position.y + corners[index].y * span,
+        u.env_params.y,
+    );
+    return WaterOut(u.mvp * vec4<f32>(world, 1.0), world);
+}
+@fragment fn fs(w: WaterOut) -> @location(0) vec4<f32> {
+    let p = w.world.xy;
+    let to_cam = u.camera_position.xyz - w.world;
+    let dist = length(to_cam);
+    let v = to_cam / max(dist, 1e-4);
+    let fade = 1.0 - smoothstep(140.0, 950.0, dist);
+    let wx = (cos(p.x * 0.21 + p.y * 0.08) * 0.045 + cos(p.x * 0.53 - p.y * 0.37) * 0.025) * fade;
+    let wy = (sin(p.y * 0.19 - p.x * 0.09) * 0.045 + sin(p.y * 0.49 + p.x * 0.31) * 0.025) * fade;
+    let n = normalize(vec3<f32>(wx, wy, 1.0));
+    let l = normalize(u.light.xyz);
+    let ndotv = max(dot(n, v), 0.001);
+    let fresnel = 0.02 + 0.98 * pow(1.0 - ndotv, 5.0);
+    let refl = reflect(-v, n);
+    let sky_refl = mix(u.fog_color.rgb * 0.85, u.sky_zenith.rgb * 1.1, smoothstep(0.0, 0.55, max(refl.z, 0.0)));
+    let h = normalize(v + l);
+    let ndoth = max(dot(n, h), 0.0);
+    let spec = pow(ndoth, 180.0) * 1.35 * max(dot(n, l), 0.0);
+    let deep = vec3<f32>(0.015, 0.068, 0.095) * (0.55 + 0.45 * u.sky_zenith.w);
+    let shallow = vec3<f32>(0.04, 0.16, 0.19) * (0.55 + 0.45 * u.sky_zenith.w);
+    let water_body = mix(shallow, deep, clamp(ndotv, 0.0, 1.0)) * (u.sky_zenith.rgb * 0.8 + u.sun_color.rgb * 0.35 * max(l.z, 0.1));
+    let lit = mix(water_body, sky_refl, clamp(fresnel * 0.92, 0.04, 0.92)) + u.sun_color.rgb * spec;
+    let far = max(u.sun_color.w, 378.0);
+    let haze = clamp(smoothstep(240.0, far, length(w.world.xy - u.camera_position.xy)), 0.0, 0.94);
+    let alpha = clamp(mix(0.84, 0.98, fresnel), 0.80, 0.98);
+    return vec4<f32>(mix(lit, u.fog_color.rgb, haze), alpha);
 }
 "#;
 
@@ -1042,6 +1182,9 @@ struct U {
     sky_zenith: vec4<f32>,
     sun_clip: array<mat4x4<f32>, 3>,
     sun_params: vec4<f32>,
+    env_params: vec4<f32>,
+    local_lights: array<vec4<f32>, 4>,
+    local_light_colors: array<vec4<f32>, 4>,
 };
 @group(0) @binding(0) var<uniform> u: U;
 @group(1) @binding(0) var hdr_tex: texture_2d<f32>;
@@ -1271,6 +1414,7 @@ struct Gpu {
     coverage_pipeline: wgpu::RenderPipeline,
     line_pipeline: wgpu::RenderPipeline,
     sky_pipeline: wgpu::RenderPipeline,
+    water_pipeline: wgpu::RenderPipeline,
     bloom_extract_pipeline: wgpu::RenderPipeline,
     bloom_blur_pipeline: wgpu::RenderPipeline,
     post_pipeline: wgpu::RenderPipeline,
@@ -1904,6 +2048,33 @@ impl Gpu {
             multiview_mask: None,
             cache: None,
         });
+        let water_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("ocean water"),
+            source: wgpu::ShaderSource::Wgsl(WATER_SHADER.into()),
+        });
+        let mut water_target = wgpu::ColorTargetState::from(HDR_COLOR);
+        water_target.blend = Some(wgpu::BlendState::ALPHA_BLENDING);
+        let water_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("ocean water"),
+            layout: Some(&line_layout),
+            vertex: wgpu::VertexState {
+                module: &water_shader, entry_point: Some("vs"),
+                compilation_options: Default::default(), buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &water_shader, entry_point: Some("fs"),
+                compilation_options: Default::default(), targets: &[Some(water_target)],
+            }),
+            primitive: wgpu::PrimitiveState { cull_mode: None, ..Default::default() },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH, depth_write_enabled: Some(false),
+                depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
+                stencil: Default::default(), bias: Default::default(),
+            }),
+            multisample: wgpu::MultisampleState { count: SAMPLES, ..Default::default() },
+            multiview_mask: None,
+            cache: None,
+        });
         let post_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("post layout"),
             entries: &[
@@ -2040,7 +2211,7 @@ impl Gpu {
         };
         Ok(Self {
             device, queue, pipeline, solid_pipeline, terrain_pipeline, cutout_pipeline, cable_pipeline,
-            overlay_pipeline, ground_decal_pipeline, translucent_pipeline, coverage_pipeline, line_pipeline, sky_pipeline,
+            overlay_pipeline, ground_decal_pipeline, translucent_pipeline, coverage_pipeline, line_pipeline, sky_pipeline, water_pipeline,
             bloom_extract_pipeline, bloom_blur_pipeline, post_pipeline, post_layout, post_sampler,
             sun_pipeline, sun_cutout_pipeline, sun_depth_layers, sun_map, sun_uniforms, sun_globals, sun_cached_clip: [None; 3], lines: None,
             uniform, globals, uploader, target: None, mesh: None, tiles: Default::default(),
@@ -2268,12 +2439,26 @@ impl Gpu {
         let lin = |c: f32| if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) };
         let daylight = v.daylight && v.fly_eye.is_some();
         let color = v.background.map(lin);
-        let (sun_rgb, fog_rgb, zenith_rgb, exposure) = match v.time_of_day {
+        let (mut sun_rgb, mut fog_rgb, mut zenith_rgb, exposure) = match v.time_of_day {
             1 => ([2.05, 1.72, 1.32], [0.68, 0.64, 0.62], [0.14, 0.30, 0.56], 0.75),
             2 => ([2.45, 1.38, 0.68], [0.76, 0.52, 0.36], [0.12, 0.22, 0.46], 0.78),
             3 => ([1.35, 0.68, 0.42], [0.34, 0.26, 0.34], [0.04, 0.07, 0.18], 0.88),
             _ => ([2.15, 2.02, 1.82], [0.55, 0.67, 0.80], [0.11, 0.28, 0.60], 0.72),
         };
+        match v.weather {
+            1 => {
+                sun_rgb = sun_rgb.map(|c| c * 0.72);
+                fog_rgb = [fog_rgb[0] * 0.90 + 0.05, fog_rgb[1] * 0.92 + 0.05, fog_rgb[2] * 0.96 + 0.05];
+                zenith_rgb = zenith_rgb.map(|c| c * 0.82 + 0.05);
+            }
+            2 => {
+                sun_rgb = sun_rgb.map(|c| c * 0.42);
+                let luma = fog_rgb[0] * 0.25 + fog_rgb[1] * 0.50 + fog_rgb[2] * 0.25;
+                fog_rgb = [luma * 0.78 + 0.10, luma * 0.80 + 0.11, luma * 0.86 + 0.13];
+                zenith_rgb = [zenith_rgb[0] * 0.45 + 0.14, zenith_rgb[1] * 0.48 + 0.16, zenith_rgb[2] * 0.55 + 0.20];
+            }
+            _ => {}
+        }
         let fog = if daylight { fog_rgb } else { color };
         let bg = color.map(f64::from);
         let position = Vec3::from(v.fly_eye.unwrap_or_default());
@@ -2312,6 +2497,9 @@ impl Gpu {
             sky_zenith: Vec3::from(zenith_rgb).extend(exposure).to_array(),
             sun_clip: sun_clip.map(|m| m.to_cols_array_2d()),
             sun_params: [0., w as f32, v.time_of_day as f32, 1. / SUN_MAP_SIZE as f32],
+            env_params: [v.weather as f32, 0.0, f32::from(v.water), 0.0],
+            local_lights: v.local_lights,
+            local_light_colors: v.local_light_colors,
         };
         self.queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&u));
         let mut enc = self.device.create_command_encoder(&Default::default());
@@ -2367,6 +2555,11 @@ impl Gpu {
                 for mesh in main.into_iter().chain(visible.iter().copied()) {
                     self.draw_mesh(&mut pass, mesh, v, layer);
                 }
+            }
+            if daylight && v.water {
+                pass.set_pipeline(&self.water_pipeline);
+                pass.set_bind_group(0, &self.globals, &[]);
+                pass.draw(0..6, 0..1);
             }
             if let Some((points, n)) = self.lines.as_ref() {
                 pass.set_pipeline(&self.line_pipeline);
@@ -2965,6 +3158,92 @@ mod tests {
         }
         assert_ne!(frames[0], frames[2], "noon and golden hour should differ");
         assert_ne!(frames[0], frames[3], "noon and dusk should differ");
+    }
+
+    #[test]
+    fn water_weather_and_local_lights_render_on_gpu() {
+        let rgba = |pixel: [u8; 4]| Arc::new(WorldTexture::from_image(Image { width: 1, height: 1, rgba: pixel.to_vec() }));
+        let mut viewer = Viewer::new();
+        let model = viewer.show_world(WorldUpload {
+            geometry: Arc::new(WorldGeometry {
+                positions: vec![[-2., 0., -2.], [2., 0., -2.], [0., 0., 2.]],
+                indices: vec![0, 1, 2],
+            }),
+            normals: vec![[0., -1., 0.]; 3],
+            uvs: vec![[0., 1.], [1., 1.], [0.5, 0.]],
+            parts: vec![(0, 3, 0)],
+            textures: vec![Some(rgba([180, 180, 180, 255]))],
+            normal_maps: Vec::new(),
+            pbr_maps: vec![Some(rgba([0, 200, 128, 255]))],
+            terrain_layers: Default::default(),
+            terrain_normals: Default::default(),
+            terrain_vertices: Vec::new(),
+            instances: WorldInstances {
+                transforms: vec![WorldTransform::IDENTITY],
+                tints: vec![[255; 4]; 3],
+                draws: vec![WorldDraw {
+                    instances: 0..1,
+                    vertices: 0..3,
+                    visibility: None,
+                    surface: WorldSurface::Solid,
+                }],
+                bounds: (Vec3::ZERO, 4.),
+                visibility_bounds: None,
+                cast_shadows: true,
+            },
+        });
+        let capture = |viewer: &mut Viewer, view: View| -> Option<Vec<u8>> {
+            viewer.view(view);
+            let start = std::time::Instant::now();
+            loop {
+                if let Some(frame) = viewer.take_frame().filter(|f| f.model == model && f.view == view) {
+                    return Some(frame.bgra);
+                }
+                if viewer.error().is_some() {
+                    return None;
+                }
+                assert!(start.elapsed() < std::time::Duration::from_secs(20));
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+        let sea_view = View {
+            width: 64,
+            height: 48,
+            yaw: 0.,
+            pitch: 0.75,
+            daylight: true,
+            water: true,
+            weather: 0,
+            fly_eye: Some([0., -10., 8.]),
+            background: [0.05; 3],
+            ..Default::default()
+        };
+        let Some(with_water) = capture(&mut viewer, sea_view) else { return };
+        let without_water = capture(&mut viewer, View { water: false, ..sea_view }).unwrap();
+        assert_ne!(with_water, without_water, "toggling water should change sea-level render");
+        let overcast = capture(&mut viewer, View { weather: 2, ..sea_view }).unwrap();
+        assert_ne!(with_water, overcast, "overcast weather should alter lighting and sky");
+
+        let wall_view = View {
+            width: 64,
+            height: 48,
+            yaw: -std::f32::consts::FRAC_PI_2,
+            pitch: 0.,
+            daylight: true,
+            time_of_day: 3,
+            water: false,
+            fly_eye: Some([0., -5., 0.]),
+            background: [0.05; 3],
+            ..Default::default()
+        };
+        let unlit = capture(&mut viewer, wall_view).unwrap();
+        let lit = capture(&mut viewer, View {
+            local_lights: [[0., -2., 0., 12.], [0.; 4], [0.; 4], [0.; 4]],
+            local_light_colors: [[1.0, 0.85, 0.65, 3.5], [0.; 4], [0.; 4], [0.; 4]],
+            ..wall_view
+        }).unwrap();
+        let center = (24 * 64 + 32) * 4;
+        assert!(lit[center + 2] > unlit[center + 2], "local point light should illuminate front-facing wall");
     }
 
     #[test]
