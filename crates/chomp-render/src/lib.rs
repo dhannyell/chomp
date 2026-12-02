@@ -402,7 +402,7 @@ fn run(rx: Receiver<Cmd>, shared: Arc<Mutex<Shared>>) {
                 }
                 Cmd::WorldTextures(id, tile, changes) => {
                     if model.as_ref().is_some_and(|(shown, scene)| *shown == id
-                        && matches!((tile, scene), (None, Scene::World(_)) | (Some(_), Scene::Tiles))) {
+                        && matches!((tile, scene), (None, Scene::World(_) | Scene::Model(_)) | (Some(_), Scene::Tiles))) {
                         pending_textures.extend(changes.into_iter().map(|(mat, img)| ((tile, mat), img)));
                         drawn = None;
                     }
@@ -2218,6 +2218,23 @@ mod tests {
         let at = |x: usize, y: usize| &f.bgra[(y * 64 + x) * 4..][..4];
         assert!(at(32, 24).iter().take(3).any(|&c| c > 40), "center: {:?}", at(32, 24));
         assert_eq!(&at(1, 1)[..3], &[0, 0, 0]);
+        let after_texture_change = || {
+            let start = std::time::Instant::now();
+            loop {
+                if let Some(frame) = v.take_frame() { return frame; }
+                assert!(start.elapsed().as_secs() < 20, "texture preview did not render");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+        let red = Arc::new(WorldTexture::from_image(Image {
+            width: 1, height: 1, rgba: vec![255, 0, 0, 255],
+        }));
+        v.world_textures(id, vec![(0, Some(red))]);
+        let textured = after_texture_change();
+        let center = (24 * 64 + 32) * 4;
+        assert!(textured.bgra[center + 2] > textured.bgra[center] + 40);
+        v.world_textures(id, vec![(0, None)]);
+        assert_eq!(after_texture_change().bgra, f.bgra);
         v.pose(id, Arc::new(skin::Deformed {
             positions: vec![[-0.3, 0., -1.], [1.7, 0., -1.], [0.7, 0., 1.5]],
             normals: vec![[0., -1., 0.]; 3],

@@ -3158,6 +3158,9 @@ impl Chomp {
             .child(tab(0, tr("View").into(), cx))
             .child(tab(1, "Hex".into(), cx))
             .child(tab(2, self.relations_label(), cx))
+            .when(self.inspected_model().is_some(), |d| {
+                d.child(tab(TEXTURE_PREVIEW_TAB, tr("Texture preview").into(), cx))
+            })
             .child(ui::spacer())
             .when(textual, |d| {
                 d.child(small("font-down", "A−", -1., cx)).child(small("font-up", "A+", 1., cx)).child(
@@ -3188,6 +3191,11 @@ impl Chomp {
     fn viewer(&self, t: &Theme, width: f32, full: bool, cx: &mut Context<Self>) -> AnyElement {
         let Some(a) = self.current() else { return div().into_any_element() };
         let id = self.current_id();
+        if self.detail_tab == TEXTURE_PREVIEW_TAB {
+            if let Some(model) = self.inspected_model() {
+                return self.model_texture_inspection(t, model, cx);
+            }
+        }
         if self.detail_tab == 2 {
             return self.relations_view(t, cx);
         }
@@ -3965,15 +3973,29 @@ struct ModelView {
     /// The textures its materials use, and the one picked in the list.
     textures: Vec<ModelTex>,
     tex_sel: usize,
+    tex_inspection: Option<TextureInspection>,
+    tex_previews: std::collections::VecDeque<(u64, Option<Arc<RenderImage>>)>,
+    tex_previews_busy: bool,
+    tex_override: Vec<u16>,
+    tex_request: u64,
     /// The decoded geometry, kept when a BVH can be drawn over it.
     mesh: Option<Arc<chomp_render::Model>>,
     bvh: Option<bvh_ui::Overlay>,
+}
+
+const TEXTURE_PREVIEW_TAB: usize = 3;
+
+enum TextureInspection {
+    Loading,
+    Image(Arc<RenderImage>),
+    Unavailable,
 }
 
 /// A texture a model's materials use, from the texture database.
 #[derive(Clone)]
 struct ModelTex {
     hash: u64,
+    materials: Vec<u16>,
     width: u32,
     height: u32,
     format: &'static str,
@@ -4619,7 +4641,7 @@ fn render_model(lib: &Library, m: chomp_vfs::mesh::Mesh) -> (chomp_render::Model
         let Some((store, i)) = ttdb.find(h) else { continue };
         let t = store.texture(i);
         let format = chomp_vfs::texture::Codec::of(t.format).map_or("?", |c| c.name());
-        used.push(ModelTex { hash: h, width: t.width, height: t.height, format, color: is_srgb(t.format), readable: store.readable(i) });
+        used.push(ModelTex { hash: h, materials: m.materials.iter().enumerate().filter_map(|(slot, material)| material.textures.contains(&h).then_some(slot as u16)).collect(), width: t.width, height: t.height, format, color: is_srgb(t.format), readable: store.readable(i) });
     }
     // Color textures first, the biggest first.
     used.sort_by_key(|t| (!t.color, std::cmp::Reverse(t.width as u64 * t.height as u64)));
@@ -4679,6 +4701,17 @@ fn color_texture_at_size(
 ) -> Option<Arc<chomp_render::Image>> {
     let found: Vec<(u64, &chomp_vfs::ttdb::Store, usize)> = slots.iter().filter(|&&h| h != 0).filter_map(|&h| ttdb.find(h).map(|(s, i)| (h, s, i))).collect();
     let &(hash, store, i) = found.iter().find(|(_, s, i)| is_srgb(s.texture(*i).format))?;
+    model_color_image(lib, hash, store, i, decoded, side)
+}
+
+fn model_color_image(
+    lib: &Library,
+    hash: u64,
+    store: &chomp_vfs::ttdb::Store,
+    i: usize,
+    decoded: &mut HashMap<u64, Option<Arc<chomp_render::Image>>>,
+    side: u32,
+) -> Option<Arc<chomp_render::Image>> {
     decoded.entry(hash).or_insert_with(|| {
         let picture = lib.mod_pictures.lock().unwrap().get(&hash).cloned();
         let t = store.texture(i);
@@ -4773,8 +4806,15 @@ fn shrink(mut rgba: Vec<u8>, mut w: u32, mut h: u32, side: u32) -> chomp_render:
 
 impl Chomp {
     fn drop_model(&mut self) {
+        if self.detail_tab == TEXTURE_PREVIEW_TAB {
+            self.detail_tab = 0;
+        }
         if let Some(m) = self.model.take() {
             self.stale.extend(m.image);
+            if let Some(TextureInspection::Image(image)) = m.tex_inspection {
+                self.stale.push(image);
+            }
+            self.stale.extend(m.tex_previews.into_iter().filter_map(|(_, image)| image));
         }
         if let Some(r) = self.renderer.as_ref() {
             r.clear();
@@ -4808,7 +4848,8 @@ impl Chomp {
             area: area.clone(),
             drag: None,
             textures: Vec::new(),
-            tex_sel: 0,
+            tex_sel: 0, tex_inspection: None, tex_previews: Default::default(), tex_previews_busy: false,
+            tex_override: Vec::new(), tex_request: 0,
             seek: Default::default(),
         });
         cx.spawn(async move |this, cx| {
@@ -4866,7 +4907,7 @@ impl Chomp {
             id, info: None, shown: 0,
             view: chomp_render::View { zoom: 1.5, ..Default::default() },
             sent: None, image: None, ms: 0., playback: None, playback_error: None,
-            error: None, area: area.clone(), drag: None, textures: Vec::new(), tex_sel: 0, mesh: None, bvh: None,
+            error: None, area: area.clone(), drag: None, textures: Vec::new(), tex_sel: 0, tex_inspection: None, tex_previews: Default::default(), tex_previews_busy: false, tex_override: Vec::new(), tex_request: 0, mesh: None, bvh: None,
             seek: Default::default(),
         });
         let chosen = self.anim_ref;

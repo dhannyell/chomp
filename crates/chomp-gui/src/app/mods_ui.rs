@@ -2,7 +2,7 @@
 
 use gpui::{AnyElement, ClickEvent, Context, div, img, prelude::*, px, uniform_list};
 
-use super::{Chomp, ModelTex, ModelView, Pane, empty};
+use super::{Chomp, ModelTex, ModelView, Pane, TEXTURE_PREVIEW_TAB, TextureInspection, empty};
 use crate::i18n::{group, tr, tr_error, trf};
 use crate::mods;
 use crate::theme::Theme;
@@ -99,6 +99,129 @@ impl Chomp {
         cx.notify();
     }
 
+    fn close_texture_inspection(&mut self) {
+        if let Some(TextureInspection::Image(image)) =
+            self.model.as_mut().and_then(|model| model.tex_inspection.take())
+        {
+            self.stale.push(image);
+        }
+    }
+
+    fn inspect_model_texture(&mut self, k: usize, cx: &mut Context<Self>) {
+        let Some(lib) = self.lib.clone() else { return };
+        let Some(hash) = self.model.as_ref().and_then(|m| m.textures.get(k)).map(|t| t.hash) else { return };
+        self.restore_model_textures(cx);
+        self.close_texture_inspection();
+        let Some(m) = self.model.as_mut() else { return };
+        m.tex_sel = k;
+        m.tex_inspection = Some(TextureInspection::Loading);
+        self.detail_tab = TEXTURE_PREVIEW_TAB;
+        let area = m.area.clone();
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let picture = cx.background_executor().spawn(async move {
+                let ttdb = lib.ttdb.unopened();
+                let (store, index) = ttdb.find(hash)?;
+                let image = super::model_color_image(&lib, hash, store, index, &mut Default::default(), 1024)?;
+                let mut pixels = image.rgba.clone();
+                pixels.chunks_exact_mut(4).for_each(|p| p.swap(0, 2));
+                let rgba = image::RgbaImage::from_raw(image.width, image.height, pixels)?;
+                Some(std::sync::Arc::new(gpui::RenderImage::new(vec![image::Frame::new(rgba)])))
+            }).await;
+            this.update(cx, |this, cx| {
+                let Some(m) = this.model.as_mut().filter(|m| std::rc::Rc::ptr_eq(&m.area, &area) &&
+                    m.tex_sel == k && matches!(m.tex_inspection, Some(TextureInspection::Loading))) else { return };
+                m.tex_inspection = Some(picture.map_or(TextureInspection::Unavailable, TextureInspection::Image));
+                cx.notify();
+            }).ok();
+        }).detach();
+    }
+
+    fn preview_model_texture(&mut self, k: usize, cx: &mut Context<Self>) {
+        let Some(lib) = self.lib.clone() else { return };
+        let Some(m) = self.model.as_mut() else { return };
+        let Some(texture) = m.textures.get(k).cloned() else { return };
+        m.tex_sel = k;
+        m.tex_request += 1;
+        let request = m.tex_request;
+        let area = m.area.clone();
+        let side = super::model_texture_side(self.model_fidelity);
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let image = cx.background_executor().spawn(async move {
+                let ttdb = lib.ttdb.unopened();
+                let (store, index) = ttdb.find(texture.hash)?;
+                let image = super::model_color_image(&lib, texture.hash, store, index, &mut Default::default(), side)?;
+                Some((texture.materials, image))
+            }).await;
+            this.update(cx, |this, cx| {
+                let Some(m) = this.model.as_mut().filter(|m| std::rc::Rc::ptr_eq(&m.area, &area) && m.tex_request == request) else { return };
+                let Some((materials, image)) = image else {
+                    this.say(tr("Texture preview unavailable."), cx);
+                    return;
+                };
+                let Some(renderer) = this.renderer.as_ref() else { return };
+                let image = std::sync::Arc::new(chomp_render::WorldTexture::from_image(chomp_render::Image {
+                    width: image.width, height: image.height, rgba: image.rgba.clone(),
+                }));
+                let mut changes = m.tex_override.drain(..).map(|slot| (slot, None)).collect::<Vec<_>>();
+                changes.extend(materials.iter().map(|&slot| (slot, Some(image.clone()))));
+                renderer.world_textures(m.shown, changes);
+                m.tex_override = materials;
+                m.view.shading = chomp_render::Shading::Textured;
+                cx.notify();
+            }).ok();
+        }).detach();
+    }
+
+    fn restore_model_textures(&mut self, cx: &mut Context<Self>) {
+        let Some(m) = self.model.as_mut() else { return };
+        m.tex_request += 1;
+        if let Some(renderer) = self.renderer.as_ref() {
+            renderer.world_textures(m.shown, m.tex_override.drain(..).map(|slot| (slot, None)).collect());
+        }
+        cx.notify();
+    }
+
+    fn visible_model_texture_previews(&mut self, range: std::ops::Range<usize>, cx: &mut Context<Self>) {
+        const CACHE: usize = 32;
+        let Some(lib) = self.lib.clone() else { return };
+        let Some(m) = self.model.as_mut().filter(|m| !m.tex_previews_busy) else { return };
+        let hashes: Vec<_> = range.take(CACHE).filter_map(|k| m.textures.get(k))
+            .filter(|tx| tx.readable && !m.tex_previews.iter().any(|(hash, _)| *hash == tx.hash))
+            .take(12).map(|tx| tx.hash).collect();
+        if hashes.is_empty() { return; }
+        m.tex_previews_busy = true;
+        let area = m.area.clone();
+        cx.spawn(async move |this, cx| {
+            let results = cx.background_executor().spawn(async move {
+                let ttdb = lib.ttdb.unopened();
+                hashes.into_iter().map(|hash| {
+                    let picture = (|| {
+                        let (store, index) = ttdb.find(hash)?;
+                        let image = super::model_color_image(&lib, hash, store, index, &mut Default::default(), 64)?;
+                        let mut pixels = image.rgba.clone();
+                        pixels.chunks_exact_mut(4).for_each(|p| p.swap(0, 2));
+                        let frame = image::RgbaImage::from_raw(image.width, image.height, pixels)?;
+                        Some(std::sync::Arc::new(gpui::RenderImage::new(vec![image::Frame::new(frame)])))
+                    })();
+                    (hash, picture)
+                }).collect::<Vec<_>>()
+            }).await;
+            this.update(cx, |this, cx| {
+                let Some(m) = this.model.as_mut().filter(|m| std::rc::Rc::ptr_eq(&m.area, &area)) else { return };
+                m.tex_previews_busy = false;
+                m.tex_previews.extend(results);
+                while m.tex_previews.len() > CACHE {
+                    if let Some((_, Some(image))) = m.tex_previews.pop_front() {
+                        this.stale.push(image);
+                    }
+                }
+                cx.notify();
+            }).ok();
+        }).detach();
+    }
+
     /// Saves a model's texture, as the game has it, as a PNG.
     fn export_model_texture(&mut self, t: ModelTex, cx: &mut Context<Self>) {
         let Some(lib) = self.lib.clone() else { return };
@@ -183,12 +306,14 @@ impl Chomp {
             "model-textures",
             m.textures.len(),
             cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
+                this.visible_model_texture_previews(range.clone(), cx);
                 let t = &theme;
                 let Some(m) = this.model.as_ref() else { return Vec::new() };
                 range
                     .filter_map(|k| {
                         let tx = m.textures.get(k)?;
                         let on = k == m.tex_sel;
+                        let preview = m.tex_previews.iter().find(|(hash, _)| *hash == tx.hash).and_then(|(_, image)| image.clone());
                         let replaced = this.modpack.get(tx.hash).is_some();
                         let (a, b, hash) = (tx.clone(), tx.clone(), tx.hash);
                         Some(
@@ -197,17 +322,14 @@ impl Chomp {
                                 .flex()
                                 .items_center()
                                 .gap(px(8.))
-                                .h(px(36.))
+                                .h(px(46.))
                                 .px(px(8.))
                                 .rounded(px(2.))
                                 .when(on, |d| d.bg(t.bg_raised))
                                 .cursor_pointer()
-                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                    if let Some(m) = this.model.as_mut() {
-                                        m.tex_sel = k;
-                                    }
-                                    cx.notify();
-                                }))
+                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.inspect_model_texture(k, cx)))
+                                .child(div().w(px(46.)).h(px(34.)).flex_none().bg(t.bg_app)
+                                    .children(preview.map(|picture| img(picture).size_full().object_fit(gpui::ObjectFit::Contain))))
                                 .child(div().w(px(8.)).h(px(8.)).rounded(px(4.)).flex_none().bg(if tx.color { t.accent } else { t.border }))
                                 .child(
                                     ui::mono(t, format!("{:016x} · {}x{} · {}", tx.hash, tx.width, tx.height, tx.format))
@@ -237,10 +359,42 @@ impl Chomp {
         .size_full()
         .p(px(4.))
         .pr(px(12.));
-        let title = div().text_size(px(11.)).text_color(t.text_faint).child(trf("Textures · {}", &[&m.textures.len().to_string()])).into_any_element();
+        let title = div().flex().items_center().justify_between().text_size(px(11.)).text_color(t.text_faint)
+            .child(trf("Textures · {}", &[&m.textures.len().to_string()]))
+            .child(ui::button(t, "model-texture-original", tr("Original textures"), Variant::Ghost)
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.restore_model_textures(cx))))
+            .into_any_element();
         // Five rows until dragged: the model matters more.
-        let [edge, body] = self.pane(t, Pane::ModelTextures, Some(190.), list, cx);
+        let [edge, body] = self.pane(t, Pane::ModelTextures, Some(240.), list, cx);
         vec![edge, title, body]
+    }
+
+    pub(super) fn inspected_model(&self) -> Option<&ModelView> {
+        self.model.as_ref().filter(|m| Some(m.id) == self.current_id() && m.tex_inspection.is_some())
+    }
+
+    pub(super) fn model_texture_inspection(&self, t: &Theme, m: &ModelView, cx: &mut Context<Self>) -> AnyElement {
+        let Some(inspection) = &m.tex_inspection else { return div().into_any_element() };
+        let content = match inspection {
+            TextureInspection::Loading => div().child(tr("Loading texture…")).into_any_element(),
+            TextureInspection::Unavailable => div().child(tr("Texture preview unavailable.")).into_any_element(),
+            TextureInspection::Image(picture) =>
+                img(picture.clone()).size_full().object_fit(gpui::ObjectFit::Contain).into_any_element(),
+        };
+        let k = m.tex_sel;
+        div().flex().flex_col().flex_1().min_h_0().gap(px(8.))
+            .children(matches!(inspection, TextureInspection::Image(_)).then(|| {
+                div().flex().flex_none().justify_end().child(
+                    ui::button(t, "try-model-color", tr("Test as model color"), Variant::Secondary)
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.detail_tab = 0;
+                            this.preview_model_texture(k, cx);
+                        })),
+                )
+            }))
+            .child(div().flex().flex_1().min_h_0().overflow_hidden().items_center().justify_center()
+                .bg(t.bg_app).child(content))
+            .into_any_element()
     }
 
     /// The mod being made: what it replaces, and building it.
