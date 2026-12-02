@@ -643,7 +643,6 @@ static PT: &[(&str, &str)] = &[
     ("Float preview", "Destacar prévia"),
     ("Dock preview", "Encaixar prévia"),
     ("Preview in floating window", "Prévia na janela flutuante"),
-    ("Return to model", "Voltar ao modelo"),
     ("Test as model color", "Testar como cor no modelo"),
     ("Texture preview unavailable.", "Prévia da textura indisponível."),
     ("Low", "Leve"),

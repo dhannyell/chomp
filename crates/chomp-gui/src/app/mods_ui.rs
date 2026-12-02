@@ -2,7 +2,7 @@
 
 use gpui::{AnyElement, ClickEvent, Context, div, img, prelude::*, px, uniform_list};
 
-use super::{Chomp, ModelTex, ModelView, Pane, TEXTURE_PREVIEW_TAB, TextureInspection, empty};
+use super::{Chomp, ModelTex, ModelView, Pane, TextureInspection, empty};
 use crate::i18n::{group, tr, tr_error, trf};
 use crate::mods;
 use crate::theme::Theme;
@@ -99,7 +99,7 @@ impl Chomp {
         cx.notify();
     }
 
-    fn close_texture_inspection(&mut self) {
+    pub(super) fn close_texture_inspection(&mut self) {
         if let Some(TextureInspection::Image(image)) =
             self.model.as_mut().and_then(|model| model.tex_inspection.take())
         {
@@ -107,7 +107,7 @@ impl Chomp {
         }
     }
 
-    fn inspect_model_texture(&mut self, k: usize, cx: &mut Context<Self>) {
+    pub(super) fn inspect_model_texture(&mut self, k: usize, cx: &mut Context<Self>) {
         let Some(lib) = self.lib.clone() else { return };
         let Some(hash) = self.model.as_ref().and_then(|m| m.textures.get(k)).map(|t| t.hash) else { return };
         self.restore_model_textures(cx);
@@ -115,7 +115,7 @@ impl Chomp {
         let Some(m) = self.model.as_mut() else { return };
         m.tex_sel = k;
         m.tex_inspection = Some(TextureInspection::Loading);
-        self.detail_tab = TEXTURE_PREVIEW_TAB;
+        let request = m.tex_request;
         let area = m.area.clone();
         cx.notify();
         cx.spawn(async move |this, cx| {
@@ -130,7 +130,7 @@ impl Chomp {
             }).await;
             this.update(cx, |this, cx| {
                 let Some(m) = this.model.as_mut().filter(|m| std::rc::Rc::ptr_eq(&m.area, &area) &&
-                    m.tex_sel == k && matches!(m.tex_inspection, Some(TextureInspection::Loading))) else { return };
+                    m.tex_request == request && matches!(m.tex_inspection, Some(TextureInspection::Loading))) else { return };
                 m.tex_inspection = Some(picture.map_or(TextureInspection::Unavailable, TextureInspection::Image));
                 cx.notify();
             }).ok();
@@ -387,7 +387,7 @@ impl Chomp {
                 div().flex().flex_none().justify_end().child(
                     ui::button(t, "try-model-color", tr("Test as model color"), Variant::Secondary)
                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                            this.detail_tab = 0;
+                            this.close_texture_inspection();
                             this.preview_model_texture(k, cx);
                         })),
                 )

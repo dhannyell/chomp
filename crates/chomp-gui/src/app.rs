@@ -1865,6 +1865,7 @@ impl Render for Chomp {
         };
         self.cols = self.grid_cols(l);
         let floating = self.floating_preview_element(&t, window.viewport_size(), cx);
+        let texture = self.floating_texture_element(&t, l, window.viewport_size(), cx);
         div()
             .key_context(if self.screen == Screen::World { "Chomp World" } else { "Chomp" })
             .size_full()
@@ -1904,6 +1905,9 @@ impl Render for Chomp {
             .on_action(cx.listener(|this, _: &Escape, window, cx| {
                 if this.viewer_full {
                     this.viewer_full = false;
+                } else if this.screen == Screen::Browser && !this.search_focus.is_focused(window)
+                    && this.inspected_model().is_some() {
+                    this.close_texture_inspection();
                 } else if this.screen == Screen::Browser && !this.search_focus.is_focused(window)
                     && this.floating_preview.is_some() {
                     this.dock_floating_preview(cx);
@@ -1947,6 +1951,7 @@ impl Render for Chomp {
             .child(div().flex().flex_1().min_h_0().child(self.rail(&t, cx)).child(div().flex_1().min_w_0().flex().child(body)))
             .child(self.prompt_bar(&t, l, window))
             .children(floating)
+            .children(texture)
             .into_any_element()
     }
 }
@@ -3189,9 +3194,6 @@ impl Chomp {
             .child(tab(0, tr("View").into(), cx))
             .child(tab(1, "Hex".into(), cx))
             .child(tab(2, self.relations_label(), cx))
-            .when(self.inspected_model().is_some(), |d| {
-                d.child(tab(TEXTURE_PREVIEW_TAB, tr("Texture preview").into(), cx))
-            })
             .child(ui::spacer())
             .when(textual, |d| {
                 d.child(small("font-down", "A−", -1., cx)).child(small("font-up", "A+", 1., cx)).child(
@@ -3225,11 +3227,6 @@ impl Chomp {
     fn viewer(&self, t: &Theme, width: f32, full: bool, tab: usize, cx: &mut Context<Self>) -> AnyElement {
         let Some(a) = self.current() else { return div().into_any_element() };
         let id = self.current_id();
-        if tab == TEXTURE_PREVIEW_TAB {
-            if let Some(model) = self.inspected_model() {
-                return self.model_texture_inspection(t, model, cx);
-            }
-        }
         if tab == 2 {
             return self.relations_view(t, cx);
         }
@@ -4070,8 +4067,6 @@ struct ModelView {
     mesh: Option<Arc<chomp_render::Model>>,
     bvh: Option<bvh_ui::Overlay>,
 }
-
-const TEXTURE_PREVIEW_TAB: usize = 3;
 
 enum TextureInspection {
     Loading,
@@ -4964,9 +4959,6 @@ fn shrink(mut rgba: Vec<u8>, mut w: u32, mut h: u32, side: u32) -> chomp_render:
 
 impl Chomp {
     fn drop_model(&mut self) {
-        if self.detail_tab == TEXTURE_PREVIEW_TAB {
-            self.detail_tab = 0;
-        }
         if let Some(m) = self.model.take() {
             self.stale.extend(m.image);
             if let Some(TextureInspection::Image(image)) = m.tex_inspection {
