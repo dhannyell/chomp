@@ -106,6 +106,7 @@ fn mesh_approx_bytes(mesh: &chomp_vfs::mesh::Mesh) -> usize {
 
 pub(super) struct WorldCatalog {
     pub cells: Vec<CellBounds>,
+    pub slod_cells: Vec<CellBounds>,
     pub textures: Arc<chomp_vfs::ttdb::Database>,
     pub aliases: HashMap<u64, u64>,
     pub archetype_aliases: HashMap<u32, u32>,
@@ -133,57 +134,140 @@ fn spatial_asset(a: &Asset) -> bool {
         && ((world_ui::is_map(a) && !a.dir.contains("slod"))
             || a.format.contains("heightmap"))
 }
+
+fn slod_asset(a: &Asset) -> bool {
+    a.size <= 512 << 10 && a.stored <= 512 << 10 && world_ui::is_map(a)
+}
+fn discover_world_cells(lib: &Library) -> (Vec<CellBounds>, Vec<CellBounds>) {
+    let cell_candidates: Vec<_> = lib
+        .assets
+        .iter()
+        .enumerate()
+        .filter(|(_, asset)| spatial_asset(asset))
+        .collect();
+    let slod_candidates: Vec<_> = lib
+        .assets
+        .iter()
+        .enumerate()
+        .filter(|(_, asset)| slod_asset(asset))
+        .collect();
+
+    let cells_cache = cache_path(lib, &cell_candidates);
+    let mut cells = cells_cache.as_deref().and_then(|p| {
+        let hit = read_cache(p, lib)?;
+        if let Some(dir) = p.parent() {
+            prune_stale_cache(dir, "cells-", "cells-v4-");
+        }
+        Some(hit)
+    });
+
+    let slods_cache = if slod_candidates.is_empty() {
+        None
+    } else {
+        cache_path_named(lib, &slod_candidates, "slods-v2")
+    };
+    let mut slod_cells = if slod_candidates.is_empty() {
+        Some(Vec::new())
+    } else {
+        slods_cache.as_deref().and_then(|p| {
+            let hit = read_cell_cache(p, lib, slod_asset)?;
+            if let Some(dir) = p.parent() {
+                prune_stale_cache(dir, "slods-", "slods-v2-");
+            }
+            Some(hit)
+        })
+    };
+
+    if cells.is_some() && slod_cells.is_some() {
+        return (cells.unwrap(), slod_cells.unwrap());
+    }
+
+    let need_cells = cells.is_none();
+    let need_slods = slod_cells.is_none();
+    let combined: Vec<_> = lib
+        .assets
+        .iter()
+        .enumerate()
+        .filter(|(_, asset)| {
+            (need_cells && spatial_asset(asset)) || (need_slods && slod_asset(asset))
+        })
+        .collect();
+
+    let scan = || {
+        combined
+            .par_iter()
+            .filter_map(|&(id, asset)| {
+                let data = decoded_resource(lib, asset).ok()?;
+                let want_cell = need_cells && spatial_asset(asset);
+                let want_slod = need_slods && slod_asset(asset);
+                let cell = want_cell.then(|| {
+                    let (min, max) = if asset.format.contains("heightmap") {
+                        let height = chomp_vfs::pamh::parse(&data).ok()?;
+                        (height.min, height.max)
+                    } else {
+                        chomp_vfs::world_map::placement_bounds(&data, asset.size as usize)?
+                    };
+                    let (min, max) = (Vec3::from(min), Vec3::from(max));
+                    valid_bounds(min, max).then_some(CellBounds {
+                        asset: id as u32,
+                        min,
+                        max,
+                    })
+                }).flatten();
+                let slod = want_slod.then(|| {
+                    let (min, max) = chomp_vfs::world_map::slod_bounds(&data, asset.size as usize)?;
+                    let (min, max) = (Vec3::from(min), Vec3::from(max));
+                    valid_bounds(min, max).then_some(CellBounds {
+                        asset: id as u32,
+                        min,
+                        max,
+                    })
+                }).flatten();
+                (cell.is_some() || slod.is_some()).then_some((cell, slod))
+            })
+            .collect::<Vec<_>>()
+    };
+
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(8));
+    let pairs = match rayon::ThreadPoolBuilder::new().num_threads(workers).build() {
+        Ok(pool) => pool.install(scan),
+        Err(_) => scan(),
+    };
+
+    let mut discovered_cells = Vec::new();
+    let mut discovered_slods = Vec::new();
+    for (c, s) in pairs {
+        if let Some(c) = c {
+            discovered_cells.push(c);
+        }
+        if let Some(s) = s {
+            discovered_slods.push(s);
+        }
+    }
+
+    if need_cells {
+        if let Some(path) = &cells_cache
+            && !discovered_cells.is_empty()
+        {
+            let _ = save_cache(path, &discovered_cells);
+        }
+        cells = Some(discovered_cells);
+    }
+    if need_slods {
+        if let Some(path) = &slods_cache
+            && !discovered_slods.is_empty()
+        {
+            let _ = save_cell_cache(path, &discovered_slods, "slods-", "slods-v2-");
+        }
+        slod_cells = Some(discovered_slods);
+    }
+
+    (cells.unwrap_or_default(), slod_cells.unwrap_or_default())
+}
+
 impl WorldCatalog {
     pub fn load(lib: &Library) -> Self {
-        let candidates: Vec<_> = lib
-            .assets
-            .iter()
-            .enumerate()
-            .filter(|(_, asset)| spatial_asset(asset))
-            .collect();
-        let cached = cache_path(lib, &candidates);
-        let cells = cached
-            .as_deref()
-            .and_then(|p| {
-                let hit = read_cache(p, lib)?;
-                if let Some(dir) = p.parent() {
-                    prune_stale_cache(dir, "cells-", "cells-v4-");
-                }
-                Some(hit)
-            })
-            .unwrap_or_else(|| {
-                let discover = || {
-                    candidates
-                        .par_iter()
-                        .filter_map(|&(id, asset)| {
-                            let data = decoded_resource(lib, asset).ok()?;
-                            let (min, max) = if asset.format.contains("heightmap") {
-                                let height = chomp_vfs::pamh::parse(&data).ok()?;
-                                (height.min, height.max)
-                            } else {
-                                chomp_vfs::world_map::placement_bounds(&data, asset.size as usize)?
-                            };
-                            let (min, max) = (Vec3::from(min), Vec3::from(max));
-                            valid_bounds(min, max).then_some(CellBounds {
-                                asset: id as u32,
-                                min,
-                                max,
-                            })
-                        })
-                        .collect::<Vec<_>>()
-                };
-                let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
-                let cells = match rayon::ThreadPoolBuilder::new().num_threads(workers).build() {
-                    Ok(pool) => pool.install(discover),
-                    Err(_) => discover(),
-                };
-                if let Some(path) = &cached
-                    && !cells.is_empty()
-                {
-                    let _ = save_cache(path, &cells);
-                }
-                cells
-            });
+        let (cells, slod_cells) = discover_world_cells(lib);
 
         let mut districts = BTreeMap::<&str, Vec<&CellBounds>>::new();
         for cell in &cells {
@@ -257,6 +341,7 @@ impl WorldCatalog {
         let (interiors, archetype_aliases) = load_mlo_catalog(lib, &cells, &navigation);
         Self {
             cells,
+            slod_cells,
             destinations,
             aliases,
             archetype_aliases,
@@ -525,7 +610,7 @@ fn load_mlo_catalog(
         (interiors, archetype_aliases)
     };
 
-    let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(8));
     let (interiors, archetype_aliases) = match rayon::ThreadPoolBuilder::new().num_threads(workers).build() {
         Ok(pool) => pool.install(discover),
         Err(_) => discover(),
@@ -799,6 +884,85 @@ fn save_cache(path: &Path, cells: &[CellBounds]) -> std::io::Result<()> {
     Ok(())
 }
 
+fn cache_path_named(lib: &Library, candidates: &[(usize, &Asset)], prefix: &str) -> Option<PathBuf> {
+    let mut stamp = DefaultHasher::new();
+    lib.install.root.hash(&mut stamp);
+    for &(id, asset) in candidates {
+        (id, asset.file, asset.offset, asset.stored, asset.size, &*asset.dir).hash(&mut stamp);
+    }
+    let mut files: Vec<_> = candidates.iter().map(|(_, asset)| asset.file).collect();
+    files.sort_unstable();
+    files.dedup();
+    for id in files {
+        let file = &lib.install.archives[id as usize];
+        file.hash(&mut stamp);
+        let meta = lib.install.root.join(file).metadata().ok()?;
+        (meta.len(), meta.modified().ok()?).hash(&mut stamp);
+    }
+    Some(
+        PathBuf::from(std::env::var_os("LOCALAPPDATA")?)
+            .join("chomp")
+            .join("map")
+            .join(format!("{prefix}-{:016x}.bin", stamp.finish())),
+    )
+}
+
+fn read_cell_cache(
+    path: &Path,
+    lib: &Library,
+    valid_asset: impl Fn(&Asset) -> bool,
+) -> Option<Vec<CellBounds>> {
+    if path.metadata().ok()?.len() > 16 << 20 {
+        return None;
+    }
+    let bytes = std::fs::read(path).ok()?;
+    if bytes.is_empty() || !bytes.len().is_multiple_of(28) {
+        return None;
+    }
+    bytes
+        .chunks_exact(28)
+        .map(|row| {
+            let field = |i: usize| u32::from_le_bytes(row[i * 4..i * 4 + 4].try_into().unwrap());
+            let asset = field(0);
+            let vector =
+                |i| Vec3::from_array(std::array::from_fn(|j| f32::from_bits(field(i + j))));
+            let (min, max) = (vector(1), vector(4));
+            (valid_bounds(min, max) && lib.assets.get(asset as usize).is_some_and(&valid_asset))
+                .then_some(CellBounds { asset, min, max })
+        })
+        .collect()
+}
+
+fn save_cell_cache(
+    path: &Path,
+    cells: &[CellBounds],
+    family_prefix: &str,
+    current_prefix: &str,
+) -> std::io::Result<()> {
+    std::fs::create_dir_all(path.parent().unwrap())?;
+    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+    let mut file = std::io::BufWriter::new(std::fs::File::create(&tmp)?);
+    for cell in cells {
+        file.write_all(&cell.asset.to_le_bytes())?;
+        for n in cell.min.to_array().into_iter().chain(cell.max.to_array()) {
+            file.write_all(&n.to_le_bytes())?;
+        }
+    }
+    file.into_inner()
+        .map_err(|err| err.into_error())?
+        .sync_all()?;
+    if let Err(err) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        if !path.is_file() {
+            return Err(err);
+        }
+    }
+    if let Some(dir) = path.parent() {
+        prune_stale_cache(dir, family_prefix, current_prefix);
+    }
+    Ok(())
+}
+
 /// Removes cache files belonging to older schema versions in `dir` while keeping `current_prefix`.
 fn prune_stale_cache(dir: &Path, family_prefix: &str, current_prefix: &str) {
     let Ok(entries) = std::fs::read_dir(dir) else {
@@ -892,6 +1056,7 @@ fn travel_resolves_inside_and_nearby_cells_and_rejects_unknown_points() {
                 max: Vec3::new(10000., 10000., 200.),
             },
         ],
+        slod_cells: Vec::new(),
         navigation: vec![0],
         textures: Arc::new(chomp_vfs::ttdb::Database::new(Path::new(""))),
         aliases: HashMap::new(),

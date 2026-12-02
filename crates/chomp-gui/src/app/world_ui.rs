@@ -26,10 +26,14 @@ const TILE_GRASS_INSTANCES: usize = 80_000;
 
 /// High bit marking GPU tile IDs reserved for on-demand MLO interiors.
 const INTERIOR_TILE_BIT: u64 = 1u64 << 63;
+const HORIZON_TILE_ID: u64 = u64::MAX;
 const INTERIOR_LOAD_DISTANCE: f32 = 32.;
 const INTERIOR_HUD_DISTANCE: f32 = 40.;
 const INTERIOR_EVICT_DISTANCE: f32 = 48.;
 const MAX_ACTIVE_INTERIORS: usize = 3;
+const HORIZON_RADIUS: f32 = 1500.;
+const HORIZON_INNER_CUTOFF: f32 = 175.;
+const HORIZON_REFRESH_DISTANCE: f32 = 250.;
 
 fn interior_tile_id(index: usize) -> u64 {
     INTERIOR_TILE_BIT | (index as u64)
@@ -1818,6 +1822,7 @@ fn read_world_area(
             draws,
             bounds: camera_bounds,
             visibility_bounds: None,
+            cast_shadows: true,
         },
     };
     let name = if tile.is_some() {
@@ -2193,6 +2198,9 @@ struct TiledWorld {
     interior_uploading: Option<(usize, Arc<Region>)>,
     interior_empty: HashSet<usize>,
     nearby_interior: Option<usize>,
+    horizon_center: Option<Vec2>,
+    horizon_loading: bool,
+    horizon_ready: bool,
 }
 
 /// Loads a single MLO interior (`0xc0` base entities + active `entitySets`) on demand
@@ -2600,6 +2608,7 @@ fn read_interior(
             draws,
             bounds: (center, entry.radius),
             visibility_bounds: Some((vis_lo, vis_hi)),
+            cast_shadows: true,
         },
     };
     let region = Region {
@@ -2631,6 +2640,308 @@ fn read_interior(
         rooms,
         portals,
         current_room,
+    })
+}
+
+/// Builds the global low-detail SLOD horizon ring (`HORIZON_INNER_CUTOFF..HORIZON_RADIUS`)
+/// around `center` from `.#map` files containing `lodLevel` in `2..=4`.
+fn read_horizon(
+    lib: &Library,
+    catalog: &WorldCatalog,
+    center: Vec2,
+    fidelity: settings::Fidelity,
+) -> Result<WorldUpload, String> {
+    if catalog.slod_cells.is_empty() || fidelity == settings::Fidelity::Low {
+        return Err("No distant horizon data.".into());
+    }
+    let center3 = center.extend(0.);
+    let cells: Vec<usize> = catalog
+        .slod_cells
+        .iter()
+        .filter(|cell| cell.intersects(center3, HORIZON_RADIUS))
+        .map(|cell| cell.asset as usize)
+        .collect();
+    if cells.is_empty() {
+        return Err("No SLOD cells near camera.".into());
+    }
+    let mut poses = Vec::new();
+    let min_d2 = HORIZON_INNER_CUTOFF * HORIZON_INNER_CUTOFF;
+    let max_d2 = HORIZON_RADIUS * HORIZON_RADIUS;
+    for asset_id in cells {
+        let asset = &lib.assets[asset_id];
+        let Ok(data) = decoded_resource(lib, asset) else {
+            continue;
+        };
+        let Some(list) = chomp_vfs::world_map::slod_placements(&data, asset.size as usize) else {
+            continue;
+        };
+        for p in list {
+            let d2 = Vec2::new(p.position[0], p.position[1]).distance_squared(center);
+            if (min_d2..=max_d2).contains(&d2) {
+                poses.push((d2, p));
+            }
+        }
+    }
+    if poses.is_empty() {
+        return Err("No distant SLOD placements in horizon ring.".into());
+    }
+    let (wanted64, wanted32): (HashSet<u64>, HashSet<u32>) = poses
+        .iter()
+        .fold((HashSet::new(), HashSet::new()), |mut acc, (_, p)| {
+            if p.model != 0 {
+                acc.0.insert(p.model);
+            }
+            if p.name != 0 {
+                acc.1.insert(p.name);
+            }
+            acc
+        });
+    let mut by_hash = HashMap::<u64, Vec<u32>>::new();
+    let mut by_name = HashMap::<u32, Vec<u32>>::new();
+    for (id, asset) in lib.assets.iter().enumerate().filter(|(_, a)| is_model(a)) {
+        if let Some(h) = asset.hash {
+            if wanted32.contains(&h) {
+                by_name.entry(h).or_default().push(id as u32);
+            }
+            let h64 = chomp_vfs::rpf9::hash64(&asset.name);
+            if wanted64.contains(&h64) {
+                by_hash.entry(h64).or_default().push(id as u32);
+            }
+        } else if !asset.name.as_bytes().iter().all(u8::is_ascii_hexdigit) {
+            let base = asset.name.rsplit('/').next().unwrap_or(&asset.name);
+            let h = chomp_vfs::rpf9::joaat(base.split(".#").next().unwrap_or(base));
+            if wanted32.contains(&h) {
+                by_name.entry(h).or_default().push(id as u32);
+            }
+        }
+    }
+
+    let mut models = HashMap::<ModelRef, (f32, Vec<WorldTransform>)>::new();
+    for (d2, placement) in poses {
+        let model = by_hash
+            .get(&placement.model)
+            .or_else(|| by_name.get(&placement.name))
+            .and_then(|ids| ids.first().copied())
+            .map(|entry| ModelRef { entry, member: None });
+        let Some(id) = model else { continue };
+        let entry = models.entry(id).or_insert_with(|| (d2, Vec::new()));
+        entry.0 = entry.0.min(d2);
+        entry.1.push(WorldTransform {
+            translation: placement.position,
+            rotation: Quat::from_array(placement.rotation).normalize().to_array(),
+            scale: placement.scale,
+            tint: placement.tint,
+        });
+    }
+    if models.is_empty() {
+        return Err("No SLOD models resolved.".into());
+    }
+    let mut ordered: Vec<(f32, ModelRef, Vec<WorldTransform>)> = models
+        .into_iter()
+        .map(|(id, (min_d2, copies))| (min_d2, id, copies))
+        .collect();
+    ordered.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+    const HORIZON_MAX_VERTICES: usize = 650_000;
+    const HORIZON_MAX_INDICES: usize = 2_200_000;
+    let mut mesh = WorldMeshBuf {
+        positions: Vec::new(),
+        normals: Vec::new(),
+        uvs: Vec::new(),
+        indices: Vec::new(),
+        parts: Vec::new(),
+        textures: Vec::new(),
+        normal_maps: Vec::new(),
+        pbr_maps: Vec::new(),
+    };
+    mesh.textures.resize(MAP_COLORS, None);
+    mesh.normal_maps.resize(MAP_COLORS, None);
+    mesh.pbr_maps.resize(MAP_COLORS, None);
+
+    let mut materials = WorldMaterials {
+        aliases: Some(&catalog.aliases),
+        base_side: 64,
+        terrain_side: 64,
+        normal_side: 0,
+        pbr_side: 0,
+        byte_limit: 16 << 20,
+        normal_byte_limit: 0,
+        pbr_byte_limit: 0,
+        material_limit: 1024,
+        terrain_blend: None,
+        terrain_lookup: None,
+        terrain_dpm_blend: false,
+        terrain_gpu: false,
+        terrain_lookup_side: 64,
+        terrain_layers: HashMap::new(),
+        terrain_normals: HashMap::new(),
+        terrain_images: HashMap::new(),
+        normal_cache: HashMap::new(),
+        pbr_cache: HashMap::new(),
+        detail_limit: 0,
+        database: catalog.textures.clone(),
+        textures: HashMap::new(),
+        shaders: HashMap::new(),
+        bytes: 0,
+        normal_bytes: 0,
+        pbr_bytes: 0,
+        extra_bytes: 0,
+        sources: HashMap::new(),
+        #[cfg(test)]
+        chosen: HashMap::new(),
+    };
+
+    let mut transforms = vec![WorldTransform::IDENTITY];
+    let mut tints = Vec::new();
+    let mut draws = Vec::new();
+    let mut total_instances = 0usize;
+
+    for (_, id, copies) in ordered {
+        if total_instances >= 50_000 {
+            break;
+        }
+        let item = &lib.assets[id.entry as usize];
+        let available = HORIZON_MAX_VERTICES.saturating_sub(mesh.positions.len());
+        let available_indices = HORIZON_MAX_INDICES.saturating_sub(mesh.indices.len());
+        if available < 3 || available_indices < 3 {
+            break;
+        }
+        let cache_key = (id.entry, id.member, true);
+        let cached = catalog.mesh_cache.lock().unwrap().get(cache_key);
+        let part: Arc<chomp_vfs::mesh::Mesh> = if let Some(hit) = cached {
+            hit
+        } else {
+            if item.stored > 64 << 20 || item.size > 64 << 20 {
+                continue;
+            }
+            let Ok(data) = decoded_resource(lib, item) else {
+                continue;
+            };
+            let fragment = item.format.contains("fragment");
+            let Ok(decoded) = chomp_vfs::mesh::world_drawable_budgeted(
+                &data,
+                item.size as usize,
+                fragment,
+                id.member,
+                600,
+                available,
+                available_indices,
+            ) else {
+                continue;
+            };
+            let arc = Arc::new(decoded);
+            catalog.mesh_cache.lock().unwrap().insert(cache_key, arc.clone());
+            arc
+        };
+        if mesh.positions.len() + part.positions.len() > HORIZON_MAX_VERTICES
+            || mesh.indices.len() + part.indices.len() > HORIZON_MAX_INDICES
+        {
+            continue;
+        }
+        let default_mat = if terrain_path(&item.dir) {
+            chomp_render::WORLD_TERRAIN_MATERIAL
+        } else {
+            chomp_render::WORLD_BUILDING_MATERIAL
+        };
+        let pieces: Vec<_> = part
+            .parts
+            .iter()
+            .filter_map(|piece| {
+                let descriptor = part.materials.get(piece.shader as usize);
+                if descriptor.is_some_and(|m| m.is_cable()) {
+                    return None;
+                }
+                let bucket = descriptor.map_or(1, |m| m.render_bucket);
+                if bucket & 4 != 0 {
+                    return None;
+                }
+                let (material, uv) = materials.material(
+                    &mut mesh,
+                    id,
+                    piece.shader,
+                    descriptor,
+                    None,
+                    &item.name,
+                    default_mat,
+                );
+                let surface = if bucket & 8 != 0 {
+                    WorldSurface::Cutout
+                } else {
+                    WorldSurface::Solid
+                };
+                Some((piece, material, surface, uv))
+            })
+            .collect();
+        if pieces.is_empty() {
+            continue;
+        }
+        let base = mesh.positions.len() as u32;
+        mesh.positions.extend_from_slice(&part.positions);
+        mesh.normals.extend_from_slice(&part.normals);
+        let needs_uv_remap = pieces.iter().any(|(_, _, _, uv_set)| *uv_set != 0);
+        if needs_uv_remap {
+            let mut uvs = part.uvs.clone();
+            for (piece, _, _, uv_set) in &pieces {
+                if *uv_set == 0 {
+                    continue;
+                }
+                let start = piece.start as usize;
+                for &vertex in &part.indices[start..start + piece.count as usize] {
+                    uvs[vertex as usize] = part.uv_sets[*uv_set][vertex as usize];
+                }
+            }
+            mesh.uvs.extend(uvs);
+        } else {
+            mesh.uvs.extend_from_slice(&part.uvs);
+        }
+        tints.extend_from_slice(&part.world_tints);
+        let vertices = base..mesh.positions.len() as u32;
+        let inst_start = transforms.len() as u32;
+        let inst_end = inst_start + copies.len() as u32;
+        total_instances += copies.len();
+        transforms.extend(copies);
+        for (piece, material, surface, _) in pieces {
+            let index = mesh.indices.len() as u32;
+            let offset = piece.start as usize;
+            mesh.indices.extend(
+                part.indices[offset..offset + piece.count as usize]
+                    .iter()
+                    .map(|i| i + base),
+            );
+            mesh.parts.push((index, piece.count, material));
+            draws.push(WorldDraw {
+                instances: inst_start..inst_end,
+                vertices: vertices.clone(),
+                visibility: None,
+                surface,
+            });
+        }
+    }
+    if draws.is_empty() {
+        return Err("Horizon produced no drawable geometry.".into());
+    }
+    Ok(WorldUpload {
+        geometry: Arc::new(WorldGeometry {
+            positions: mesh.positions,
+            indices: mesh.indices,
+        }),
+        normals: mesh.normals,
+        uvs: mesh.uvs,
+        parts: mesh.parts,
+        textures: mesh.textures,
+        normal_maps: mesh.normal_maps,
+        pbr_maps: mesh.pbr_maps,
+        terrain_layers: HashMap::new(),
+        terrain_normals: HashMap::new(),
+        terrain_vertices: Vec::new(),
+        instances: WorldInstances {
+            transforms,
+            tints,
+            draws,
+            bounds: (center3, HORIZON_RADIUS),
+            visibility_bounds: None,
+            cast_shadows: false,
+        },
     })
 }
 
@@ -2920,7 +3231,7 @@ impl Chomp {
                     };
                     match result {
                         Ok((region, upload, tiled)) => {
-                            w.progress = 98;
+                            w.progress = if tiled.is_some() { 92 } else { 98 };
                             let mut viewer = Viewer::new();
                             let region = Arc::new(region);
                             if let Some((catalog, key, point)) = tiled {
@@ -2943,6 +3254,9 @@ impl Chomp {
                                     interior_uploading: None,
                                     interior_empty: HashSet::new(),
                                     nearby_interior: None,
+                                    horizon_center: None,
+                                    horizon_loading: false,
+                                    horizon_ready: false,
                                 });
                                 this.world_catalog = Some(catalog);
                                 this.world_catalog_loading = false;
@@ -2965,7 +3279,7 @@ impl Chomp {
             let _ = this.update(cx, |this, cx| this.load_cartography(cx));
             loop {
                 cx.background_executor()
-                    .timer(Duration::from_millis(16))
+                    .timer(Duration::from_millis(8))
                     .await;
                 if !this
                     .update(cx, |this, cx| {
@@ -3005,6 +3319,8 @@ impl Chomp {
                             height,
                             background: bg,
                             daylight: this.map_fidelity.daylight(),
+                            time_of_day: this.map_time_of_day,
+                            far_horizon: w.tiled.as_ref().is_some_and(|t| t.horizon_ready),
                             ..w.view
                         };
                         if w.sent != Some(v) {
@@ -3042,7 +3358,10 @@ impl Chomp {
                                 if scene != w.shown {
                                     continue;
                                 }
-                                if tile & INTERIOR_TILE_BIT != 0 {
+                                if tile == HORIZON_TILE_ID {
+                                    tiled.horizon_ready = true;
+                                    cx.notify();
+                                } else if tile & INTERIOR_TILE_BIT != 0 {
                                     if let Some((idx, region)) = tiled.interior_uploading.take()
                                         && interior_tile_id(idx) == tile
                                         && let Some(active) = tiled.interiors.get_mut(&idx)
@@ -3063,6 +3382,7 @@ impl Chomp {
                         }
                         this.schedule_world_tile(now, cx);
                         this.schedule_interiors(cx);
+                        this.schedule_horizon(cx);
                         this.refresh_world_textures(now, cx);
                         true
                     })
@@ -3109,7 +3429,9 @@ impl Chomp {
                     && !(tiled.empty.contains(&(*key, TileDetail::Far))
                         && tiled.empty.contains(&(*key, TileDetail::Near)))
             });
-            w.progress = 92 + (8 - tiled.opening.len().min(8)) as u8;
+            w.progress = w
+                .progress
+                .max(92 + (8 - tiled.opening.len().min(8)) as u8);
             if tiled.opening.is_empty() {
                 if let Some(old) = w.travel_frame.take() {
                     self.stale.push(old);
@@ -3396,6 +3718,64 @@ impl Chomp {
                                 tiled.interior_empty.insert(idx);
                             }
                         }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn schedule_horizon(&mut self, cx: &mut Context<Self>) {
+        let (Some(w), Some(lib)) = (self.world.as_mut(), self.lib.clone()) else {
+            return;
+        };
+        let Some(tiled) = w.tiled.as_mut() else {
+            return;
+        };
+        if !tiled.opening.is_empty()
+            || tiled.horizon_loading
+            || tiled.catalog.slod_cells.is_empty()
+            || self.map_fidelity == settings::Fidelity::Low
+        {
+            return;
+        }
+        let Some(eye) = w.view.fly_eye.map(Vec3::from) else {
+            return;
+        };
+        let center = eye.truncate();
+        if let Some(prev) = tiled.horizon_center
+            && prev.distance_squared(center) < HORIZON_REFRESH_DISTANCE * HORIZON_REFRESH_DISTANCE
+        {
+            return;
+        }
+        tiled.horizon_loading = true;
+        tiled.horizon_center = Some(center);
+        let catalog = tiled.catalog.clone();
+        let area = w.area.clone();
+        let fidelity = self.map_fidelity;
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { read_horizon(&lib, &catalog, center, fidelity) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                let Some(w) = this.world.as_mut().filter(|w| Rc::ptr_eq(&w.area, &area)) else {
+                    return;
+                };
+                let Some(tiled) = w.tiled.as_mut() else {
+                    return;
+                };
+                tiled.horizon_loading = false;
+                match result {
+                    Ok(upload) => {
+                        let viewer = w.viewer.as_ref().unwrap();
+                        viewer.world_tile(w.shown, HORIZON_TILE_ID, Some(upload));
+                    }
+                    Err(_) => {
+                        tiled.horizon_ready = false;
+                        let viewer = w.viewer.as_ref().unwrap();
+                        viewer.world_tile(w.shown, HORIZON_TILE_ID, None);
                     }
                 }
                 cx.notify();
@@ -4408,6 +4788,61 @@ impl Chomp {
                     })),
             );
 
+        let time_presets = [
+            (0u8, tr("Noon")),
+            (1u8, tr("Morning")),
+            (2u8, tr("Golden")),
+            (3u8, tr("Dusk")),
+        ];
+        let time_row = div()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .pt(px(8.))
+            .border_t_1()
+            .border_color(t.border)
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(t.text_muted)
+                    .child(tr("Time of day")),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap(px(2.))
+                    .p(px(2.))
+                    .rounded(px(4.))
+                    .bg(t.bg_app)
+                    .children(time_presets.into_iter().map(|(tod, label)| {
+                        let active = tod == self.map_time_of_day;
+                        div()
+                            .id(("hud-tod", tod as usize))
+                            .flex_1()
+                            .py(px(4.))
+                            .px(px(4.))
+                            .rounded(px(3.))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(11.))
+                            .bg(if active { t.accent } else { gpui::transparent_black() })
+                            .text_color(if active { t.text_on_light } else { t.text_muted })
+                            .hover(|el| if active { el } else { el.bg(t.bg_raised).text_color(t.text) })
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                if this.map_time_of_day != tod {
+                                    this.map_time_of_day = tod;
+                                    if let Some(w) = this.world.as_mut() {
+                                        w.view.time_of_day = tod;
+                                    }
+                                    cx.notify();
+                                }
+                            }))
+                            .child(label)
+                    })),
+            );
+
         let interior_section = if let Some((idx, entry, active, dist)) = nearby {
             let status_badge = if dist <= 0.5 {
                 tr("Inside").to_string()
@@ -4695,6 +5130,7 @@ impl Chomp {
                     ),
             )
             .child(fidelity_row)
+            .child(time_row)
             .child(interior_section)
     }
 
@@ -5261,6 +5697,9 @@ fn tile_and_interior_ids_never_collide() {
     assert_ne!(TileKey(-51, 25).id(), TileKey(-51, -25).id());
     assert_ne!(interior_tile_id(0) & INTERIOR_TILE_BIT, 0);
     assert_ne!(interior_tile_id(42), TileKey(-51, 25).id());
+    assert_ne!(HORIZON_TILE_ID, TileKey(-51, 25).id());
+    assert_ne!(HORIZON_TILE_ID, interior_tile_id(0));
+    assert_ne!(HORIZON_TILE_ID, interior_tile_id(10_000));
 }
 
 #[cfg(test)]

@@ -33,6 +33,7 @@ mod batch_ui;
 mod bvh_ui;
 mod channels_ui;
 mod export_ui;
+mod floating_preview;
 mod mods_ui;
 mod search_ui;
 mod subs_ui;
@@ -103,6 +104,7 @@ enum Drag {
     Thumb(Bar, f32, f32),
     /// Selecting in the search box.
     Search,
+    FloatingPreview { start: gpui::Point<Pixels>, bounds: floating_preview::PreviewBounds, resize: bool },
     /// The edge above a viewer's list: the pointer's y and the list's height
     /// when grabbed.
     Pane(Pane, f32, f32),
@@ -279,6 +281,7 @@ pub struct Chomp {
     export_menu: Option<u32>,
     glb_pieces: Vec<u32>,
     map_fidelity: settings::Fidelity,
+    map_time_of_day: u8,
     model_fidelity: settings::Fidelity,
     world: Option<world_ui::WorldView>,
     world_catalog: Option<Arc<world_catalog::WorldCatalog>>,
@@ -308,6 +311,7 @@ pub struct Chomp {
     counts: Counts,
     /// The text or hex view fills the space of the list and the detail.
     viewer_full: bool,
+    floating_preview: Option<floating_preview::PreviewBounds>,
     viewer_scroll: UniformListScrollHandle,
     /// The byte picked in the hex view.
     hex_sel: Option<usize>,
@@ -388,6 +392,7 @@ impl Chomp {
             glb_pieces: Vec::new(),
             world: None,
             map_fidelity: settings::fidelity("map_fidelity"),
+            map_time_of_day: 0,
             model_fidelity: settings::fidelity("model_fidelity"),
             world_catalog: None,
             world_catalog_loading: false,
@@ -407,6 +412,7 @@ impl Chomp {
             text_hits: HashMap::new(),
             counts: Counts::default(),
             viewer_full: false,
+            floating_preview: None,
             viewer_scroll: UniformListScrollHandle::new(),
             hex_sel: None,
             view_font: 12.,
@@ -764,6 +770,9 @@ impl Chomp {
             Drag::Tree => self.tree_w = Some((x - RAIL - SPLIT / 2.).clamp(160., 600.)),
             Drag::Detail => self.detail_w = Some((w - x - SPLIT / 2.).clamp(300., 1400.)),
             Drag::Search => self.search_drag(e.position),
+            Drag::FloatingPreview { start, bounds, resize } => {
+                self.floating_preview = Some(bounds.dragged(e.position - start, resize, window.viewport_size()));
+            }
             Drag::Pane(pane, grab, start) => self.pane_h[pane as usize] = Some((start + grab - f32::from(e.position.y)).clamp(PANE_MIN, 2000.)),
             Drag::Thumb(bar, grab, start) => {
                 let h = self.bar_handle(bar).0.borrow().base_handle.clone();
@@ -1855,11 +1864,15 @@ impl Render for Chomp {
             Screen::Settings => self.settings(&t, cx).into_any_element(),
         };
         self.cols = self.grid_cols(l);
+        let floating = self.floating_preview_element(&t, window.viewport_size(), cx);
         div()
             .key_context(if self.screen == Screen::World { "Chomp World" } else { "Chomp" })
             .size_full()
             .when(matches!(self.drag, Some(Drag::Tree | Drag::Detail)), |d| d.cursor_col_resize())
             .when(matches!(self.drag, Some(Drag::Pane(..))), |d| d.cursor_row_resize())
+            .when(matches!(self.drag, Some(Drag::FloatingPreview { resize: true, .. })), |d| {
+                d.cursor(gpui::CursorStyle::ResizeUpLeftDownRight)
+            })
             .on_mouse_move(cx.listener(|this, e: &gpui::MouseMoveEvent, window, cx| this.drag_to(e, window, cx)))
             .on_mouse_up(
                 gpui::MouseButton::Left,
@@ -1891,6 +1904,9 @@ impl Render for Chomp {
             .on_action(cx.listener(|this, _: &Escape, window, cx| {
                 if this.viewer_full {
                     this.viewer_full = false;
+                } else if this.screen == Screen::Browser && !this.search_focus.is_focused(window)
+                    && this.floating_preview.is_some() {
+                    this.dock_floating_preview(cx);
                 } else if this.screen == Screen::World && this.world.as_ref().is_some_and(|w| w.cartographic) {
                     this.close_cartography(window, cx);
                 } else if this.search_focus.is_focused(window) {
@@ -1930,6 +1946,7 @@ impl Render for Chomp {
             .child(self.titlebar(&t, l, window, cx))
             .child(div().flex().flex_1().min_h_0().child(self.rail(&t, cx)).child(div().flex_1().min_w_0().flex().child(body)))
             .child(self.prompt_bar(&t, l, window))
+            .children(floating)
             .into_any_element()
     }
 }
@@ -3005,7 +3022,13 @@ impl Chomp {
                             .items_center()
                             .gap(px(10.))
                             .child(ui::display(t, a.name.clone(), 19.).flex_1().min_w_0().overflow_hidden())
-                            .children(a.modified.then(|| ui::tag(t, tr("Modified"), t.accent))),
+                            .children(a.modified.then(|| ui::tag(t, tr("Modified"), t.accent)))
+                            .children(self.floating_preview.is_none().then(|| {
+                                ui::button(t, "float-preview", tr("Float preview"), Variant::Ghost)
+                                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                        this.open_floating_preview(window, cx);
+                                    }))
+                            })),
                     )
                     .child(
                         ui::mono(t, format!("{} · {}", a.dir, tr_label(&a.format)))
@@ -3024,7 +3047,13 @@ impl Chomp {
             }))
             .child(self.animation_setup(t, cx))
             .child(self.viewer_tabs(t, false, cx))
-            .child(div().flex_1().min_h_0().flex().flex_col().px(px(16.)).py(px(12.)).child(self.viewer(t, l.detail - 32., false, cx)))
+            .child(div().flex_1().min_h_0().flex().flex_col().px(px(16.)).py(px(12.)).child(
+                if self.floating_preview.is_some() && self.detail_tab == self.floating_viewer_tab() {
+                    self.floating_preview_placeholder(t, cx)
+                } else {
+                    self.viewer(t, l.detail - 32., false, self.detail_tab, cx)
+                },
+            ))
             .child(
                 div()
                     .px(px(16.))
@@ -3176,6 +3205,9 @@ impl Chomp {
                         .text_color(t.text_muted)
                         .hover(|s| s.bg(t.bg_raised).text_color(t.text))
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            if !this.viewer_full {
+                                this.dock_floating_preview(cx);
+                            }
                             this.viewer_full = !this.viewer_full;
                             cx.notify();
                         }))
@@ -3190,22 +3222,22 @@ impl Chomp {
     }
 
     /// The selected entry's content for the current tab, `width` wide.
-    fn viewer(&self, t: &Theme, width: f32, full: bool, cx: &mut Context<Self>) -> AnyElement {
+    fn viewer(&self, t: &Theme, width: f32, full: bool, tab: usize, cx: &mut Context<Self>) -> AnyElement {
         let Some(a) = self.current() else { return div().into_any_element() };
         let id = self.current_id();
-        if self.detail_tab == TEXTURE_PREVIEW_TAB {
+        if tab == TEXTURE_PREVIEW_TAB {
             if let Some(model) = self.inspected_model() {
                 return self.model_texture_inspection(t, model, cx);
             }
         }
-        if self.detail_tab == 2 {
+        if tab == 2 {
             return self.relations_view(t, cx);
         }
         let box_h = (width * 9. / 16.).clamp(180., 640.);
         let frame = || div().flex_1().min_h(px(160.)).rounded(px(2.)).bg(t.bg_raised).overflow_hidden();
         let note = |text: SharedString, color| frame().p(px(12.)).child(div().text_color(color).text_size(px(12.)).child(text)).into_any_element();
         if let Some(asm) = id.and_then(|id| self.lib.as_ref()?.assembly(id)) {
-            if let Some(m) = self.model.as_ref().filter(|m| Some(m.id) == id && self.detail_tab == 0) {
+            if let Some(m) = self.model.as_ref().filter(|m| Some(m.id) == id && tab == 0) {
                 return self.model_view(t, m, cx);
             }
             if matches!(asm.source, chomp_vfs::assembly::Source::Vehicle(_)) {
@@ -3213,7 +3245,7 @@ impl Chomp {
             }
             return note(trf("{} parts · {} compositions. Relations lists them; Export GLB puts them together, as the default outfit wears them.", &[&asm.parts.len(), &asm.plans.len()]).into(), t.text_muted);
         }
-        if self.detail_tab == 0 && !full {
+        if tab == 0 && !full {
             if let Some(v) = self.video.as_ref().filter(|v| Some(v.id) == id) {
                 return self.video_view(t, v, box_h, false, cx).into_any_element();
             }
@@ -3224,7 +3256,7 @@ impl Chomp {
                 return note(tr("Opening video…").into(), t.text_faint);
             }
         }
-        if self.detail_tab == 0 {
+        if tab == 0 {
             if let Some(m) = self.model.as_ref().filter(|m| Some(m.id) == id) {
                 return self.model_view(t, m, cx);
             }
@@ -3251,7 +3283,7 @@ impl Chomp {
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.load_all(cx))),
                 )
         });
-        let body = match (self.detail_tab, &p.lines) {
+        let body = match (tab, &p.lines) {
             (0, _) if p.textures.is_some() => self.texture_view(t, p.textures.clone().unwrap(), cx),
             (0, _) if p.picture.is_some() => {
                 let (img, caption) = p.picture.clone().unwrap();
@@ -3744,7 +3776,7 @@ impl Chomp {
                     .child(ui::key(t, "Esc")),
             )
             .child(self.viewer_tabs(t, true, cx))
-            .child(div().flex_1().min_h_0().flex().flex_col().px(px(16.)).py(px(12.)).child(self.viewer(t, width - 32., true, cx)))
+            .child(div().flex_1().min_h_0().flex().flex_col().px(px(16.)).py(px(12.)).child(self.viewer(t, width - 32., true, self.detail_tab, cx)))
     }
 }
 

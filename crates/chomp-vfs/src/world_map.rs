@@ -418,6 +418,37 @@ pub fn placements(data: &[u8], virtual_size: usize) -> Option<Vec<Placement>> {
     (!result.is_empty()).then_some(result)
 }
 
+/// Low-detail / horizon entity placements (`lodLevel` in `1..=4`) from a map file.
+pub fn slod_placements(data: &[u8], virtual_size: usize) -> Option<Vec<Placement>> {
+    let result: Vec<_> = Map::read(data, virtual_size)?
+        .entities()
+        .into_iter()
+        .filter(|p| p.kind == PlacementKind::Entity && matches!(p.lod, 1..=4))
+        .collect();
+    (!result.is_empty()).then_some(result)
+}
+
+/// Bounds of distant LOD/SLOD entities (`lodLevel` in `1..=4`) in a map file, if any.
+pub fn slod_bounds(data: &[u8], virtual_size: usize) -> Option<([f32; 3], [f32; 3])> {
+    let map = Map::read(data, virtual_size)?;
+    let mut lo = Vec3::splat(f32::INFINITY);
+    let mut hi = Vec3::splat(f32::NEG_INFINITY);
+    let mut count = 0usize;
+    for entity in map
+        .entities()
+        .into_iter()
+        .filter(|p| p.kind == PlacementKind::Entity && matches!(p.lod, 1..=4))
+    {
+        let p = Vec3::from(entity.position);
+        if p.is_finite() {
+            lo = lo.min(p);
+            hi = hi.max(p);
+            count += 1;
+        }
+    }
+    (count > 0 && lo.cmple(hi).all()).then_some((lo.to_array(), hi.to_array()))
+}
+
 pub fn placements_near(
     data: &[u8],
     virtual_size: usize,
@@ -1106,5 +1137,11 @@ mod tests {
         assert!(visible.contains(&10)); // portal 1-2
         assert!(visible.contains(&11)); // portal 2-3
         assert!(claimed.contains(&5) && !visible.contains(&5)); // 3-hop room 4 culled!
+    }
+
+    #[test]
+    fn slod_helpers_ignore_invalid_and_missing_maps() {
+        assert!(slod_placements(&[0; 64], 64).is_none());
+        assert!(slod_bounds(&[0; 64], 64).is_none());
     }
 }
