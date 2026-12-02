@@ -6,6 +6,7 @@ use glam::{Mat3, Quat, Vec3};
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum PlacementKind {
     Entity,
+    Interior,
     Prop,
     Grass,
 }
@@ -18,6 +19,36 @@ pub struct Placement {
     pub scale: [f32; 3],
     pub lod: u8,
     pub kind: PlacementKind,
+    /// Per-instance linear tint/AO: RGB sRGB color multiplier (255 = neutral), A natural AO (255 = full sky).
+    pub tint: [u8; 4],
+}
+
+#[derive(Clone, Debug)]
+pub struct MloEntitySetInfo {
+    pub name: u32,
+    pub entity_count: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct MloArchetypeInfo {
+    pub model: u64,
+    pub name: u32,
+    pub bb_min: [f32; 3],
+    pub bb_max: [f32; 3],
+    pub bs_center: [f32; 3],
+    pub bs_radius: f32,
+    pub base_entity_count: usize,
+    pub entity_sets: Vec<MloEntitySetInfo>,
+}
+
+#[derive(Clone, Debug)]
+pub struct MloInstance {
+    pub model: u64,
+    pub name: u32,
+    pub position: [f32; 3],
+    pub rotation: [f32; 4],
+    pub scale: [f32; 3],
+    pub default_entity_sets: Vec<u32>,
 }
 
 fn word<const N: usize>(b: &[u8], at: usize) -> Option<[u8; N]> {
@@ -46,6 +77,10 @@ fn vec3_at(b: &[u8], at: usize) -> Option<Vec3> {
 
 const MAP: u32 = 0xd359_3fa6; // CMapData
 const ENTITY: u32 = 0xce50_1483; // CEntityDef
+const INTERIOR_INSTANCE: u32 = 0x09cc_28be;
+const INTERIOR_TYPE: u32 = 0x1050_6455;
+const INTERIOR_ENTITY_SET: u32 = 0xd6a7_99f9; // CMloEntitySet
+const MAP_TYPES: u32 = 0xd98b_b561;
 const BATCHES: u32 = 0xf14a_15be; // rage__fwInstancedMapData
 const PROP: u32 = 0xba04_9770;
 const GRASS: u32 = 0x7c47_5b5d;
@@ -59,11 +94,15 @@ struct Map<'a> {
 
 impl<'a> Map<'a> {
     fn read(data: &'a [u8], virtual_size: usize) -> Option<Self> {
+        Self::read_root(data, virtual_size, MAP)
+    }
+
+    fn read_root(data: &'a [u8], virtual_size: usize, root_type: u32) -> Option<Self> {
         let physical = virtual_size & !0xf;
         let doc = Document::resident_map(data, physical)?;
         let root_id = (u32_at(data, 0x20)? as usize).checked_sub(1)?;
         let &(kind, size, start) = doc.blocks.get(root_id)?;
-        if kind != MAP {
+        if kind != root_type {
             return None;
         }
         Some(Self {
@@ -114,48 +153,50 @@ impl<'a> Map<'a> {
     }
 
     fn entities(&self) -> Vec<Placement> {
-        if !self.field(MAP, 0xd0, 0x52)
-            || !self.field(ENTITY, 0x10, 0x34)
-            || !self.field(ENTITY, 0x38, 0x32)
-            || !self.field(ENTITY, 0x44, 0x4a)
-            || !self.field(ENTITY, 0x54, 0x21)
-            || !self.field(ENTITY, 0x58, 0x21)
-            || !self.field(ENTITY, 0x7e, 0x60)
-        {
-            return Vec::new();
-        }
         let Some((_, refs)) = self.array(self.root, 0xd0, 8) else {
             return Vec::new();
         };
-        refs.chunks_exact(8)
-            .filter_map(|slot| {
-                let (class, record) = self.resolve(u64_at(slot, 0)?)?;
-                if class != ENTITY {
-                    return None;
-                }
-                let pose = Placement {
-                    model: u64_at(record, 0x08)?,
-                    name: u32_at(record, 0x44)?,
-                    position: vec3_at(record, 0x38)?.to_array(),
-                    rotation: [
-                        -f32_at(record, 0x10)?,
-                        -f32_at(record, 0x14)?,
-                        -f32_at(record, 0x18)?,
-                        f32_at(record, 0x1c)?,
-                    ],
-                    scale: [
-                        f32_at(record, 0x54)?,
-                        f32_at(record, 0x54)?,
-                        f32_at(record, 0x58)?,
-                    ],
-                    lod: *record.get(0x7e)?,
-                    kind: PlacementKind::Entity,
-                };
-                (pose.scale.iter().all(|s| (0.001..=100.).contains(s))
-                    && (Quat::from_array(pose.rotation).length_squared() - 1.).abs() < 0.01)
-                    .then_some(pose)
-            })
-            .collect()
+        if !self.field(MAP, 0xd0, 0x52) {
+            return Vec::new();
+        }
+        self.entity_refs(refs).collect()
+    }
+
+    fn entity_refs<'b>(&'b self, refs: &'b [u8]) -> impl Iterator<Item = Placement> + 'b {
+        refs.chunks_exact(8).filter_map(|slot| {
+            let (class, record) = self.resolve(u64_at(slot, 0)?)?;
+            self.entity(class, record)
+        })
+    }
+
+    fn entity(&self, class: u32, record: &[u8]) -> Option<Placement> {
+        let kind = match class {
+            ENTITY => PlacementKind::Entity,
+            INTERIOR_INSTANCE => PlacementKind::Interior,
+            _ => return None,
+        };
+        let model = match kind {
+            PlacementKind::Interior if self.field(class, 0x20, 0x4f) => u64_at(record, 0x20)?,
+            PlacementKind::Entity => u64_at(record, 0x08)?,
+            _ => return None,
+        };
+        if ![(0x10, 0x34), (0x38, 0x32), (0x44, 0x4a), (0x54, 0x21), (0x58, 0x21), (0x7e, 0x60)]
+            .iter().all(|&(offset, kind)| self.field(class, offset, kind))
+        {
+            return None;
+        }
+        let pose = Placement {
+            model, kind,
+            name: u32_at(record, 0x44)?,
+            position: vec3_at(record, 0x38)?.to_array(),
+            rotation: [-f32_at(record, 0x10)?, -f32_at(record, 0x14)?, -f32_at(record, 0x18)?, f32_at(record, 0x1c)?],
+            scale: [f32_at(record, 0x54)?, f32_at(record, 0x54)?, f32_at(record, 0x58)?],
+            lod: *record.get(0x7e)?,
+            tint: [255; 4],
+        };
+        (pose.scale.iter().all(|s| (0.001..=100.).contains(s))
+            && (Quat::from_array(pose.rotation).length_squared() - 1.).abs() < 0.01)
+            .then_some(pose)
     }
 
     fn batches(&self, center: Vec3, radius: f32, grass: bool, out: &mut Vec<Placement>) {
@@ -249,7 +290,7 @@ impl<'a> Map<'a> {
             } else {
                 prop_pose(item)
             };
-            if let Some((pos, rotation, scale)) = pose.filter(|(p, _, _)| near(*p)) {
+            if let Some((pos, rotation, scale, tint)) = pose.filter(|(p, _, _, _)| near(*p)) {
                 out.push(Placement {
                     model,
                     name,
@@ -258,13 +299,14 @@ impl<'a> Map<'a> {
                     scale: scale.to_array(),
                     lod: 5,
                     kind,
+                    tint,
                 });
             }
         }
     }
 }
 
-fn prop_pose(item: &[u8]) -> Option<(Vec3, Quat, Vec3)> {
+fn prop_pose(item: &[u8]) -> Option<(Vec3, Quat, Vec3, [u8; 4])> {
     let r = [vec3_at(item, 0)?, vec3_at(item, 16)?, vec3_at(item, 32)?];
     let pos = Vec3::new(f32_at(item, 12)?, f32_at(item, 28)?, f32_at(item, 44)?);
     let columns = Mat3::from_cols(r[0], r[1], r[2]).transpose();
@@ -287,7 +329,8 @@ fn prop_pose(item: &[u8]) -> Option<(Vec3, Quat, Vec3)> {
     if (basis.determinant() - 1.).abs() > 0.01 {
         return None;
     }
-    Some((pos, Quat::from_mat3(&basis).normalize(), scale))
+    let ao = item.get(62).copied().filter(|&b| b != 0).unwrap_or(255);
+    Some((pos, Quat::from_mat3(&basis).normalize(), scale, [255, 255, 255, ao]))
 }
 
 fn grass_pose(
@@ -296,15 +339,46 @@ fn grass_pose(
     hi: Vec3,
     min_scale: f32,
     max_scale: f32,
-) -> Option<(Vec3, Quat, Vec3)> {
+) -> Option<(Vec3, Quat, Vec3, [u8; 4])> {
     let pos = Vec3::new(
         u16_at(item, 0)? as f32,
         u16_at(item, 2)? as f32,
         u16_at(item, 4)? as f32,
     );
     let pos = lo + (hi - lo) * (pos / 65535.);
+    let b6 = *item.get(6)?;
+    let b7 = *item.get(7)?;
+    let normal = if b6 == 0 && b7 == 0 {
+        Vec3::Z
+    } else {
+        let nx = f32::from(b6) / 127.5 - 1.0;
+        let ny = f32::from(b7) / 127.5 - 1.0;
+        let xy2 = nx * nx + ny * ny;
+        if xy2 < 0.99 {
+            Vec3::new(nx, ny, (1.0 - xy2).sqrt()).normalize()
+        } else {
+            Vec3::new(nx, ny, 0.1).normalize()
+        }
+    };
+    let yaw = (f32::from(*item.get(13)?) / 255.0) * std::f32::consts::TAU;
+    let rotation = (Quat::from_rotation_arc(Vec3::Z, normal) * Quat::from_rotation_z(yaw)).normalize();
+    let (r, g, b) = (*item.get(8)?, *item.get(9)?, *item.get(10)?);
+    let tint = if r == 0 && g == 0 && b == 0 {
+        [255, 255, 255, 255]
+    } else {
+        // RAGE grass instances store raw ground albedo RGB; lift luminance and blend gently
+        // toward white so multiplying onto an already-colored foliage texture matches the
+        // ground hue without crushing grass blades to black.
+        let peak = f32::from(r.max(g).max(b)).max(64.0);
+        let lift = (232.0 / peak).clamp(1.0, 2.2);
+        let blend = |c: u8| -> u8 {
+            let lifted = (f32::from(c) * lift).min(255.0);
+            (128.0 + lifted * 0.5).round().clamp(0.0, 255.0) as u8
+        };
+        [blend(r), blend(g), blend(b), 255]
+    };
     let scale = min_scale + (max_scale - min_scale) * f32::from(*item.get(11)?) / 255.;
-    Some((pos, Quat::IDENTITY, Vec3::splat(scale)))
+    Some((pos, rotation, Vec3::splat(scale), tint))
 }
 
 pub fn placements(data: &[u8], virtual_size: usize) -> Option<Vec<Placement>> {
@@ -372,6 +446,272 @@ pub fn placement_bounds(data: &[u8], virtual_size: usize) -> Option<([f32; 3], [
     lo.cmple(hi).all().then_some((lo.to_array(), hi.to_array()))
 }
 
+fn visit_entity_sets<'a>(doc: &'a Map<'a>, record: &[u8], mut visit: impl FnMut(&'a [u8])) {
+    if !doc.field(INTERIOR_TYPE, 0xf0, 0x52) {
+        return;
+    }
+    let set_stride = doc
+        .doc
+        .structures
+        .get(&INTERIOR_ENTITY_SET)
+        .map(|s| s.size as usize)
+        .filter(|&s| s >= 0x28)
+        .unwrap_or(0x28);
+    if let Some((class, sets)) = doc.array(record, 0xf0, set_stride)
+        && class == INTERIOR_ENTITY_SET
+    {
+        for set_rec in sets.chunks_exact(set_stride) {
+            visit(set_rec);
+        }
+    } else if let Some((_, refs)) = doc.array(record, 0xf0, 8) {
+        for slot in refs.chunks_exact(8) {
+            let Some((class, set_rec)) = u64_at(slot, 0).and_then(|p| doc.resolve(p)) else {
+                continue;
+            };
+            if class == INTERIOR_ENTITY_SET
+                && let Some(set_rec) = set_rec.get(..set_stride)
+            {
+                visit(set_rec);
+            }
+        }
+    }
+}
+
+/// RPF9-generic MLO interior archetypes (`CMloArchetypeDef`) defined in a resident type file.
+pub fn mlo_archetypes(data: &[u8], virtual_size: usize) -> Vec<MloArchetypeInfo> {
+    let Some(doc) = Map::read_root(data, virtual_size, MAP_TYPES) else {
+        return Vec::new();
+    };
+    let Some(schema) = doc.doc.structures.get(&INTERIOR_TYPE) else {
+        return Vec::new();
+    };
+    let stride = schema.size as usize;
+    if stride < 0xd0 {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for &(_, size, start) in doc.doc.blocks.iter().filter(|block| block.0 == INTERIOR_TYPE) {
+        for record in data[start..start + size].chunks_exact(stride) {
+            let model = u64_at(record, 0x08).unwrap_or(0);
+            let name = u32_at(record, 0x74).unwrap_or(0);
+            if model == 0 && name == 0 {
+                continue;
+            }
+            let bb_min = vec3_at(record, 0x40).unwrap_or(Vec3::ZERO).to_array();
+            let bb_max = vec3_at(record, 0x4c).unwrap_or(Vec3::ZERO).to_array();
+            let bs_center = vec3_at(record, 0x58).unwrap_or(Vec3::ZERO).to_array();
+            let bs_radius = f32_at(record, 0x64).unwrap_or(0.0);
+            let base_entity_count = if doc.field(INTERIOR_TYPE, 0xc0, 0x52) {
+                doc.array(record, 0xc0, 8)
+                    .map(|(_, refs)| refs.len() / 8)
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            let mut entity_sets = Vec::new();
+            visit_entity_sets(&doc, record, |set_rec| {
+                let Some(set_name) = u32_at(set_rec, 0x00).filter(|&n| n != 0) else {
+                    return;
+                };
+                let entity_count = doc
+                    .array(set_rec, 0x18, 8)
+                    .map(|(_, refs)| refs.len() / 8)
+                    .unwrap_or(0);
+                entity_sets.push(MloEntitySetInfo {
+                    name: set_name,
+                    entity_count,
+                });
+            });
+            out.push(MloArchetypeInfo {
+                model,
+                name,
+                bb_min,
+                bb_max,
+                bs_center,
+                bs_radius,
+                base_entity_count,
+                entity_sets,
+            });
+        }
+    }
+    out
+}
+
+/// Placed MLO interior instances (`CMloInstanceDef`) with their default active entity sets.
+pub fn mlo_instances(data: &[u8], virtual_size: usize) -> Vec<MloInstance> {
+    let Some(map) = Map::read(data, virtual_size) else {
+        return Vec::new();
+    };
+    if !map.field(MAP, 0xd0, 0x52) {
+        return Vec::new();
+    }
+    let Some((_, refs)) = map.array(map.root, 0xd0, 8) else {
+        return Vec::new();
+    };
+    let has_default_sets = map.field(INTERIOR_INSTANCE, 0xa0, 0x52);
+    let mut out = Vec::new();
+    for slot in refs.chunks_exact(8) {
+        let Some((class, record)) = u64_at(slot, 0).and_then(|p| map.resolve(p)) else {
+            continue;
+        };
+        if class != INTERIOR_INSTANCE {
+            continue;
+        }
+        let Some(pose) = map.entity(class, record) else {
+            continue;
+        };
+        let mut default_entity_sets = Vec::new();
+        if has_default_sets
+            && let Some((_, set_bytes)) = map.array(record, 0xa0, 4)
+        {
+            for chunk in set_bytes.chunks_exact(4) {
+                if let Some(hash) = u32_at(chunk, 0).filter(|&h| h != 0) {
+                    default_entity_sets.push(hash);
+                }
+            }
+        }
+        out.push(MloInstance {
+            model: pose.model,
+            name: pose.name,
+            position: pose.position,
+            rotation: pose.rotation,
+            scale: pose.scale,
+            default_entity_sets,
+        });
+    }
+    out
+}
+
+/// Expands base entities (`0xc0`) and active `entitySets` (`0xf0`) of a placed MLO interior into world space.
+pub fn interior_entities_with_sets(
+    data: &[u8],
+    virtual_size: usize,
+    instance: &MloInstance,
+    active_sets: &std::collections::HashSet<u32>,
+) -> Vec<Placement> {
+    let Some(doc) = Map::read_root(data, virtual_size, MAP_TYPES) else {
+        return Vec::new();
+    };
+    let Some(schema) = doc.doc.structures.get(&INTERIOR_TYPE) else {
+        return Vec::new();
+    };
+    let stride = schema.size as usize;
+    if stride < 0xd0 || !doc.field(INTERIOR_TYPE, 0xc0, 0x52) {
+        return Vec::new();
+    }
+    let parent_pos = Vec3::from_array(instance.position);
+    let parent_rotation = Quat::from_array(instance.rotation);
+    let parent_scale = Vec3::from_array(instance.scale);
+    let transform = |mut child: Placement| {
+        child.position =
+            (parent_pos + parent_rotation * (Vec3::from_array(child.position) * parent_scale))
+                .to_array();
+        child.rotation = (parent_rotation * Quat::from_array(child.rotation))
+            .normalize()
+            .to_array();
+        child.scale = (parent_scale * Vec3::from_array(child.scale)).to_array();
+        child
+    };
+    let mut result = Vec::new();
+    for &(_, size, start) in doc.doc.blocks.iter().filter(|block| block.0 == INTERIOR_TYPE) {
+        for record in data[start..start + size].chunks_exact(stride) {
+            let model = u64_at(record, 0x08).unwrap_or(0);
+            let name = u32_at(record, 0x74).unwrap_or(0);
+            let matches = (instance.model != 0 && model == instance.model)
+                || (instance.name != 0 && name == instance.name);
+            if !matches {
+                continue;
+            }
+            if let Some((_, refs)) = doc.array(record, 0xc0, 8) {
+                result.extend(
+                    doc.entity_refs(refs)
+                        .filter(|child| child.kind == PlacementKind::Entity)
+                        .map(&transform),
+                );
+            }
+            if !active_sets.is_empty() {
+                visit_entity_sets(&doc, record, |set_rec| {
+                    let Some(set_name) = u32_at(set_rec, 0x00) else {
+                        return;
+                    };
+                    if !active_sets.contains(&set_name) {
+                        return;
+                    }
+                    if let Some((_, refs)) = doc.array(set_rec, 0x18, 8) {
+                        result.extend(
+                            doc.entity_refs(refs)
+                                .filter(|child| child.kind == PlacementKind::Entity)
+                                .map(&transform),
+                        );
+                    }
+                });
+            }
+        }
+    }
+    result
+}
+
+/// Default entities stored in the definition of a placed interior.
+pub fn interior_entities(
+    data: &[u8],
+    virtual_size: usize,
+    instances: &[&Placement],
+) -> Vec<Placement> {
+    let Some(doc) = Map::read_root(data, virtual_size, MAP_TYPES) else { return Vec::new() };
+    let Some(schema) = doc.doc.structures.get(&INTERIOR_TYPE) else { return Vec::new() };
+    let stride = schema.size as usize;
+    if stride < 0xd0 || !doc.field(INTERIOR_TYPE, 0xc0, 0x52) {
+        return Vec::new();
+    }
+    let mut result = Vec::new();
+    for &(_, size, start) in doc.doc.blocks.iter().filter(|block| block.0 == INTERIOR_TYPE) {
+        for record in data[start..start + size].chunks_exact(stride) {
+            let Some(model) = u64_at(record, 0x08).filter(|&model| model != 0) else { continue };
+            let Some((_, refs)) = doc.array(record, 0xc0, 8) else { continue };
+            for &instance in instances.iter().filter(|instance| instance.model == model) {
+                let parent_rotation = Quat::from_array(instance.rotation);
+                let parent_scale = Vec3::from_array(instance.scale);
+                result.extend(doc.entity_refs(refs).filter(|child| child.kind == PlacementKind::Entity).map(|mut child| {
+                    child.position = (Vec3::from_array(instance.position)
+                        + parent_rotation * (Vec3::from_array(child.position) * parent_scale)).to_array();
+                    child.rotation = (parent_rotation * Quat::from_array(child.rotation)).normalize().to_array();
+                    child.scale = (parent_scale * Vec3::from_array(child.scale)).to_array();
+                    child
+                }));
+            }
+        }
+    }
+    result
+}
+
+/// All `(archetype_name, asset_name)` alias pairs from a resident type file where `asset_name != 0`.
+pub fn all_archetype_assets(data: &[u8], virtual_size: usize) -> Vec<(u32, u32)> {
+    const BASE: u32 = 0x82d6_fc83;
+    let Some(doc) = Document::resident_map(data, virtual_size & !0xf) else {
+        return Vec::new();
+    };
+    let Some(schema) = doc.structures.get(&BASE) else {
+        return Vec::new();
+    };
+    let size = schema.size as usize;
+    if !(0x8c..=1024).contains(&size) {
+        return Vec::new();
+    }
+    doc.blocks
+        .iter()
+        .filter(|&&(kind, _, _)| kind == BASE)
+        .flat_map(|&(_, bytes, start)| {
+            data[start..start + bytes]
+                .chunks_exact(size)
+                .filter_map(|record| {
+                    let name = u32_at(record, 0x74)?;
+                    let asset = u32_at(record, 0x88)?;
+                    (name != 0 && asset != 0).then_some((name, asset))
+                })
+        })
+        .collect()
+}
+
 /// Looks up the asset name bound to an archetype in a resident type file.
 pub fn archetype_assets(
     data: &[u8],
@@ -416,9 +756,10 @@ mod tests {
             .flatten()
             .flat_map(f32::to_le_bytes)
             .collect();
-        let (pos, rotation, scale) = prop_pose(&bytes).unwrap();
+        let (pos, rotation, scale, tint) = prop_pose(&bytes).unwrap();
         assert_eq!(pos, Vec3::new(12., -5., 7.));
         assert_eq!(scale, Vec3::new(2., 3., 4.));
+        assert_eq!(tint, [255, 255, 255, 255]);
         assert!((rotation * (Vec3::X * scale)).abs_diff_eq(Vec3::Y * 2., 0.0001));
     }
 
@@ -426,8 +767,14 @@ mod tests {
     fn grass_coordinates_stay_inside_the_batch_box() {
         let mut bytes = [0; 16];
         bytes[2..4].copy_from_slice(&u16::MAX.to_le_bytes());
+        bytes[6] = 128;
+        bytes[7] = 128;
+        bytes[8] = 90;
+        bytes[9] = 130;
+        bytes[10] = 60;
         bytes[11] = 255;
-        let (pos, _, scale) = grass_pose(
+        bytes[13] = 64; // ~90 deg yaw
+        let (pos, rot, scale, tint) = grass_pose(
             &bytes,
             Vec3::new(10., 20., 30.),
             Vec3::new(14., 27., 32.),
@@ -437,5 +784,8 @@ mod tests {
         .unwrap();
         assert_eq!(pos, Vec3::new(10., 27., 30.));
         assert_eq!(scale, Vec3::splat(1.5));
+        assert!(tint[1] > tint[0] && tint[0] > tint[2] && tint[3] == 255);
+        assert!((rot * Vec3::Z).z > 0.99);
+        assert!((rot * Vec3::X).y > 0.95);
     }
 }

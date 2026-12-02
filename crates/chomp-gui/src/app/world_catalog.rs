@@ -32,10 +32,30 @@ pub(super) struct Destination {
     pub position: Vec3,
 }
 
+#[derive(Clone, Debug)]
+pub(super) struct CatalogInterior {
+    pub instance: chomp_vfs::world_map::MloInstance,
+    pub typ_asset: u32,
+    pub world_min: Vec3,
+    pub world_max: Vec3,
+    pub center: Vec3,
+    pub radius: f32,
+    pub base_entity_count: usize,
+    pub entity_sets: Vec<chomp_vfs::world_map::MloEntitySetInfo>,
+}
+
+impl CatalogInterior {
+    pub fn distance_to(&self, point: Vec3) -> f32 {
+        point.distance(point.clamp(self.world_min, self.world_max))
+    }
+}
+
 pub(super) struct WorldCatalog {
     pub cells: Vec<CellBounds>,
     pub textures: Arc<chomp_vfs::ttdb::Database>,
     pub aliases: HashMap<u64, u64>,
+    pub archetype_aliases: HashMap<u32, u32>,
+    pub interiors: Vec<CatalogInterior>,
     navigation: Vec<usize>,
     pub destinations: Vec<Destination>,
 }
@@ -55,8 +75,7 @@ pub(super) fn navigable(a: &Asset) -> bool {
 fn spatial_asset(a: &Asset) -> bool {
     a.size <= 4 << 20
         && a.stored <= 4 << 20
-        && (navigable(a)
-            || (world_ui::is_map(a) && terrain_path(&a.dir))
+        && ((world_ui::is_map(a) && !a.dir.contains("slod"))
             || a.format.contains("heightmap"))
 }
 impl WorldCatalog {
@@ -137,7 +156,7 @@ impl WorldCatalog {
                 })
             })
             .collect();
-        let navigation = cells
+        let navigation: Vec<usize> = cells
             .iter()
             .enumerate()
             .filter_map(|(i, cell)| navigable(&lib.assets[cell.asset as usize]).then_some(i))
@@ -174,10 +193,13 @@ impl WorldCatalog {
                 }
             }
         }
+        let (interiors, archetype_aliases) = load_mlo_catalog(lib, &cells, &navigation);
         Self {
             cells,
             destinations,
             aliases,
+            archetype_aliases,
+            interiors,
             navigation,
             textures: Arc::new(lib.ttdb.unopened()),
         }
@@ -294,6 +316,340 @@ impl WorldCatalog {
     }
 }
 
+fn is_type_asset(a: &Asset) -> bool {
+    a.format.starts_with("resource 0x4a") && a.size <= 8 << 20 && a.stored <= 8 << 20
+}
+
+fn transform_aabb(
+    bb_min: Vec3,
+    bb_max: Vec3,
+    pos: Vec3,
+    rot: glam::Quat,
+    scale: Vec3,
+) -> (Vec3, Vec3) {
+    let mut lo = Vec3::splat(f32::INFINITY);
+    let mut hi = Vec3::splat(f32::NEG_INFINITY);
+    for &x in &[bb_min.x, bb_max.x] {
+        for &y in &[bb_min.y, bb_max.y] {
+            for &z in &[bb_min.z, bb_max.z] {
+                let p = pos + rot * (Vec3::new(x, y, z) * scale);
+                lo = lo.min(p);
+                hi = hi.max(p);
+            }
+        }
+    }
+    (lo, hi)
+}
+
+fn load_mlo_catalog(
+    lib: &Library,
+    cells: &[CellBounds],
+    navigation: &[usize],
+) -> (Vec<CatalogInterior>, HashMap<u32, u32>) {
+    let typ_candidates: Vec<(usize, &Asset)> = lib
+        .assets
+        .iter()
+        .enumerate()
+        .filter(|(_, a)| is_type_asset(a))
+        .collect();
+    if typ_candidates.is_empty() {
+        return (Vec::new(), HashMap::new());
+    }
+    let map_assets: Vec<usize> = navigation
+        .iter()
+        .map(|&i| cells[i].asset as usize)
+        .collect();
+    let cache_file = mlo_cache_path(lib, &typ_candidates, map_assets.len());
+    if let Some(cached) = cache_file
+        .as_deref()
+        .and_then(|p| read_mlo_cache(p, lib))
+    {
+        return cached;
+    }
+
+    let discover = || {
+        let typ_results: Vec<_> = typ_candidates
+            .par_iter()
+            .filter_map(|&(id, asset)| {
+                let data = decoded_resource(lib, asset).ok()?;
+                let archs = chomp_vfs::world_map::mlo_archetypes(&data, asset.size as usize);
+                let aliases = chomp_vfs::world_map::all_archetype_assets(&data, asset.size as usize);
+                (!archs.is_empty() || !aliases.is_empty()).then_some((id as u32, archs, aliases))
+            })
+            .collect();
+
+        let mut by_model = HashMap::<u64, (u32, chomp_vfs::world_map::MloArchetypeInfo)>::new();
+        let mut by_name = HashMap::<u32, (u32, chomp_vfs::world_map::MloArchetypeInfo)>::new();
+        let mut archetype_aliases = HashMap::<u32, u32>::new();
+        for (typ_id, archs, aliases) in typ_results {
+            for (name, asset) in aliases {
+                archetype_aliases.entry(name).or_insert(asset);
+            }
+            for arch in archs {
+                if arch.model != 0 {
+                    by_model.entry(arch.model).or_insert_with(|| (typ_id, arch.clone()));
+                }
+                if arch.name != 0 {
+                    by_name.entry(arch.name).or_insert((typ_id, arch));
+                }
+            }
+        }
+
+        if by_model.is_empty() && by_name.is_empty() {
+            return (Vec::new(), archetype_aliases);
+        }
+
+        let instances: Vec<chomp_vfs::world_map::MloInstance> = map_assets
+            .par_iter()
+            .flat_map(|&asset_id| {
+                let asset = &lib.assets[asset_id];
+                let Ok(data) = decoded_resource(lib, asset) else {
+                    return Vec::new();
+                };
+                chomp_vfs::world_map::mlo_instances(&data, asset.size as usize)
+            })
+            .collect();
+
+        let mut seen = std::collections::HashSet::<(u64, u32, i32, i32, i32)>::new();
+        let mut interiors = Vec::new();
+        for inst in instances {
+            let Some((typ_asset, arch)) = (inst.model != 0)
+                .then(|| by_model.get(&inst.model))
+                .flatten()
+                .or_else(|| (inst.name != 0).then(|| by_name.get(&inst.name)).flatten())
+            else {
+                continue;
+            };
+            let key = (
+                inst.model,
+                inst.name,
+                (inst.position[0] * 10.0).round() as i32,
+                (inst.position[1] * 10.0).round() as i32,
+                (inst.position[2] * 10.0).round() as i32,
+            );
+            if !seen.insert(key) {
+                continue;
+            }
+            let pos = Vec3::from_array(inst.position);
+            let rot = glam::Quat::from_array(inst.rotation);
+            let scale = Vec3::from_array(inst.scale);
+            let bb_min = Vec3::from_array(arch.bb_min);
+            let bb_max = Vec3::from_array(arch.bb_max);
+            let (world_min, world_max) = if bb_min.cmplt(bb_max).any() && valid_bounds(bb_min, bb_max) {
+                transform_aabb(bb_min, bb_max, pos, rot, scale)
+            } else {
+                let r = arch.bs_radius.clamp(8.0, 200.0);
+                let c = pos + rot * (Vec3::from_array(arch.bs_center) * scale);
+                (c - Vec3::splat(r), c + Vec3::splat(r))
+            };
+            if !valid_bounds(world_min, world_max) {
+                continue;
+            }
+            let center = (world_min + world_max) * 0.5;
+            let radius = ((world_max - world_min).length() * 0.5).max(4.0);
+            interiors.push(CatalogInterior {
+                instance: inst,
+                typ_asset: *typ_asset,
+                world_min,
+                world_max,
+                center,
+                radius,
+                base_entity_count: arch.base_entity_count,
+                entity_sets: arch.entity_sets.clone(),
+            });
+        }
+        (interiors, archetype_aliases)
+    };
+
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
+    let (interiors, archetype_aliases) = match rayon::ThreadPoolBuilder::new().num_threads(workers).build() {
+        Ok(pool) => pool.install(discover),
+        Err(_) => discover(),
+    };
+    if let Some(path) = &cache_file
+        && (!interiors.is_empty() || !archetype_aliases.is_empty())
+    {
+        let _ = save_mlo_cache(path, &interiors, &archetype_aliases);
+    }
+    (interiors, archetype_aliases)
+}
+
+fn mlo_cache_path(
+    lib: &Library,
+    typ_candidates: &[(usize, &Asset)],
+    map_count: usize,
+) -> Option<PathBuf> {
+    let mut stamp = DefaultHasher::new();
+    lib.install.root.hash(&mut stamp);
+    map_count.hash(&mut stamp);
+    for &(id, asset) in typ_candidates {
+        (id, asset.file, asset.offset, asset.stored, asset.size).hash(&mut stamp);
+    }
+    let mut files: Vec<_> = typ_candidates.iter().map(|(_, a)| a.file).collect();
+    files.sort_unstable();
+    files.dedup();
+    for id in files {
+        let file = &lib.install.archives[id as usize];
+        file.hash(&mut stamp);
+        let meta = lib.install.root.join(file).metadata().ok()?;
+        (meta.len(), meta.modified().ok()?).hash(&mut stamp);
+    }
+    Some(
+        PathBuf::from(std::env::var_os("LOCALAPPDATA")?)
+            .join("chomp")
+            .join("map")
+            .join(format!("mlos-v1-{:016x}.bin", stamp.finish())),
+    )
+}
+
+fn save_mlo_cache(
+    path: &Path,
+    interiors: &[CatalogInterior],
+    archetype_aliases: &HashMap<u32, u32>,
+) -> std::io::Result<()> {
+    std::fs::create_dir_all(path.parent().unwrap())?;
+    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+    let mut f = std::io::BufWriter::new(std::fs::File::create(&tmp)?);
+    f.write_all(b"MLO1")?;
+    f.write_all(&(archetype_aliases.len() as u32).to_le_bytes())?;
+    for (&k, &v) in archetype_aliases {
+        f.write_all(&k.to_le_bytes())?;
+        f.write_all(&v.to_le_bytes())?;
+    }
+    f.write_all(&(interiors.len() as u32).to_le_bytes())?;
+    for entry in interiors {
+        f.write_all(&entry.typ_asset.to_le_bytes())?;
+        f.write_all(&entry.instance.model.to_le_bytes())?;
+        f.write_all(&entry.instance.name.to_le_bytes())?;
+        for v in entry.instance.position {
+            f.write_all(&v.to_le_bytes())?;
+        }
+        for v in entry.instance.rotation {
+            f.write_all(&v.to_le_bytes())?;
+        }
+        for v in entry.instance.scale {
+            f.write_all(&v.to_le_bytes())?;
+        }
+        for v in entry.world_min.to_array() {
+            f.write_all(&v.to_le_bytes())?;
+        }
+        for v in entry.world_max.to_array() {
+            f.write_all(&v.to_le_bytes())?;
+        }
+        f.write_all(&(entry.base_entity_count as u32).to_le_bytes())?;
+        f.write_all(&(entry.instance.default_entity_sets.len() as u32).to_le_bytes())?;
+        for &set in &entry.instance.default_entity_sets {
+            f.write_all(&set.to_le_bytes())?;
+        }
+        f.write_all(&(entry.entity_sets.len() as u32).to_le_bytes())?;
+        for set in &entry.entity_sets {
+            f.write_all(&set.name.to_le_bytes())?;
+            f.write_all(&(set.entity_count as u32).to_le_bytes())?;
+        }
+    }
+    f.into_inner()
+        .map_err(|err| err.into_error())?
+        .sync_all()?;
+    if let Err(err) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        if !path.is_file() {
+            return Err(err);
+        }
+    }
+    Ok(())
+}
+
+fn read_mlo_cache(path: &Path, lib: &Library) -> Option<(Vec<CatalogInterior>, HashMap<u32, u32>)> {
+    if path.metadata().ok()?.len() > 32 << 20 {
+        return None;
+    }
+    let bytes = std::fs::read(path).ok()?;
+    if bytes.get(..4)? != b"MLO1" {
+        return None;
+    }
+    let mut cur = 4usize;
+    let take_u32 = |c: &mut usize| -> Option<u32> {
+        let v = u32::from_le_bytes(bytes.get(*c..*c + 4)?.try_into().ok()?);
+        *c += 4;
+        Some(v)
+    };
+    let take_u64 = |c: &mut usize| -> Option<u64> {
+        let v = u64::from_le_bytes(bytes.get(*c..*c + 8)?.try_into().ok()?);
+        *c += 8;
+        Some(v)
+    };
+    let take_f32 = |c: &mut usize| -> Option<f32> {
+        let v = f32::from_bits(take_u32(c)?);
+        v.is_finite().then_some(v)
+    };
+    let alias_count = take_u32(&mut cur)? as usize;
+    let mut aliases = HashMap::with_capacity(alias_count.min(200_000));
+    for _ in 0..alias_count {
+        let k = take_u32(&mut cur)?;
+        let v = take_u32(&mut cur)?;
+        aliases.insert(k, v);
+    }
+    let interior_count = take_u32(&mut cur)? as usize;
+    let mut interiors = Vec::with_capacity(interior_count.min(20_000));
+    for _ in 0..interior_count {
+        let typ_asset = take_u32(&mut cur)?;
+        if !lib.assets.get(typ_asset as usize).is_some_and(is_type_asset) {
+            return None;
+        }
+        let model = take_u64(&mut cur)?;
+        let name = take_u32(&mut cur)?;
+        let position = [take_f32(&mut cur)?, take_f32(&mut cur)?, take_f32(&mut cur)?];
+        let rotation = [
+            take_f32(&mut cur)?,
+            take_f32(&mut cur)?,
+            take_f32(&mut cur)?,
+            take_f32(&mut cur)?,
+        ];
+        let scale = [take_f32(&mut cur)?, take_f32(&mut cur)?, take_f32(&mut cur)?];
+        let world_min = Vec3::new(take_f32(&mut cur)?, take_f32(&mut cur)?, take_f32(&mut cur)?);
+        let world_max = Vec3::new(take_f32(&mut cur)?, take_f32(&mut cur)?, take_f32(&mut cur)?);
+        if !valid_bounds(world_min, world_max) {
+            return None;
+        }
+        let base_entity_count = take_u32(&mut cur)? as usize;
+        let def_count = take_u32(&mut cur)? as usize;
+        let mut default_entity_sets = Vec::with_capacity(def_count.min(128));
+        for _ in 0..def_count {
+            default_entity_sets.push(take_u32(&mut cur)?);
+        }
+        let set_count = take_u32(&mut cur)? as usize;
+        let mut entity_sets = Vec::with_capacity(set_count.min(256));
+        for _ in 0..set_count {
+            let sname = take_u32(&mut cur)?;
+            let count = take_u32(&mut cur)? as usize;
+            entity_sets.push(chomp_vfs::world_map::MloEntitySetInfo {
+                name: sname,
+                entity_count: count,
+            });
+        }
+        let center = (world_min + world_max) * 0.5;
+        let radius = ((world_max - world_min).length() * 0.5).max(4.0);
+        interiors.push(CatalogInterior {
+            instance: chomp_vfs::world_map::MloInstance {
+                model,
+                name,
+                position,
+                rotation,
+                scale,
+                default_entity_sets,
+            },
+            typ_asset,
+            world_min,
+            world_max,
+            center,
+            radius,
+            base_entity_count,
+            entity_sets,
+        });
+    }
+    (cur == bytes.len()).then_some((interiors, aliases))
+}
+
 fn valid_bounds(min: Vec3, max: Vec3) -> bool {
     min.is_finite() && max.is_finite() && min.cmple(max).all()
 }
@@ -325,7 +681,7 @@ fn cache_path(lib: &Library, candidates: &[(usize, &Asset)]) -> Option<PathBuf> 
         PathBuf::from(std::env::var_os("LOCALAPPDATA")?)
             .join("chomp")
             .join("map")
-            .join(format!("cells-v3-{:016x}.bin", stamp.finish())),
+            .join(format!("cells-v4-{:016x}.bin", stamp.finish())),
     )
 }
 
@@ -396,6 +752,8 @@ fn travel_resolves_inside_and_nearby_cells_and_rejects_unknown_points() {
         navigation: vec![0],
         textures: Arc::new(chomp_vfs::ttdb::Database::new(Path::new(""))),
         aliases: HashMap::new(),
+        archetype_aliases: HashMap::new(),
+        interiors: Vec::new(),
         destinations: Vec::new(),
     };
     assert_eq!(

@@ -11,7 +11,7 @@
 pub mod skin;
 
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3, Vec4};
@@ -29,6 +29,7 @@ pub struct Model {
     pub parts: Vec<(u32, u32, u16)>,
     /// Each material's color texture, by material number, when known.
     pub textures: Vec<Option<Arc<Image>>>,
+    pub normal_maps: Vec<Option<Arc<Image>>>,
 }
 
 #[repr(C)]
@@ -37,11 +38,12 @@ pub struct WorldTransform {
     pub translation: [f32; 3],
     pub rotation: [f32; 4],
     pub scale: [f32; 3],
+    pub tint: [u8; 4],
 }
 
 impl WorldTransform {
     pub const IDENTITY: Self = Self {
-        translation: [0.; 3], rotation: [0., 0., 0., 1.], scale: [1.; 3],
+        translation: [0.; 3], rotation: [0., 0., 0., 1.], scale: [1.; 3], tint: [255; 4],
     };
 }
 
@@ -66,7 +68,9 @@ pub struct WorldDraw {
 pub enum WorldSurface {
     Solid,
     Cutout,
+    Cable,
     Overlay,
+    GroundDecal,
     Coverage,
 }
 
@@ -76,14 +80,72 @@ pub struct WorldGeometry {
     pub indices: Vec<u32>,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Default, Pod, Zeroable)]
+pub struct TerrainVertex {
+    pub lookup_uv: [f32; 2],
+    pub weights: [u8; 4],
+}
+
+/// Block-compressed texture formats supported directly on the GPU.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum BcFormat {
+    Bc1,
+    Bc3,
+    Bc4,
+    Bc5,
+    Bc7,
+}
+
+/// Pixel payload for a world texture: either uncompressed RGBA8 or native GPU BCn mips.
+pub enum WorldTextureData {
+    Rgba(Vec<u8>),
+    Bc {
+        format: BcFormat,
+        /// `(width, height, detiled_bytes)` from the top uploaded mip down to 1×1.
+        mips: Vec<(u32, u32, Vec<u8>)>,
+    },
+}
+
+/// Texture uploaded by the world viewer, optionally keyed for global cross-tile GPU caching.
+pub struct WorldTexture {
+    /// Non-zero stable cache key (e.g. texture archive hash/id) for cross-tile GPU reuse.
+    pub key: u64,
+    pub width: u32,
+    pub height: u32,
+    pub data: WorldTextureData,
+}
+
+impl WorldTexture {
+    pub fn from_image(image: Image) -> Self {
+        Self {
+            key: 0,
+            width: image.width,
+            height: image.height,
+            data: WorldTextureData::Rgba(image.rgba),
+        }
+    }
+
+    pub fn byte_len(&self) -> usize {
+        match &self.data {
+            WorldTextureData::Rgba(rgba) => rgba.len(),
+            WorldTextureData::Bc { mips, .. } => mips.iter().map(|(_, _, b)| b.len()).sum(),
+        }
+    }
+}
+
 /// World scene data sent once and dropped after the GPU upload.
 pub struct WorldUpload {
     pub geometry: Arc<WorldGeometry>,
     pub normals: Vec<[f32; 3]>,
     pub uvs: Vec<[f32; 2]>,
     pub parts: Vec<(u32, u32, u16)>,
-    pub textures: Vec<Option<Arc<Image>>>,
+    pub textures: Vec<Option<Arc<WorldTexture>>>,
+    pub normal_maps: Vec<Option<Arc<WorldTexture>>>,
     pub instances: WorldInstances,
+    /// Extra textures for layered materials: three color layers, then the lookup.
+    pub terrain_layers: std::collections::HashMap<u16, [Arc<WorldTexture>; 4]>,
+    pub terrain_vertices: Vec<TerrainVertex>,
 }
 
 /// A picture to put on the model: sRGB RGBA rows, tightly packed.
@@ -138,13 +200,15 @@ pub struct View {
     /// sRGB, 0..1.
     pub background: [f32; 3],
     pub shading: Shading,
+    /// Daylight sky and atmospheric haze for outdoor world views.
+    pub daylight: bool,
     /// World-space eye for free flight. None uses the orbit camera.
     pub fly_eye: Option<[f32; 3]>,
 }
 
 impl Default for View {
     fn default() -> Self {
-        Self { width: 0, height: 0, yaw: -2.2, pitch: 0.35, zoom: 1., pan: [0., 0.], background: [0.1, 0.1, 0.1], shading: Shading::Textured, fly_eye: None }
+        Self { width: 0, height: 0, yaw: -2.2, pitch: 0.35, zoom: 1., pan: [0., 0.], background: [0.1, 0.1, 0.1], shading: Shading::Textured, daylight: false, fly_eye: None }
     }
 }
 
@@ -169,7 +233,7 @@ enum Scene {
 enum Cmd {
     Show(u64, Scene),
     Pose(u64, Arc<skin::Deformed>),
-    WorldTextures(u64, Option<u64>, Vec<(u16, Option<Arc<Image>>)>),
+    WorldTextures(u64, Option<u64>, Vec<(u16, Option<Arc<WorldTexture>>)>),
     Lines(u64, Arc<Vec<[f32; 3]>>),
     WorldTile(u64, u64, Option<Box<WorldUpload>>),
     Clear,
@@ -180,7 +244,7 @@ enum Cmd {
 struct Shared {
     frame: Option<Frame>,
     error: Option<String>,
-    uploaded_tile: Option<(u64, u64)>,
+    uploaded_tiles: std::collections::VecDeque<(u64, u64)>,
 }
 
 /// The handle the UI keeps. Dropping it stops the thread.
@@ -238,15 +302,15 @@ impl Viewer {
     }
 
     pub fn take_uploaded_tile(&self) -> Option<(u64, u64)> {
-        self.shared.lock().unwrap().uploaded_tile.take()
+        self.shared.lock().unwrap().uploaded_tiles.pop_front()
     }
 
     /// Replaces nearby materials independently of the geometry. None restores the base texture.
-    pub fn world_textures(&self, model: u64, changes: Vec<(u16, Option<Arc<Image>>)>) {
+    pub fn world_textures(&self, model: u64, changes: Vec<(u16, Option<Arc<WorldTexture>>)>) {
         let _ = self.tx.send(Cmd::WorldTextures(model, None, changes));
     }
 
-    pub fn world_tile_textures(&self, scene: u64, tile: u64, changes: Vec<(u16, Option<Arc<Image>>)>) {
+    pub fn world_tile_textures(&self, scene: u64, tile: u64, changes: Vec<(u16, Option<Arc<WorldTexture>>)>) {
         let _ = self.tx.send(Cmd::WorldTextures(scene, Some(tile), changes));
     }
 
@@ -314,6 +378,7 @@ fn run(rx: Receiver<Cmd>, shared: Arc<Mutex<Shared>>) {
                     if let Some(g) = gpu.as_mut() {
                         g.mesh = None;
                         g.tiles.clear();
+                        g.sun_cached_clip = None;
                     }
                     pending_tiles.clear();
                     drawn = None;
@@ -361,8 +426,10 @@ fn run(rx: Receiver<Cmd>, shared: Arc<Mutex<Shared>>) {
             let (scene, tile, job) = building.take().unwrap();
             match job.join() {
                 Ok(mesh) if model.as_ref().is_some_and(|(id, mode)| *id == scene && matches!(mode, Scene::Tiles)) => {
-                    gpu.as_mut().unwrap().tiles.insert(tile, mesh);
-                    shared.lock().unwrap().uploaded_tile = Some((scene, tile));
+                    let gpu = gpu.as_mut().unwrap();
+                    gpu.tiles.insert(tile, mesh);
+                    gpu.sun_cached_clip = None;
+                    shared.lock().unwrap().uploaded_tiles.push_back((scene, tile));
                     drawn = None;
                 }
                 Err(_) => {
@@ -375,6 +442,7 @@ fn run(rx: Receiver<Cmd>, shared: Arc<Mutex<Shared>>) {
             if let Some(g) = gpu.as_mut() {
                 g.mesh = None;
                 g.tiles.clear();
+                g.sun_cached_clip = None;
             }
             drawn = None;
             continue;
@@ -399,12 +467,18 @@ fn run(rx: Receiver<Cmd>, shared: Arc<Mutex<Shared>>) {
                     let uploader = g.uploader.clone();
                     let job = std::thread::spawn(move || uploader.make_mesh(UploadMesh {
                         positions: &upload.geometry.positions, normals: &upload.normals, uvs: &upload.uvs,
-                        indices: &upload.geometry.indices, parts: &upload.parts, textures: &upload.textures,
+                        indices: &upload.geometry.indices, parts: &upload.parts,
+                        textures: TextureSource::World(&upload.textures),
                         sphere: upload.instances.bounds,
+                        normal_maps: TextureSource::World(&upload.normal_maps),
+                        terrain_layers: Some(&upload.terrain_layers),
+                        terrain_vertices: &upload.terrain_vertices,
                     }, Some(&upload.instances), true));
                     building = Some((*id, tile, job));
                 } else {
-                    g.tiles.remove(&tile);
+                    if g.tiles.remove(&tile).is_some() {
+                        g.sun_cached_clip = None;
+                    }
                 }
             }
             if g.tiles.is_empty() {
@@ -414,16 +488,22 @@ fn run(rx: Receiver<Cmd>, shared: Arc<Mutex<Shared>>) {
             match scene {
                 Scene::Model(m) => g.upload(*id, UploadMesh {
                     positions: &m.positions, normals: &m.normals, uvs: &m.uvs,
-                    indices: &m.indices, parts: &m.parts, textures: &m.textures,
+                    indices: &m.indices, parts: &m.parts, textures: TextureSource::Images(&m.textures),
                     sphere: m.sphere(),
+                    normal_maps: TextureSource::Images(&m.normal_maps),
+                    terrain_layers: None,
+                    terrain_vertices: &[],
                 }, None),
                 Scene::Tiles => unreachable!(),
                 Scene::World(pending) => {
                     let Some(w) = pending.take() else { continue };
                     g.upload(*id, UploadMesh {
                         positions: &w.geometry.positions, normals: &w.normals, uvs: &w.uvs,
-                        indices: &w.geometry.indices, parts: &w.parts, textures: &w.textures,
+                        indices: &w.geometry.indices, parts: &w.parts, textures: TextureSource::World(&w.textures),
                         sphere: w.instances.bounds,
+                        normal_maps: TextureSource::World(&w.normal_maps),
+                        terrain_layers: Some(&w.terrain_layers),
+                        terrain_vertices: &w.terrain_vertices,
                     }, Some(&w.instances));
                 }
             }
@@ -462,12 +542,13 @@ struct Vertex {
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct Uniforms {
     mvp: [[f32; 4]; 4],
-    /// Toward the light, world space; w unused.
+    /// Light direction in XYZ and tangent of the vertical half-FOV in W.
     light: [f32; 4],
-    /// Toward the camera, world space.
+    /// Eye direction in XYZ and daylight flag in W.
     eye: [f32; 4],
     fog_color: [f32; 4],
     camera_position: [f32; 4],
+    sun_clip: [[f32; 4]; 4],
 }
 
 #[repr(C)]
@@ -478,50 +559,170 @@ struct PartColor {
 }
 
 const SHADER: &str = r#"
-struct U { mvp: mat4x4<f32>, light: vec4<f32>, eye: vec4<f32>, fog_color: vec4<f32>, camera_position: vec4<f32> };
+struct U { mvp: mat4x4<f32>, light: vec4<f32>, eye: vec4<f32>, fog_color: vec4<f32>, camera_position: vec4<f32>, sun_clip: mat4x4<f32> };
 @group(0) @binding(0) var<uniform> u: U;
 @group(1) @binding(0) var<uniform> tint: vec4<f32>;
 @group(1) @binding(1) var tex: texture_2d<f32>;
 @group(1) @binding(2) var smp: sampler;
-struct VOut { @builtin(position) pos: vec4<f32>, @location(0) n: vec3<f32>, @location(1) uv: vec2<f32>, @location(2) tint: vec3<f32>, @location(3) world: vec3<f32> };
+@group(1) @binding(3) var layer1: texture_2d<f32>;
+@group(1) @binding(4) var layer2: texture_2d<f32>;
+@group(1) @binding(5) var layer3: texture_2d<f32>;
+@group(1) @binding(6) var layer_lookup: texture_2d<f32>;
+@group(2) @binding(0) var sun_depth: texture_depth_2d;
+@group(2) @binding(1) var sun_sampler: sampler_comparison;
+struct VOut { @builtin(position) pos: vec4<f32>, @location(0) n: vec3<f32>, @location(1) uv: vec2<f32>, @location(2) tint: vec3<f32>, @location(3) world: vec3<f32>, @location(4) weights: vec4<f32>, @location(5) lookup_uv: vec2<f32>, @location(6) ao: f32 };
 fn rotate(q: vec4<f32>, v: vec3<f32>) -> vec3<f32> {
     let k = 2.0 * cross(q.xyz, v);
     return v + q.w * k + cross(q.xyz, k);
 }
+fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
+    return select(c / 12.92, pow((c + 0.055) / 1.055, vec3<f32>(2.4)), c > vec3<f32>(0.04045));
+}
 @vertex fn vs(
     @location(0) p: vec3<f32>, @location(1) n: vec3<f32>, @location(2) uv: vec2<f32>,
     @location(3) t: vec3<f32>, @location(4) r: vec4<f32>, @location(5) s: vec3<f32>,
-    @location(6) tint: vec4<f32>,
+    @location(6) tint: vec4<f32>, @location(9) inst_tint: vec4<f32>,
+) -> VOut {
+    return transform_vertex(p, n, uv, t, r, s, tint, inst_tint, uv, vec4<f32>(0.0));
+}
+@vertex fn terrain_vs(
+    @location(0) p: vec3<f32>, @location(1) n: vec3<f32>, @location(2) uv: vec2<f32>,
+    @location(3) t: vec3<f32>, @location(4) r: vec4<f32>, @location(5) s: vec3<f32>,
+    @location(6) tint: vec4<f32>, @location(7) lookup_uv: vec2<f32>, @location(8) weights: vec4<f32>,
+    @location(9) inst_tint: vec4<f32>,
+) -> VOut {
+    return transform_vertex(p, n, uv, t, r, s, tint, inst_tint, lookup_uv, weights);
+}
+fn transform_vertex(
+    p: vec3<f32>, n: vec3<f32>, uv: vec2<f32>, t: vec3<f32>, r: vec4<f32>,
+    s: vec3<f32>, tint: vec4<f32>, inst_tint: vec4<f32>, lookup_uv: vec2<f32>, weights: vec4<f32>,
 ) -> VOut {
     var o: VOut;
     o.world = t + rotate(r, p * s);
     o.pos = u.mvp * vec4<f32>(o.world, 1.0);
     o.n = rotate(r, n / s);
     o.uv = uv;
-    o.tint = select(tint.rgb / 12.92, pow((tint.rgb + 0.055) / 1.055, vec3<f32>(2.4)), tint.rgb > vec3<f32>(0.04045));
+    o.weights = weights;
+    o.lookup_uv = lookup_uv;
+    o.tint = srgb_to_linear(tint.rgb) * srgb_to_linear(inst_tint.rgb);
+    o.ao = tint.a * inst_tint.a;
+    return o;
+}
+@vertex fn cable_vs(
+    @location(0) p: vec3<f32>, @location(1) tangent_raw: vec3<f32>, @location(2) uv: vec2<f32>,
+    @location(3) t: vec3<f32>, @location(4) r: vec4<f32>, @location(5) s: vec3<f32>,
+    @location(6) tint: vec4<f32>, @location(9) inst_tint: vec4<f32>,
+) -> VOut {
+    let center = t + rotate(r, p * s);
+    let world_tangent = rotate(r, tangent_raw * s);
+    let tan_len = length(world_tangent);
+    let tangent = select(vec3<f32>(1.0, 0.0, 0.0), world_tangent / tan_len, tan_len > 1e-5);
+    let to_cam = u.camera_position.xyz - center;
+    let dist = max(length(to_cam), 0.1);
+    let view_dir = to_cam / dist;
+    let side_raw = cross(tangent, view_dir);
+    let side_len = length(side_raw);
+    let side = select(vec3<f32>(0.0, 0.0, 1.0), side_raw / side_len, side_len > 1e-5);
+    let pixel_world = dist * u.light.w * 2.0 / max(u.camera_position.w, 1.0);
+    let half_width = max(0.015, pixel_world * 0.75);
+    let side_sign = select(-1.0, 1.0, uv.x >= 0.0);
+    var o: VOut;
+    o.world = center + side * (side_sign * half_width);
+    o.pos = u.mvp * vec4<f32>(o.world, 1.0);
+    o.n = normalize(view_dir + vec3<f32>(0.0, 0.0, 0.5));
+    o.uv = uv;
+    o.weights = vec4<f32>(0.0);
+    o.lookup_uv = uv;
+    o.tint = srgb_to_linear(tint.rgb) * srgb_to_linear(inst_tint.rgb);
+    o.ao = tint.a * inst_tint.a;
     return o;
 }
 @vertex fn coverage(@location(0) p: vec3<f32>, @location(1) n: vec3<f32>, @location(2) uv: vec2<f32>, @location(3) t: vec3<f32>) -> VOut {
     let world = p + t;
     let pos = u.mvp * vec4<f32>(world, 1.0);
-    return VOut(vec4<f32>(pos.xy, 0.0, pos.w), n, uv, vec3<f32>(1.0), world);
+    return VOut(vec4<f32>(pos.xy, 0.0, pos.w), n, uv, vec3<f32>(1.0), world, vec4<f32>(0.0), uv, 1.0);
 }
+@vertex fn sun_depth_vs(
+    @location(0) p: vec3<f32>, @location(3) t: vec3<f32>,
+    @location(4) r: vec4<f32>, @location(5) s: vec3<f32>,
+) -> @builtin(position) vec4<f32> {
+    return u.sun_clip * vec4<f32>(t + rotate(r, p * s), 1.0);
+}
+struct SunCutoutOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
+@vertex fn sun_cutout_vs(
+    @location(0) p: vec3<f32>, @location(2) uv: vec2<f32>,
+    @location(3) t: vec3<f32>, @location(4) r: vec4<f32>, @location(5) s: vec3<f32>,
+) -> SunCutoutOut {
+    return SunCutoutOut(u.sun_clip * vec4<f32>(t + rotate(r, p * s), 1.0), uv);
+}
+@fragment fn sun_cutout_fs(i: SunCutoutOut) {
+    if (tint.w > 0.5 && textureSample(tex, smp, i.uv).a < 0.35) { discard; }
+}
+
+fn sun_visibility(world: vec3<f32>, normal: vec3<f32>) -> f32 {
+    let clip = u.sun_clip * vec4<f32>(world + normal * 0.03, 1.0);
+    let uv = clip.xy * vec2<f32>(0.5, -0.5) + 0.5;
+    let inside = 1.0 - smoothstep(0.41, 0.49, max(abs(uv.x - 0.5), abs(uv.y - 0.5)));
+    if (inside <= 0.0 || clip.z < 0.0 || clip.z > 1.0) { return 1.0; }
+    let lit = textureSampleCompareLevel(sun_depth, sun_sampler, uv, clip.z - 0.00045);
+    return mix(1.0, lit, inside);
+}
+
 fn shaded(i: VOut, front: bool) -> vec4<f32> {
     var n = normalize(i.n);
     // Geometry seen from behind (single-sided planes) is lit as its front.
     if (!front) { n = -n; }
+    if (tint.w == 3.0) {
+        let px = dpdx(i.world);
+        let py = dpdy(i.world);
+        let tx = dpdx(i.uv);
+        let ty = dpdy(i.uv);
+        let rg = textureSample(layer1, smp, i.uv).rg * 2.0 - 1.0;
+        let determinant = tx.x * ty.y - tx.y * ty.x;
+        let raw_t = (px * ty.y - py * tx.y) * sign(determinant);
+        let raw_b = (py * tx.x - px * ty.x) * sign(determinant);
+        let tangent = raw_t - n * dot(n, raw_t);
+        let tangent_length = length(tangent);
+        if (abs(determinant) > 1e-12 && tangent_length > 1e-10) {
+            let t = tangent / tangent_length;
+            let b = cross(n, t);
+            let handedness = select(-1.0, 1.0, dot(b, raw_b) >= 0.0);
+            let z = sqrt(max(0.0, 1.0 - dot(rg, rg)));
+            n = normalize(t * rg.x + b * (rg.y * handedness) + n * z);
+        }
+    }
     let key = max(dot(n, u.light.xyz), 0.0);
     let fill = max(dot(n, u.eye.xyz), 0.0);
     // Sky above, ground below.
     let hemi = mix(vec3<f32>(0.10, 0.09, 0.08), vec3<f32>(0.20, 0.22, 0.26), n.z * 0.5 + 0.5);
     var alpha = 1.0;
     var albedo = tint.rgb;
-    if (tint.w > 0.5) {
+    var vertex_color = i.tint;
+    if (tint.w == 2.0) {
+        let lookup = textureSample(layer_lookup, smp, i.lookup_uv).rgb;
+        let secondary = mix(lookup, i.weights.rgb, i.weights.a);
+        let base_from_lookup = clamp(1.0 - dot(lookup, vec3<f32>(1.0)), 0.0, 1.0);
+        let base_from_vertex = clamp(1.0 - dot(i.weights.rgb, vec3<f32>(1.0)), 0.0, 1.0);
+        let weights = vec4<f32>(mix(base_from_lookup, base_from_vertex, i.weights.a), secondary);
+        albedo = (
+            textureSample(tex, smp, i.uv).rgb * weights.x
+            + textureSample(layer1, smp, i.uv).rgb * weights.y
+            + textureSample(layer2, smp, i.uv).rgb * weights.z
+            + textureSample(layer3, smp, i.uv).rgb * weights.w
+        ) / max(dot(weights, vec4<f32>(1.0)), 0.001);
+        vertex_color = vec3<f32>(1.0);
+    } else if (tint.w > 0.5) {
         let t = textureSample(tex, smp, i.uv);
         alpha = t.a;
         albedo = t.rgb;
     }
-    let c = albedo * i.tint * (hemi + key * 0.75 + fill * 0.25);
+    let ao = mix(0.28, 1.0, clamp(i.ao, 0.0, 1.0));
+    var lighting = hemi * ao + key * 0.75 + fill * 0.25;
+    if (u.eye.w > 0.5) {
+        let skylight = mix(vec3<f32>(0.16, 0.16, 0.17), vec3<f32>(0.30, 0.35, 0.43), n.z * 0.5 + 0.5);
+        lighting = skylight * ao + key * vec3<f32>(1.00, 0.96, 0.88) * sun_visibility(i.world, normalize(i.n));
+    }
+    let c = albedo * vertex_color * lighting;
     let distance = length(i.world.xy - u.camera_position.xy);
     let haze = smoothstep(240.0, 378.0, distance) * u.fog_color.w;
     return vec4<f32>(mix(c, u.fog_color.rgb, haze), alpha);
@@ -532,11 +733,52 @@ fn shaded(i: VOut, front: bool) -> vec4<f32> {
     if c.a < 0.35 { discard; }
     return vec4<f32>(c.rgb, 1.0);
 }
+@fragment fn cutout(i: VOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+    let c = shaded(i, front);
+    if c.a <= 0.025 { discard; }
+    return vec4<f32>(c.rgb, smoothstep(0.025, 0.50, c.a));
+}
 @fragment fn solid(i: VOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     return vec4<f32>(shaded(i, front).rgb, 1.0);
 }
+@fragment fn cable_fs(i: VOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+    let c = shaded(i, front);
+    if (tint.w < 0.5) {
+        let dark = vec3<f32>(0.055, 0.058, 0.062);
+        let distance = length(i.world.xy - u.camera_position.xy);
+        let haze = smoothstep(240.0, 378.0, distance) * u.fog_color.w;
+        return vec4<f32>(mix(dark, u.fog_color.rgb, haze), 1.0);
+    }
+    return vec4<f32>(c.rgb, 1.0);
+}
+@fragment fn ground_decal(i: VOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+    let c = shaded(i, front);
+    // The native shader also multiplies by an external coverage factor.
+    return vec4<f32>(c.rgb, c.a * 0.24);
+}
+
 @fragment fn overlay(i: VOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     return shaded(i, front);
+}
+"#;
+
+const SKY_SHADER: &str = r#"
+struct U { mvp: mat4x4<f32>, light: vec4<f32>, eye: vec4<f32>, fog_color: vec4<f32>, camera_position: vec4<f32>, sun_clip: mat4x4<f32> };
+@group(0) @binding(0) var<uniform> u: U;
+struct SkyVertex { @builtin(position) pos: vec4<f32>, @location(0) y: f32 };
+@vertex fn vs(@builtin(vertex_index) index: u32) -> SkyVertex {
+    let p = array(vec2<f32>(-1.0,-1.0), vec2<f32>(3.0,-1.0), vec2<f32>(-1.0,3.0))[index];
+    return SkyVertex(vec4<f32>(p, 0.0, 1.0), p.y);
+}
+@fragment fn fs(v: SkyVertex) -> @location(0) vec4<f32> {
+    let sin_pitch = u.eye.z;
+    let cos_pitch = sqrt(max(0.0, 1.0 - sin_pitch * sin_pitch));
+    let elevation = v.y * u.light.w * cos_pitch - sin_pitch;
+    let horizon = u.fog_color.rgb;
+    let blue = vec3<f32>(0.115, 0.285, 0.58);
+    let sky = mix(horizon, blue, smoothstep(0.0, 0.52, elevation));
+    let ground = vec3<f32>(0.10, 0.12, 0.13);
+    return vec4<f32>(mix(sky, ground, smoothstep(0.08, 0.35, -elevation)), 1.0);
 }
 "#;
 
@@ -551,6 +793,8 @@ struct U { mvp: mat4x4<f32>, light: vec4<f32>, eye: vec4<f32> };
 const COLOR: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8UnormSrgb;
 const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 const SAMPLES: u32 = 4;
+const SUN_MAP_SIZE: u32 = 1536;
+const SUN_RANGE: f32 = 72.;
 
 struct Target {
     w: u32,
@@ -564,14 +808,15 @@ struct Target {
 }
 
 struct Mesh {
-    vertices: Vec<(u32, wgpu::Buffer)>,
+    vertices: Vec<(u32, wgpu::Buffer, Option<wgpu::Buffer>)>,
     ibuf: wgpu::Buffer,
     instance_buffer: wgpu::Buffer,
     parts: Vec<DrawPart>,
-    world_textures: std::collections::HashMap<u16, wgpu::BindGroup>,
+    world_textures: std::collections::HashMap<u16, (wgpu::BindGroup, Arc<wgpu::TextureView>)>,
+    part_normals: std::collections::HashMap<u16, Arc<wgpu::TextureView>>,
+    /// Strong references keeping globally cached TextureViews alive while this mesh is resident.
+    _texture_refs: Vec<Arc<wgpu::TextureView>>,
     plain: wgpu::BindGroup,
-    /// Overlay lines: their points and how many.
-
     sphere: (Vec3, f32),
     visibility_bounds: Option<(Vec3, Vec3)>,
 }
@@ -581,6 +826,7 @@ struct DrawPart {
     count: u32,
     tint: wgpu::BindGroup,
     textured: Option<wgpu::BindGroup>,
+    layered_terrain: bool,
     material: u16,
     instances: std::ops::Range<u32>,
     surface: Option<WorldSurface>,
@@ -590,7 +836,7 @@ struct DrawPart {
 
 fn surface_layer(surface: Option<WorldSurface>) -> u8 {
     match surface {
-        Some(WorldSurface::Overlay) => 2,
+        Some(WorldSurface::Overlay | WorldSurface::GroundDecal) => 2,
         Some(WorldSurface::Coverage) => 1,
         _ => 0,
     }
@@ -598,13 +844,21 @@ fn surface_layer(surface: Option<WorldSurface>) -> u8 {
 
 pub const WORLD_TILES_BOUNDS: (Vec3, f32) = (Vec3::ZERO, 600.);
 
+enum TextureSource<'a> {
+    Images(&'a [Option<Arc<Image>>]),
+    World(&'a [Option<Arc<WorldTexture>>]),
+}
+
 struct UploadMesh<'a> {
     positions: &'a [[f32; 3]],
     normals: &'a [[f32; 3]],
     uvs: &'a [[f32; 2]],
     indices: &'a [u32],
     parts: &'a [(u32, u32, u16)],
-    textures: &'a [Option<Arc<Image>>],
+    textures: TextureSource<'a>,
+    normal_maps: TextureSource<'a>,
+    terrain_layers: Option<&'a std::collections::HashMap<u16, [Arc<WorldTexture>; 4]>>,
+    terrain_vertices: &'a [TerrainVertex],
     sphere: (Vec3, f32),
 }
 
@@ -613,10 +867,19 @@ struct Gpu {
     queue: wgpu::Queue,
     pipeline: wgpu::RenderPipeline,
     solid_pipeline: wgpu::RenderPipeline,
+    terrain_pipeline: wgpu::RenderPipeline,
     cutout_pipeline: wgpu::RenderPipeline,
+    cable_pipeline: wgpu::RenderPipeline,
     overlay_pipeline: wgpu::RenderPipeline,
+    ground_decal_pipeline: wgpu::RenderPipeline,
     coverage_pipeline: wgpu::RenderPipeline,
     line_pipeline: wgpu::RenderPipeline,
+    sky_pipeline: wgpu::RenderPipeline,
+    sun_pipeline: wgpu::RenderPipeline,
+    sun_cutout_pipeline: wgpu::RenderPipeline,
+    sun_depth: wgpu::TextureView,
+    sun_map: wgpu::BindGroup,
+    sun_cached_clip: Option<Mat4>,
     lines: Option<(wgpu::Buffer, u32)>,
     uniform: wgpu::Buffer,
     globals: wgpu::BindGroup,
@@ -626,22 +889,36 @@ struct Gpu {
     tiles: std::collections::BTreeMap<u64, Mesh>,
 }
 
+type TextureCache = Arc<Mutex<std::collections::HashMap<(u64, u32, u32, bool), Weak<wgpu::TextureView>>>>;
+
 #[derive(Clone)]
 struct MeshUploader {
     device: wgpu::Device,
     queue: wgpu::Queue,
     tint_layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
-    white: wgpu::TextureView,
+    white: Arc<wgpu::TextureView>,
+    bc_supported: bool,
+    cache: TextureCache,
 }
 
 impl MeshUploader {
     /// A part's look: a color, times the texture when one is given.
     fn tint(&self, color: [f32; 3], texture: Option<&wgpu::TextureView>) -> wgpu::BindGroup {
+        self.material(color, texture, None, None)
+    }
+
+    fn material(
+        &self,
+        color: [f32; 3],
+        texture: Option<&wgpu::TextureView>,
+        layers: Option<&[Arc<wgpu::TextureView>; 4]>,
+        normal_map: Option<&wgpu::TextureView>,
+    ) -> wgpu::BindGroup {
         use wgpu::util::DeviceExt;
         let buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("tint"),
-            contents: bytemuck::bytes_of(&PartColor { color: [color[0], color[1], color[2], if texture.is_some() { 1. } else { 0. }] }),
+            contents: bytemuck::bytes_of(&PartColor { color: [color[0], color[1], color[2], if layers.is_some() { 2. } else if normal_map.is_some() { 3. } else if texture.is_some() { 1. } else { 0. }] }),
             usage: wgpu::BufferUsages::UNIFORM,
         });
         self.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -651,8 +928,30 @@ impl MeshUploader {
                 wgpu::BindGroupEntry { binding: 0, resource: buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(texture.unwrap_or(&self.white)) },
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&self.sampler) },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(layers.map_or(normal_map.unwrap_or(&self.white), |views| &views[0])) },
+                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(layers.map_or(&self.white, |views| &views[1])) },
+                wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(layers.map_or(&self.white, |views| &views[2])) },
+                wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(layers.map_or(&self.white, |views| &views[3])) },
             ],
         })
+    }
+
+    fn upload_cached_world_texture(&self, tex: &WorldTexture, srgb: bool) -> (Arc<wgpu::TextureView>, usize) {
+        if tex.key != 0 {
+            let key = (tex.key, tex.width, tex.height, srgb);
+            if let Some(hit) = self.cache.lock().unwrap().get(&key).and_then(Weak::upgrade) {
+                return (hit, 0);
+            }
+            let view = Arc::new(upload_world_texture(&self.device, &self.queue, tex, srgb, self.bc_supported, &self.white));
+            let mut cache = self.cache.lock().unwrap();
+            if cache.len() > 2048 {
+                cache.retain(|_, v| v.strong_count() > 0);
+            }
+            cache.insert(key, Arc::downgrade(&view));
+            return (view, tex.byte_len());
+        }
+        let view = Arc::new(upload_world_texture(&self.device, &self.queue, tex, srgb, self.bc_supported, &self.white));
+        (view, tex.byte_len())
     }
 
     fn make_mesh(&self, m: UploadMesh<'_>, world: Option<&WorldInstances>, streamed: bool) -> Mesh {
@@ -688,7 +987,19 @@ impl MeshUploader {
                 contents: bytemuck::cast_slice(if verts.is_empty() { &EMPTY[..] } else { &verts[..] }),
                 usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             });
-            (page.start as u32, buffer)
+            let terrain = (!m.terrain_vertices.is_empty()).then(|| {
+                let mut vertices = vec![TerrainVertex::default(); page.len().max(1)];
+                let end = page.end.min(m.terrain_vertices.len());
+                if end > page.start {
+                    vertices[..end - page.start].copy_from_slice(&m.terrain_vertices[page.start..end]);
+                }
+                self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("terrain vertices"),
+                    contents: bytemuck::cast_slice(&vertices),
+                    usage: wgpu::BufferUsages::VERTEX,
+                })
+            });
+            (page.start as u32, buffer, terrain)
         }).collect();
         let ibuf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("indices"),
@@ -702,17 +1013,37 @@ impl MeshUploader {
             contents: bytemuck::cast_slice(transforms),
             usage: wgpu::BufferUsages::VERTEX,
         });
-        // One GPU texture per distinct picture.
-        let mut uploaded = std::collections::HashMap::new();
-        let mut batch_bytes = 0;
-        let mut view_of = |img: &Arc<Image>| -> wgpu::TextureView {
-            uploaded.entry(Arc::as_ptr(img))
+        // One GPU texture per distinct picture (plus global cross-tile cache for keyed world textures).
+        let mut uploaded_img: std::collections::HashMap<(*const Image, bool), Arc<wgpu::TextureView>> = std::collections::HashMap::new();
+        let mut uploaded_world: std::collections::HashMap<(*const WorldTexture, bool), Arc<wgpu::TextureView>> = std::collections::HashMap::new();
+        let mut texture_refs: Vec<Arc<wgpu::TextureView>> = Vec::new();
+        let mut part_normals: std::collections::HashMap<u16, Arc<wgpu::TextureView>> = std::collections::HashMap::new();
+        let batch_bytes = std::cell::Cell::new(0usize);
+        let mut view_of_img = |img: &Arc<Image>, srgb: bool| -> Arc<wgpu::TextureView> {
+            uploaded_img.entry((Arc::as_ptr(img), srgb))
                 .or_insert_with(|| {
-                    let view = upload_image(&self.device, &self.queue, img);
-                    batch_bytes += img.rgba.len();
-                    if streamed && batch_bytes >= 2 << 20 {
+                    let view = Arc::new(upload_pixels(&self.device, &self.queue, img, srgb));
+                    let total = batch_bytes.get() + img.rgba.len();
+                    if streamed && total >= 2 << 20 {
                         self.queue.submit([]);
-                        batch_bytes = 0;
+                        batch_bytes.set(0);
+                    } else {
+                        batch_bytes.set(total);
+                    }
+                    view
+                }).clone()
+        };
+        let mut view_of_world = |tex: &Arc<WorldTexture>, srgb: bool| -> Arc<wgpu::TextureView> {
+            uploaded_world.entry((Arc::as_ptr(tex), srgb))
+                .or_insert_with(|| {
+                    let (view, bytes) = self.upload_cached_world_texture(tex, srgb);
+                    texture_refs.push(view.clone());
+                    let total = batch_bytes.get() + bytes;
+                    if streamed && total >= 2 << 20 {
+                        self.queue.submit([]);
+                        batch_bytes.set(0);
+                    } else {
+                        batch_bytes.set(total);
                     }
                     view
                 }).clone()
@@ -724,26 +1055,70 @@ impl MeshUploader {
             .enumerate()
             .map(|(i, &(start, count, mat))| {
                 let (tint, textured) = appearances.entry(mat).or_insert_with(|| {
-                    let tex = m.textures.get(mat as usize).and_then(Option::as_ref).filter(|i| i.width > 0 && i.height > 0);
-                    let textured = tex.map(|img| self.tint([1., 1., 1.], Some(&view_of(img))));
+                    let base = match m.textures {
+                        TextureSource::Images(list) => list
+                            .get(mat as usize)
+                            .and_then(Option::as_ref)
+                            .filter(|i| i.width > 0 && i.height > 0)
+                            .map(|img| view_of_img(img, true)),
+                        TextureSource::World(list) => list
+                            .get(mat as usize)
+                            .and_then(Option::as_ref)
+                            .filter(|i| i.width > 0 && i.height > 0)
+                            .map(|tex| view_of_world(tex, true)),
+                    };
+                    let textured = base.map(|base| {
+                        let layers = m.terrain_layers.and_then(|layers| layers.get(&mat)).map(|layers| {
+                            std::array::from_fn(|i| view_of_world(&layers[i], i != 3))
+                        });
+                        let normal_map = if layers.is_none() {
+                            match m.normal_maps {
+                                TextureSource::Images(list) => list
+                                    .get(mat as usize)
+                                    .and_then(Option::as_ref)
+                                    .filter(|image| image.width > 0 && image.height > 0)
+                                    .map(|image| view_of_img(image, false)),
+                                TextureSource::World(list) => list
+                                    .get(mat as usize)
+                                    .and_then(Option::as_ref)
+                                    .filter(|tex| tex.width > 0 && tex.height > 0)
+                                    .map(|tex| view_of_world(tex, false)),
+                            }
+                        } else {
+                            None
+                        };
+                        if let Some(nm) = &normal_map {
+                            part_normals.insert(mat, nm.clone());
+                        }
+                        self.material([1., 1., 1.], Some(&base), layers.as_ref(), normal_map.as_deref())
+                    });
                     (self.tint(material_color(mat), None), textured)
                 });
                 let draw = world.and_then(|w| w.draws.get(i));
                 DrawPart {
                     start, count, material: mat, tint: tint.clone(), textured: textured.clone(),
+                    layered_terrain: m.terrain_layers.is_some_and(|layers| layers.contains_key(&mat)),
                     instances: draw.map_or(0..1, |d| d.instances.clone()),
                     surface: draw.map(|d| d.surface),
                     visibility: draw.and_then(|d| d.visibility),
-                    page: draw.map_or(0, |d| vertices.partition_point(|(start, _)| *start <= d.vertices.start).saturating_sub(1)),
+                    page: draw.map_or(0, |d| vertices.partition_point(|(start, _, _)| *start <= d.vertices.start).saturating_sub(1)),
                 }
             })
             .collect();
-        if streamed && batch_bytes != 0 {
+        if streamed && batch_bytes.get() != 0 {
             self.queue.submit([]);
         }
         parts.sort_by_key(|p| surface_layer(p.surface));
         let plain = self.tint(CLAY, None);
-        Mesh { vertices, ibuf, instance_buffer, parts, world_textures: Default::default(), plain, sphere: m.sphere, visibility_bounds: world.and_then(|world| world.visibility_bounds) }
+        Mesh {
+            vertices, ibuf, instance_buffer, parts,
+            world_textures: Default::default(),
+            part_normals,
+            _texture_refs: texture_refs,
+            plain,
+            sphere: m.sphere,
+            visibility_bounds: world.and_then(|world| world.visibility_bounds),
+        }
     }
 
 }
@@ -762,8 +1137,11 @@ impl Gpu {
             ..Default::default()
         }))
         .map_err(|e| format!("no GPU adapter: {e}"))?;
+        let bc_features = adapter.features() & wgpu::Features::TEXTURE_COMPRESSION_BC;
+        let bc_supported = bc_features.contains(wgpu::Features::TEXTURE_COMPRESSION_BC);
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("chomp-render"),
+            required_features: bc_features,
             required_limits: adapter.limits(),
             ..Default::default()
         }))
@@ -797,29 +1175,163 @@ impl Gpu {
                     count: None,
                 },
                 wgpu::BindGroupLayoutEntry { binding: 2, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering), count: None },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 6,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
+                    count: None,
+                },
             ],
         });
-        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: None,
+        let sun_map_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("sun shadow map"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0, visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1, visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison), count: None,
+                },
+            ],
+        });
+        let sun_depth = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("sun shadow depth"),
+            size: wgpu::Extent3d { width: SUN_MAP_SIZE, height: SUN_MAP_SIZE, depth_or_array_layers: 1 },
+            mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
+            format: DEPTH,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        }).create_view(&Default::default());
+        let sun_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            compare: Some(wgpu::CompareFunction::LessEqual),
+            min_filter: wgpu::FilterMode::Linear, mag_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let sun_map = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("sun shadow map"), layout: &sun_map_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&sun_depth) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&sun_sampler) },
+            ],
+        });
+        let sun_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("sun depth"), bind_group_layouts: &[Some(&global_layout)], ..Default::default()
+        });
+        let sun_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("sun depth"), layout: Some(&sun_layout),
+            vertex: wgpu::VertexState {
+                module: &shader, entry_point: Some("sun_depth_vs"), compilation_options: Default::default(),
+                buffers: &[
+                    Some(wgpu::VertexBufferLayout {
+                        array_stride: std::mem::size_of::<Vertex>() as u64,
+                        step_mode: wgpu::VertexStepMode::Vertex,
+                        attributes: &wgpu::vertex_attr_array![0 => Float32x3],
+                    }),
+                    Some(wgpu::VertexBufferLayout {
+                        array_stride: std::mem::size_of::<WorldTransform>() as u64,
+                        step_mode: wgpu::VertexStepMode::Instance,
+                        attributes: &wgpu::vertex_attr_array![3 => Float32x3, 4 => Float32x4, 5 => Float32x3],
+                    }),
+                ],
+            },
+            fragment: None,
+            primitive: Default::default(),
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH, depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                stencil: Default::default(), bias: Default::default(),
+            }),
+            multisample: Default::default(), multiview_mask: None, cache: None,
+        });
+        let sun_cutout_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("sun cutout depth"),
             bind_group_layouts: &[Some(&global_layout), Some(&tint_layout)],
             ..Default::default()
         });
-        let make_pipeline = |surface| {
+        let sun_cutout_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("sun cutout depth"), layout: Some(&sun_cutout_layout),
+            vertex: wgpu::VertexState {
+                module: &shader, entry_point: Some("sun_cutout_vs"), compilation_options: Default::default(),
+                buffers: &[
+                    Some(wgpu::VertexBufferLayout {
+                        array_stride: std::mem::size_of::<Vertex>() as u64,
+                        step_mode: wgpu::VertexStepMode::Vertex,
+                        attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2, 6 => Unorm8x4],
+                    }),
+                    Some(wgpu::VertexBufferLayout {
+                        array_stride: std::mem::size_of::<WorldTransform>() as u64,
+                        step_mode: wgpu::VertexStepMode::Instance,
+                        attributes: &wgpu::vertex_attr_array![3 => Float32x3, 4 => Float32x4, 5 => Float32x3, 9 => Unorm8x4],
+                    }),
+                ],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("sun_cutout_fs"),
+                compilation_options: Default::default(),
+                targets: &[],
+            }),
+            primitive: wgpu::PrimitiveState { cull_mode: None, ..Default::default() },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH, depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                stencil: Default::default(), bias: Default::default(),
+            }),
+            multisample: Default::default(), multiview_mask: None, cache: None,
+        });
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: None,
+            bind_group_layouts: &[Some(&global_layout), Some(&tint_layout), Some(&sun_map_layout)],
+            ..Default::default()
+        });
+        let make_pipeline = |surface, terrain| {
             let coverage = surface == Some(WorldSurface::Coverage);
-            let overlay = surface == Some(WorldSurface::Overlay);
+            let cable = surface == Some(WorldSurface::Cable);
+            let overlay = matches!(surface, Some(WorldSurface::Overlay | WorldSurface::GroundDecal));
             let fragment = match surface {
                 Some(WorldSurface::Overlay) => "overlay",
+                Some(WorldSurface::GroundDecal) => "ground_decal",
                 Some(WorldSurface::Solid | WorldSurface::Coverage) => "solid",
-                Some(WorldSurface::Cutout) | None => "fs",
+                Some(WorldSurface::Cable) => "cable_fs",
+                Some(WorldSurface::Cutout) => "cutout",
+                None => "fs",
             };
             let mut color = wgpu::ColorTargetState::from(COLOR);
             if overlay { color.blend = Some(wgpu::BlendState::ALPHA_BLENDING); }
+            if surface == Some(WorldSurface::Cutout) {
+                color.write_mask = wgpu::ColorWrites::COLOR;
+            }
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("mesh"),
             layout: Some(&layout),
             vertex: wgpu::VertexState {
                 module: &shader,
-                entry_point: Some(if coverage { "coverage" } else { "vs" }),
+                entry_point: Some(if coverage { "coverage" } else if cable { "cable_vs" } else if terrain { "terrain_vs" } else { "vs" }),
                 compilation_options: Default::default(),
                 buffers: &[
                     Some(wgpu::VertexBufferLayout {
@@ -830,9 +1342,14 @@ impl Gpu {
                     Some(wgpu::VertexBufferLayout {
                         array_stride: std::mem::size_of::<WorldTransform>() as u64,
                         step_mode: wgpu::VertexStepMode::Instance,
-                        attributes: &wgpu::vertex_attr_array![3 => Float32x3, 4 => Float32x4, 5 => Float32x3],
+                        attributes: &wgpu::vertex_attr_array![3 => Float32x3, 4 => Float32x4, 5 => Float32x3, 9 => Unorm8x4],
                     }),
-                ],
+                    Some(wgpu::VertexBufferLayout {
+                        array_stride: std::mem::size_of::<TerrainVertex>() as u64,
+                        step_mode: wgpu::VertexStepMode::Vertex,
+                        attributes: &wgpu::vertex_attr_array![7 => Float32x2, 8 => Unorm8x4],
+                    }),
+                ][..if terrain { 3 } else { 2 }],
             },
             fragment: Some(wgpu::FragmentState {
                 module: &shader,
@@ -846,7 +1363,7 @@ impl Gpu {
                 depth_write_enabled: Some(!coverage && !overlay),
                 depth_compare: Some(match surface {
                     Some(WorldSurface::Coverage) => wgpu::CompareFunction::Equal,
-                    Some(WorldSurface::Overlay) => wgpu::CompareFunction::GreaterEqual,
+                    Some(WorldSurface::Overlay | WorldSurface::GroundDecal) => wgpu::CompareFunction::GreaterEqual,
                     Some(_) => wgpu::CompareFunction::Greater,
                     None => wgpu::CompareFunction::Less,
                 }),
@@ -855,16 +1372,22 @@ impl Gpu {
                     wgpu::DepthBiasState { constant: 4, slope_scale: 1., clamp: 0. }
                 } else { Default::default() },
             }),
-            multisample: wgpu::MultisampleState { count: SAMPLES, ..Default::default() },
+            multisample: wgpu::MultisampleState {
+                count: SAMPLES, alpha_to_coverage_enabled: surface == Some(WorldSurface::Cutout),
+                ..Default::default()
+            },
             multiview_mask: None,
             cache: None,
             })
         };
-        let pipeline = make_pipeline(None);
-        let solid_pipeline = make_pipeline(Some(WorldSurface::Solid));
-        let cutout_pipeline = make_pipeline(Some(WorldSurface::Cutout));
-        let overlay_pipeline = make_pipeline(Some(WorldSurface::Overlay));
-        let coverage_pipeline = make_pipeline(Some(WorldSurface::Coverage));
+        let pipeline = make_pipeline(None, false);
+        let solid_pipeline = make_pipeline(Some(WorldSurface::Solid), false);
+        let terrain_pipeline = make_pipeline(Some(WorldSurface::Solid), true);
+        let cutout_pipeline = make_pipeline(Some(WorldSurface::Cutout), false);
+        let cable_pipeline = make_pipeline(Some(WorldSurface::Cable), false);
+        let overlay_pipeline = make_pipeline(Some(WorldSurface::Overlay), false);
+        let ground_decal_pipeline = make_pipeline(Some(WorldSurface::GroundDecal), false);
+        let coverage_pipeline = make_pipeline(Some(WorldSurface::Coverage), false);
         let line_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("lines"), source: wgpu::ShaderSource::Wgsl(LINE_SHADER.into()) });
         let line_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(&global_layout)], ..Default::default() });
         let line_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -885,6 +1408,31 @@ impl Gpu {
                 depth_compare: Some(wgpu::CompareFunction::LessEqual),
                 stencil: Default::default(),
                 bias: Default::default(),
+            }),
+            multisample: wgpu::MultisampleState { count: SAMPLES, ..Default::default() },
+            multiview_mask: None,
+            cache: None,
+        });
+        let sky_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("daylight sky"),
+            source: wgpu::ShaderSource::Wgsl(SKY_SHADER.into()),
+        });
+        let sky_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("daylight sky"),
+            layout: Some(&line_layout),
+            vertex: wgpu::VertexState {
+                module: &sky_shader, entry_point: Some("vs"),
+                compilation_options: Default::default(), buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &sky_shader, entry_point: Some("fs"),
+                compilation_options: Default::default(), targets: &[Some(COLOR.into())],
+            }),
+            primitive: Default::default(),
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH, depth_write_enabled: Some(false),
+                depth_compare: Some(wgpu::CompareFunction::Always),
+                stencil: Default::default(), bias: Default::default(),
             }),
             multisample: wgpu::MultisampleState { count: SAMPLES, ..Default::default() },
             multiview_mask: None,
@@ -911,28 +1459,41 @@ impl Gpu {
             anisotropy_clamp: 8,
             ..Default::default()
         });
-        let white = upload_image(&device, &queue, &Image { width: 1, height: 1, rgba: vec![255; 4] });
-        let uploader = MeshUploader { device: device.clone(), queue: queue.clone(), tint_layout, sampler, white };
-        Ok(Self { device, queue, pipeline, solid_pipeline, cutout_pipeline, overlay_pipeline, coverage_pipeline, line_pipeline, lines: None, uniform, globals, uploader, target: None, mesh: None, tiles: Default::default() })
+        let white = Arc::new(upload_image(&device, &queue, &Image { width: 1, height: 1, rgba: vec![255; 4] }));
+        let uploader = MeshUploader {
+            device: device.clone(),
+            queue: queue.clone(),
+            tint_layout,
+            sampler,
+            white,
+            bc_supported,
+            cache: Arc::new(Mutex::new(std::collections::HashMap::new())),
+        };
+        Ok(Self {
+            device, queue, pipeline, solid_pipeline, terrain_pipeline, cutout_pipeline, cable_pipeline,
+            overlay_pipeline, ground_decal_pipeline, coverage_pipeline, line_pipeline, sky_pipeline,
+            sun_pipeline, sun_cutout_pipeline, sun_depth, sun_map, sun_cached_clip: None, lines: None,
+            uniform, globals, uploader, target: None, mesh: None, tiles: Default::default(),
+        })
     }
 
     fn upload(&mut self, id: u64, m: UploadMesh<'_>, world: Option<&WorldInstances>) {
         self.mesh = None;
         self.mesh = Some((id, self.uploader.make_mesh(m, world, false)));
+        self.sun_cached_clip = None;
     }
 
-    fn world_texture(&mut self, tile: Option<u64>, material: u16, image: Option<&Image>) {
-        let texture = image.map(|img| {
-            let view = upload_image(&self.device, &self.queue, img);
-            self.uploader.tint([1., 1., 1.], Some(&view))
-        });
+    fn world_texture(&mut self, tile: Option<u64>, material: u16, image: Option<&WorldTexture>) {
         let mesh = match tile {
             Some(tile) => self.tiles.get_mut(&tile),
             None => self.mesh.as_mut().map(|(_, mesh)| mesh),
         };
         let Some(mesh) = mesh else { return };
-        if let Some(texture) = texture {
-            mesh.world_textures.insert(material, texture);
+        if let Some(tex) = image {
+            let (view, _) = self.uploader.upload_cached_world_texture(tex, true);
+            let normal_map = mesh.part_normals.get(&material).map(|v| v.as_ref());
+            let bg = self.uploader.material([1., 1., 1.], Some(&view), None, normal_map);
+            mesh.world_textures.insert(material, (bg, view));
         } else {
             mesh.world_textures.remove(&material);
         }
@@ -1008,7 +1569,7 @@ impl Gpu {
         let eye = v.fly_eye.map(Vec3::from);
         pass.set_index_buffer(mesh.ibuf.slice(..), wgpu::IndexFormat::Uint32);
         pass.set_vertex_buffer(1, mesh.instance_buffer.slice(..));
-        let mut current_surface = None;
+        let mut current_surface = (None, false);
         pass.set_pipeline(&self.pipeline);
         for part in &mesh.parts[start..end] {
             if let (Some(eye), Some((point, reach))) = (eye, part.visibility)
@@ -1019,18 +1580,25 @@ impl Gpu {
             if page != part.page {
                 page = part.page;
                 pass.set_vertex_buffer(0, mesh.vertices[page].1.slice(..));
+                if let Some(buffer) = &mesh.vertices[page].2 {
+                    pass.set_vertex_buffer(2, buffer.slice(..));
+                }
             }
-            if part.surface != current_surface {
-                current_surface = part.surface;
-                pass.set_pipeline(match current_surface {
+            let terrain = part.layered_terrain && v.shading == Shading::Textured
+                && mesh.vertices[page].2.is_some();
+            if (part.surface, terrain) != current_surface {
+                current_surface = (part.surface, terrain);
+                pass.set_pipeline(if terrain { &self.terrain_pipeline } else { match part.surface {
                     Some(WorldSurface::Solid) => &self.solid_pipeline,
                     Some(WorldSurface::Cutout) => &self.cutout_pipeline,
+                    Some(WorldSurface::Cable) => &self.cable_pipeline,
                     Some(WorldSurface::Overlay) => &self.overlay_pipeline,
+                    Some(WorldSurface::GroundDecal) => &self.ground_decal_pipeline,
                     Some(WorldSurface::Coverage) => &self.coverage_pipeline,
                     _ => &self.pipeline,
-                });
+                } });
             }
-            let texture = mesh.world_textures.get(&part.material).or(part.textured.as_ref());
+            let texture = mesh.world_textures.get(&part.material).map(|(bg, _)| bg).or(part.textured.as_ref());
             let look = match (v.shading, texture) {
                 (Shading::Textured, Some(t)) => t,
                 (Shading::Materials, _) => &part.tint,
@@ -1042,6 +1610,56 @@ impl Gpu {
     }
     }
 
+    fn draw_sun_depth(&self, enc: &mut wgpu::CommandEncoder, clip: Mat4, main: Option<&Mesh>) {
+        let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("sun depth"),
+            color_attachments: &[],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &self.sun_depth,
+                depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.), store: wgpu::StoreOp::Store }),
+                stencil_ops: None,
+            }),
+            ..Default::default()
+        });
+        let mut cutout_mode = false;
+        pass.set_pipeline(&self.sun_pipeline);
+        pass.set_bind_group(0, &self.globals, &[]);
+        let planes = frustum(clip);
+        for mesh in main.into_iter().chain(self.tiles.values()) {
+            if let Some((lo, hi)) = mesh.visibility_bounds
+                && !box_in_frustum(&planes, lo, hi)
+            {
+                continue;
+            }
+            pass.set_index_buffer(mesh.ibuf.slice(..), wgpu::IndexFormat::Uint32);
+            pass.set_vertex_buffer(1, mesh.instance_buffer.slice(..));
+            let mut page = usize::MAX;
+            for part in mesh.parts.iter().take_while(|part| surface_layer(part.surface) == 0) {
+                let is_cutout = match part.surface {
+                    Some(WorldSurface::Solid) => false,
+                    Some(WorldSurface::Cutout) => true,
+                    _ => continue,
+                };
+                if is_cutout != cutout_mode {
+                    cutout_mode = is_cutout;
+                    pass.set_pipeline(if cutout_mode { &self.sun_cutout_pipeline } else { &self.sun_pipeline });
+                }
+                if cutout_mode {
+                    let bg = mesh.world_textures.get(&part.material)
+                        .map(|(bg, _)| bg)
+                        .or(part.textured.as_ref())
+                        .unwrap_or(&mesh.plain);
+                    pass.set_bind_group(1, bg, &[]);
+                }
+                if page != part.page {
+                    page = part.page;
+                    pass.set_vertex_buffer(0, mesh.vertices[page].1.slice(..));
+                }
+                pass.draw_indexed(part.start..part.start + part.count, -(mesh.vertices[page].0 as i32), part.instances.clone());
+            }
+        }
+    }
+
     fn draw(&mut self, v: &View) -> Vec<u8> {
         let (w, h) = (v.width, v.height);
         self.target(w, h);
@@ -1049,33 +1667,49 @@ impl Gpu {
         let (cam, light, eye_dir) = camera(main.map_or(WORLD_TILES_BOUNDS, |mesh| mesh.sphere), v);
         let t = self.target.as_ref().unwrap();
         let lin = |c: f32| if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) };
+        let daylight = v.daylight && v.fly_eye.is_some();
         let color = v.background.map(lin);
+        let fog = if daylight { [0.57, 0.68, 0.78] } else { color };
         let bg = color.map(f64::from);
+        let position = Vec3::from(v.fly_eye.unwrap_or_default());
+        let sun_clip = if daylight {
+            let center = position - eye_dir.truncate().extend(0.) * 24.;
+            let view = glam::camera::rh::view::look_at_mat4(light * (SUN_RANGE * 2.), Vec3::ZERO, Vec3::Z);
+            let texel = 2. * SUN_RANGE / SUN_MAP_SIZE as f32;
+            let projected = view.transform_vector3(center);
+            let snapped = Vec3::new(
+                (projected.x / texel).round() * texel,
+                (projected.y / texel).round() * texel,
+                projected.z,
+            );
+            let offset = view.inverse().transform_vector3(snapped);
+            glam::camera::rh::proj::directx::orthographic(-SUN_RANGE, SUN_RANGE, -SUN_RANGE, SUN_RANGE, 0., SUN_RANGE * 4.)
+                * view * Mat4::from_translation(-offset)
+        } else {
+            Mat4::IDENTITY
+        };
         let u = Uniforms {
-            mvp: cam.to_cols_array_2d(), light: light.extend(0.).to_array(), eye: eye_dir.extend(0.).to_array(),
-            fog_color: Vec3::from(color).extend(f32::from(main.is_none())).to_array(),
-            camera_position: Vec3::from(v.fly_eye.unwrap_or_default()).extend(0.).to_array(),
+            mvp: cam.to_cols_array_2d(), light: light.extend((CAMERA_FOV * 0.5).tan()).to_array(), eye: eye_dir.extend(f32::from(daylight)).to_array(),
+            fog_color: Vec3::from(fog).extend(f32::from(main.is_none())).to_array(),
+            camera_position: position.extend(h as f32).to_array(),
+            sun_clip: sun_clip.to_cols_array_2d(),
         };
         self.queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&u));
         let mut enc = self.device.create_command_encoder(&Default::default());
         // Reject tiles outside the view or entirely behind the distance fog.
-        let clip_w = cam.row(3);
-        let x = cam.row(0);
-        let y = cam.row(1);
-        let z = cam.row(2);
-        let planes = [clip_w + x, clip_w - x, clip_w + y, clip_w - y, z, clip_w - z];
+        let planes = frustum(cam);
         let camera_xy = Vec3::from(v.fly_eye.unwrap_or_default()).truncate();
         let visible: Vec<_> = self.tiles.values().filter(|mesh| {
             let Some((lo, hi)) = mesh.visibility_bounds else { return true };
             if camera_xy.distance_squared(camera_xy.clamp(lo.truncate(), hi.truncate())) > 378.0f32.powi(2) {
                 return false;
             }
-            planes.iter().all(|plane| {
-                let normal = plane.truncate();
-                let positive = Vec3::select(normal.cmpge(Vec3::ZERO), hi, lo);
-                normal.dot(positive) + plane.w >= 0.
-            })
+            box_in_frustum(&planes, lo, hi)
         }).collect();
+        if daylight && self.sun_cached_clip != Some(sun_clip) {
+            self.draw_sun_depth(&mut enc, sun_clip, main);
+            self.sun_cached_clip = Some(sun_clip);
+        }
         {
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("mesh"),
@@ -1095,8 +1729,14 @@ impl Gpu {
                 }),
                 ..Default::default()
             });
+            if daylight {
+                pass.set_pipeline(&self.sky_pipeline);
+                pass.set_bind_group(0, &self.globals, &[]);
+                pass.draw(0..3, 0..1);
+            }
             pass.set_pipeline(&self.pipeline);
             pass.set_bind_group(0, &self.globals, &[]);
+            pass.set_bind_group(2, &self.sun_map, &[]);
             for layer in 0..=2 {
                 for mesh in main.into_iter().chain(visible.iter().copied()) {
                     self.draw_mesh(&mut pass, mesh, v, layer);
@@ -1138,17 +1778,170 @@ impl Gpu {
 
 const CLAY: [f32; 3] = [0.62, 0.60, 0.57];
 
+struct SrgbMipTables {
+    linear: [u16; 256],
+    srgb: [u8; 4096],
+}
+
+fn srgb_mip_tables() -> &'static SrgbMipTables {
+    static TABLES: std::sync::OnceLock<SrgbMipTables> = std::sync::OnceLock::new();
+    TABLES.get_or_init(|| SrgbMipTables {
+        linear: std::array::from_fn(|i| {
+            let srgb = i as f32 / 255.;
+            let linear = if srgb <= 0.04045 {
+                srgb / 12.92
+            } else {
+                ((srgb + 0.055) / 1.055).powf(2.4)
+            };
+            (linear * 65535.).round() as u16
+        }),
+        srgb: std::array::from_fn(|i| {
+            let linear = i as f32 / 4095.;
+            let srgb = if linear <= 0.0031308 {
+                linear * 12.92
+            } else {
+                1.055 * linear.powf(1. / 2.4) - 0.055
+            };
+            (srgb * 255.).round() as u8
+        }),
+    })
+}
+
+fn downsample_srgb(level: &[u8], width: u32, height: u32, next: &mut [u8]) {
+    let tables = srgb_mip_tables();
+    let next_width = (width / 2).max(1);
+    for (index, pixel) in next.chunks_exact_mut(4).enumerate() {
+        let x = 2 * (index as u32 % next_width);
+        let y = 2 * (index as u32 / next_width);
+        let right = (x + 1).min(width - 1);
+        let bottom = (y + 1).min(height - 1);
+        let offsets = [
+            (y * width + x) as usize * 4,
+            (y * width + right) as usize * 4,
+            (bottom * width + x) as usize * 4,
+            (bottom * width + right) as usize * 4,
+        ];
+        let coverage = offsets.map(|i| u32::from(level[i + 3]));
+        let alpha: u32 = coverage.iter().sum();
+        // Fully transparent blocks retain their RGB to avoid introducing a new edge color.
+        let (weights, total) = match alpha {
+            0 | 1020 => ([1; 4], 4),
+            _ => (coverage, alpha),
+        };
+        for c in 0..3 {
+            let linear_sum: u32 = offsets.iter().zip(weights)
+                .map(|(&i, w)| u32::from(tables.linear[level[i + c] as usize]) * w)
+                .sum();
+            let average = (linear_sum + total / 2) / total;
+            let slot = ((average * 4095 + 32767) / 65535) as usize;
+            pixel[c] = tables.srgb[slot];
+        }
+        pixel[3] = (alpha / 4) as u8;
+    }
+}
+
+fn upload_world_texture(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    tex: &WorldTexture,
+    srgb: bool,
+    bc_supported: bool,
+    fallback: &wgpu::TextureView,
+) -> wgpu::TextureView {
+    match &tex.data {
+        WorldTextureData::Rgba(rgba) => upload_pixels(
+            device,
+            queue,
+            &Image { width: tex.width, height: tex.height, rgba: rgba.clone() },
+            srgb,
+        ),
+        WorldTextureData::Bc { format, mips } => {
+            if !bc_supported || mips.is_empty() || tex.width < 4 || tex.height < 4 || tex.width % 4 != 0 || tex.height % 4 != 0 {
+                return fallback.clone();
+            }
+            let (wgpu_format, block_bytes): (wgpu::TextureFormat, u32) = match (format, srgb) {
+                (BcFormat::Bc1, true) => (wgpu::TextureFormat::Bc1RgbaUnormSrgb, 8),
+                (BcFormat::Bc1, false) => (wgpu::TextureFormat::Bc1RgbaUnorm, 8),
+                (BcFormat::Bc3, true) => (wgpu::TextureFormat::Bc3RgbaUnormSrgb, 16),
+                (BcFormat::Bc3, false) => (wgpu::TextureFormat::Bc3RgbaUnorm, 16),
+                (BcFormat::Bc4, _) => (wgpu::TextureFormat::Bc4RUnorm, 8),
+                (BcFormat::Bc5, _) => (wgpu::TextureFormat::Bc5RgUnorm, 16),
+                (BcFormat::Bc7, true) => (wgpu::TextureFormat::Bc7RgbaUnormSrgb, 16),
+                (BcFormat::Bc7, false) => (wgpu::TextureFormat::Bc7RgbaUnorm, 16),
+            };
+            let max_levels = (32 - tex.width.max(tex.height).leading_zeros()).min(mips.len() as u32);
+            // Count contiguous valid mips matching expected mip dimensions and byte lengths.
+            let mut valid_levels = 0u32;
+            for level in 0..max_levels {
+                let (mw, mh, ref data) = mips[level as usize];
+                let exp_w = (tex.width >> level).max(1);
+                let exp_h = (tex.height >> level).max(1);
+                let cols = mw.div_ceil(4);
+                let rows = mh.div_ceil(4);
+                let needed = (cols * rows * block_bytes) as usize;
+                if mw != exp_w || mh != exp_h || data.len() < needed {
+                    break;
+                }
+                valid_levels += 1;
+            }
+            if valid_levels == 0 {
+                return fallback.clone();
+            }
+            let gpu_tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("bc texture"),
+                size: wgpu::Extent3d { width: tex.width, height: tex.height, depth_or_array_layers: 1 },
+                mip_level_count: valid_levels,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu_format,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            for level in 0..valid_levels {
+                let (mw, mh, ref data) = mips[level as usize];
+                let cols = mw.div_ceil(4);
+                let rows = mh.div_ceil(4);
+                let needed = (cols * rows * block_bytes) as usize;
+                queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &gpu_tex,
+                        mip_level: level,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    &data[..needed],
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(cols * block_bytes),
+                        rows_per_image: Some(rows),
+                    },
+                    wgpu::Extent3d {
+                        width: cols * 4,
+                        height: rows * 4,
+                        depth_or_array_layers: 1,
+                    },
+                );
+            }
+            gpu_tex.create_view(&Default::default())
+        }
+    }
+}
+
 /// An sRGB texture with its mip chain (box-filtered on the CPU).
 fn upload_image(device: &wgpu::Device, queue: &wgpu::Queue, img: &Image) -> wgpu::TextureView {
+    upload_pixels(device, queue, img, true)
+}
+
+fn upload_pixels(device: &wgpu::Device, queue: &wgpu::Queue, img: &Image, srgb: bool) -> wgpu::TextureView {
     let (w, h) = (img.width.max(1), img.height.max(1));
-    let levels = 32 - w.max(h).leading_zeros();
+    let levels = if srgb { 32 - w.max(h).leading_zeros() } else { 1 };
     let tex = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("texture"),
         size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
         mip_level_count: levels,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        format: if srgb { wgpu::TextureFormat::Rgba8UnormSrgb } else { wgpu::TextureFormat::Rgba8Unorm },
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
     });
@@ -1167,15 +1960,7 @@ fn upload_image(device: &wgpu::Device, queue: &wgpu::Queue, img: &Image) -> wgpu
         }
         let (nw, nh) = ((lw / 2).max(1), (lh / 2).max(1));
         let mut next = vec![0u8; (nw * nh * 4) as usize];
-        for y in 0..nh {
-            for x in 0..nw {
-                for c in 0..4 {
-                    let at = |xx: u32, yy: u32| level[((yy.min(lh - 1) * lw + xx.min(lw - 1)) * 4 + c) as usize] as u32;
-                    let sum = at(2 * x, 2 * y) + at(2 * x + 1, 2 * y) + at(2 * x, 2 * y + 1) + at(2 * x + 1, 2 * y + 1);
-                    next[((y * nw + x) * 4 + c) as usize] = (sum / 4) as u8;
-                }
-            }
-        }
+        downsample_srgb(&level, lw, lh, &mut next);
         level = next;
         (lw, lh) = (nw, nh);
     }
@@ -1215,8 +2000,24 @@ pub fn view_projection(bounds: (Vec3, f32), view: &View) -> Mat4 {
     camera(bounds, view).0
 }
 
+fn frustum(matrix: Mat4) -> [Vec4; 6] {
+    let w = matrix.row(3);
+    let [x, y, z] = [matrix.row(0), matrix.row(1), matrix.row(2)];
+    [w + x, w - x, w + y, w - y, z, w - z]
+}
+
+fn box_in_frustum(planes: &[Vec4; 6], lo: Vec3, hi: Vec3) -> bool {
+    planes.iter().all(|plane| {
+        let normal = plane.truncate();
+        let positive = Vec3::select(normal.cmpge(Vec3::ZERO), hi, lo);
+        normal.dot(positive) + plane.w >= 0.
+    })
+}
+
+const CAMERA_FOV: f32 = 40f32.to_radians();
+
 fn camera((center, radius): (Vec3, f32), v: &View) -> (Mat4, Vec3, Vec3) {
-    let fov = 40f32.to_radians();
+    let fov = CAMERA_FOV;
     let dist = radius / (fov / 2.).sin() * v.zoom.max(0.01);
     let dir = Vec3::new(v.pitch.cos() * v.yaw.cos(), v.pitch.cos() * v.yaw.sin(), v.pitch.sin());
     let right = Vec3::Z.cross(dir).try_normalize().unwrap_or(Vec3::X);
@@ -1253,6 +2054,18 @@ fn camera((center, radius): (Vec3, f32), v: &View) -> (Mat4, Vec3, Vec3) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn mip_filters_color_in_linear_light_and_alpha_as_coverage() {
+        let mut mip = [0; 4];
+        let opaque = [0, 0, 0, 255, 255, 255, 255, 255];
+        super::downsample_srgb(&opaque, 2, 1, &mut mip);
+        assert_eq!(mip, [188, 188, 188, 255]);
+
+        let transparent_edge = [0, 0, 0, 0, 255, 255, 255, 255];
+        super::downsample_srgb(&transparent_edge, 2, 1, &mut mip);
+        assert_eq!(mip, [255, 255, 255, 127]);
+    }
+
     use super::*;
 
     #[test]
@@ -1276,6 +2089,105 @@ mod tests {
         }
     }
 
+    #[test]
+    fn layered_terrain_uses_the_lookup_uv_when_vertex_weight_is_zero() {
+        let rgba = |pixel: [u8; 4]| Arc::new(WorldTexture::from_image(Image { width: 1, height: 1, rgba: pixel.to_vec() }));
+        let red = rgba([255, 0, 0, 255]);
+        let blue = rgba([0, 0, 255, 255]);
+        let mask = Arc::new(WorldTexture::from_image(Image {
+            width: 2,
+            height: 1,
+            rgba: vec![0, 0, 0, 255, 255, 0, 0, 255],
+        }));
+        let mut viewer = Viewer::new();
+        let model = viewer.show_world(WorldUpload {
+            geometry: Arc::new(WorldGeometry {
+                positions: vec![[-1., 0., -1.], [1., 0., -1.], [0., 0., 1.]],
+                indices: vec![0, 1, 2],
+            }),
+            normals: vec![[0., -1., 0.]; 3],
+            uvs: vec![[0.25, 0.5]; 3],
+            parts: vec![(0, 3, 0)],
+            textures: vec![Some(blue.clone())],
+            normal_maps: Vec::new(),
+            terrain_layers: [(0, [red, blue.clone(), blue, mask])].into(),
+            terrain_vertices: vec![TerrainVertex { lookup_uv: [0.75, 0.5], weights: [0; 4] }; 3],
+            instances: WorldInstances {
+                transforms: vec![WorldTransform::IDENTITY],
+                tints: vec![[255; 4]; 3],
+                draws: vec![WorldDraw {
+                    instances: 0..1,
+                    vertices: 0..3,
+                    visibility: None,
+                    surface: WorldSurface::Solid,
+                }],
+                bounds: (Vec3::ZERO, 2.),
+                visibility_bounds: None,
+            },
+        });
+        viewer.view(View {
+            width: 64,
+            height: 48,
+            yaw: -std::f32::consts::FRAC_PI_2,
+            pitch: 0.,
+            fly_eye: Some([0., -4., 0.]),
+            background: [0.; 3],
+            ..Default::default()
+        });
+        let start = std::time::Instant::now();
+        let frame = loop {
+            if let Some(frame) = viewer.take_frame().filter(|frame| frame.model == model) {
+                break frame;
+            }
+            if let Some(error) = viewer.error() {
+                eprintln!("GPU unavailable: {error}");
+                return;
+            }
+            assert!(start.elapsed() < std::time::Duration::from_secs(20));
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        let center = &frame.bgra[(24 * 64 + 32) * 4..][..4];
+        assert!(center[2] > 40 && center[2] > center[0], "center BGRA: {center:?}");
+    }
+
+    #[test]
+    fn model_normal_map_changes_shading_without_changing_coverage() {
+        use std::time::{Duration, Instant};
+        let mut viewer = Viewer::new();
+        let mut render = |normal_maps| {
+            let id = viewer.show(Arc::new(Model {
+                positions: vec![[-1., 0., -1.], [1., 0., -1.], [0., 0., 1.]],
+                normals: vec![[0., -1., 0.]; 3],
+                uvs: vec![[0., 1.], [1., 1.], [0.5, 0.]],
+                indices: vec![0, 1, 2],
+                parts: vec![(0, 3, 0)],
+                textures: vec![Some(Arc::new(Image { width: 1, height: 1, rgba: vec![200, 200, 200, 255] }))],
+                normal_maps,
+            }));
+            viewer.view(View { width: 64, height: 48, yaw: -std::f32::consts::FRAC_PI_2, pitch: 0., background: [0.; 3], ..Default::default() });
+            let start = Instant::now();
+            loop {
+                if let Some(frame) = viewer.take_frame().filter(|f| f.model == id && f.width == 64) {
+                    return Some(frame.bgra);
+                }
+                if let Some(error) = viewer.error() {
+                    eprintln!("GPU unavailable: {error}");
+                    return None;
+                }
+                assert!(start.elapsed() < Duration::from_secs(20), "model was not rendered");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let Some(base) = render(Vec::new()) else { return };
+        let normal = Arc::new(Image { width: 1, height: 1, rgba: vec![252, 128, 128, 255] });
+        let mapped = render(vec![Some(normal)]).expect("GPU rendered the baseline");
+        let center = (24 * 64 + 32) * 4;
+        assert!(base[center].abs_diff(mapped[center]) > 5);
+        for (a, b) in base.chunks_exact(4).zip(mapped.chunks_exact(4)) {
+            assert_eq!(a[..3] == [0; 3], b[..3] == [0; 3]);
+        }
+    }
+
     /// Draws a triangle on the GPU and reads it back (skipped without one).
     #[test]
     fn draws_offscreen() {
@@ -1287,6 +2199,7 @@ mod tests {
             indices: vec![0, 1, 2],
             parts: vec![(0, 3, 0)],
             textures: Vec::new(),
+            normal_maps: Vec::new(),
         }));
         v.view(View { width: 64, height: 48, yaw: -std::f32::consts::FRAC_PI_2, pitch: 0., background: [0., 0., 0.], ..Default::default() });
         let t = std::time::Instant::now();

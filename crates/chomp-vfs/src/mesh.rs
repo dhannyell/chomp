@@ -58,6 +58,7 @@ pub struct Mesh {
     /// One per position, (0, 0) when the geometry has none.
     pub uvs: Vec<[f32; 2]>,
     pub world_tints: Vec<[u8; 4]>,
+    pub terrain_weights: Vec<[u8; 4]>,
     /// Every texture coordinate set, by [`UV_SLOTS`], one per position
     /// ((0, 0) where a geometry lacks the set). The tangents follow the
     /// third (slot 14), the normal maps' set.
@@ -106,6 +107,21 @@ impl Material {
         let slot = self.texture_parameters.iter().position(|&name| name == parameter)?;
         let hash = *self.textures.get(slot)?;
         (hash != 0).then_some((hash, uv_set))
+    }
+
+    /// Overhead cable / wire ribbon shader that expands zero-width vertex pairs in the vertex shader.
+    pub fn is_cable(&self) -> bool {
+        self.shader_hash == 0x0160_5013 || self.texture_parameters.contains(&0xa539_2933)
+    }
+
+    /// Normal map texture hash from standard RAGE9 bump/normal sampler parameters.
+    pub fn normal_map(&self) -> Option<u64> {
+        self.texture_parameters
+            .iter()
+            .zip(&self.textures)
+            .find_map(|(&parameter, &hash)| {
+                (hash != 0 && matches!(parameter, 0x1e77_bf4c | 0xd7c3_8241)).then_some(hash)
+            })
     }
 }
 
@@ -657,10 +673,32 @@ fn geometry(r: &Res, at: usize, shader: u16, mesh: &mut Mesh, map_materials: boo
     }
 
     if map_materials {
-        let palette = mesh.materials.get(shader as usize).map(|m| m.map_palette.as_slice()).unwrap_or_default();
+        let material = mesh.materials.get(shader as usize);
+        let palette = material.map(|m| m.map_palette.as_slice()).unwrap_or_default();
+        let layered_terrain = material.is_some_and(|m| matches!(m.shader_hash, 0x360e_396b | 0x61e0_9df7));
+        if layered_terrain
+            && let Some((at, 0x26)) = slot(12)
+            && need(at, 4).is_ok()
+        {
+            mesh.terrain_weights.resize(base as usize, [0; 4]);
+            mesh.terrain_weights.extend((0..nverts).map(|i| {
+                r.u32(at + i * 4).unwrap().to_le_bytes()
+            }));
+        }
         let colors = slot(1).filter(|&(at, fmt)| fmt == 0x26 && need(at, 4).is_ok());
+        // Channel R of slot 1 carries baked natural (sky) ambient occlusion on standard
+        // world shaders; ignore all-zero streams so unbaked/special meshes never turn black.
+        let use_natural_ao = !layered_terrain
+            && colors.is_some_and(|(at, _)| (0..nverts).any(|i| r.b[at + 4 * i] > 0));
         mesh.world_tints.extend((0..nverts).map(|i| {
-            colors.and_then(|(at, _)| palette.get(r.b[at + 4 * i + 2] as usize)).copied().unwrap_or([255; 4])
+            let mut rgba = colors
+                .and_then(|(at, _)| palette.get(r.b[at + 4 * i + 2] as usize))
+                .copied()
+                .unwrap_or([255; 4]);
+            if use_natural_ao && let Some((at, _)) = colors {
+                rgba[3] = r.b[at + 4 * i];
+            }
+            rgba
         }));
     }
 

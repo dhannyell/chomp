@@ -278,6 +278,8 @@ pub struct Chomp {
     /// The entry whose export menu is open.
     export_menu: Option<u32>,
     glb_pieces: Vec<u32>,
+    map_fidelity: settings::Fidelity,
+    model_fidelity: settings::Fidelity,
     world: Option<world_ui::WorldView>,
     world_catalog: Option<Arc<world_catalog::WorldCatalog>>,
     world_catalog_loading: bool,
@@ -384,6 +386,8 @@ impl Chomp {
             export_menu: None,
             glb_pieces: Vec::new(),
             world: None,
+            map_fidelity: settings::fidelity("map_fidelity"),
+            model_fidelity: settings::fidelity("model_fidelity"),
             world_catalog: None,
             world_catalog_loading: false,
             world_cartography: None,
@@ -3752,6 +3756,31 @@ impl Chomp {
         cx.notify();
     }
 
+    fn fidelity_setting(&self, map: bool, t: &Theme, cx: &mut Context<Self>) -> Div {
+        let (key, label, current) = if map {
+            ("map_fidelity", tr("Map fidelity"), self.map_fidelity)
+        } else {
+            ("model_fidelity", tr("Model fidelity"), self.model_fidelity)
+        };
+        div().flex().items_center().gap(px(12.))
+            .child(div().flex_1().child(ui::display(t, label, 18.)))
+            .children((if map { &settings::Fidelity::MAP[..] } else { &settings::Fidelity::MODEL[..] }).iter().copied().enumerate().map(|(index, value)| {
+                ui::button(t, (key, index), value.label(), if value == current { Variant::Primary } else { Variant::Secondary })
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        if settings::set_fidelity(key, value).is_ok() {
+                            if map {
+                                this.map_fidelity = value;
+                                this.world = None;
+                            } else {
+                                this.model_fidelity = value;
+                                this.preview_for = None;
+                            }
+                        }
+                        cx.notify();
+                    }))
+            }))
+    }
+
     fn settings(&self, t: &Theme, cx: &mut Context<Self>) -> Div {
         let folder: SharedString = match (&self.indexing, &self.lib, &self.folder_error) {
             (Some(job), _, _) => job.dir.display().to_string().into(),
@@ -3767,6 +3796,10 @@ impl Chomp {
             .py(px(44.))
             .child(ui::section(t, tr("Settings")))
             .child(div().w(px(56.)).h(px(2.)).bg(t.accent).mt(px(12.)).mb(px(22.)))
+
+            .child(div().flex().flex_col().gap(px(12.)).mb(px(18.)).max_w(px(820.)).p(px(16.)).bg(t.bg_surface)
+                .rounded(px(4.)).border_1().border_color(t.border)
+                .child(self.fidelity_setting(false, t, cx)))
             .child(
                 div()
                     .flex()
@@ -4419,14 +4452,13 @@ fn hair_mesh(lib: &Library, grooms: &[u32]) -> Option<chomp_vfs::mesh::Mesh> {
     if guides == 0 {
         return None;
     }
-    let per_guide = (HAIR_STRANDS / guides).saturating_sub(1).min(40);
-    let groups: Vec<(Vec<groom::Strand>, [f32; 3])> = read
+    let groups: Vec<groom::Grown> = read
         .iter()
         .map(|g| {
             let roots: Vec<[f32; 3]> = g.strands.iter().filter_map(|s| s.points.first().copied()).collect();
             let centre = [0, 1, 2].map(|c| roots.iter().map(|p| p[c]).sum::<f32>() / roots.len().max(1) as f32);
-            let short = groom::Groom { strands: g.strands.iter().map(|s| s.resampled(HAIR_SEGMENTS)).collect() };
-            (groom::grow(&short, per_guide), centre)
+            // The budget shared by the grooms' guides.
+            groom::Grown { strands: groom::grow(g, HAIR_STRANDS * g.strands.len() / guides, HAIR_SEGMENTS), centre, triangles: g.triangles.clone() }
         })
         .collect();
     Some(groom::ribbons(&groups, HAIR_WIDTH, HAIR_COLOUR)).filter(|m| !m.indices.is_empty())
@@ -4564,11 +4596,20 @@ fn load_model(lib: &Library, a: &Asset) -> Result<(chomp_render::Model, Vec<Mode
 fn render_model(lib: &Library, m: chomp_vfs::mesh::Mesh) -> (chomp_render::Model, Vec<ModelTex>) {
     let ttdb = lib.ttdb.unopened();
     let mut decoded = HashMap::new();
+    let fidelity = settings::fidelity("model_fidelity");
+    let side = model_texture_side(fidelity);
     // A material without a colour texture takes its tint, as a plain picture.
     let textures = m
         .materials
         .iter()
-        .map(|mat| color_texture(lib, &ttdb, &mat.textures, &mut decoded).or_else(|| mat.tint.map(|[r, g, b]| Arc::new(chomp_render::Image { width: 1, height: 1, rgba: vec![r, g, b, 255] }))))
+        .map(|mat| {
+            preview_color_texture(lib, &ttdb, mat, &mut decoded, side)
+                .or_else(|| mat.tint.map(|[r, g, b]| Arc::new(chomp_render::Image {
+                    width: 1,
+                    height: 1,
+                    rgba: vec![r, g, b, 255],
+                })))
+        })
         .collect();
     let mut used: Vec<ModelTex> = Vec::new();
     for &h in m.materials.iter().flat_map(|mat| mat.textures.iter()) {
@@ -4582,7 +4623,14 @@ fn render_model(lib: &Library, m: chomp_vfs::mesh::Mesh) -> (chomp_render::Model
     }
     // Color textures first, the biggest first.
     used.sort_by_key(|t| (!t.color, std::cmp::Reverse(t.width as u64 * t.height as u64)));
-    let model = chomp_render::Model { positions: m.positions, normals: m.normals, uvs: m.uvs, indices: m.indices, parts: m.parts.iter().map(|p| (p.start, p.count, p.shader)).collect(), textures };
+    let normal_maps = if fidelity == settings::Fidelity::High
+        || std::env::var_os("CHOMP_EXPERIMENTAL_MODEL_NORMALS").is_some()
+    {
+        preview_normal_maps(&ttdb, &m.materials)
+    } else {
+        Vec::new()
+    };
+    let model = chomp_render::Model { normal_maps, positions: m.positions, normals: m.normals, uvs: m.uvs, indices: m.indices, parts: m.parts.iter().map(|p| (p.start, p.count, p.shader)).collect(), textures };
     (model, used)
 }
 
@@ -4593,14 +4641,41 @@ fn is_srgb(format: u32) -> bool {
 /// Largest side a model's texture is kept at.
 const MODEL_TEXTURE_SIDE: u32 = 2048;
 
+pub(crate) fn model_texture_side(fidelity: settings::Fidelity) -> u32 {
+    if fidelity == settings::Fidelity::Low { 512 } else { MODEL_TEXTURE_SIDE }
+}
+
+pub(crate) fn preview_color_texture(
+    lib: &Library,
+    ttdb: &chomp_vfs::ttdb::Database,
+    material: &chomp_vfs::mesh::Material,
+    decoded: &mut HashMap<u64, Option<Arc<chomp_render::Image>>>,
+    side: u32,
+) -> Option<Arc<chomp_render::Image>> {
+    material.base_color_slots.iter()
+        .filter_map(|&slot| material.textures.get(slot))
+        .find_map(|hash| color_texture_at_size(lib, ttdb, std::slice::from_ref(hash), decoded, side))
+        .or_else(|| color_texture_at_size(lib, ttdb, &material.textures, decoded, side))
+}
+
 /// A material's color texture: the first of its textures stored in sRGB.
 /// The others are normals and packed masks, not color; a material without
 /// one takes its color from elsewhere (its parameters).
-pub(crate) fn color_texture(
+fn color_texture(
     lib: &Library,
     ttdb: &chomp_vfs::ttdb::Database,
     slots: &[u64],
     decoded: &mut HashMap<u64, Option<Arc<chomp_render::Image>>>,
+) -> Option<Arc<chomp_render::Image>> {
+    color_texture_at_size(lib, ttdb, slots, decoded, MODEL_TEXTURE_SIDE)
+}
+
+fn color_texture_at_size(
+    lib: &Library,
+    ttdb: &chomp_vfs::ttdb::Database,
+    slots: &[u64],
+    decoded: &mut HashMap<u64, Option<Arc<chomp_render::Image>>>,
+    side: u32,
 ) -> Option<Arc<chomp_render::Image>> {
     let found: Vec<(u64, &chomp_vfs::ttdb::Store, usize)> = slots.iter().filter(|&&h| h != 0).filter_map(|&h| ttdb.find(h).map(|(s, i)| (h, s, i))).collect();
     let &(hash, store, i) = found.iter().find(|(_, s, i)| is_srgb(s.texture(*i).format))?;
@@ -4608,26 +4683,89 @@ pub(crate) fn color_texture(
         let picture = lib.mod_pictures.lock().unwrap().get(&hash).cloned();
         let t = store.texture(i);
         match picture.and_then(|p| mods::picture(&p, t.width, t.height).ok()) {
-            Some((rgba, _)) => Some(shrink(rgba, t.width, t.height)),
-            None => decode_model_texture(store, i),
+            Some((rgba, _)) => Some(shrink(rgba, t.width, t.height, side)),
+            None => decode_model_texture(store, i, side),
         }
         .map(Arc::new)
     }).clone()
 }
 
-fn decode_model_texture(store: &chomp_vfs::ttdb::Store, i: usize) -> Option<chomp_render::Image> {
+fn decode_model_texture(store: &chomp_vfs::ttdb::Store, i: usize, side: u32) -> Option<chomp_render::Image> {
     use chomp_vfs::texture;
     let t = store.texture(i);
     let codec = texture::Codec::of(t.format)?;
+    if t.width.max(t.height) > side {
+        for level in 1..u32::from(t.mips).min(32) {
+            let mip = texture::mip(&t, level);
+            if mip.width.max(mip.height) > side {
+                continue;
+            }
+            if let Some(rgba) = decode_texture_level(store, i, &t, codec, level, &mip, 32 << 20) {
+                return Some(chomp_render::Image { width: mip.width, height: mip.height, rgba });
+            }
+        }
+    }
     let layout = texture::Layout::tiled(&t, codec).ok()?;
     let pixels = store.pixels(i, 256 << 20).ok()?;
     let rgba = texture::picture(&pixels, &t, codec, &layout).ok()?;
-    Some(shrink(rgba, t.width, t.height))
+    Some(shrink(rgba, t.width, t.height, side))
+}
+
+fn preview_normal_maps(
+    ttdb: &chomp_vfs::ttdb::Database,
+    materials: &[chomp_vfs::mesh::Material],
+) -> Vec<Option<Arc<chomp_render::Image>>> {
+    use chomp_vfs::texture;
+    const MAX_SIDE: u32 = 512;
+    let mut remaining = 16 << 20;
+    let mut images = HashMap::new();
+    materials.iter().map(|material| {
+        material.texture_parameters.iter().zip(&material.textures)
+            .filter(|&(&parameter, &hash)| hash != 0 && matches!(parameter, 0x1e77_bf4c | 0xd7c3_8241))
+            .find_map(|(_, &hash)| {
+                images.entry(hash).or_insert_with(|| {
+                    let (store, index) = ttdb.find(hash)?;
+                    let header = store.texture(index);
+                    if !matches!(header.format, 71 | 83 | 98) || header.width.max(header.height) <= 4 {
+                        return None;
+                    }
+                    let codec = texture::Codec::of(header.format)?;
+                    let level = (0..header.mips.min(32)).find(|&level| header.width.max(header.height) >> level <= MAX_SIDE)?;
+                    let mip = texture::mip(&header, level);
+                    let bytes = mip.width as usize * mip.height as usize * 4;
+                    if bytes > remaining {
+                        return None;
+                    }
+                    let rgba = decode_texture_level(store, index, &header, codec, level, &mip, 4 << 20)?;
+                    remaining -= bytes;
+                    Some(Arc::new(chomp_render::Image { width: mip.width, height: mip.height, rgba }))
+                }).clone()
+            })
+    }).collect()
+}
+
+fn decode_texture_level(
+    store: &chomp_vfs::ttdb::Store,
+    index: usize,
+    header: &chomp_vfs::texture::Texture,
+    codec: chomp_vfs::texture::Codec,
+    level: u32,
+    mip: &chomp_vfs::texture::Texture,
+    byte_limit: usize,
+) -> Option<Vec<u8>> {
+    use chomp_vfs::texture;
+    let layout = texture::Layout::level(header, codec, level).ok()?;
+    let bytes = layout.data_end()?;
+    if bytes > byte_limit {
+        return None;
+    }
+    let pixels = store.pixels_prefix(index, bytes as u64).ok()?;
+    texture::picture(&pixels, mip, codec, &layout).ok()
 }
 
 /// Halves a picture (box filter) until it fits [`MODEL_TEXTURE_SIDE`], to bound memory.
-fn shrink(mut rgba: Vec<u8>, mut w: u32, mut h: u32) -> chomp_render::Image {
-    while w.max(h) > MODEL_TEXTURE_SIDE && w > 1 && h > 1 {
+fn shrink(mut rgba: Vec<u8>, mut w: u32, mut h: u32, side: u32) -> chomp_render::Image {
+    while w.max(h) > side && w > 1 && h > 1 {
         (rgba, w, h) = chomp_vfs::texture::halve(&rgba, w, h);
     }
     chomp_render::Image { width: w, height: h, rgba }

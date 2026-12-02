@@ -336,6 +336,14 @@ impl Layout {
 
     pub fn byte_len(&self) -> usize { self.layer_bytes }
 
+    /// End of the last used element, excluding padding after this mip.
+    pub fn data_end(&self) -> Option<usize> {
+        // Tile order and the interleaved bits within a tile both increase
+        // along either axis, so the lower-right element has the highest offset.
+        let last = self.address(self.cols.checked_sub(1)?, self.rows.checked_sub(1)?);
+        last.checked_add(self.element_bytes as usize)
+    }
+
     /// Byte offset of element (x, y) of the mip in the pixel data.
     pub fn address(&self, x: u32, y: u32) -> usize {
         match &self.kind {
@@ -362,6 +370,51 @@ impl Layout {
 pub fn normal_blue(r: u8, g: u8) -> u8 {
     let (x, y) = (r as f32 / 127.5 - 1., g as f32 / 127.5 - 1.);
     ((1. - x * x - y * y).max(0.).sqrt() * 127.5 + 127.5) as u8
+}
+
+/// Raw detiled elements of one mip level, in row-major order (`cols * rows * element_bytes`).
+/// For block-compressed textures (BC1–BC7) this yields GPU-ready compressed blocks directly.
+pub fn detile_raw(pixels: &[u8], layout: &Layout) -> Result<Vec<u8>, String> {
+    let eb = layout.element_bytes as usize;
+    let cols = layout.cols as usize;
+    let rows = layout.rows as usize;
+    let mut out = vec![0u8; cols.checked_mul(rows).and_then(|n| n.checked_mul(eb)).ok_or("texture size overflow")?];
+    for y in 0..layout.rows {
+        let row_dst = y as usize * cols * eb;
+        for x in 0..layout.cols {
+            let a = layout.address(x, y);
+            let src = pixels.get(a..a + eb).ok_or_else(|| "truncated pixel data".to_string())?;
+            let dst = row_dst + x as usize * eb;
+            out[dst..dst + eb].copy_from_slice(src);
+        }
+    }
+    Ok(out)
+}
+
+/// Raw detiled mip chain from `start_level` down to the smallest mip in `t`.
+/// Each entry is `(mip_width, mip_height, detiled_bytes)`.
+pub fn detile_mip_chain(
+    pixels: &[u8],
+    t: &Texture,
+    c: Codec,
+    start_level: u32,
+) -> Result<Vec<(u32, u32, Vec<u8>)>, String> {
+    let mips = t.mips.max(1);
+    if start_level >= mips {
+        return Err("mip level out of range".into());
+    }
+    let mut chain = Vec::with_capacity((mips - start_level) as usize);
+    for level in start_level..mips {
+        let layout = Layout::level(t, c, level)?;
+        let bytes = detile_raw(pixels, &layout)?;
+        let w = (t.width >> level).max(1);
+        let h = (t.height >> level).max(1);
+        chain.push((w, h, bytes));
+        if w == 1 && h == 1 {
+            break;
+        }
+    }
+    Ok(chain)
 }
 
 /// Mip 0 as RGBA (8 bits a channel), `width` × `height`.
@@ -566,6 +619,22 @@ mod tests {
                         assert!(taken.insert(l.address(x, y)), "{w}×{h} mode {swizzle} mip {level} ({x}, {y})");
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn mip_prefix_ends_at_the_max_element_offset() {
+        for (w, h, mips, swizzle) in [(68, 513, 5, 5), (256, 256, 9, 5), (1024, 512, 11, 9), (97, 65, 7, 0)] {
+            let texture = tex(w, h, mips, swizzle);
+            for level in 0..mips {
+                let layout = Layout::level(&texture, Codec::Bc3, level).unwrap();
+                let max = (0..layout.rows)
+                    .flat_map(|y| (0..layout.cols).map(move |x| (x, y)))
+                    .map(|(x, y)| layout.address(x, y))
+                    .max()
+                    .unwrap();
+                assert_eq!(layout.data_end(), Some(max + 16), "mode {swizzle} mip {level}");
             }
         }
     }

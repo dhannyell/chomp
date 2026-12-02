@@ -1,9 +1,9 @@
 use super::world_cartography::{CartographyDetail, DetailView};
-use super::world_catalog::{WorldCatalog, navigable, terrain_path};
+use super::world_catalog::{CatalogInterior, WorldCatalog, navigable, terrain_path};
 use super::*;
 use chomp_render::{
-    Model, Shading, View, Viewer, WorldDraw, WorldGeometry, WorldInstances, WorldSurface,
-    WorldTransform, WorldUpload,
+    BcFormat, Shading, View, Viewer, WorldDraw, WorldGeometry, WorldInstances, WorldSurface,
+    WorldTexture, WorldTextureData, WorldTransform, WorldUpload,
 };
 use glam::{Quat, Vec2, Vec3, Vec4};
 use std::collections::{HashSet, VecDeque};
@@ -21,8 +21,29 @@ const RESIDENT_TILES: usize = 12;
 const DISTANT_TILES: usize = 24;
 const TILE_VERTICES: usize = 1_050_000;
 const TILE_INDICES: usize = 3_500_000;
-const TILE_INSTANCES: usize = 75_000;
-const TILE_GRASS_INSTANCES: usize = 24_000;
+const TILE_INSTANCES: usize = 140_000;
+const TILE_GRASS_INSTANCES: usize = 80_000;
+
+/// High bit marking GPU tile IDs reserved for on-demand MLO interiors.
+const INTERIOR_TILE_BIT: u64 = 1u64 << 63;
+const INTERIOR_LOAD_DISTANCE: f32 = 32.;
+const INTERIOR_HUD_DISTANCE: f32 = 40.;
+const INTERIOR_EVICT_DISTANCE: f32 = 48.;
+const MAX_ACTIVE_INTERIORS: usize = 3;
+
+fn interior_tile_id(index: usize) -> u64 {
+    INTERIOR_TILE_BIT | (index as u64)
+}
+
+struct WorldMeshBuf {
+    positions: Vec<[f32; 3]>,
+    normals: Vec<[f32; 3]>,
+    uvs: Vec<[f32; 2]>,
+    indices: Vec<u32>,
+    parts: Vec<(u32, u32, u16)>,
+    textures: Vec<Option<Arc<WorldTexture>>>,
+    normal_maps: Vec<Option<Arc<WorldTexture>>>,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct TileKey(i32, i32);
@@ -44,7 +65,9 @@ impl TileKey {
     }
 
     fn id(self) -> u64 {
-        (u64::from(self.0 as u32) << 32) | u64::from(self.1 as u32)
+        // Bias X into 31 unsigned bits so bit 63 is always 0 and never collides with INTERIOR_TILE_BIT.
+        let x = ((i64::from(self.0) + (1i64 << 30)) as u64) & 0x7fff_ffff;
+        (x << 32) | u64::from(self.1 as u32)
     }
 }
 
@@ -113,6 +136,21 @@ struct RegionTextures {
     surfaces: Vec<TextureSurface>,
     sources: HashMap<u16, WorldTextureSource>,
     database: Arc<chomp_vfs::ttdb::Database>,
+    #[cfg(test)]
+    material_trace: Vec<String>,
+    #[cfg(test)]
+    probe_materials: std::collections::BTreeMap<usize, MaterialProbe>,
+}
+
+#[cfg(test)]
+struct MaterialProbe {
+    material: u16,
+    shader: u32,
+    slot: u16,
+    uv: usize,
+    surface: WorldSurface,
+    candidates: Vec<(u32, u64)>,
+    selected: Option<u64>,
 }
 
 struct TextureSurface {
@@ -136,32 +174,150 @@ struct WorldTextureSource {
 struct WorldMaterials<'a> {
     aliases: Option<&'a HashMap<u64, u64>>,
     base_side: u32,
+    terrain_side: u32,
+    normal_side: u32,
     byte_limit: usize,
+    normal_byte_limit: usize,
+    material_limit: usize,
+    terrain_blend: Option<HashMap<[u64; 5], Option<u16>>>,
+    terrain_lookup: Option<(u64, chomp_render::Image)>,
+    terrain_dpm_blend: bool,
+    terrain_gpu: bool,
+    terrain_lookup_side: u32,
+    terrain_layers: HashMap<u16, [Arc<WorldTexture>; 4]>,
+    terrain_images: HashMap<(u64, u32), Arc<WorldTexture>>,
+    normal_cache: HashMap<u64, Option<Arc<WorldTexture>>>,
     detail_limit: usize,
     database: Arc<chomp_vfs::ttdb::Database>,
     textures: HashMap<WorldTextureSource, Option<u16>>,
     shaders: HashMap<(ModelRef, u16), (u16, usize)>,
     bytes: usize,
+    normal_bytes: usize,
     extra_bytes: usize,
     sources: HashMap<u16, WorldTextureSource>,
+    #[cfg(test)]
+    chosen: HashMap<u16, (WorldTextureSource, u32)>,
 }
 
 impl WorldMaterials<'_> {
+    fn load_normal_map(&mut self, descriptor: &chomp_vfs::mesh::Material) -> Option<Arc<WorldTexture>> {
+        if self.normal_side == 0 || self.normal_bytes >= self.normal_byte_limit {
+            return None;
+        }
+        let mut hash = descriptor.normal_map()?;
+        if let Some(alias) = self.aliases.and_then(|aliases| aliases.get(&hash)) {
+            hash = *alias;
+        }
+        if let Some(cached) = self.normal_cache.get(&hash) {
+            return cached.clone();
+        }
+        let loaded = (|| {
+            let (store, index) = self.database.find(hash)?;
+            let (tex, _) = world_texture_gpu(hash, store, index, self.normal_side, WorldTextureKind::Color)?;
+            let sz = tex.byte_len();
+            if self.normal_bytes.saturating_add(sz) > self.normal_byte_limit {
+                return None;
+            }
+            self.normal_bytes += sz;
+            Some(Arc::new(tex))
+        })();
+        self.normal_cache.insert(hash, loaded.clone());
+        loaded
+    }
+
     fn material(
         &mut self,
-        mesh: &mut Model,
+        mesh: &mut WorldMeshBuf,
         id: ModelRef,
         shader: u16,
         descriptor: Option<&chomp_vfs::mesh::Material>,
-        large_surface: bool,
+        detail_side: Option<u32>,
         advert_face: bool,
         default_material: u16,
     ) -> (u16, usize) {
-        *self.shaders.entry((id, shader)).or_insert_with(|| {
+        if let Some(&cached) = self.shaders.get(&(id, shader)) {
+            return cached;
+        }
+        let result = (|| {
             let fallback = (default_material, 0);
             let Some(descriptor) = descriptor else {
                 return fallback;
             };
+            if (descriptor.shader_hash == 0x360e_396b
+                || (self.terrain_dpm_blend && descriptor.shader_hash == 0x61e0_9df7))
+                && self.terrain_blend.is_some()
+                && let Some(hashes) = terrain_layer_hashes(descriptor)
+            {
+                let hashes = hashes.map(|hash| self.aliases.and_then(|aliases| aliases.get(&hash)).copied().unwrap_or(hash));
+                let cached = self.terrain_blend.as_ref().unwrap().get(&hashes).copied();
+                let material = if let Some(hit) = cached {
+                    hit
+                } else {
+                    let created = (|| {
+                        let side = if self.terrain_gpu {
+                            self.terrain_side
+                        } else {
+                            self.base_side.min(128)
+                        };
+                        if mesh.textures.len() >= self.material_limit {
+                            return None;
+                        }
+                        if self.terrain_gpu {
+                            let mut new = HashMap::new();
+                            let mut used = self.bytes;
+                            let mut images = Vec::with_capacity(5);
+                            for (i, hash) in hashes.into_iter().enumerate() {
+                                let limit = if i == 4 { self.terrain_lookup_side } else { side };
+                                let key = (hash, limit);
+                                let image = if let Some(picture) = self.terrain_images.get(&key).or_else(|| new.get(&key)) {
+                                    picture.clone()
+                                } else {
+                                    let (store, index) = self.database.find(hash)?;
+                                    let (picture, _) = world_texture_gpu(hash, store, index, limit, WorldTextureKind::Color)?;
+                                    used += picture.byte_len();
+                                    if used > self.byte_limit {
+                                        return None;
+                                    }
+                                    let picture = Arc::new(picture);
+                                    new.insert(key, picture.clone());
+                                    picture
+                                };
+                                images.push(image);
+                            }
+                            let [base, layer1, layer2, layer3, lookup] = <[_; 5]>::try_from(images).ok()?;
+                            let slot = mesh.textures.len() as u16;
+                            self.bytes = used;
+                            self.terrain_images.extend(new);
+                            self.terrain_layers.insert(slot, [layer1, layer2, layer3, lookup]);
+                            mesh.textures.push(Some(base));
+                            mesh.normal_maps.resize(mesh.textures.len(), None);
+                            return Some(slot);
+                        }
+                        let bytes = (side * side * 4) as usize;
+                        if self.byte_limit.saturating_sub(self.bytes) < bytes {
+                            return None;
+                        }
+                        let lookup = hashes[4];
+                        if self.terrain_lookup.as_ref().is_none_or(|(hash, _)| *hash != lookup) {
+                            let (store, index) = self.database.find(lookup)?;
+                            let (image, _) = world_texture(store, index, 2048, WorldTextureKind::Color)?;
+                            self.terrain_lookup = Some((lookup, image));
+                        }
+                        let (_, mask) = self.terrain_lookup.as_ref()?;
+                        let image = blend_terrain_layers(&self.database, hashes, mask, side)?;
+                        let slot = mesh.textures.len() as u16;
+                        self.bytes += bytes;
+                        mesh.textures.push(Some(Arc::new(WorldTexture::from_image(image))));
+                        mesh.normal_maps.resize(mesh.textures.len(), None);
+                        Some(slot)
+                    })();
+                    self.terrain_blend.as_mut().unwrap().insert(hashes, created);
+                    created
+                };
+                if let Some(material) = material {
+                    return (material, 0);
+                }
+            }
             let slots = if descriptor.base_color_slots.is_empty() {
                 &descriptor.textures[..]
             } else {
@@ -219,80 +375,166 @@ impl WorldMaterials<'_> {
                 if let Some(alias) = self.aliases.and_then(|aliases| aliases.get(&source.hash)) {
                     source.hash = *alias;
                 }
-                let number = *self.textures.entry(source).or_insert_with(|| {
-                    let room = self.byte_limit.saturating_sub(self.bytes);
-                    if room < 256 || mesh.textures.len() >= 4096 {
-                        return None;
-                    }
-                    let (store, index) = self.database.find(source.hash)?;
-                    let t = store.texture(index);
-                    let assigned_color = !descriptor.base_color_slots.is_empty() || advert_face;
-                    let format_supported = match source.kind {
-                        WorldTextureKind::Color => {
-                            is_srgb(t.format)
-                                || (assigned_color
-                                    && matches!(
-                                        t.format,
-                                        28 | 71 | 74 | 75 | 77 | 87 | 88 | 91 | 93 | 98
-                                    ))
+                let cached = self.textures.get(&source).copied();
+                let number = if let Some(hit) = cached {
+                    hit
+                } else {
+                    let created = (|| {
+                        let room = self.byte_limit.saturating_sub(self.bytes);
+                        if room < 256 || mesh.textures.len() >= self.material_limit {
+                            return None;
                         }
-                        WorldTextureKind::Glyph => matches!(t.format, 28 | 29),
-                    };
-                    if !format_supported {
-                        return None;
-                    }
-                    let mut side = self.base_side;
-                    while side > 8 && (side * side * 4) as usize > room {
-                        side /= 2;
-                    }
-                    let detail = self.base_side >= 64
-                        && side == self.base_side
-                        && (large_surface || source.kind == WorldTextureKind::Glyph)
-                        && self.extra_bytes + 256 * 256 * 4 <= self.detail_limit;
-                    let picture = detail
-                        .then(|| world_texture(store, index, LARGE_TEXTURE_SIDE, source.kind))
-                        .flatten()
-                        .or_else(|| world_texture(store, index, side, source.kind))?;
-                    let number = mesh.textures.len() as u16;
-                    let mut base = (picture.width, picture.height);
-                    while base.0.max(base.1) > side {
-                        base = ((base.0 / 2).max(1), (base.1 / 2).max(1));
-                    }
-                    let base_bytes = (base.0 * base.1 * 4) as usize;
-                    if self.bytes + base_bytes > self.byte_limit {
-                        return None;
-                    }
-                    self.bytes += base_bytes;
-                    self.extra_bytes += picture.rgba.len() - base_bytes;
-                    if t.width.max(t.height) > picture.width.max(picture.height) {
-                        self.sources.insert(number, source);
-                    }
-                    mesh.textures.push(Some(Arc::new(picture)));
-                    Some(number)
-                });
+                        let (store, index) = self.database.find(source.hash)?;
+                        let t = store.texture(index);
+                        let assigned_color = !descriptor.base_color_slots.is_empty() || advert_face;
+                        let format_supported = match source.kind {
+                            WorldTextureKind::Color => {
+                                is_srgb(t.format)
+                                    || (assigned_color
+                                        && matches!(
+                                            t.format,
+                                            28 | 71 | 74 | 75 | 77 | 87 | 88 | 91 | 93 | 98
+                                        ))
+                            }
+                            WorldTextureKind::Glyph => matches!(t.format, 28 | 29),
+                        };
+                        if !format_supported {
+                            return None;
+                        }
+                        let mut side = self.base_side;
+                        if self.byte_limit != usize::MAX && self.bytes > self.byte_limit * 3 / 4 {
+                            side = side.min(64);
+                        }
+                        while side > 16 && (side * side) as usize > room {
+                            side /= 2;
+                        }
+                        let detail = detail_side.or_else(|| {
+                            (self.base_side >= 64 && source.kind == WorldTextureKind::Glyph)
+                                .then_some(LARGE_TEXTURE_SIDE)
+                        }).filter(|&target| {
+                            side == self.base_side
+                                && self.extra_bytes + (target * target) as usize <= self.detail_limit
+                        });
+                        let (picture, _level) = detail
+                            .and_then(|target| world_texture_gpu(source.hash, store, index, target, source.kind))
+                            .or_else(|| world_texture_gpu(source.hash, store, index, side, source.kind))?;
+                        let number = mesh.textures.len() as u16;
+                        let pic_bytes = picture.byte_len();
+                        if self.bytes.saturating_add(pic_bytes) > self.byte_limit {
+                            let (small, level) = world_texture_gpu(source.hash, store, index, 64, source.kind)?;
+                            let small_bytes = small.byte_len();
+                            if self.bytes.saturating_add(small_bytes) > self.byte_limit {
+                                return None;
+                            }
+                            self.bytes += small_bytes;
+                            if t.width.max(t.height) > small.width.max(small.height) {
+                                self.sources.insert(number, source);
+                            }
+                            #[cfg(test)]
+                            self.chosen.insert(number, (source, level));
+                            mesh.textures.push(Some(Arc::new(small)));
+                            mesh.normal_maps.resize(mesh.textures.len(), None);
+                            return Some(number);
+                        }
+                        self.bytes += pic_bytes;
+                        if picture.width.max(picture.height) > side {
+                            self.extra_bytes += pic_bytes;
+                        }
+                        if t.width.max(t.height) > picture.width.max(picture.height) {
+                            self.sources.insert(number, source);
+                        }
+                        #[cfg(test)]
+                        self.chosen.insert(number, (source, _level));
+                        mesh.textures.push(Some(Arc::new(picture)));
+                        let nm = self.load_normal_map(descriptor);
+                        mesh.normal_maps.resize(mesh.textures.len(), None);
+                        mesh.normal_maps[number as usize] = nm;
+                        Some(number)
+                    })();
+                    self.textures.insert(source, created);
+                    created
+                };
                 if let Some(number) = number {
                     return (number, uv);
                 }
             }
             fallback
-        })
+        })();
+        self.shaders.insert((id, shader), result);
+        result
     }
 }
 
-const WORLD_TEXTURE_BYTES: usize = 160 << 20;
-const BASE_TEXTURE_SIDE: u32 = 128;
-const LARGE_TEXTURE_SIDE: u32 = 256;
-const BASE_EXTRA_BYTES: usize = 48 << 20;
-const NEAR_TEXTURE_SIDE: u32 = 512;
-const NEAR_TEXTURES: usize = 24;
-const NEAR_DISTANCE: f32 = 36.;
+fn terrain_layer_hashes(material: &chomp_vfs::mesh::Material) -> Option<[u64; 5]> {
+    let parameters = [0xce7b_968e, 0xd883_aa9e, 0x32b9_df09, 0x3d10_f3b7, 0xc075_f9b6];
+    let mut hashes = [0; 5];
+    for (hash, parameter) in hashes.iter_mut().zip(parameters) {
+        let slot = material.texture_parameters.iter().position(|&name| name == parameter)?;
+        *hash = *material.textures.get(slot)?;
+    }
+    Some(hashes)
+}
 
-fn world_texture(
+fn blend_terrain_layers(
+    database: &chomp_vfs::ttdb::Database,
+    [layer0, layer1, layer2, layer3, _]: [u64; 5],
+    mask: &chomp_render::Image,
+    side: u32,
+) -> Option<chomp_render::Image> {
+    let decode = |hash, limit| {
+        let (store, index) = database.find(hash)?;
+        world_texture(store, index, limit, WorldTextureKind::Color).map(|(image, _)| image)
+    };
+    let layers = [
+        decode(layer0, side)?,
+        decode(layer1, side)?,
+        decode(layer2, side)?,
+        decode(layer3, side)?,
+    ];
+    let sample = |image: &chomp_render::Image, x: u32, y: u32| {
+        let index = ((y * image.height / side) * image.width + x * image.width / side) as usize * 4;
+        <[u8; 4]>::try_from(&image.rgba[index..index + 4]).unwrap()
+    };
+    let mut rgba = Vec::with_capacity((side * side * 4) as usize);
+    for y in 0..side {
+        for x in 0..side {
+            let [r, g, b, _] = sample(mask, x, y);
+            // Experimental mapping of the lookup channels to the three secondary layers.
+            let sum = u32::from(r) + u32::from(g) + u32::from(b);
+            let weights = [255u32.saturating_sub(sum), r.into(), g.into(), b.into()];
+            let total = sum.max(255);
+            let colors = layers.each_ref().map(|layer| sample(layer, x, y));
+            for channel in 0..3 {
+                let color: u32 = colors.iter().zip(weights)
+                    .map(|(pixel, weight)| u32::from(pixel[channel]) * weight)
+                    .sum();
+                rgba.push(((color + total / 2) / total) as u8);
+            }
+            rgba.push(255);
+        }
+    }
+    Some(chomp_render::Image { width: side, height: side, rgba })
+}
+
+const WORLD_TEXTURE_BYTES: usize = 160 << 20;
+const TILE_TEXTURE_BYTES: usize = 64 << 20;
+const TILE_PROP_TEXTURE_RESERVE: usize = 12 << 20;
+const BASE_TEXTURE_SIDE: u32 = 128;
+const FAR_GROUND_TEXTURE_SIDE: u32 = 64;
+const FAR_GROUND_TEXTURE_BYTES: usize = 512 << 10;
+const LARGE_TEXTURE_SIDE: u32 = 512;
+const BASE_EXTRA_BYTES: usize = 48 << 20;
+const NEAR_TEXTURE_SIDE: u32 = 1024;
+const NEAR_TEXTURES: usize = 64;
+const NEAR_DISTANCE: f32 = 42.;
+
+fn world_texture_gpu(
+    hash: u64,
     store: &chomp_vfs::ttdb::Store,
     index: usize,
     limit: u32,
     kind: WorldTextureKind,
-) -> Option<chomp_render::Image> {
+) -> Option<(WorldTexture, u32)> {
     use chomp_vfs::texture;
     let header = store.texture(index);
     let codec = texture::Codec::of(header.format)?;
@@ -304,8 +546,88 @@ fn world_texture(
             (largest_side.checked_shr(mips - 1).unwrap_or(0) <= NEAR_TEXTURE_SIDE)
                 .then_some(mips - 1)
         })?;
-    (first..mips)
-        .find_map(|level| decode_world_mip(store, index, limit, kind, &header, codec, level))
+    if kind == WorldTextureKind::Color {
+        let bc_format = match codec {
+            texture::Codec::Bc1 => Some(BcFormat::Bc1),
+            texture::Codec::Bc3 => Some(BcFormat::Bc3),
+            texture::Codec::Bc4 => Some(BcFormat::Bc4),
+            texture::Codec::Bc5 => Some(BcFormat::Bc5),
+            texture::Codec::Bc7 => Some(BcFormat::Bc7),
+            _ => None,
+        };
+        if let Some(format) = bc_format {
+            for level in first..mips {
+                let mip = texture::mip(&header, level);
+                if mip.width.max(mip.height) <= 4
+                    || mip.width < 4
+                    || mip.height < 4
+                    || mip.width % 4 != 0
+                    || mip.height % 4 != 0
+                {
+                    continue;
+                }
+                if mip.width.max(mip.height) > limit.max(4) {
+                    continue;
+                }
+                let Ok(layout) = texture::Layout::level(&header, codec, level) else {
+                    continue;
+                };
+                let Some(end) = layout.data_end() else {
+                    continue;
+                };
+                if end > (16 << 20) {
+                    continue;
+                }
+                let Ok(raw) = store.pixels_prefix(index, end as u64) else {
+                    continue;
+                };
+                if let Ok(chain) = texture::detile_mip_chain(&raw, &header, codec, level) {
+                    return Some((
+                        WorldTexture {
+                            key: hash,
+                            width: mip.width,
+                            height: mip.height,
+                            data: WorldTextureData::Bc { format, mips: chain },
+                        },
+                        level,
+                    ));
+                }
+            }
+        }
+    }
+    let (img, level) = world_texture(store, index, limit, kind)?;
+    Some((
+        WorldTexture {
+            key: hash,
+            width: img.width,
+            height: img.height,
+            data: WorldTextureData::Rgba(img.rgba),
+        },
+        level,
+    ))
+}
+
+fn world_texture(
+    store: &chomp_vfs::ttdb::Store,
+    index: usize,
+    limit: u32,
+    kind: WorldTextureKind,
+) -> Option<(chomp_render::Image, u32)> {
+    use chomp_vfs::texture;
+    let header = store.texture(index);
+    let codec = texture::Codec::of(header.format)?;
+    let largest_side = header.width.max(header.height);
+    let mips = header.mips.max(1);
+    let first = (0..mips)
+        .find(|&level| largest_side.checked_shr(level).unwrap_or(0) <= limit)
+        .or_else(|| {
+            (largest_side.checked_shr(mips - 1).unwrap_or(0) <= NEAR_TEXTURE_SIDE)
+                .then_some(mips - 1)
+        })?;
+    (first..mips).find_map(|level| {
+        decode_world_mip(store, index, limit, kind, &header, codec, level)
+            .map(|image| (image, level))
+    })
 }
 
 fn decode_world_mip(
@@ -319,17 +641,7 @@ fn decode_world_mip(
 ) -> Option<chomp_render::Image> {
     use chomp_vfs::texture;
     let mip = texture::mip(header, level);
-    let layout = texture::Layout::level(header, codec, level).ok()?;
-    let last = (0..layout.rows)
-        .flat_map(|y| (0..layout.cols).map(move |x| (x, y)))
-        .map(|(x, y)| layout.address(x, y))
-        .max()?;
-    let bytes = last.checked_add(layout.element_bytes as usize)?;
-    if bytes > 12 << 20 {
-        return None;
-    }
-    let pixels = store.pixels_prefix(index, bytes as u64).ok()?;
-    let rgba = texture::picture(&pixels, &mip, codec, &layout).ok()?;
+    let rgba = super::decode_texture_level(store, index, header, codec, level, &mip, 12 << 20)?;
     let mut width = mip.width;
     let mut height = mip.height;
     while width.max(height) > limit {
@@ -372,6 +684,79 @@ fn xy_distance_squared(center: Vec3, position: [f32; 3]) -> f32 {
     (Vec3::from(position) - center).truncate().length_squared()
 }
 
+fn structure_model(asset: &Asset) -> bool {
+    asset.name.contains("_structure") || asset.name.contains("_build_")
+        || asset.name.contains("_building_")
+}
+
+fn ground_model(asset: &Asset) -> bool {
+    terrain_path(&asset.dir) || asset.name.contains("road") || asset.name.contains("_rd_")
+}
+
+fn simplify_distant_ground(mesh: &mut chomp_vfs::mesh::Mesh) {
+    use meshopt::{SimplifyOptions, VertexDataAdapter};
+
+    let vertex_count = mesh.positions.len();
+    let vertices = VertexDataAdapter::new(meshopt::typed_to_bytes(&mesh.positions), 12, 0)
+        .expect("packed float3 positions");
+    let mut indices = Vec::with_capacity(mesh.indices.len());
+    for part in &mut mesh.parts {
+        let start = part.start as usize;
+        let input = &mesh.indices[start..start + part.count as usize];
+        part.start = indices.len() as u32;
+        let solid = mesh.materials.get(part.shader as usize)
+            .is_some_and(|material| material.render_bucket & (4 | 8) == 0);
+        if solid && input.len() > 96 {
+            let output = meshopt::simplify(
+                input, &vertices, input.len() / 6 * 3, 0.015,
+                SimplifyOptions::LockBorder | SimplifyOptions::Sparse, None,
+            );
+            indices.extend(if output.is_empty() { input } else { &output });
+        } else {
+            indices.extend_from_slice(input);
+        }
+        part.count = indices.len() as u32 - part.start;
+    }
+    if indices.len() == mesh.indices.len() {
+        return;
+    }
+
+    let mut used = vec![false; vertex_count];
+    for &index in &indices {
+        used[index as usize] = true;
+    }
+    let mut next = 0;
+    let remap: Vec<_> = used.iter().map(|&keep| {
+        let mapped = next;
+        next += u32::from(keep);
+        mapped
+    }).collect();
+    for index in &mut indices {
+        *index = remap[*index as usize];
+    }
+    mesh.indices = indices;
+
+    fn retain_used<T>(values: &mut Vec<T>, used: &[bool]) {
+        let mut i = 0;
+        values.retain(|_| {
+            let keep = used[i];
+            i += 1;
+            keep
+        });
+    }
+    retain_used(&mut mesh.positions, &used);
+    retain_used(&mut mesh.normals, &used);
+    retain_used(&mut mesh.uvs, &used);
+    retain_used(&mut mesh.world_tints, &used);
+    retain_used(&mut mesh.terrain_weights, &used);
+    retain_used(&mut mesh.joints, &used);
+    retain_used(&mut mesh.weights, &used);
+    retain_used(&mut mesh.regions, &used);
+    for uv in &mut mesh.uv_sets {
+        retain_used(uv, &used);
+    }
+}
+
 fn terrain_area(a: &Asset) -> &str {
     a.dir
         .rsplit_once('/')
@@ -396,14 +781,24 @@ fn read_world_area(
     progress: &AtomicU8,
 ) -> Result<(Region, WorldUpload), String> {
     let far = tile.is_some_and(|(_, detail)| detail == TileDetail::Far);
-    let (max_vertices, max_indices, max_instances) = if far {
-        (72_000, 260_000, 3_600)
+    let fidelity = settings::fidelity("map_fidelity");
+    let complete = fidelity == settings::Fidelity::Complete;
+    let (max_vertices, max_indices, max_instances) = if complete {
+        (usize::MAX, usize::MAX, usize::MAX)
+    } else if far {
+        (100_000, 360_000, 3_600)
     } else if tile.is_some() {
         (TILE_VERTICES, TILE_INDICES, TILE_INSTANCES)
     } else {
         (MAX_VERTICES, MAX_INDICES, MAX_INSTANCES)
     };
-    let valid_map = |a: &Asset| is_map(a) && a.stored <= 4 << 20 && a.size <= 4 << 20;
+    #[cfg(test)]
+    let (max_vertices, max_indices) = if !far && std::env::var_os("CHOMP_TEST_LARGE_MAP_BUDGET").is_some() {
+        (max_vertices.saturating_mul(2), max_indices.saturating_mul(2))
+    } else {
+        (max_vertices, max_indices)
+    };
+    let valid_map = |a: &Asset| is_map(a) && (complete || (a.stored <= 4 << 20 && a.size <= 4 << 20));
     let read = |a: &Asset| {
         chomp_vfs::world_map::placements(&decoded_resource(lib, a).ok()?, a.size as usize)
     };
@@ -457,7 +852,7 @@ fn read_world_area(
             a.size as usize,
             center.to_array(),
             radius,
-            !far,
+            !far || complete,
         )
     };
     let mut poses = Vec::new();
@@ -468,7 +863,7 @@ fn read_world_area(
         let has_detail = entries.iter().any(detailed);
         let before = poses.len();
         for p in entries {
-            if far && p.kind == chomp_vfs::world_map::PlacementKind::Grass {
+            if far && !complete && p.kind == chomp_vfs::world_map::PlacementKind::Grass {
                 continue;
             }
             let distance = xy_distance_squared(center, p.position);
@@ -575,6 +970,8 @@ fn read_world_area(
             add_cell(cell, entries, false);
         }
     }
+    // MLO interior instances are streamed on demand via WorldCatalog::interiors.
+    poses.retain(|(_, _, p)| p.kind != chomp_vfs::world_map::PlacementKind::Interior);
     progress.store(23, Ordering::Relaxed);
     poses.sort_by(|(a, _, _), (b, _, _)| a.total_cmp(b));
     let total = poses.len();
@@ -612,7 +1009,8 @@ fn read_world_area(
         }
     }
 
-    let mut mesh = Model {
+    let mut mesh = WorldMeshBuf {
+        normal_maps: Vec::new(),
         positions: Vec::new(),
         normals: Vec::new(),
         uvs: Vec::new(),
@@ -621,36 +1019,102 @@ fn read_world_area(
         textures: Vec::new(),
     };
     mesh.textures.resize(MAP_COLORS, None);
+    mesh.normal_maps.resize(MAP_COLORS, None);
+    let high = fidelity.daylight();
+    let low = fidelity == settings::Fidelity::Low;
+    let tile_texture_bytes = if complete {
+        usize::MAX
+    } else if high {
+        128 << 20
+    } else if low {
+        24 << 20
+    } else {
+        TILE_TEXTURE_BYTES
+    };
     let mut materials = WorldMaterials {
+        terrain_blend: (high || (!far && !low) || (!far && std::env::var_os("CHOMP_EXPERIMENTAL_TERRAIN_BLEND").is_some()))
+            .then(HashMap::new),
+        terrain_lookup: None,
+        terrain_dpm_blend: high || (!far && !low) || std::env::var_os("CHOMP_EXPERIMENTAL_TERRAIN_DPM").is_some(),
+        terrain_gpu: high || (!far && !low) || std::env::var_os("CHOMP_EXPERIMENTAL_TERRAIN_GPU").is_some(),
+        terrain_lookup_side: if far { 128 } else { 2048 },
+        terrain_layers: HashMap::new(),
+        terrain_images: HashMap::new(),
+        normal_cache: HashMap::new(),
         aliases: stream.map(|(catalog, _)| &catalog.aliases),
         base_side: if far {
             32
-        } else if tile.is_some() {
+        } else if low {
             64
+        } else if complete {
+            512
+        } else if high {
+            256
+        } else if tile.is_some() {
+            128
         } else {
             BASE_TEXTURE_SIDE
+        },
+        terrain_side: if far {
+            64
+        } else if low {
+            128
+        } else if complete {
+            1024
+        } else if high {
+            512
+        } else {
+            256
+        },
+        normal_side: if far || low {
+            0
+        } else if complete {
+            512
+        } else if high {
+            256
+        } else {
+            128
         },
         database: stream.filter(|_| tile.is_some()).map_or_else(
             || Arc::new(lib.ttdb.unopened()),
             |(catalog, _)| catalog.textures.clone(),
         ),
-        byte_limit: if far {
+        material_limit: if complete { chomp_render::WORLD_BUILDING_MATERIAL as usize } else { 4096 },
+        byte_limit: if complete {
+            usize::MAX
+        } else if far {
             2 << 20
         } else if tile.is_some() {
-            14 << 20
+            tile_texture_bytes
         } else {
             WORLD_TEXTURE_BYTES
         },
-        detail_limit: if tile.is_some() {
-            4 << 20
+        normal_byte_limit: if complete {
+            usize::MAX
+        } else if far || low {
+            0
+        } else if high {
+            48 << 20
+        } else {
+            24 << 20
+        },
+        detail_limit: if complete {
+            usize::MAX
+        } else if far {
+            FAR_GROUND_TEXTURE_BYTES
+        } else if tile.is_some() {
+            if high { 24 << 20 } else { 12 << 20 }
         } else {
             BASE_EXTRA_BYTES
         },
         textures: HashMap::new(),
         shaders: HashMap::new(),
         bytes: 0,
+        normal_bytes: 0,
         extra_bytes: 0,
         sources: HashMap::new(),
+        #[cfg(test)]
+        chosen: HashMap::new(),
     };
     let missing: std::collections::HashSet<_> = poses
         .iter()
@@ -660,8 +1124,7 @@ fn read_world_area(
         .collect();
     let local_resource = |a: &Asset| {
         a.file == seed.file
-            && a.stored <= 64 << 20
-            && a.size <= 64 << 20
+            && (complete || (a.stored <= 64 << 20 && a.size <= 64 << 20))
             && (a.dir.starts_with(&district_prefix)
                 || terrain_sectors.contains(terrain_area(a))
                 || nearby_districts
@@ -712,8 +1175,7 @@ fn read_world_area(
         for (id, a) in lib.assets.iter().enumerate().filter(|(_, a)| {
             a.file == seed.file
                 && a.format.starts_with("resource 0x4 ")
-                && a.stored <= 64 << 20
-                && a.size <= 64 << 20
+                && (complete || (a.stored <= 64 << 20 && a.size <= 64 << 20))
                 && (a.dir.starts_with(&district_prefix)
                     || terrain_sectors.contains(terrain_area(a))
                     || nearby_districts
@@ -787,23 +1249,38 @@ fn read_world_area(
                 translation: (Vec3::from(placement.position) - center).to_array(),
                 rotation: Quat::from_array(placement.rotation).normalize().to_array(),
                 scale: placement.scale,
+                tint: placement.tint,
             },
         });
     }
     let mut models: Vec<_> = models.into_iter().collect();
+    #[cfg(test)]
+    let legacy_order = std::env::var_os("CHOMP_TEST_LEGACY_MAP_ORDER").is_some();
+    #[cfg(not(test))]
+    let legacy_order = false;
     models.sort_by(|(a, copies_a), (b, copies_b)| {
-        let rank = |id: &ModelRef| {
+        let rank = |id: &ModelRef, copies: &[MapCopy]| {
             let asset = &lib.assets[id.entry as usize];
-            let scenery = is_map(asset);
-            (signage_lod(&asset.name), far && !scenery)
+            let priority = if ground_model(asset) || (!far && legacy_order) {
+                0
+            } else if structure_model(asset) {
+                1
+            } else {
+                2
+            };
+            // Ground scatter shares the grass placement format with plants.
+            let debris = copies.iter().all(|copy| copy.grass)
+                && !asset.name.starts_with("veg_grass_");
+            (priority, debris, signage_lod(&asset.name))
         };
-        rank(a)
-            .cmp(&rank(b))
+        rank(a, copies_a)
+            .cmp(&rank(b, copies_b))
             .then_with(|| copies_a[0].distance.total_cmp(&copies_b[0].distance))
     });
     let mut instances = Vec::new();
     let mut texture_surfaces = Vec::new();
     let mut transforms = vec![WorldTransform::IDENTITY];
+    let mut terrain_vertices = Vec::new();
     let mut tints = Vec::new();
     let mut draws = Vec::new();
     let mut ground_count = 0;
@@ -811,6 +1288,12 @@ fn read_world_area(
     let mut unreadable = 0;
     let mut budget = 0;
     let mut overlays_without_texture = 0;
+    #[cfg(test)]
+    let mut material_trace = Vec::new();
+    #[cfg(test)]
+    let mut probe_materials = std::collections::BTreeMap::new();
+    #[cfg(test)]
+    let tracing_materials = std::env::var_os("CHOMP_WATKINS_OUTPUT").is_some();
     let mut sign_anchors = Vec::new();
     let mut grass_instances: usize = 0;
     let model_count = models.len().max(1);
@@ -837,7 +1320,7 @@ fn read_world_area(
             }
         }
         let mut grass_accepted = 0;
-        if tile.is_some() {
+        if tile.is_some() && !complete {
             let allowance = TILE_GRASS_INSTANCES.saturating_sub(grass_instances);
             let before = copies.len();
             copies.retain(|copy| {
@@ -863,8 +1346,20 @@ fn read_world_area(
             budget += copies.len();
             break;
         }
+        let ground = far && ground_model(item);
+        let (vertex_limit, index_limit) = if ground && !complete {
+            (80_000usize, 300_000usize)
+        } else {
+            (max_vertices, max_indices)
+        };
+        let available = vertex_limit.saturating_sub(mesh.positions.len());
+        let available_indices = index_limit.saturating_sub(mesh.indices.len());
+        if available < 3 || available_indices < 3 {
+            budget += copies.len();
+            continue;
+        }
         let geometry = || {
-            if item.stored > 64 << 20 || item.size > 64 << 20 {
+            if !complete && (item.stored > 64 << 20 || item.size > 64 << 20) {
                 return None;
             }
             let data = decoded_resource(lib, item).ok()?;
@@ -878,8 +1373,9 @@ fn read_world_area(
                 )
                 .ok();
             }
-            let available = max_vertices - mesh.positions.len();
-            let preferred = if far {
+            let preferred = if complete {
+                if far { 0 } else { usize::MAX }
+            } else if far {
                 280
             } else {
                 (available * 4 / (model_count - index)).max(2200)
@@ -890,17 +1386,20 @@ fn read_world_area(
                 fragment,
                 id.member,
                 preferred,
-                available,
-                max_indices - mesh.indices.len(),
+                if ground { available.saturating_mul(2) } else { available },
+                if ground { available_indices.saturating_mul(2) } else { available_indices },
             )
             .ok()
         };
-        let Some(part) = geometry() else {
+        let Some(mut part) = geometry() else {
             unreadable += copies.len();
             continue;
         };
-        if mesh.positions.len() + part.positions.len() > max_vertices
-            || mesh.indices.len() + part.indices.len() > max_indices
+        if ground && part.positions.len() > 1800 {
+            simplify_distant_ground(&mut part);
+        }
+        if mesh.positions.len() + part.positions.len() > vertex_limit
+            || mesh.indices.len() + part.indices.len() > index_limit
             || instances.len() + copies.len() > max_instances
         {
             budget += copies.len();
@@ -912,19 +1411,33 @@ fn read_world_area(
         );
         let local_center = (min + max) * 0.5;
         let half_size = (max - min) * 0.5;
-        let large_surface = half_size.length_squared() >= 16.;
+        #[cfg(test)]
+        if tracing_materials && grass_accepted > 100 && tile.is_some_and(|(key, _)| key == TileKey::at(Vec2::new(-6466., 3304.))) {
+            let sizes = copies.iter().filter(|copy| copy.grass).map(|copy| (max.z - min.z) * copy.transform.scale[2]);
+            let (lo, hi, total) = sizes.fold((f32::INFINITY, 0f32, 0f32), |(lo, hi, sum), value| (lo.min(value), hi.max(value), sum + value));
+            eprintln!("Grass {}: {grass_accepted} instances, local z range {min:?}..{max:?}, heights {lo:.3}..{hi:.3} mean {:.3} m", item.name, total / grass_accepted as f32);
+        }
+        let detail_side = if far {
+            (ground && !low).then_some(FAR_GROUND_TEXTURE_SIDE)
+        } else {
+            (!low && half_size.length_squared() >= 16.).then_some(LARGE_TEXTURE_SIDE)
+        };
         let default_material = if tile.is_none() {
             (id.entry % MAP_COLORS as u32) as u16
         } else if item.dir.contains("/vegetation/") || copies.iter().all(|copy| copy.grass) {
             chomp_render::WORLD_PLANT_MATERIAL
-        } else if item.name.contains("road")
-            || item.name.contains("_rd_")
-            || terrain_path(&item.dir)
-        {
+        } else if ground_model(item) {
             chomp_render::WORLD_ROAD_MATERIAL
         } else {
             chomp_render::WORLD_BUILDING_MATERIAL
         };
+        if tile.is_some() && !far && !legacy_order && !complete {
+            materials.byte_limit = if ground_model(item) || structure_model(item) {
+                tile_texture_bytes - TILE_PROP_TEXTURE_RESERVE
+            } else {
+                tile_texture_bytes
+            };
+        }
         let pieces: Vec<_> = part
             .parts
             .iter()
@@ -937,12 +1450,47 @@ fn read_world_area(
                     id,
                     piece.shader,
                     descriptor,
-                    large_surface,
+                    detail_side,
                     advert_face,
                     default_material,
                 );
+                let uv = if descriptor.is_some_and(|m| m.shader_hash == 0x360e_396b)
+                    && part.indices[piece.start as usize..(piece.start + piece.count) as usize]
+                        .iter()
+                        .any(|&i| part.uv_sets[1][i as usize] != [0., 0.])
+                {
+                    1
+                } else {
+                    uv
+                };
                 let bucket = descriptor.map_or(1, |m| m.render_bucket);
-                let surface = if bucket & 4 != 0 {
+                #[cfg(test)]
+                if tracing_materials {
+                    let indices = &part.indices[piece.start as usize..(piece.start + piece.count) as usize];
+                    let uv_values = if uv == 0 { &part.uvs } else { &part.uv_sets[uv] };
+                    let (lo, hi) = indices.iter().filter_map(|&i| uv_values.get(i as usize)).fold(
+                        (Vec2::splat(f32::INFINITY), Vec2::splat(f32::NEG_INFINITY)),
+                        |(lo, hi), &p| (lo.min(Vec2::from_array(p)), hi.max(Vec2::from_array(p))),
+                    );
+                    let source = materials.chosen.get(&material);
+                    let picture = mesh.textures.get(material as usize).and_then(Option::as_ref);
+                    let result = if picture.is_some() { "textured" } else if bucket & 4 != 0 { "dropped overlay" } else { "fallback tint" };
+                    let slots = descriptor.map(|d| d.textures.iter().enumerate().filter(|(_, h)| **h != 0)
+                        .map(|(i, h)| format!("{i}:{:08x}={h:016x}", d.texture_parameters.get(i).copied().unwrap_or(0)))
+                        .collect::<Vec<_>>().join(",")).unwrap_or_default();
+                    material_trace.push(format!(
+                        "{}\t{}\t{}\t{:08x}\t{bucket}\t{}\t{result}\t{material}\t{}\t{}\t{}\t{uv}\t{:.3},{:.3}\t{:.3},{:.3}\t{slots}",
+                        item.name, item.dir, piece.shader, descriptor.map_or(0, |d| d.shader_hash),
+                        copies.len(),
+                        source.map(|(s, _)| format!("{:016x}", s.hash)).unwrap_or_default(),
+                        source.map(|(_, level)| level.to_string()).unwrap_or_default(),
+                        picture.map(|p| format!("{}x{}", p.width, p.height)).unwrap_or_default(),
+                        lo.x, lo.y, hi.x, hi.y,
+                    ));
+                }
+                let surface = if descriptor.is_some_and(|m| m.is_cable()) {
+                    WorldSurface::Cable
+                } else if bucket & 4 != 0 {
                     if mesh
                         .textures
                         .get(material as usize)
@@ -950,7 +1498,21 @@ fn read_world_area(
                     {
                         return None;
                     }
-                    WorldSurface::Overlay
+                    // A flat white ground decal depends on coverage inputs the viewer does not decode.
+                    if descriptor.is_some_and(|m| m.shader_hash == 0xa36c_f645)
+                        && mesh.textures[material as usize].as_ref().is_some_and(|image| {
+                            image.width <= 4
+                                && image.height <= 4
+                                && matches!(&image.data, WorldTextureData::Rgba(rgba) if rgba.iter().all(|&channel| channel == 255))
+                        })
+                    {
+                        return None;
+                    }
+                    if descriptor.is_some_and(|m| m.shader_hash == 0xa36c_f645) {
+                        WorldSurface::GroundDecal
+                    } else {
+                        WorldSurface::Overlay
+                    }
                 } else if bucket & 8 != 0 {
                     WorldSurface::Cutout
                 } else {
@@ -1004,13 +1566,54 @@ fn read_world_area(
             }
         }
         mesh.uvs.extend(uvs);
+        for (piece, material, _, _) in &pieces {
+            if !materials.terrain_layers.contains_key(material) {
+                continue;
+            }
+            terrain_vertices.resize(mesh.positions.len(), chomp_render::TerrainVertex::default());
+            let start = piece.start as usize;
+            for &vertex in &part.indices[start..start + piece.count as usize] {
+                let i = vertex as usize;
+                terrain_vertices[base as usize + i] = chomp_render::TerrainVertex {
+                    lookup_uv: part.uv_sets[2][i],
+                    weights: part.terrain_weights.get(i).copied().unwrap_or([0; 4]),
+                };
+            }
+        }
         tints.extend(part.world_tints);
         let vertices = base..mesh.positions.len() as u32;
         let start = mesh.indices.len();
         let parts: Vec<_> = pieces
             .into_iter()
-            .map(|(piece, material, surface, _)| {
+            .map(|(piece, material, surface, _uv)| {
                 let index = mesh.indices.len() as u32;
+                #[cfg(test)]
+                if tracing_materials {
+                    let info = part.materials.get(piece.shader as usize);
+                    probe_materials.insert(
+                        index as usize,
+                        MaterialProbe {
+                            material,
+                            slot: piece.shader,
+                            shader: info.map_or(0, |m| m.shader_hash),
+                            uv: _uv,
+                            surface,
+                            candidates: info
+                                .map(|m| {
+                                    m.texture_parameters
+                                        .iter()
+                                        .copied()
+                                        .zip(m.textures.iter().copied())
+                                        .collect()
+                                })
+                                .unwrap_or_default(),
+                            selected: materials
+                                .chosen
+                                .get(&material)
+                                .map(|(source, _)| source.hash),
+                        },
+                    );
+                }
                 let offset = piece.start as usize;
                 mesh.indices.extend(
                     part.indices[offset..offset + piece.count as usize]
@@ -1029,8 +1632,7 @@ fn read_world_area(
             std::collections::BTreeMap::<Option<(i32, i32)>, Vec<WorldTransform>>::new();
         for copy in copies {
             let [x, y, _] = copy.transform.translation;
-            let key = copy
-                .grass
+            let key = (copy.grass && !complete)
                 .then(|| ((x / 24.).floor() as i32, (y / 24.).floor() as i32));
             groups.entry(key).or_default().push(copy.transform);
         }
@@ -1130,6 +1732,9 @@ fn read_world_area(
         uvs: mesh.uvs,
         parts: mesh.parts,
         textures: mesh.textures,
+        normal_maps: mesh.normal_maps,
+        terrain_layers: materials.terrain_layers,
+        terrain_vertices,
         instances: WorldInstances {
             transforms,
             tints,
@@ -1156,6 +1761,10 @@ fn read_world_area(
                 surfaces: texture_surfaces,
                 sources: materials.sources,
                 database: materials.database,
+                #[cfg(test)]
+                material_trace,
+                #[cfg(test)]
+                probe_materials,
             }),
             instances,
             total,
@@ -1176,7 +1785,7 @@ fn append_heightmaps(
     seed: &Asset,
     center: Vec3,
     radius: f32,
-    mesh: &mut Model,
+    mesh: &mut WorldMeshBuf,
     tile_assets: Option<&[&Asset]>,
     max_vertices: usize,
 ) -> bool {
@@ -1243,7 +1852,7 @@ fn append_heightmaps(
         let ys = axis(region_min.y, region_max.y, min.y, dy, tile.height);
         let width = xs.clone().count();
         let height = ys.clone().count();
-        if mesh.positions.len() + width * height > max_vertices + 30_000 {
+        if mesh.positions.len() + width * height > max_vertices.saturating_add(30_000) {
             continue;
         }
         let base = mesh.positions.len() as u32;
@@ -1286,12 +1895,14 @@ fn append_heightmaps(
     count > 0
 }
 
-type TextureChange = (u16, Option<Arc<chomp_render::Image>>);
+type TextureChange = (u16, Option<Arc<WorldTexture>>);
 
 struct DetailUpdate {
     changes: Vec<TextureChange>,
     active: HashSet<u16>,
     unavailable: HashSet<u16>,
+    #[cfg(test)]
+    levels: HashMap<u16, u32>,
 }
 
 fn nearby_textures(
@@ -1299,6 +1910,7 @@ fn nearby_textures(
     eye: Vec3,
     active: HashSet<u16>,
     mut unavailable: HashSet<u16>,
+    side: u32,
 ) -> DetailUpdate {
     let mut distances = vec![f32::INFINITY; textures.sizes.len()];
     for surface in &textures.surfaces {
@@ -1327,6 +1939,8 @@ fn nearby_textures(
     ranked.sort_unstable_by(|(a, ai), (b, bi)| a.total_cmp(b).then_with(|| ai.cmp(bi)));
 
     let mut changes = Vec::new();
+    #[cfg(test)]
+    let mut levels = HashMap::new();
     let mut wanted = HashSet::new();
     for (_, id) in ranked {
         if wanted.len() == NEAR_TEXTURES {
@@ -1340,10 +1954,12 @@ fn nearby_textures(
             let source = textures.sources.get(&id)?;
             let (store, index) = textures.database.find(source.hash)?;
             let base = (*textures.sizes.get(id as usize)?)?;
-            let hi = world_texture(store, index, NEAR_TEXTURE_SIDE, source.kind)?;
-            (hi.width.max(hi.height) > base).then_some(hi)
+            let (hi, level) = world_texture_gpu(source.hash, store, index, side, source.kind)?;
+            (hi.width.max(hi.height) > base).then_some((hi, level))
         };
-        if let Some(image) = higher() {
+        if let Some((image, _level)) = higher() {
+            #[cfg(test)]
+            levels.insert(id, _level);
             changes.push((id, Some(Arc::new(image))));
             wanted.insert(id);
         } else {
@@ -1356,6 +1972,8 @@ fn nearby_textures(
         changes: evictions,
         active: wanted,
         unavailable,
+        #[cfg(test)]
+        levels,
     }
 }
 
@@ -1439,6 +2057,13 @@ fn world_loading(t: &Theme, progress: u8) -> Div {
 #[derive(Clone, Copy)]
 struct WorldTravel {
     center: Vec3,
+    camera: Option<View>,
+}
+
+struct ActiveInterior {
+    active_sets: HashSet<u32>,
+    region: Option<Arc<Region>>,
+    dirty: bool,
 }
 
 struct TiledWorld {
@@ -1450,6 +2075,408 @@ struct TiledWorld {
     opening: Vec<TileKey>,
     empty: HashSet<(TileKey, TileDetail)>,
     next_probe: Instant,
+    interiors: HashMap<usize, ActiveInterior>,
+    interior_loading: Option<usize>,
+    interior_uploading: Option<(usize, Arc<Region>)>,
+    interior_empty: HashSet<usize>,
+    nearby_interior: Option<usize>,
+}
+
+/// Loads a single MLO interior (`0xc0` base entities + active `entitySets`) on demand
+/// with its own independent vertex/texture budget and global cross-archive model lookup.
+fn read_interior(
+    lib: &Library,
+    catalog: &WorldCatalog,
+    entry: &CatalogInterior,
+    active_sets: &HashSet<u32>,
+    fidelity: settings::Fidelity,
+) -> Result<(Region, WorldUpload), String> {
+    let typ_asset = lib
+        .assets
+        .get(entry.typ_asset as usize)
+        .ok_or_else(|| "Missing interior archetype file.".to_string())?;
+    let typ_data = decoded_resource(lib, typ_asset).map_err(|e| e.to_string())?;
+    let poses = chomp_vfs::world_map::interior_entities_with_sets(
+        &typ_data,
+        typ_asset.size as usize,
+        &entry.instance,
+        active_sets,
+    );
+    if poses.is_empty() {
+        return Err("Interior has no placements.".into());
+    }
+    let center = entry.center;
+    let complete = fidelity == settings::Fidelity::Complete;
+    let high = fidelity.daylight();
+    let low = fidelity == settings::Fidelity::Low;
+    let (max_vertices, max_indices) = if complete {
+        (usize::MAX, usize::MAX)
+    } else if high {
+        (600_000, 2_000_000)
+    } else {
+        (400_000, 1_400_000)
+    };
+
+    // Resolve child models globally across ALL archives (including shared prop packs).
+    let mut wanted32 = HashSet::<u32>::new();
+    let mut alias_targets = HashMap::<u32, Vec<u32>>::new();
+    for p in &poses {
+        if p.name != 0 {
+            wanted32.insert(p.name);
+            if let Some(&target) = catalog.archetype_aliases.get(&p.name)
+                && target != 0
+            {
+                wanted32.insert(target);
+                alias_targets.entry(target).or_default().push(p.name);
+            }
+        }
+    }
+    let mut by_name = HashMap::<u32, Vec<u32>>::new();
+    for (id, a) in lib.assets.iter().enumerate().filter(|(_, a)| is_model(a)) {
+        if let Some(hash) = a.hash.filter(|h| wanted32.contains(h)) {
+            by_name.entry(hash).or_default().push(id as u32);
+        } else if !a.name.as_bytes().iter().all(u8::is_ascii_hexdigit) {
+            let base = a.name.rsplit('/').next().unwrap_or(&a.name);
+            let hash = chomp_vfs::rpf9::joaat(base.split(".#").next().unwrap_or(base));
+            if wanted32.contains(&hash) {
+                by_name.entry(hash).or_default().push(id as u32);
+            }
+        }
+    }
+    let mut by_alias = HashMap::<u32, Vec<u32>>::new();
+    for (target, sources) in &alias_targets {
+        if let Some(ids) = by_name.get(target) {
+            for &src in sources {
+                by_alias.entry(src).or_default().extend_from_slice(ids);
+            }
+        }
+    }
+
+    // Any remaining unresolved child models may live in drawable dictionaries (resource 0x4).
+    let missing_dict: HashSet<u32> = poses
+        .iter()
+        .filter_map(|p| {
+            let found = by_name.contains_key(&p.name) || by_alias.contains_key(&p.name);
+            if found {
+                return None;
+            }
+            Some(p.name)
+        })
+        .flat_map(|n| {
+            std::iter::once(n).chain(catalog.archetype_aliases.get(&n).copied())
+        })
+        .collect();
+    let mut dictionary_members: HashMap<u32, Vec<ModelRef>> = HashMap::new();
+    if !missing_dict.is_empty() {
+        let typ_parent = typ_asset
+            .dir
+            .rsplit_once('/')
+            .map(|(p, _)| p)
+            .unwrap_or(&typ_asset.dir);
+        let mut dict_candidates: Vec<(u32, &Asset, usize)> = lib
+            .assets
+            .iter()
+            .enumerate()
+            .filter(|(_, a)| {
+                a.format.starts_with("resource 0x4 ")
+                    && (complete || (a.stored <= 64 << 20 && a.size <= 64 << 20))
+            })
+            .filter_map(|(id, a)| {
+                let common = common_path(&typ_asset.dir, &a.dir);
+                let nearby = a.dir.starts_with(typ_parent) || (a.file == typ_asset.file && common >= 2);
+                nearby.then_some((id as u32, a, common))
+            })
+            .collect();
+        dict_candidates.sort_by_key(|&(_, a, common)| (a.file != typ_asset.file, std::cmp::Reverse(common)));
+        for (id, a, _) in dict_candidates {
+            let Ok(b) = decoded_resource(lib, a) else {
+                continue;
+            };
+            for (name, offset) in chomp_vfs::mesh::named_drawables(&b, a.size as usize) {
+                if !missing_dict.contains(&name) {
+                    continue;
+                }
+                for key in std::iter::once(name)
+                    .chain(alias_targets.get(&name).into_iter().flatten().copied())
+                {
+                    dictionary_members.entry(key).or_default().push(ModelRef {
+                        entry: id,
+                        member: Some(offset),
+                    });
+                }
+            }
+        }
+    }
+
+    let mut models = std::collections::BTreeMap::<ModelRef, Vec<MapCopy>>::new();
+    for placement in &poses {
+        let rank = |id: u32| {
+            let asset = &lib.assets[id as usize];
+            (
+                asset.file != typ_asset.file,
+                std::cmp::Reverse(common_path(&typ_asset.dir, &asset.dir)),
+            )
+        };
+        let model = by_name
+            .get(&placement.name)
+            .or_else(|| by_alias.get(&placement.name))
+            .and_then(|ids| ids.iter().copied().min_by_key(|&id| rank(id)))
+            .map(|entry| ModelRef { entry, member: None })
+            .or_else(|| {
+                dictionary_members
+                    .get(&placement.name)?
+                    .iter()
+                    .copied()
+                    .min_by_key(|m| rank(m.entry))
+            });
+        let Some(id) = model else { continue };
+        let pos = Vec3::from(placement.position);
+        models.entry(id).or_default().push(MapCopy {
+            distance: pos.distance_squared(center),
+            grass: false,
+            transform: WorldTransform {
+                translation: (pos - center).to_array(),
+                rotation: Quat::from_array(placement.rotation).normalize().to_array(),
+                scale: placement.scale,
+                tint: placement.tint,
+            },
+        });
+    }
+    if models.is_empty() {
+        return Err("No interior models resolved.".into());
+    }
+
+    let mut mesh = WorldMeshBuf {
+        positions: Vec::new(),
+        normals: Vec::new(),
+        uvs: Vec::new(),
+        indices: Vec::new(),
+        parts: Vec::new(),
+        textures: Vec::new(),
+        normal_maps: Vec::new(),
+    };
+    mesh.textures.resize(MAP_COLORS, None);
+    mesh.normal_maps.resize(MAP_COLORS, None);
+    let mut materials = WorldMaterials {
+        aliases: Some(&catalog.aliases),
+        base_side: if low { 128 } else if high { 256 } else { 128 },
+        terrain_side: 128,
+        normal_side: if low { 0 } else if high { 256 } else { 128 },
+        byte_limit: if complete { usize::MAX } else if high { 48 << 20 } else { 32 << 20 },
+        normal_byte_limit: if complete { usize::MAX } else if low { 0 } else { 16 << 20 },
+        material_limit: if complete { chomp_render::WORLD_BUILDING_MATERIAL as usize } else { 2048 },
+        terrain_blend: None,
+        terrain_lookup: None,
+        terrain_dpm_blend: false,
+        terrain_gpu: false,
+        terrain_lookup_side: 128,
+        terrain_layers: HashMap::new(),
+        terrain_images: HashMap::new(),
+        normal_cache: HashMap::new(),
+        detail_limit: if complete { usize::MAX } else { 12 << 20 },
+        database: catalog.textures.clone(),
+        textures: HashMap::new(),
+        shaders: HashMap::new(),
+        bytes: 0,
+        normal_bytes: 0,
+        extra_bytes: 0,
+        sources: HashMap::new(),
+        #[cfg(test)]
+        chosen: HashMap::new(),
+    };
+
+    let mut instances = Vec::new();
+    let mut transforms = vec![WorldTransform::IDENTITY];
+    let mut tints = Vec::new();
+    let mut draws = Vec::new();
+    let mut distinct = 0usize;
+
+    for (id, copies) in models {
+        let item = &lib.assets[id.entry as usize];
+        let available = max_vertices.saturating_sub(mesh.positions.len());
+        let available_indices = max_indices.saturating_sub(mesh.indices.len());
+        if available < 3 || available_indices < 3 {
+            break;
+        }
+        if !complete && (item.stored > 64 << 20 || item.size > 64 << 20) {
+            continue;
+        }
+        let Ok(data) = decoded_resource(lib, item) else {
+            continue;
+        };
+        let fragment = item.format.contains("fragment");
+        let Ok(part) = chomp_vfs::mesh::world_drawable_budgeted(
+            &data,
+            item.size as usize,
+            fragment,
+            id.member,
+            if complete { usize::MAX } else { 12_000 },
+            available,
+            available_indices,
+        ) else {
+            continue;
+        };
+        if mesh.positions.len() + part.positions.len() > max_vertices
+            || mesh.indices.len() + part.indices.len() > max_indices
+        {
+            continue;
+        }
+        let (min, max) = part.positions.iter().fold(
+            (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY)),
+            |(min, max), &p| (min.min(Vec3::from(p)), max.max(Vec3::from(p))),
+        );
+        let local_center = (min + max) * 0.5;
+        let half_size = (max - min) * 0.5;
+        let detail_side = (!low && half_size.length_squared() >= 9.).then_some(LARGE_TEXTURE_SIDE);
+        let pieces: Vec<_> = part
+            .parts
+            .iter()
+            .filter_map(|piece| {
+                let descriptor = part.materials.get(piece.shader as usize);
+                let (material, uv) = materials.material(
+                    &mut mesh,
+                    id,
+                    piece.shader,
+                    descriptor,
+                    detail_side,
+                    false,
+                    chomp_render::WORLD_BUILDING_MATERIAL,
+                );
+                let bucket = descriptor.map_or(1, |m| m.render_bucket);
+                let surface = if descriptor.is_some_and(|m| m.is_cable()) {
+                    WorldSurface::Cable
+                } else if bucket & 4 != 0 {
+                    if mesh.textures.get(material as usize).is_none_or(Option::is_none) {
+                        return None;
+                    }
+                    WorldSurface::Overlay
+                } else if bucket & 8 != 0 {
+                    WorldSurface::Cutout
+                } else {
+                    WorldSurface::Solid
+                };
+                Some((piece, material, surface, uv))
+            })
+            .collect();
+        if pieces.is_empty() {
+            continue;
+        }
+        let base = mesh.positions.len() as u32;
+        mesh.positions.extend(part.positions);
+        mesh.normals.extend(part.normals);
+        let mut uvs = part.uvs;
+        for (piece, _, _, uv_set) in &pieces {
+            if *uv_set == 0 {
+                continue;
+            }
+            let start = piece.start as usize;
+            for &vertex in &part.indices[start..start + piece.count as usize] {
+                uvs[vertex as usize] = part.uv_sets[*uv_set][vertex as usize];
+            }
+        }
+        mesh.uvs.extend(uvs);
+        tints.extend(part.world_tints);
+        let vertices = base..mesh.positions.len() as u32;
+        let idx_start = mesh.indices.len();
+        let parts: Vec<_> = pieces
+            .into_iter()
+            .map(|(piece, material, surface, _)| {
+                let index = mesh.indices.len() as u32;
+                let offset = piece.start as usize;
+                mesh.indices.extend(
+                    part.indices[offset..offset + piece.count as usize]
+                        .iter()
+                        .map(|i| i + base),
+                );
+                ((index, piece.count, material), surface)
+            })
+            .collect();
+        let indices = idx_start..mesh.indices.len();
+        distinct += 1;
+        let inst_start = transforms.len() as u32;
+        let inst_end = inst_start + copies.len() as u32;
+        for &(part_desc, surface) in &parts {
+            mesh.parts.push(part_desc);
+            draws.push(WorldDraw {
+                instances: inst_start..inst_end,
+                vertices: vertices.clone(),
+                visibility: None,
+                surface,
+            });
+        }
+        for copy in copies {
+            let mut transform = copy.transform;
+            let orientation = Quat::from_array(transform.rotation);
+            let scale = Vec3::from(transform.scale);
+            let inst_center =
+                Vec3::from(transform.translation) + orientation * (local_center * scale);
+            instances.push(Instance {
+                id: id.entry,
+                center: inst_center,
+                radius: (half_size * scale).length().max(0.1),
+                indices: indices.clone(),
+                transform,
+                visibility: None,
+            });
+            transform.translation = (Vec3::from(transform.translation) + center).to_array();
+            transforms.push(transform);
+        }
+    }
+    if instances.is_empty() {
+        return Err("Interior produced no drawable geometry.".into());
+    }
+    let geometry = Arc::new(WorldGeometry {
+        positions: mesh.positions,
+        indices: mesh.indices,
+    });
+    let texture_sizes = mesh
+        .textures
+        .iter()
+        .map(|t| t.as_ref().map(|img| img.width.max(img.height)))
+        .collect();
+    let vis_lo = entry.world_min - Vec3::splat(6.);
+    let vis_hi = entry.world_max + Vec3::splat(6.);
+    let upload = WorldUpload {
+        geometry: geometry.clone(),
+        normals: mesh.normals,
+        uvs: mesh.uvs,
+        parts: mesh.parts,
+        textures: mesh.textures,
+        normal_maps: mesh.normal_maps,
+        terrain_layers: HashMap::new(),
+        terrain_vertices: Vec::new(),
+        instances: WorldInstances {
+            transforms,
+            tints,
+            draws,
+            bounds: (center, entry.radius),
+            visibility_bounds: Some((vis_lo, vis_hi)),
+        },
+    };
+    let region = Region {
+        name: typ_asset.name.clone(),
+        geometry,
+        textures: Arc::new(RegionTextures {
+            sizes: texture_sizes,
+            surfaces: Vec::new(),
+            sources: materials.sources,
+            database: materials.database,
+            #[cfg(test)]
+            material_trace: Vec::new(),
+            #[cfg(test)]
+            probe_materials: std::collections::BTreeMap::new(),
+        }),
+        instances,
+        total: poses.len(),
+        cells: 1,
+        bounds: (Vec3::ZERO, entry.radius),
+        origin: center,
+        camera_bounds: (Vec3::ZERO, entry.radius * 2.),
+        ground_count: 0,
+        distinct,
+        terrain: false,
+    };
+    Ok((region, upload))
 }
 
 fn read_tile(
@@ -1561,6 +2588,7 @@ pub(super) struct WorldView {
     detail_unavailable: HashSet<u16>,
     detail_uploads: VecDeque<TextureChange>,
     last_upload: Option<Instant>,
+    hud_options_open: bool,
 }
 
 impl Chomp {
@@ -1612,10 +2640,11 @@ impl Chomp {
                 w.search_anchor,
                 w.search_focus,
                 w.focus,
+                w.hud_options_open,
             )
         });
-        let (search, search_caret, search_anchor, search_focus, focus) = previous
-            .unwrap_or_else(|| (String::new(), 0, None, cx.focus_handle(), cx.focus_handle()));
+        let (search, search_caret, search_anchor, search_focus, focus, hud_options_open) = previous
+            .unwrap_or_else(|| (String::new(), 0, None, cx.focus_handle(), cx.focus_handle(), false));
         let area = Rc::new(Cell::new((Bounds::default(), 1., [0.1; 3])));
         self.world = Some(WorldView {
             cartographic: false,
@@ -1665,6 +2694,7 @@ impl Chomp {
             detail_unavailable: HashSet::new(),
             detail_uploads: VecDeque::new(),
             last_upload: None,
+            hud_options_open,
         });
         cx.notify();
         let progress = Arc::new(AtomicU8::new(0));
@@ -1739,7 +2769,9 @@ impl Chomp {
                             let mut viewer = Viewer::new();
                             let region = Arc::new(region);
                             if let Some((catalog, key, point)) = tiled {
-                                w.view = tile_camera(point, None);
+                                w.view = travel
+                                    .and_then(|t| t.camera)
+                                    .unwrap_or_else(|| tile_camera(point, None));
                                 w.shown = viewer.show_world_tiles();
                                 viewer.world_tile(w.shown, key.id(), Some(upload));
                                 w.tiled = Some(TiledWorld {
@@ -1751,6 +2783,11 @@ impl Chomp {
                                     opening: opening_tiles(point.truncate()),
                                     empty: HashSet::new(),
                                     next_probe: Instant::now(),
+                                    interiors: HashMap::new(),
+                                    interior_loading: None,
+                                    interior_uploading: None,
+                                    interior_empty: HashSet::new(),
+                                    nearby_interior: None,
                                 });
                                 this.world_catalog = Some(catalog);
                                 this.world_catalog_loading = false;
@@ -1812,6 +2849,7 @@ impl Chomp {
                             width,
                             height,
                             background: bg,
+                            daylight: this.map_fidelity.daylight(),
                             ..w.view
                         };
                         if w.sent != Some(v) {
@@ -1844,20 +2882,32 @@ impl Chomp {
                             w.error = Some(error.into());
                             cx.notify();
                         }
-                        if let Some(tiled) = w.tiled.as_mut()
-                            && let Some((scene, tile)) = viewer.take_uploaded_tile()
-                            && scene == w.shown
-                            && tiled.uploading.is_some_and(|key| key.id() == tile)
-                        {
-                            let key = tiled.uploading.take().unwrap();
-                            if let Some(region) = tiled.prepared_region.take() {
-                                tiled.regions.insert(key, region);
+                        if let Some(tiled) = w.tiled.as_mut() {
+                            while let Some((scene, tile)) = viewer.take_uploaded_tile() {
+                                if scene != w.shown {
+                                    continue;
+                                }
+                                if tile & INTERIOR_TILE_BIT != 0 {
+                                    if let Some((idx, region)) = tiled.interior_uploading.take()
+                                        && interior_tile_id(idx) == tile
+                                        && let Some(active) = tiled.interiors.get_mut(&idx)
+                                    {
+                                        active.region = Some(region);
+                                        cx.notify();
+                                    }
+                                } else if tiled.uploading.is_some_and(|key| key.id() == tile) {
+                                    let key = tiled.uploading.take().unwrap();
+                                    if let Some(region) = tiled.prepared_region.take() {
+                                        tiled.regions.insert(key, region);
+                                    }
+                                }
                             }
                         }
                         if w.frame.is_some() {
                             this.load_world_catalog(cx);
                         }
                         this.schedule_world_tile(now, cx);
+                        this.schedule_interiors(cx);
                         this.refresh_world_textures(now, cx);
                         true
                     })
@@ -1913,7 +2963,15 @@ impl Chomp {
             }
             tiled.opening.clone()
         };
-        let near = desired_tiles(focus, w.velocity.truncate());
+        let mut near = desired_tiles(focus, w.velocity.truncate());
+        if self.map_fidelity == settings::Fidelity::Complete {
+            let eye = eye.truncate();
+            let half = Vec2::splat(TILE_SIDE * 0.5);
+            near.retain(|key| {
+                let center = key.center();
+                eye.distance_squared(eye.clamp(center - half, center + half)) <= (TILE_SIDE * 0.75).powi(2)
+            });
+        }
         let far = distant_tiles(focus, -direction.truncate(), &near);
         let wanted =
             |key: &TileKey| near.contains(key) || far.contains(key) || critical.contains(key);
@@ -2049,6 +3107,158 @@ impl Chomp {
         .detach();
     }
 
+    fn schedule_interiors(&mut self, cx: &mut Context<Self>) {
+        let (Some(w), Some(lib)) = (self.world.as_mut(), self.lib.clone()) else {
+            return;
+        };
+        let Some(tiled) = w.tiled.as_mut() else {
+            return;
+        };
+        if !tiled.opening.is_empty() {
+            return;
+        }
+        let Some(eye) = w.view.fly_eye.map(Vec3::from) else {
+            return;
+        };
+        if tiled.catalog.interiors.is_empty() {
+            return;
+        }
+
+        // Track the closest interior for HUD display and on-demand streaming.
+        let mut nearby: Vec<(f32, usize)> = tiled
+            .catalog
+            .interiors
+            .iter()
+            .enumerate()
+            .filter_map(|(i, entry)| {
+                let d = entry.distance_to(eye);
+                (d <= INTERIOR_HUD_DISTANCE).then_some((d, i))
+            })
+            .collect();
+        nearby.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+
+        let next_nearby = nearby.first().map(|&(_, i)| i);
+        if tiled.nearby_interior != next_nearby {
+            tiled.nearby_interior = next_nearby;
+            cx.notify();
+        }
+
+        // Evict distant interiors to keep VRAM tight.
+        let viewer = w.viewer.as_ref().unwrap();
+        let to_evict: Vec<usize> = tiled
+            .interiors
+            .keys()
+            .copied()
+            .filter(|&idx| {
+                tiled.catalog.interiors[idx].distance_to(eye) > INTERIOR_EVICT_DISTANCE
+            })
+            .collect();
+        for idx in to_evict {
+            tiled.interiors.remove(&idx);
+            viewer.world_tile(w.shown, interior_tile_id(idx), None);
+        }
+
+        // Activate up to MAX_ACTIVE_INTERIORS within load radius.
+        for &(dist, idx) in nearby.iter().take(MAX_ACTIVE_INTERIORS) {
+            if dist > INTERIOR_LOAD_DISTANCE || tiled.interior_empty.contains(&idx) {
+                continue;
+            }
+            if !tiled.interiors.contains_key(&idx) && tiled.interiors.len() < MAX_ACTIVE_INTERIORS {
+                let defaults: HashSet<u32> = tiled.catalog.interiors[idx]
+                    .instance
+                    .default_entity_sets
+                    .iter()
+                    .copied()
+                    .collect();
+                tiled.interiors.insert(
+                    idx,
+                    ActiveInterior {
+                        active_sets: defaults,
+                        region: None,
+                        dirty: true,
+                    },
+                );
+            }
+        }
+
+        if tiled.interior_loading.is_some() || tiled.interior_uploading.is_some() {
+            return;
+        }
+        // Prefer loading the nearest dirty interior first.
+        let next_dirty = tiled
+            .nearby_interior
+            .filter(|idx| tiled.interiors.get(idx).is_some_and(|a| a.dirty))
+            .or_else(|| {
+                tiled
+                    .interiors
+                    .iter()
+                    .find_map(|(&idx, active)| active.dirty.then_some(idx))
+            });
+        let Some(idx) = next_dirty else { return };
+        let active_sets = tiled.interiors[&idx].active_sets.clone();
+        tiled.interiors.get_mut(&idx).unwrap().dirty = false;
+        tiled.interior_loading = Some(idx);
+
+        let catalog = tiled.catalog.clone();
+        let entry = catalog.interiors[idx].clone();
+        let area = w.area.clone();
+        let fidelity = self.map_fidelity;
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { read_interior(&lib, &catalog, &entry, &active_sets, fidelity) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                let Some(w) = this.world.as_mut().filter(|w| Rc::ptr_eq(&w.area, &area)) else {
+                    return;
+                };
+                let Some(tiled) = w.tiled.as_mut() else {
+                    return;
+                };
+                tiled.interior_loading = None;
+                match result {
+                    Ok((region, upload)) => {
+                        if tiled.interiors.contains_key(&idx) {
+                            let viewer = w.viewer.as_ref().unwrap();
+                            viewer.world_tile(w.shown, interior_tile_id(idx), Some(upload));
+                            tiled.interior_uploading = Some((idx, Arc::new(region)));
+                        }
+                    }
+                    Err(_) => {
+                        if let Some(active) = tiled.interiors.get(&idx) {
+                            if active.active_sets.is_empty() && tiled.catalog.interiors[idx].entity_sets.is_empty() {
+                                tiled.interior_empty.insert(idx);
+                            }
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn set_map_fidelity(&mut self, value: settings::Fidelity, cx: &mut Context<Self>) {
+        if self.map_fidelity == value {
+            return;
+        }
+        if settings::set_fidelity("map_fidelity", value).is_err() {
+            return;
+        }
+        self.map_fidelity = value;
+        let travel = self.world.as_ref().and_then(|w| {
+            let center = w.world_position()?;
+            let camera = w.tiled.as_ref().map(|_| w.view);
+            Some(WorldTravel { center, camera })
+        });
+        if travel.is_some() {
+            self.start_world(None, travel, cx);
+        } else {
+            self.world = None;
+            cx.notify();
+        }
+    }
+
     fn load_world_catalog(&mut self, cx: &mut Context<Self>) {
         if self.world_catalog.is_some() || self.world_catalog_loading {
             return;
@@ -2149,10 +3359,15 @@ impl Chomp {
         let active = w.detail_active.clone();
         let unavailable = w.detail_unavailable.clone();
         let original_textures = textures.clone();
+        let side = match self.map_fidelity {
+            settings::Fidelity::Low => 256,
+            settings::Fidelity::Balanced => NEAR_TEXTURE_SIDE,
+            settings::Fidelity::High | settings::Fidelity::Complete => 2048,
+        };
         cx.spawn(async move |this, cx| {
             let update = cx
                 .background_executor()
-                .spawn(async move { nearby_textures(&textures, eye - offset, active, unavailable) })
+                .spawn(async move { nearby_textures(&textures, eye - offset, active, unavailable, side) })
                 .await;
             let _ = this.update(cx, |this, _| {
                 let Some(w) = this.world.as_mut().filter(|w| Rc::ptr_eq(&w.area, &area)) else {
@@ -2785,7 +4000,7 @@ impl Chomp {
                                 return;
                             };
                             this.close_cartography(window, cx);
-                            this.start_world(None, Some(WorldTravel { center }), cx);
+                            this.start_world(None, Some(WorldTravel { center, camera: None }), cx);
                         }),
                     ),
             )
@@ -2917,6 +4132,418 @@ impl Chomp {
                     ),
             )
     }
+    fn world_hud_options(&self, w: &WorldView, t: &Theme, cx: &mut Context<Self>) -> Stateful<Div> {
+        let nearby = w.tiled.as_ref().and_then(|tiled| {
+            let idx = tiled.nearby_interior?;
+            let entry = tiled.catalog.interiors.get(idx)?;
+            let active = tiled.interiors.get(&idx);
+            let dist = w
+                .view
+                .fly_eye
+                .map(|eye| entry.distance_to(Vec3::from(eye)))
+                .unwrap_or(0.);
+            Some((idx, entry, active, dist))
+        });
+        let interior_label = |entry: &CatalogInterior| -> String {
+            let raw = self
+                .lib
+                .as_ref()
+                .and_then(|lib| lib.assets.get(entry.typ_asset as usize))
+                .map(|a| a.name.as_ref())
+                .unwrap_or("");
+            let trimmed = raw.split(".#").next().unwrap_or(raw);
+            if !trimmed.is_empty() {
+                trimmed.replace('_', " ")
+            } else {
+                format!("0x{:08x}", entry.instance.name)
+            }
+        };
+
+        if !w.hud_options_open {
+            return div()
+                .id("world-hud-options-toggle")
+                .occlude()
+                .absolute()
+                .top(px(14.))
+                .right(px(14.))
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .px(px(10.))
+                .py(px(6.))
+                .rounded(px(6.))
+                .border_1()
+                .border_color(t.border_strong)
+                .bg(t.bg_surface.opacity(0.9))
+                .cursor_pointer()
+                .hover(|el| el.bg(t.bg_raised))
+                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    if let Some(w) = this.world.as_mut() {
+                        w.hud_options_open = true;
+                        cx.notify();
+                    }
+                }))
+                .child(ui::icon("icons/layers.svg", 14., t.text_muted))
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(t.text)
+                        .child(self.map_fidelity.label()),
+                )
+                .children(nearby.as_ref().map(|(_, _, _, _)| {
+                    div()
+                        .w(px(6.))
+                        .h(px(6.))
+                        .rounded(px(3.))
+                        .bg(t.accent)
+                }))
+                .child(ui::icon("icons/chevron-down.svg", 12., t.text_muted));
+        }
+
+        let fidelity_row = div()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(t.text_muted)
+                    .child(tr("Detail level")),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap(px(2.))
+                    .p(px(2.))
+                    .rounded(px(4.))
+                    .bg(t.bg_app)
+                    .children(settings::Fidelity::MAP.into_iter().enumerate().map(|(i, level)| {
+                        let active = level == self.map_fidelity;
+                        div()
+                            .id(("hud-fidelity", i))
+                            .flex_1()
+                            .py(px(4.))
+                            .px(px(6.))
+                            .rounded(px(3.))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(11.))
+                            .bg(if active { t.accent } else { gpui::transparent_black() })
+                            .text_color(if active { t.text_on_light } else { t.text_muted })
+                            .hover(|el| if active { el } else { el.bg(t.bg_raised).text_color(t.text) })
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                this.set_map_fidelity(level, cx);
+                            }))
+                            .child(level.label())
+                    })),
+            );
+
+        let interior_section = if let Some((idx, entry, active, dist)) = nearby {
+            let status_badge = if dist <= 0.5 {
+                tr("Inside").to_string()
+            } else {
+                format!("{dist:.0} m")
+            };
+            let active_sets = active.map(|a| &a.active_sets);
+            let defaults: Vec<u32> = entry.instance.default_entity_sets.clone();
+            let all_sets: Vec<u32> = entry.entity_sets.iter().map(|s| s.name).collect();
+            let loading_this = w
+                .tiled
+                .as_ref()
+                .is_some_and(|tiled| tiled.interior_loading == Some(idx));
+
+            let mut sec = div()
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .pt(px(8.))
+                .border_t_1()
+                .border_color(t.border)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(t.text_muted)
+                                .child(tr("Interior")),
+                        )
+                        .child(
+                            ui::mono(
+                                t,
+                                if loading_this {
+                                    tr("Loading…").to_string()
+                                } else {
+                                    status_badge
+                                },
+                            )
+                            .text_size(px(11.))
+                            .text_color(t.accent),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(t.text)
+                        .truncate()
+                        .child(interior_label(entry)),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(t.text_faint)
+                        .child(trf("{} base entities", &[&entry.base_entity_count])),
+                );
+
+            if entry.entity_sets.is_empty() {
+                sec = sec.child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(t.text_muted)
+                        .child(tr("No optional entity sets in this interior.")),
+                );
+            } else {
+                let quick_btn = |id: &'static str, label: &'static str| {
+                    div()
+                        .id(id)
+                        .px(px(6.))
+                        .py(px(2.))
+                        .rounded(px(3.))
+                        .bg(t.bg_raised)
+                        .hover(|el| el.bg(t.icon_disc))
+                        .cursor_pointer()
+                        .text_size(px(11.))
+                        .text_color(t.text_muted)
+                        .child(label)
+                };
+                sec = sec
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.))
+                            .mt(px(2.))
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(t.text_muted)
+                                    .child(tr("Entity sets")),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap(px(4.))
+                                    .child(quick_btn("hud-es-defaults", tr("Defaults")).on_click(
+                                        cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                            if let Some(tiled) = this.world.as_mut().and_then(|w| w.tiled.as_mut()) {
+                                                let slot = tiled.interiors.entry(idx).or_insert_with(|| ActiveInterior {
+                                                    active_sets: HashSet::new(),
+                                                    region: None,
+                                                    dirty: true,
+                                                });
+                                                slot.active_sets = defaults.iter().copied().collect();
+                                                slot.dirty = true;
+                                                tiled.interior_empty.remove(&idx);
+                                                cx.notify();
+                                            }
+                                        }),
+                                    ))
+                                    .child(quick_btn("hud-es-all", tr("All")).on_click(
+                                        cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                            if let Some(tiled) = this.world.as_mut().and_then(|w| w.tiled.as_mut()) {
+                                                let slot = tiled.interiors.entry(idx).or_insert_with(|| ActiveInterior {
+                                                    active_sets: HashSet::new(),
+                                                    region: None,
+                                                    dirty: true,
+                                                });
+                                                slot.active_sets = all_sets.iter().copied().collect();
+                                                slot.dirty = true;
+                                                tiled.interior_empty.remove(&idx);
+                                                cx.notify();
+                                            }
+                                        }),
+                                    ))
+                                    .child(quick_btn("hud-es-none", tr("Clear")).on_click(
+                                        cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                            if let Some(tiled) = this.world.as_mut().and_then(|w| w.tiled.as_mut()) {
+                                                let slot = tiled.interiors.entry(idx).or_insert_with(|| ActiveInterior {
+                                                    active_sets: HashSet::new(),
+                                                    region: None,
+                                                    dirty: true,
+                                                });
+                                                slot.active_sets.clear();
+                                                slot.dirty = true;
+                                                tiled.interior_empty.remove(&idx);
+                                                cx.notify();
+                                            }
+                                        }),
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("world-hud-entity-sets")
+                            .max_h(px(210.))
+                            .overflow_y_scroll()
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.))
+                            .children(entry.entity_sets.iter().enumerate().map(|(si, set)| {
+                                let set_hash = set.name;
+                                let enabled = active_sets.is_some_and(|s| s.contains(&set_hash));
+                                let is_default = entry.instance.default_entity_sets.contains(&set_hash);
+                                let name_str = if is_default {
+                                    format!("0x{set_hash:08x} · {}", tr("default"))
+                                } else {
+                                    format!("0x{set_hash:08x}")
+                                };
+                                div()
+                                    .id(("hud-es-row", si))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(7.))
+                                    .px(px(6.))
+                                    .py(px(4.))
+                                    .rounded(px(4.))
+                                    .cursor_pointer()
+                                    .bg(if enabled { t.bg_raised } else { gpui::transparent_black() })
+                                    .hover(|el| el.bg(t.bg_raised))
+                                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                        if let Some(tiled) = this.world.as_mut().and_then(|w| w.tiled.as_mut()) {
+                                            let slot = tiled.interiors.entry(idx).or_insert_with(|| ActiveInterior {
+                                                active_sets: tiled.catalog.interiors[idx]
+                                                    .instance
+                                                    .default_entity_sets
+                                                    .iter()
+                                                    .copied()
+                                                    .collect(),
+                                                region: None,
+                                                dirty: true,
+                                            });
+                                            if !slot.active_sets.remove(&set_hash) {
+                                                slot.active_sets.insert(set_hash);
+                                            }
+                                            slot.dirty = true;
+                                            tiled.interior_empty.remove(&idx);
+                                            cx.notify();
+                                        }
+                                    }))
+                                    .child(
+                                        div()
+                                            .w(px(14.))
+                                            .h(px(14.))
+                                            .rounded(px(3.))
+                                            .border_1()
+                                            .border_color(if enabled { t.accent } else { t.border_strong })
+                                            .bg(if enabled { t.accent } else { gpui::transparent_black() })
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .children(enabled.then(|| ui::icon("icons/check.svg", 10., t.text_on_light))),
+                                    )
+                                    .child(
+                                        ui::mono(t, name_str)
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_size(px(11.))
+                                            .text_color(if enabled { t.text } else { t.text_muted }),
+                                    )
+                                    .child(
+                                        ui::mono(t, format!("{}", set.entity_count))
+                                            .text_size(px(11.))
+                                            .text_color(t.text_faint),
+                                    )
+                            })),
+                    );
+            }
+            sec
+        } else {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .pt(px(8.))
+                .border_t_1()
+                .border_color(t.border)
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(t.text_muted)
+                        .child(tr("Entity sets")),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(t.text_faint)
+                        .child(tr("Approach or enter an interior to inspect entity sets.")),
+                )
+        };
+
+        div()
+            .id("world-hud-options-panel")
+            .occlude()
+            .absolute()
+            .top(px(14.))
+            .right(px(14.))
+            .w(px(284.))
+            .rounded(px(6.))
+            .border_1()
+            .border_color(t.border_strong)
+            .bg(t.bg_surface.opacity(0.95))
+            .p(px(10.))
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(ui::icon("icons/layers.svg", 14., t.accent))
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(t.text)
+                                    .child(tr("Map options")),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("world-hud-options-close")
+                            .p(px(3.))
+                            .rounded(px(3.))
+                            .cursor_pointer()
+                            .hover(|el| el.bg(t.bg_raised))
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                if let Some(w) = this.world.as_mut() {
+                                    w.hud_options_open = false;
+                                    cx.notify();
+                                }
+                            }))
+                            .child(ui::icon("icons/win-close.svg", 11., t.text_muted)),
+                    ),
+            )
+            .child(fidelity_row)
+            .child(interior_section)
+    }
+
     pub(super) fn world_screen(
         &self,
         t: &Theme,
@@ -2995,6 +4622,7 @@ impl Chomp {
             .children(w.error.clone().map(|e| div().text_color(t.danger).child(e)))
             .child(div().id("world-viewport").track_focus(&w.focus).flex_1().min_h_0().relative().overflow_hidden().bg(t.bg_raised).child(picture)
                 .children((!opening && w.frame.is_some()).then(|| self.world_hud(w, region, t, cx)))
+                .children((!opening && w.frame.is_some()).then(|| self.world_hud_options(w, t, cx)))
                 .children(((opening || w.frame.is_none()) && w.error.is_none()).then(|| {
                     if w.travel_frame.is_some() {
                         travel_transition(t)
@@ -3189,7 +4817,7 @@ fn distant_tiles(focus: Vec2, direction: Vec2, near: &[TileKey]) -> Vec<TileKey>
 fn world_destinations(catalog: &WorldCatalog, query: &str) -> Vec<(String, WorldTravel)> {
     if let Some((_, center)) = catalog.position(query) {
         let name = format!("{:.0}, {:.0}", center.x, center.y);
-        return vec![(name, WorldTravel { center })];
+        return vec![(name, WorldTravel { center, camera: None })];
     }
     let query = query.trim().to_lowercase();
     catalog
@@ -3211,6 +4839,7 @@ fn world_destinations(catalog: &WorldCatalog, query: &str) -> Vec<(String, World
                 label,
                 WorldTravel {
                     center: destination.position,
+                    camera: None,
                 },
             )
         })
@@ -3370,7 +4999,9 @@ fn pick(world: &WorldView, p: gpui::Point<Pixels>) -> Option<(&Instance, &Region
         tiled
             .regions
             .values()
-            .filter_map(|(_, region)| {
+            .map(|(_, region)| region)
+            .chain(tiled.interiors.values().filter_map(|i| i.region.as_ref()))
+            .filter_map(|region| {
                 intersect_instances(region, region.instances.iter(), eye - region.origin, ray)
                     .map(|(instance, hit)| (instance, region.as_ref(), region.origin, hit))
             })
@@ -3467,6 +5098,19 @@ fn intersect_instances<'a>(
 
 #[cfg(test)]
 #[test]
+fn tile_and_interior_ids_never_collide() {
+    for &(x, y) in &[(-51, 25), (-1, -1), (0, 0), (51, -25), (-10000, 10000), (10000, -10000)] {
+        let id = TileKey(x, y).id();
+        assert_eq!(id & INTERIOR_TILE_BIT, 0, "TileKey({x}, {y}) collided with INTERIOR_TILE_BIT");
+    }
+    assert_ne!(TileKey(-51, 25).id(), TileKey(51, 25).id());
+    assert_ne!(TileKey(-51, 25).id(), TileKey(-51, -25).id());
+    assert_ne!(interior_tile_id(0) & INTERIOR_TILE_BIT, 0);
+    assert_ne!(interior_tile_id(42), TileKey(-51, 25).id());
+}
+
+#[cfg(test)]
+#[test]
 #[ignore = "requires a local RPF9 installation and a GPU"]
 fn map_preview_from_install() {
     let install = chomp_vfs::open_install(std::env::var_os("CHOMP_GAME_ROOT").unwrap()).unwrap();
@@ -3487,8 +5131,8 @@ fn map_preview_from_install() {
         source.hash == 0x0059_d7cb_ca9b_8015
             && source.kind == WorldTextureKind::Glyph
             && upload.textures[id as usize].as_ref().is_some_and(|image| {
-                image.rgba.chunks_exact(4).any(|pixel| pixel[3] == 0)
-                    && image.rgba.chunks_exact(4).any(|pixel| pixel[3] >= 192)
+                matches!(&image.data, WorldTextureData::Rgba(rgba) if rgba.chunks_exact(4).any(|pixel| pixel[3] == 0)
+                    && rgba.chunks_exact(4).any(|pixel| pixel[3] >= 192))
             })
     }));
     let contains = |name| {
@@ -3729,7 +5373,7 @@ fn map_preview_from_install() {
     println!("street camera rendered in {:.1} ms", street_frame.ms);
     let eye = Vec3::from(street.fly_eye.unwrap());
     let active = HashSet::new();
-    let detail = nearby_textures(&region.textures, eye, active, HashSet::new());
+    let detail = nearby_textures(&region.textures, eye, active, HashSet::new(), NEAR_TEXTURE_SIDE);
     let biggest = detail
         .changes
         .iter()
@@ -3776,6 +5420,7 @@ fn map_preview_from_install() {
         eye + Vec3::Z * 500.,
         detail.active,
         detail.unavailable,
+        NEAR_TEXTURE_SIDE,
     );
     assert!(reset.active.is_empty() && reset.changes.iter().all(|(_, img)| img.is_none()));
     renderer.world_textures(shown, reset.changes);
@@ -3814,7 +5459,12 @@ fn map_streams_between_regions() {
         start.elapsed().as_secs_f32()
     );
     assert!(catalog.cells.len() > 100);
-    let first_point = catalog.starting_position(&lib).expect("a starting point");
+    let first_point = if let Ok(name) = std::env::var("CHOMP_TERRAIN_STREAM_DESTINATION") {
+        catalog.destinations.iter().find(|entry| entry.name == name)
+            .expect("an exact destination name").position + Vec3::Z * 60.
+    } else {
+        catalog.starting_position(&lib).expect("a starting point")
+    };
     let key = TileKey::at(first_point.truncate());
     let position = |point| View {
         width: 960,
@@ -3985,11 +5635,12 @@ fn map_streams_between_regions() {
     assert!(residents.len() >= 6 && !frame_times.is_empty());
     frame_times.sort_unstable_by(f32::total_cmp);
     println!(
-        "READY {} resident cells, {} frames during preparation, GPU frame median {:.1}ms, p95 {:.1}ms",
+        "READY {} resident cells, {} frames during preparation, GPU frame median {:.1}ms, p95 {:.1}ms, p99 {:.1}ms",
         residents.len(),
         frame_times.len(),
         frame_times[frame_times.len() / 2],
-        frame_times[frame_times.len() * 95 / 100]
+        frame_times[frame_times.len() * 95 / 100],
+        frame_times[frame_times.len() * 99 / 100]
     );
     let near = desired_tiles(first_point.truncate(), motion);
     let ring = distant_tiles(first_point.truncate(), Vec2::X, &near);
@@ -4013,7 +5664,7 @@ fn map_streams_between_regions() {
                 .textures
                 .iter()
                 .flatten()
-                .all(|image| image.width.max(image.height) <= 32)
+                .all(|image| image.width.max(image.height) <= FAR_GROUND_TEXTURE_SIDE)
         );
         assert!(
             region
@@ -4026,7 +5677,7 @@ fn map_streams_between_regions() {
         far_count += 1;
     }
     assert!(far_count >= 12);
-    println!("{far_count} distant cells uploaded with 32px textures");
+    println!("{far_count} distant cells uploaded with terrain textures up to {FAR_GROUND_TEXTURE_SIDE}px");
     let next = residents
         .keys()
         .copied()
@@ -4109,4 +5760,334 @@ fn map_streams_between_regions() {
         start.elapsed().as_secs_f32()
     );
     viewer.retire();
+}
+
+#[test]
+#[ignore = "requires local RPF9 files, a GPU and CHOMP_WATKINS_OUTPUT"]
+fn watkins_rendering_baseline() {
+    use std::fmt::Write as _;
+    let output = std::path::PathBuf::from(std::env::var_os("CHOMP_WATKINS_OUTPUT").unwrap());
+    std::fs::create_dir_all(&output).unwrap();
+    let install = chomp_vfs::open_install(std::env::var_os("CHOMP_GAME_ROOT").unwrap()).unwrap();
+    let index = chomp_vfs::index_with_saved_names(
+        &install,
+        &chomp_vfs::Captures::load(&chomp_vfs::Captures::default_dirs()),
+    );
+    let lib = Library::build(install, index);
+    let catalog = WorldCatalog::load(&lib);
+
+    // Matches the HUD coordinates in the reference capture. Heading is clockwise from north.
+    let overhead = std::env::var_os("CHOMP_TERRAIN_OVERHEAD").is_some();
+    let heading = std::env::var("CHOMP_CAPTURE_HEADING").ok().and_then(|s| s.parse::<f32>().ok()).unwrap_or(191.);
+    let eye = if let Ok(position) = std::env::var("CHOMP_CAPTURE_EYE") {
+        let coordinates = position.split(',').map(|s| s.trim().parse::<f32>().unwrap()).collect::<Vec<_>>();
+        Vec3::from_array(coordinates.try_into().expect("three coordinates"))
+    } else if let Ok(destination) = std::env::var("CHOMP_TERRAIN_DESTINATION") {
+        if destination == "list" {
+            for entry in &catalog.destinations {
+                println!("DESTINATION {} | {} | {:?}", entry.name, entry.path, entry.position);
+            }
+            return;
+        }
+        let entry = catalog.destinations.iter()
+            .find(|entry| entry.name == destination)
+            .expect("an exact destination name");
+        entry.position + Vec3::Z * if overhead { 120. } else { 10. }
+    } else if std::env::var_os("CHOMP_TERRAIN_OTHER_REGION").is_some() {
+        let start = catalog.starting_position(&lib).expect("a starting point");
+        start + Vec3::Z * 10.
+    } else {
+        Vec3::new(-6466., 3304., 10.)
+    };
+    let view = View {
+        width: 1920,
+        height: 1080,
+        yaw: (270.0f32 - heading).to_radians(),
+        pitch: if overhead { 1.05 } else { 0.035 },
+        background: [0.153, 0.157, 0.204],
+        daylight: std::env::var_os("CHOMP_CAPTURE_DAYLIGHT").is_some(),
+        fly_eye: Some(eye.to_array()),
+        ..View::default()
+    };
+    let center = TileKey::at(eye.truncate());
+    let mut viewer = Viewer::new();
+    let scene = viewer.show_world_tiles();
+    viewer.view(view);
+    let mut materials = String::from(
+        "tile_x\ttile_y\tasset\tarchive\tmaterial_slot\tshader_hash\tbucket\tinstances\tresult\trender_material\ttexture_hash\tmip\tdecoded_size\tuv_set\tuv_min\tuv_max\tcandidate_slots\n",
+    );
+    let mut upgrades =
+        String::from("tile_x\ttile_y\trender_material\ttexture_hash\tmip\tdecoded_size\n");
+    let mut samples = String::from(
+        "sample\tpixel_x\tpixel_y\ttile_x\ttile_y\tasset\tmaterial_slot\tshader_hash\tsurface\trender_material\ttexture_hash\tuv_set\tu\tv\tdistance\ttextures\n",
+    );
+    let sample_pixels = [
+        ("asphalt-left", 1050, 930),
+        ("dust-patch", 904, 758),
+        ("road-center-strip", 832, 692),
+        ("far-lane-patch", 1640, 842),
+        ("asphalt-right", 1600, 975),
+        ("asphalt-middle", 1340, 875),
+        ("white-patch", 245, 766),
+        ("white-patch-left", 100, 848),
+        ("thin-road-mark", 1064, 1016),
+        ("dry-ground", 1420, 641),
+        ("watkins-sign", 451, 516),
+    ];
+    let mut exported_textures = HashSet::new();
+    let mut tiles = Vec::new();
+    let mut build_times = Vec::new();
+    for key in opening_tiles(eye.truncate()) {
+        let start = Instant::now();
+        let (region, upload) = read_tile(&lib, &catalog, key, eye.z, &AtomicU8::new(0))
+            .unwrap_or_else(|error| panic!("tile {key:?}: {error}"));
+        build_times.push(start.elapsed().as_millis());
+        let mut count = 0;
+        for line in &region.textures.material_trace {
+            writeln!(materials, "{}\t{}\t{line}", key.0, key.1).unwrap();
+            count += 1;
+        }
+        println!(
+            "Watkins {key:?}: {} placements, {} material rows",
+            region.instances.len(),
+            count
+        );
+        watkins_material_samples(
+            &lib,
+            &catalog,
+            &region,
+            &upload,
+            &view,
+            key,
+            &sample_pixels,
+            &output,
+            &mut samples,
+            &mut exported_textures,
+        );
+        viewer.world_tile(scene, key.id(), Some(upload));
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while viewer.take_uploaded_tile() != Some((scene, key.id())) {
+            assert!(
+                Instant::now() < deadline && viewer.error().is_none(),
+                "{:?}",
+                viewer.error()
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        tiles.push((key, region));
+    }
+    let capture = |revision: f32, name: &str| {
+        // Pan is ignored by the fly camera. This value forces a fresh draw.
+        let request = View {
+            pan: [revision, 0.],
+            ..view
+        };
+        viewer.view(request);
+        let start = Instant::now();
+        loop {
+            assert!(
+                start.elapsed() < Duration::from_secs(25) && viewer.error().is_none(),
+                "{:?}",
+                viewer.error()
+            );
+            if let Some(frame) = viewer
+                .take_frame()
+                .filter(|f| f.model == scene && f.view == request)
+            {
+                assert!(frame.bgra.chunks_exact(4).any(|p| p != &frame.bgra[..4]));
+                let mut rgba = frame.bgra;
+                for pixel in rgba.chunks_exact_mut(4) {
+                    pixel.swap(0, 2);
+                }
+                image::RgbaImage::from_raw(frame.width, frame.height, rgba)
+                    .unwrap()
+                    .save(output.join(name))
+                    .unwrap();
+                return frame.ms;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    let base_ms = capture(1., "watkins-base.png");
+    let (_, focal) = tiles.iter().find(|(key, _)| *key == center).unwrap();
+    let detail = nearby_textures(
+        &focal.textures,
+        eye - focal.origin,
+        HashSet::new(),
+        HashSet::new(),
+        NEAR_TEXTURE_SIDE,
+    );
+    for (id, picture) in &detail.changes {
+        if let Some(picture) = picture {
+            let source = focal.textures.sources[id];
+            writeln!(
+                upgrades,
+                "{}\t{}\t{}\t{:016x}\t{}\t{}x{}",
+                center.0,
+                center.1,
+                id,
+                source.hash,
+                detail.levels[id],
+                picture.width,
+                picture.height
+            )
+            .unwrap();
+        }
+    }
+    let update_count = detail.changes.len();
+    viewer.world_tile_textures(scene, center.id(), detail.changes);
+    let refined_ms = capture(2., "watkins-near.png");
+    if std::env::var_os("CHOMP_TERRAIN_CAPTURE_LOD").is_some() {
+        let (_, far_upload) = read_tile_detail(
+            &lib, &catalog, center, eye.z, TileDetail::Far, &AtomicU8::new(0),
+        ).expect("the reference tile has distant geometry");
+        if settings::fidelity("map_fidelity").daylight() {
+            eprintln!("Distant terrain has {} layered materials", far_upload.terrain_layers.len());
+        } else {
+            assert!(far_upload.terrain_layers.is_empty() && far_upload.terrain_vertices.is_empty());
+        }
+        viewer.world_tile(scene, center.id(), Some(far_upload));
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while viewer.take_uploaded_tile() != Some((scene, center.id())) {
+            assert!(Instant::now() < deadline && viewer.error().is_none(), "{:?}", viewer.error());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        capture(3., "terrain-center-far.png");
+    }
+    std::fs::write(output.join("materials.tsv"), materials).unwrap();
+    std::fs::write(output.join("nearby-upgrades.tsv"), upgrades).unwrap();
+    std::fs::write(output.join("pixels.tsv"), samples).unwrap();
+    let summary = format!(
+        "Eye: {eye:?}\nHeading: {heading} degrees\nPitch: {:.3} rad\nFrame: {} x {}\nLighting: current renderer, fixed world light\nTile build times (ms): {build_times:?}\nNearby upgrades: {update_count}\nBase GPU-thread frame (ms): {base_ms:.2}\nRefined GPU-thread frame (ms): {refined_ms:.2}\n",
+        view.pitch, view.width, view.height,
+    );
+    std::fs::write(output.join("capture.txt"), &summary).unwrap();
+    println!("{summary}");
+}
+
+#[cfg(test)]
+fn watkins_material_samples(
+    lib: &Library,
+    catalog: &WorldCatalog,
+    region: &Region,
+    upload: &WorldUpload,
+    view: &View,
+    key: TileKey,
+    pixels: &[(&str, u32, u32)],
+    output: &std::path::Path,
+    report: &mut String,
+    exported: &mut HashSet<u64>,
+) {
+    use std::fmt::Write as _;
+    let inverse = chomp_render::view_projection(chomp_render::WORLD_TILES_BOUNDS, view).inverse();
+    let probe_dir = output.join("textures");
+    std::fs::create_dir_all(&probe_dir).unwrap();
+    for &(label, x, y) in pixels {
+        let nx = 2. * (x as f32 + 0.5) / view.width as f32 - 1.;
+        let ny = 1. - 2. * (y as f32 + 0.5) / view.height as f32;
+        let unproject = |z| {
+            let p = inverse * Vec4::new(nx, ny, z, 1.);
+            p.truncate() / p.w - region.origin
+        };
+        let eye = unproject(1.);
+        let ray = (unproject(0.01) - eye).normalize();
+        let mut hits = Vec::new();
+        for instance in &region.instances {
+            let delta = instance.center - eye;
+            let along = delta.dot(ray);
+            if along < -instance.radius
+                || (delta - along * ray).length_squared() > instance.radius.powi(2)
+                || instance
+                    .visibility
+                    .is_some_and(|(p, r)| eye.distance_squared(p) > r * r)
+            {
+                continue;
+            }
+            let rotation = Quat::from_array(instance.transform.rotation).conjugate();
+            let scale = Vec3::from(instance.transform.scale);
+            let origin = (rotation * (eye - Vec3::from(instance.transform.translation))) / scale;
+            let ray_local = rotation * ray / scale;
+            for (&start, material) in region
+                .textures
+                .probe_materials
+                .range(instance.indices.clone())
+            {
+                let end = region
+                    .textures
+                    .probe_materials
+                    .range((start + 1)..instance.indices.end)
+                    .next()
+                    .map_or(instance.indices.end, |(&i, _)| i);
+                let nearest = region.geometry.indices[start..end]
+                    .chunks_exact(3)
+                    .filter_map(|triangle| {
+                        let ids = [triangle[0], triangle[1], triangle[2]].map(|i| i as usize);
+                        let [a, b, c] = ids.map(|i| Vec3::from(region.geometry.positions[i]));
+                        let edge = b - a;
+                        let other = c - a;
+                        let p = ray_local.cross(other);
+                        let det = edge.dot(p);
+                        if det.abs() < 0.00001 {
+                            return None;
+                        }
+                        let q = (origin - a).cross(edge);
+                        let u = (origin - a).dot(p) / det;
+                        let v = ray_local.dot(q) / det;
+                        let t = other.dot(q) / det;
+                        if u < 0. || v < 0. || u + v > 1. || t <= 0. {
+                            return None;
+                        }
+                        let [a, b, c] = ids.map(|i| Vec2::from_array(upload.uvs[i]));
+                        Some((t, a + (b - a) * u + (c - a) * v))
+                    })
+                    .min_by(|a, b| a.0.total_cmp(&b.0));
+                if let Some((distance, uv)) = nearest {
+                    hits.push((distance, uv, instance.id, material));
+                }
+            }
+        }
+        hits.sort_by(|a, b| a.0.total_cmp(&b.0));
+        for (distance, uv, id, material) in hits.into_iter().take(5) {
+            let asset = &lib.assets[id as usize];
+            let surface = match material.surface {
+                WorldSurface::Solid => "solid",
+                WorldSurface::Cutout => "cutout",
+                WorldSurface::Cable => "cable",
+                WorldSurface::Overlay => "overlay",
+                WorldSurface::GroundDecal => "ground decal",
+                WorldSurface::Coverage => "coverage",
+            };
+            let mut slots = Vec::new();
+            for &(parameter, raw_hash) in &material.candidates {
+                if raw_hash == 0 {
+                    continue;
+                }
+                let hash = catalog.aliases.get(&raw_hash).copied().unwrap_or(raw_hash);
+                let Some((store, index)) = region.textures.database.find(hash) else {
+                    slots.push(format!("{parameter:08x}={hash:016x}/missing"));
+                    continue;
+                };
+                let header = store.texture(index);
+                slots.push(format!(
+                    "{parameter:08x}={hash:016x}/{}x{}/format{}",
+                    header.width, header.height, header.format
+                ));
+                if exported.insert(hash)
+                    && let Some((image, _)) =
+                        world_texture(store, index, 512, WorldTextureKind::Color)
+                {
+                    image::RgbaImage::from_raw(image.width, image.height, image.rgba)
+                        .unwrap()
+                        .save(probe_dir.join(format!("{hash:016x}.png")))
+                        .unwrap();
+                }
+            }
+            writeln!(report,
+                "{label}\t{x}\t{y}\t{}\t{}\t{}\t{}\t{:08x}\t{surface}\t{}\t{}\t{}\t{:.5}\t{:.5}\t{distance:.4}\t{}",
+                key.0, key.1, asset.name, material.slot, material.shader, material.material,
+                material.selected.map(|h| format!("{h:016x}")).unwrap_or_default(), material.uv,
+                uv.x, uv.y, slots.join(","),
+            ).unwrap();
+        }
+    }
 }
