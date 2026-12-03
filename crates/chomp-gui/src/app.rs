@@ -286,7 +286,7 @@ pub struct Chomp {
     map_weather: u8,
     map_water: bool,
     map_resolution: u8,
-    map_msaa: bool,
+    map_aa: u8,
     map_shadows: u8,
     map_gtao: bool,
     map_clouds: bool,
@@ -408,7 +408,13 @@ impl Chomp {
             map_weather: 0,
             map_water: settings::bool_opt("map_water", true),
             map_resolution: settings::u8_opt("map_resolution", 0, 4),
-            map_msaa: settings::bool_opt("map_msaa", true),
+            map_aa: if settings::has_key("map_aa") {
+                settings::u8_opt("map_aa", 1, 2)
+            } else if settings::has_key("map_msaa") && !settings::bool_opt("map_msaa", true) {
+                0
+            } else {
+                1
+            },
             map_shadows: settings::u8_opt("map_shadows", 2, 2),
             map_gtao: settings::bool_opt("map_gtao", true),
             map_clouds: settings::bool_opt("map_clouds", true),

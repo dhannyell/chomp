@@ -227,6 +227,10 @@ pub struct View {
     pub clouds: bool,
     /// 4x multisample anti-aliasing (false uses 1x for lower VRAM and higher FPS).
     pub msaa: bool,
+    /// Temporal anti-aliasing + temporal upscaling (disables MSAA when enabled).
+    pub taa: bool,
+    /// Temporal frame counter incremented by interactive viewers for jitter progression.
+    pub taa_frame: u32,
     /// Up to 4 active local point lights: XYZ world position, W = radius (<= 0 disables).
     pub local_lights: [[f32; 4]; 4],
     /// Linear RGB color in XYZ and intensity in W for each local point light.
@@ -258,6 +262,8 @@ impl Default for View {
             gtao: true,
             clouds: true,
             msaa: true,
+            taa: false,
+            taa_frame: 0,
             local_lights: [[0.; 4]; 4],
             local_light_colors: [[0.; 4]; 4],
             fly_eye: None,
@@ -488,6 +494,7 @@ fn run(rx: Receiver<Cmd>, shared: Arc<Mutex<Shared>>, target: Option<Box<dyn Sur
                         g.mesh = None;
                         g.tiles.clear();
                         g.sun_cached_clip = [None; 3];
+                        g.reset_taa();
                     }
                     pending_tiles.clear();
                     drawn = None;
@@ -557,6 +564,7 @@ fn run(rx: Receiver<Cmd>, shared: Arc<Mutex<Shared>>, target: Option<Box<dyn Sur
                 g.mesh = None;
                 g.tiles.clear();
                 g.sun_cached_clip = [None; 3];
+                g.reset_taa();
             }
             drawn = None;
             drawn_surface_size = None;
@@ -676,7 +684,7 @@ fn run(rx: Receiver<Cmd>, shared: Arc<Mutex<Shared>>, target: Option<Box<dyn Sur
             }
             let start = std::time::Instant::now();
             let mut enc = g.device.create_command_encoder(&Default::default());
-            g.encode_frame(&v, &out_view, &mut enc);
+            g.encode_frame(&v, &out_view, (sw_w, sw_h), &mut enc);
             g.queue.submit([enc.finish()]);
             t.present();
             drawn = Some((*id, v));
@@ -739,6 +747,16 @@ struct Uniforms {
     local_light_colors: [[f32; 4]; 4],
     /// [center_tx, center_ty, tile_side, 25-bit occupancy mask] for horizon tile clipping.
     horizon_clip: [i32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct TaaUniforms {
+    prev_vp: [[f32; 4]; 4],
+    /// `[jx / w, -jy / h, out_w, out_h]`
+    jitter_uv: [f32; 4],
+    /// `[blend_alpha, valid_flag, rcas_strength, reverse_z]`
+    params: [f32; 4],
 }
 
 #[repr(C)]
@@ -1632,6 +1650,276 @@ fn encode_output(c: vec3<f32>) -> vec4<f32> {
 }
 "#;
 
+const TAA_SHADER: &str = r#"
+struct U {
+    mvp: mat4x4<f32>,
+    inv_mvp: mat4x4<f32>,
+    light: vec4<f32>,
+    eye: vec4<f32>,
+    fog_color: vec4<f32>,
+    camera_position: vec4<f32>,
+    sun_color: vec4<f32>,
+    sky_zenith: vec4<f32>,
+    sun_clip: array<mat4x4<f32>, 3>,
+    sun_params: vec4<f32>,
+    env_params: vec4<f32>,
+    local_lights: array<vec4<f32>, 4>,
+    local_light_colors: array<vec4<f32>, 4>,
+    horizon_clip: vec4<i32>,
+};
+struct TaaU {
+    prev_vp: mat4x4<f32>,
+    jitter_uv: vec4<f32>,
+    params: vec4<f32>,
+};
+@group(0) @binding(0) var<uniform> u: U;
+@group(1) @binding(0) var<uniform> taa: TaaU;
+@group(1) @binding(1) var hdr_tex: texture_2d<f32>;
+@group(1) @binding(2) var depth_tex: texture_depth_2d;
+@group(1) @binding(3) var history_tex: texture_2d<f32>;
+@group(1) @binding(4) var taa_smp: sampler;
+@group(1) @binding(5) var bloom_tex: texture_2d<f32>;
+
+struct PostVertex { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
+@vertex fn vs(@builtin(vertex_index) index: u32) -> PostVertex {
+    let p = array(vec2<f32>(-1.0, -1.0), vec2<f32>(3.0, -1.0), vec2<f32>(-1.0, 3.0))[index];
+    return PostVertex(vec4<f32>(p, 0.0, 1.0), p * vec2<f32>(0.5, -0.5) + 0.5);
+}
+
+fn reconstruct_world(uv: vec2<f32>, d: f32) -> vec3<f32> {
+    let ndc = vec2<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+    let clip = u.inv_mvp * vec4<f32>(ndc, d, 1.0);
+    return clip.xyz / clip.w;
+}
+
+fn load_world(px: vec2<i32>, dims: vec2<i32>, fallback: vec3<f32>) -> vec3<f32> {
+    let cpx = clamp(px, vec2<i32>(0), dims - vec2<i32>(1));
+    let d = textureLoad(depth_tex, cpx, 0);
+    if (d <= 1e-6) { return fallback; }
+    let uv = (vec2<f32>(cpx) + 0.5) / vec2<f32>(dims);
+    return reconstruct_world(uv, d);
+}
+
+fn luma(c: vec3<f32>) -> f32 {
+    return dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
+}
+
+fn tonemap_karis(c: vec3<f32>) -> vec3<f32> {
+    let s = max(c, vec3<f32>(0.0));
+    return s / (1.0 + luma(s));
+}
+
+fn untonemap_karis(c: vec3<f32>) -> vec3<f32> {
+    let s = max(c, vec3<f32>(0.0));
+    return s / max(1.0 - luma(s), 1e-4);
+}
+
+fn rgb_to_ycocg(c: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(
+        dot(c, vec3<f32>( 0.25, 0.50,  0.25)),
+        dot(c, vec3<f32>( 0.50, 0.00, -0.50)),
+        dot(c, vec3<f32>(-0.25, 0.50, -0.25)),
+    );
+}
+
+fn ycocg_to_rgb(c: vec3<f32>) -> vec3<f32> {
+    let tmp = c.x - c.z;
+    return vec3<f32>(tmp + c.y, c.x + c.z, tmp - c.y);
+}
+
+fn sample_history_catmull_rom(uv: vec2<f32>) -> vec3<f32> {
+    let tex_size = vec2<f32>(textureDimensions(history_tex));
+    let inv_size = 1.0 / tex_size;
+    let sample_pos = uv * tex_size;
+    let tc1 = floor(sample_pos - 0.5) + 0.5;
+    let f = sample_pos - tc1;
+    let f2 = f * f;
+    let f3 = f2 * f;
+
+    let w0 = f2 - 0.5 * (f3 + f);
+    let w1 = 1.5 * f3 - 2.5 * f2 + 1.0;
+    let w3 = 0.5 * (f3 - f2);
+    let w2 = 1.0 - w0 - w1 - w3;
+
+    let w12 = w1 + w2;
+    let offset12 = w2 / max(w12, vec2<f32>(1e-5));
+
+    let tc0 = (tc1 - 1.0) * inv_size;
+    let tc3 = (tc1 + 2.0) * inv_size;
+    let tc12 = (tc1 + offset12) * inv_size;
+
+    let c0 = textureSampleLevel(history_tex, taa_smp, clamp(vec2<f32>(tc12.x, tc0.y), vec2<f32>(0.0), vec2<f32>(1.0)), 0.0).rgb;
+    let c1 = textureSampleLevel(history_tex, taa_smp, clamp(vec2<f32>(tc0.x, tc12.y), vec2<f32>(0.0), vec2<f32>(1.0)), 0.0).rgb;
+    let c2 = textureSampleLevel(history_tex, taa_smp, clamp(vec2<f32>(tc12.x, tc12.y), vec2<f32>(0.0), vec2<f32>(1.0)), 0.0).rgb;
+    let c3 = textureSampleLevel(history_tex, taa_smp, clamp(vec2<f32>(tc3.x, tc12.y), vec2<f32>(0.0), vec2<f32>(1.0)), 0.0).rgb;
+    let c4 = textureSampleLevel(history_tex, taa_smp, clamp(vec2<f32>(tc12.x, tc3.y), vec2<f32>(0.0), vec2<f32>(1.0)), 0.0).rgb;
+
+    let wt0 = w12.x * w0.y;
+    let wt1 = w0.x * w12.y;
+    let wt2 = w12.x * w12.y;
+    let wt3 = w3.x * w12.y;
+    let wt4 = w12.x * w3.y;
+    let total_w = wt0 + wt1 + wt2 + wt3 + wt4;
+
+    let result = (c0 * wt0 + c1 * wt1 + c2 * wt2 + c3 * wt3 + c4 * wt4) / max(total_w, 1e-5);
+    return max(result, vec3<f32>(0.0));
+}
+
+fn aces_filmic(x: vec3<f32>) -> vec3<f32> {
+    return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+fn linear_to_srgb(c: vec3<f32>) -> vec3<f32> {
+    let x = clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
+    let lo = x * 12.92;
+    let hi = 1.055 * pow(x, vec3<f32>(1.0 / 2.4)) - 0.055;
+    return select(hi, lo, x <= vec3<f32>(0.0031308));
+}
+
+fn encode_output(c: vec3<f32>) -> vec4<f32> {
+    return vec4<f32>(c, 1.0); // encode_output
+}
+
+@fragment fn taa_resolve_fs(v: PostVertex) -> @location(0) vec4<f32> {
+    let curr_uv = clamp(v.uv + taa.jitter_uv.xy, vec2<f32>(0.0), vec2<f32>(1.0));
+    let raw_hdr = textureSampleLevel(hdr_tex, taa_smp, curr_uv, 0.0).rgb;
+    let hdr = select(vec3<f32>(0.0), raw_hdr, all(raw_hdr >= vec3<f32>(0.0)) && all(raw_hdr < vec3<f32>(65504.0)));
+    let dims = vec2<i32>(textureDimensions(depth_tex));
+    let px = clamp(vec2<i32>(curr_uv * vec2<f32>(dims)), vec2<i32>(0), dims - vec2<i32>(1));
+    let d = textureLoad(depth_tex, px, 0);
+    var gtao_mul = 1.0;
+    if (u.eye.w > 0.5 && u.env_params.w > 0.5 && d > 1e-6) {
+        let center_uv = (vec2<f32>(px) + 0.5) / vec2<f32>(dims);
+        let p_c = reconstruct_world(center_uv, d);
+        let cam_dist = length(u.camera_position.xyz - p_c);
+        let distance_fade = smoothstep(125.0, 65.0, cam_dist);
+        if (distance_fade > 0.005) {
+            let p_r = load_world(px + vec2<i32>(1, 0), dims, p_c);
+            let p_d = load_world(px + vec2<i32>(0, 1), dims, p_c);
+            var n = cross(p_r - p_c, p_c - p_d);
+            let nl = length(n);
+            if (nl > 1e-6) {
+                n = n / nl;
+                let view_vec = normalize(u.camera_position.xyz - p_c);
+                if (dot(n, view_vec) < 0.0) { n = -n; }
+                let px_radius = clamp((1.20 / max(cam_dist * u.light.w * 2.0, 0.25)) * f32(dims.y), 2.5, 18.0);
+                let jitter = fract(52.9829189 * fract(dot(vec2<f32>(px), vec2<f32>(0.06711056, 0.00583715))));
+                let base_angle = jitter * 6.2831853;
+                var occ = 0.0;
+                for (var dir_i = 0; dir_i < 4; dir_i = dir_i + 1) {
+                    let ang = base_angle + f32(dir_i) * 1.5707963;
+                    let scale = select(1.0, 0.45, (dir_i & 1) == 0);
+                    let spx = clamp(px + vec2<i32>(vec2<f32>(cos(ang), sin(ang)) * (px_radius * scale)), vec2<i32>(0), dims - vec2<i32>(1));
+                    let sd = textureLoad(depth_tex, spx, 0);
+                    if (sd > 1e-6) {
+                        let suv = (vec2<f32>(spx) + 0.5) / vec2<f32>(dims);
+                        let p_s = reconstruct_world(suv, sd);
+                        let delta = p_s - p_c;
+                        let dist = length(delta);
+                        if (dist > 0.03 && dist < 2.2) {
+                            let horizon = max(dot(n, delta / dist) - 0.14, 0.0);
+                            let falloff = 1.0 - smoothstep(0.65, 2.2, dist);
+                            occ += horizon * falloff;
+                        }
+                    }
+                }
+                let gtao = clamp(1.0 - (occ / 4.0) * 1.30 * distance_fade, 0.45, 1.0);
+                gtao_mul = mix(1.0, gtao, 0.70);
+            }
+        }
+    }
+    let curr_color = max(hdr * gtao_mul, vec3<f32>(0.0));
+    if (taa.params.y < 0.5) {
+        return vec4<f32>(curr_color, 1.0);
+    }
+
+    let reverse_z = taa.params.w > 0.5;
+    var best_d = d;
+    var best_px = px;
+    for (var dy = -1; dy <= 1; dy = dy + 1) {
+        for (var dx = -1; dx <= 1; dx = dx + 1) {
+            let npx = clamp(px + vec2<i32>(dx, dy), vec2<i32>(0), dims - vec2<i32>(1));
+            let nd = textureLoad(depth_tex, npx, 0);
+            let closer = (reverse_z && nd > best_d) || (!reverse_z && nd < best_d);
+            if (closer) {
+                best_d = nd;
+                best_px = npx;
+            }
+        }
+    }
+
+    let best_uv = (vec2<f32>(best_px) + 0.5) / vec2<f32>(dims);
+    let world_pos = reconstruct_world(best_uv, best_d);
+    let prev_clip = taa.prev_vp * vec4<f32>(world_pos, 1.0);
+    if (prev_clip.w <= 1e-6) {
+        return vec4<f32>(curr_color, 1.0);
+    }
+    let prev_ndc = prev_clip.xy / prev_clip.w;
+    let prev_best_uv = vec2<f32>(prev_ndc.x * 0.5 + 0.5, 0.5 - prev_ndc.y * 0.5);
+    let curr_best_uv = best_uv - taa.jitter_uv.xy;
+    let prev_uv = v.uv - (curr_best_uv - prev_best_uv);
+    if (any(prev_uv < vec2<f32>(0.0)) || any(prev_uv > vec2<f32>(1.0))) {
+        return vec4<f32>(curr_color, 1.0);
+    }
+
+    let hist = sample_history_catmull_rom(prev_uv);
+    let center_px = clamp(vec2<i32>(round(curr_uv * vec2<f32>(dims) - 0.5)), vec2<i32>(0), dims - vec2<i32>(1));
+    var m1 = vec3<f32>(0.0);
+    var m2 = vec3<f32>(0.0);
+    for (var dy = -1; dy <= 1; dy = dy + 1) {
+        for (var dx = -1; dx <= 1; dx = dx + 1) {
+            let npx = clamp(center_px + vec2<i32>(dx, dy), vec2<i32>(0), dims - vec2<i32>(1));
+            let raw_s = textureLoad(hdr_tex, npx, 0).rgb;
+            let safe_s = select(vec3<f32>(0.0), raw_s, all(raw_s >= vec3<f32>(0.0)) && all(raw_s < vec3<f32>(65504.0)));
+            let sy = rgb_to_ycocg(tonemap_karis(safe_s * gtao_mul));
+            m1 += sy;
+            m2 += sy * sy;
+        }
+    }
+    m1 /= 9.0;
+    let sigma = sqrt(max(m2 / 9.0 - m1 * m1, vec3<f32>(0.0)));
+    let bmin = m1 - 1.25 * sigma;
+    let bmax = m1 + 1.25 * sigma;
+
+    let hist_ycocg = rgb_to_ycocg(tonemap_karis(hist));
+    let clamped_hist_tm = ycocg_to_rgb(clamp(hist_ycocg, bmin, bmax));
+    let curr_tm = tonemap_karis(curr_color);
+    let blended_tm = mix(clamped_hist_tm, curr_tm, taa.params.x);
+    let result = untonemap_karis(blended_tm);
+    let valid_res = all(result >= vec3<f32>(0.0)) && all(result < vec3<f32>(65504.0));
+    return vec4<f32>(max(select(curr_color, result, valid_res), vec3<f32>(0.0)), 1.0);
+}
+
+@fragment fn taa_present_fs(v: PostVertex) -> @location(0) vec4<f32> {
+    let dims = vec2<i32>(textureDimensions(history_tex));
+    let px = clamp(vec2<i32>(v.pos.xy), vec2<i32>(0), dims - vec2<i32>(1));
+    let c = max(textureLoad(history_tex, px, 0).rgb, vec3<f32>(0.0));
+    if (u.eye.w <= 0.5) {
+        return encode_output(c);
+    }
+    let n = max(textureLoad(history_tex, clamp(px + vec2<i32>(0, -1), vec2<i32>(0), dims - vec2<i32>(1)), 0).rgb, vec3<f32>(0.0));
+    let s = max(textureLoad(history_tex, clamp(px + vec2<i32>(0,  1), vec2<i32>(0), dims - vec2<i32>(1)), 0).rgb, vec3<f32>(0.0));
+    let w_tap = max(textureLoad(history_tex, clamp(px + vec2<i32>(-1, 0), vec2<i32>(0), dims - vec2<i32>(1)), 0).rgb, vec3<f32>(0.0));
+    let e_tap = max(textureLoad(history_tex, clamp(px + vec2<i32>( 1, 0), vec2<i32>(0), dims - vec2<i32>(1)), 0).rgb, vec3<f32>(0.0));
+    let bloom = textureSampleLevel(bloom_tex, taa_smp, v.uv, 0.0).rgb * 0.15;
+    let exp = u.sky_zenith.w;
+    let tc = aces_filmic((c + bloom) * exp);
+    let tn = aces_filmic((n + bloom) * exp);
+    let ts = aces_filmic((s + bloom) * exp);
+    let tw = aces_filmic((w_tap + bloom) * exp);
+    let te = aces_filmic((e_tap + bloom) * exp);
+    let mn4 = min(min(tn, ts), min(tw, te));
+    let mx4 = max(max(tn, ts), max(tw, te));
+    let hit_min = min(mn4, tc) / max(4.0 * mx4, vec3<f32>(1e-5));
+    let hit_max = (1.0 - max(mx4, tc)) / min(4.0 * mn4 - 4.0, vec3<f32>(-1e-5));
+    let lobe_rgb = max(-hit_min, hit_max);
+    let lobe = max(lobe_rgb.r, max(lobe_rgb.g, lobe_rgb.b));
+    let w = clamp(lobe, -0.18, 0.0) * taa.params.z;
+    let sharpened = clamp((tc + w * (tn + ts + tw + te)) / max(1.0 + 4.0 * w, 1e-4), vec3<f32>(0.0), vec3<f32>(1.0));
+    return encode_output(sharpened);
+}
+"#;
+
 /// Overlay lines, one flat color (linear values).
 const LINE_SHADER: &str = r#"
 struct U { mvp: mat4x4<f32>, light: vec4<f32>, eye: vec4<f32> };
@@ -1648,6 +1936,7 @@ const SUN_MAP_SIZE: u32 = 1024;
 const SUN_RANGES: [f32; 3] = [22., 75., 210.];
 
 struct Target {
+    target_gen: u64,
     w: u32,
     h: u32,
     samples: u32,
@@ -1663,6 +1952,18 @@ struct Target {
     resolve_view: Option<wgpu::TextureView>,
     depth: wgpu::TextureView,
     readback: Option<wgpu::Buffer>,
+}
+
+struct TaaTarget {
+    w: u32,
+    h: u32,
+    _hist: [wgpu::Texture; 2],
+    hist_views: [wgpu::TextureView; 2],
+    read_idx: usize,
+    taa_uniform: wgpu::Buffer,
+    resolve_bgs: [wgpu::BindGroup; 2],
+    present_bgs: [wgpu::BindGroup; 2],
+    bound_target_gen: u64,
 }
 
 struct Mesh {
@@ -1795,6 +2096,10 @@ struct Gpu {
     msaa_4x: SampledPipelines,
     msaa_1x: SampledPipelines,
     post_sampler: wgpu::Sampler,
+    taa_resolve_layout: wgpu::BindGroupLayout,
+    taa_present_layout: wgpu::BindGroupLayout,
+    taa_resolve_pipeline: wgpu::RenderPipeline,
+    taa_present_pipeline: wgpu::RenderPipeline,
     sun_pipeline: wgpu::RenderPipeline,
     sun_cutout_pipeline: wgpu::RenderPipeline,
     sun_depth_layers: [wgpu::TextureView; 3],
@@ -1809,7 +2114,14 @@ struct Gpu {
     horizon_uniform: wgpu::Buffer,
     horizon_globals: wgpu::BindGroup,
     uploader: MeshUploader,
+    target_gen: u64,
     target: Option<Target>,
+    taa: Option<TaaTarget>,
+    taa_prev_vp: Option<Mat4>,
+    taa_prev_eye: Option<Vec3>,
+    taa_prev_key: Option<(u32, u32, u32, u32, bool, u8, u8, bool, bool, bool, u8)>,
+    taa_jitter_index: u32,
+    taa_valid_frames: u32,
     mesh: Option<(u64, Mesh)>,
     tiles: std::collections::BTreeMap<u64, Mesh>,
 }
@@ -2954,6 +3266,103 @@ impl Gpu {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
+        let taa_src = if output_format.is_srgb() {
+            TAA_SHADER.to_string()
+        } else {
+            assert!(TAA_SHADER.contains("// encode_output"));
+            TAA_SHADER.replace(
+                "return vec4<f32>(c, 1.0); // encode_output",
+                "return vec4<f32>(linear_to_srgb(c), 1.0);",
+            )
+        };
+        let taa_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("taa"),
+            source: wgpu::ShaderSource::Wgsl(taa_src.into()),
+        });
+        let taa_uniform_entry = wgpu::BindGroupLayoutEntry {
+            binding: 0,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        };
+        let taa_float_tex = |binding| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        };
+        let taa_smp_entry = wgpu::BindGroupLayoutEntry {
+            binding: 4,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+            count: None,
+        };
+        let taa_resolve_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("taa resolve layout"),
+            entries: &[
+                taa_uniform_entry,
+                taa_float_tex(1),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                taa_float_tex(3),
+                taa_smp_entry,
+            ],
+        });
+        let taa_present_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("taa present layout"),
+            entries: &[
+                taa_uniform_entry,
+                taa_float_tex(3),
+                taa_smp_entry,
+                taa_float_tex(5),
+            ],
+        });
+        let make_taa_pipeline = |label, bg_layout: &wgpu::BindGroupLayout, entry, format: wgpu::TextureFormat| {
+            let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some(label),
+                bind_group_layouts: &[Some(&global_layout), Some(bg_layout)],
+                ..Default::default()
+            });
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&pl),
+                vertex: wgpu::VertexState {
+                    module: &taa_shader,
+                    entry_point: Some("vs"),
+                    compilation_options: Default::default(),
+                    buffers: &[],
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &taa_shader,
+                    entry_point: Some(entry),
+                    compilation_options: Default::default(),
+                    targets: &[Some(format.into())],
+                }),
+                primitive: Default::default(),
+                depth_stencil: None,
+                multisample: Default::default(),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let taa_resolve_pipeline = make_taa_pipeline("taa resolve", &taa_resolve_layout, "taa_resolve_fs", HDR_COLOR);
+        let taa_present_pipeline = make_taa_pipeline("taa present", &taa_present_layout, "taa_present_fs", output_format);
         let uniform = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("uniforms"),
             size: std::mem::size_of::<Uniforms>() as u64,
@@ -3017,16 +3426,29 @@ impl Gpu {
         };
         Ok(Self {
             device, queue, owns_device, msaa_4x, msaa_1x, post_sampler,
+            taa_resolve_layout, taa_present_layout, taa_resolve_pipeline, taa_present_pipeline,
             sun_pipeline, sun_cutout_pipeline, sun_depth_layers, sun_map, sun_uniforms, sun_globals,
             sun_cached_clip: [None; 3], sun_cached_shadows: 2, lines: None,
-            uniform, globals, horizon_uniform, horizon_globals, uploader, target: None, mesh: None, tiles: Default::default(),
+            uniform, globals, horizon_uniform, horizon_globals, uploader,
+            target_gen: 0, target: None, taa: None,
+            taa_prev_vp: None, taa_prev_eye: None, taa_prev_key: None,
+            taa_jitter_index: 0, taa_valid_frames: 0,
+            mesh: None, tiles: Default::default(),
         })
+    }
+
+    fn reset_taa(&mut self) {
+        self.taa_prev_vp = None;
+        self.taa_prev_eye = None;
+        self.taa_prev_key = None;
+        self.taa_valid_frames = 0;
     }
 
     fn upload(&mut self, id: u64, m: UploadMesh<'_>, world: Option<&WorldInstances>) {
         self.mesh = None;
         self.mesh = Some((id, self.uploader.make_mesh(m, world, false)));
         self.sun_cached_clip = [None; 3];
+        self.reset_taa();
     }
 
     fn world_texture(&mut self, tile: Option<u64>, material: u16, image: Option<&WorldTexture>) {
@@ -3133,10 +3555,87 @@ impl Gpu {
         } else {
             (0, None, None, None)
         };
+        self.target_gen += 1;
         self.target = Some(Target {
+            target_gen: self.target_gen,
             w, h, samples, padded, msaa, hdr_resolve, bloom_a, bloom_b,
             bloom_extract_bg, bloom_blur_bg, post_bg,
             resolve, resolve_view, depth, readback,
+        });
+    }
+
+    fn ensure_taa_target(&mut self, out_w: u32, out_h: u32) {
+        let t = self.target.as_ref().expect("target must exist before TAA target");
+        let build_bgs = |hist_views: &[wgpu::TextureView; 2], taa_uniform: &wgpu::Buffer| {
+            let resolve_bgs = std::array::from_fn(|i| {
+                self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("taa resolve bg"),
+                    layout: &self.taa_resolve_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry { binding: 0, resource: taa_uniform.as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&t.hdr_resolve) },
+                        wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&t.depth) },
+                        wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&hist_views[i]) },
+                        wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(&self.post_sampler) },
+                    ],
+                })
+            });
+            let present_bgs = std::array::from_fn(|i| {
+                self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("taa present bg"),
+                    layout: &self.taa_present_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry { binding: 0, resource: taa_uniform.as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&hist_views[i]) },
+                        wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(&self.post_sampler) },
+                        wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&t.bloom_b) },
+                    ],
+                })
+            });
+            (resolve_bgs, present_bgs)
+        };
+        if let Some(taa) = self.taa.as_mut()
+            && taa.w == out_w
+            && taa.h == out_h
+        {
+            if taa.bound_target_gen != t.target_gen {
+                let (resolve_bgs, present_bgs) = build_bgs(&taa.hist_views, &taa.taa_uniform);
+                taa.resolve_bgs = resolve_bgs;
+                taa.present_bgs = present_bgs;
+                taa.bound_target_gen = t.target_gen;
+            }
+            return;
+        }
+        let hist: [wgpu::Texture; 2] = std::array::from_fn(|i| {
+            self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(if i == 0 { "taa hist 0" } else { "taa hist 1" }),
+                size: wgpu::Extent3d { width: out_w, height: out_h, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: HDR_COLOR,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            })
+        });
+        let hist_views: [wgpu::TextureView; 2] = std::array::from_fn(|i| hist[i].create_view(&Default::default()));
+        let taa_uniform = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("taa uniforms"),
+            size: std::mem::size_of::<TaaUniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let (resolve_bgs, present_bgs) = build_bgs(&hist_views, &taa_uniform);
+        self.taa = Some(TaaTarget {
+            w: out_w,
+            h: out_h,
+            _hist: hist,
+            hist_views,
+            read_idx: 0,
+            taa_uniform,
+            resolve_bgs,
+            present_bgs,
+            bound_target_gen: t.target_gen,
         });
     }
 
@@ -3315,10 +3814,17 @@ impl Gpu {
         (w, h)
     }
 
-    fn encode_frame(&mut self, v: &View, out_view: &wgpu::TextureView, enc: &mut wgpu::CommandEncoder) {
+    fn encode_frame(&mut self, v: &View, out_view: &wgpu::TextureView, out_size: (u32, u32), enc: &mut wgpu::CommandEncoder) {
         let (w, h) = self.clamp_dimensions(v.width, v.height);
-        let samples = if v.msaa { SAMPLES } else { 1 };
+        let (out_w, out_h) = self.clamp_dimensions(out_size.0, out_size.1);
+        let samples = if v.msaa && !v.taa { SAMPLES } else { 1 };
         self.target(w, h, samples, false);
+        if v.taa {
+            self.ensure_taa_target(out_w, out_h);
+        } else {
+            self.taa = None;
+            self.reset_taa();
+        }
         let v = View { width: w, height: h, ..*v };
         if self.sun_cached_shadows != v.shadows {
             self.sun_cached_shadows = v.shadows;
@@ -3326,6 +3832,15 @@ impl Gpu {
         }
         let main = self.mesh.as_ref().map(|(_, mesh)| mesh);
         let (cam, light, eye_dir) = camera(main.map_or(WORLD_TILES_BOUNDS, |mesh| mesh.sphere), &v);
+        let (jx, jy, render_cam) = if v.taa {
+            let idx = (self.taa_jitter_index % 16) + 1;
+            let jx = halton(idx, 2) - 0.5;
+            let jy = halton(idx, 3) - 0.5;
+            let cam_jittered = Mat4::from_translation(Vec3::new(2.0 * jx / w as f32, 2.0 * jy / h as f32, 0.0)) * cam;
+            (jx, jy, cam_jittered)
+        } else {
+            (0.0, 0.0, cam)
+        };
         let t = self.target.as_ref().unwrap();
         let p = if samples > 1 { &self.msaa_4x } else { &self.msaa_1x };
         let lin = |c: f32| if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) };
@@ -3411,8 +3926,8 @@ impl Gpu {
         let fog_far = if v.far_horizon { 11_000.0 } else { 378.0 };
         let tile_cull = if v.far_horizon { 14_000.0 } else { 378.0 };
         let u = Uniforms {
-            mvp: cam.to_cols_array_2d(),
-            inv_mvp: cam.inverse().to_cols_array_2d(),
+            mvp: render_cam.to_cols_array_2d(),
+            inv_mvp: render_cam.inverse().to_cols_array_2d(),
             light: light.extend((CAMERA_FOV * 0.5).tan()).to_array(),
             eye: eye_dir.extend(f32::from(daylight)).to_array(),
             fog_color: Vec3::from(fog).extend(f32::from(main.is_none())).to_array(),
@@ -3568,7 +4083,79 @@ impl Gpu {
             pass.set_bind_group(1, &t.bloom_blur_bg, &[]);
             pass.draw(0..3, 0..1);
         }
-        {
+        if v.taa {
+            let key = (w, h, out_w, out_h, daylight, v.time_of_day, v.weather, v.water, v.clouds, v.gtao, v.shadows);
+            let curr_eye = v.fly_eye.map(Vec3::from);
+            let eye_ok = match (self.taa_prev_eye, curr_eye) {
+                (Some(prev), Some(curr)) => prev.distance_squared(curr) <= 25.0 * 25.0,
+                (None, None) => true,
+                _ => false,
+            };
+            let history_valid = self.taa_prev_vp.is_some()
+                && self.taa_prev_key == Some(key)
+                && eye_ok;
+            if !history_valid {
+                self.taa_valid_frames = 0;
+            }
+            let blend_alpha = if history_valid {
+                (1.0 / (self.taa_valid_frames + 1) as f32).max(0.12)
+            } else {
+                1.0
+            };
+            let tu = TaaUniforms {
+                prev_vp: self.taa_prev_vp.unwrap_or(cam).to_cols_array_2d(),
+                jitter_uv: [jx / w as f32, -jy / h as f32, out_w as f32, out_h as f32],
+                params: [
+                    blend_alpha,
+                    if history_valid { 1.0 } else { 0.0 },
+                    0.65,
+                    if v.fly_eye.is_some() { 1.0 } else { 0.0 },
+                ],
+            };
+            let taa = self.taa.as_mut().unwrap();
+            self.queue.write_buffer(&taa.taa_uniform, 0, bytemuck::bytes_of(&tu));
+            let write_idx = 1 - taa.read_idx;
+            {
+                let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("taa resolve"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &taa.hist_views[write_idx],
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+                    })],
+                    depth_stencil_attachment: None,
+                    ..Default::default()
+                });
+                pass.set_pipeline(&self.taa_resolve_pipeline);
+                pass.set_bind_group(0, &self.globals, &[]);
+                pass.set_bind_group(1, &taa.resolve_bgs[taa.read_idx], &[]);
+                pass.draw(0..3, 0..1);
+            }
+            {
+                let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("taa present"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: out_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+                    })],
+                    depth_stencil_attachment: None,
+                    ..Default::default()
+                });
+                pass.set_pipeline(&self.taa_present_pipeline);
+                pass.set_bind_group(0, &self.globals, &[]);
+                pass.set_bind_group(1, &taa.present_bgs[write_idx], &[]);
+                pass.draw(0..3, 0..1);
+            }
+            taa.read_idx = write_idx;
+            self.taa_prev_vp = Some(cam);
+            self.taa_prev_eye = curr_eye;
+            self.taa_prev_key = Some(key);
+            self.taa_jitter_index = self.taa_jitter_index.wrapping_add(1);
+            self.taa_valid_frames = if history_valid { (self.taa_valid_frames + 1).min(64) } else { 1 };
+        } else {
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("aces gtao post"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -3589,9 +4176,16 @@ impl Gpu {
             static COUNTER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if n.is_multiple_of(60) {
+                let aa_label = if v.taa {
+                    if w < out_w || h < out_h { "taau" } else { "taa" }
+                } else if samples > 1 {
+                    "msaa4x"
+                } else {
+                    "off"
+                };
                 eprintln!(
-                    "[chomp-render] {}x{} msaa={}x | tiles={}/{} | draws L0={} L1={} L2={} culled={} | tris={}k | shadows={} | pipe={} bg={} | cpu_encode={:.2}ms",
-                    w, h, samples, visible.len(), self.tiles.len(),
+                    "[chomp-render] {}x{}->{}x{} aa={} | tiles={}/{} | draws L0={} L1={} L2={} culled={} | tris={}k | shadows={} | pipe={} bg={} | cpu_encode={:.2}ms",
+                    w, h, out_w, out_h, aa_label, visible.len(), self.tiles.len(),
                     stats.draws[0], stats.draws[1], stats.draws[2], stats.culled,
                     stats.tris / 1000, stats.shadow_cascades, stats.pipe_switches, stats.bg_switches,
                     encode_start.elapsed().as_secs_f32() * 1000.0,
@@ -3605,7 +4199,7 @@ impl Gpu {
             return (0, 0, Vec::new());
         }
         let (w, h) = self.clamp_dimensions(v.width, v.height);
-        let samples = if v.msaa { SAMPLES } else { 1 };
+        let samples = if v.msaa && !v.taa { SAMPLES } else { 1 };
         self.target(w, h, samples, true);
         let (resolve, resolve_view, readback, padded) = {
             let t = self.target.as_ref().unwrap();
@@ -3618,7 +4212,7 @@ impl Gpu {
         };
         let clamped_view = View { width: w, height: h, ..*v };
         let mut enc = self.device.create_command_encoder(&Default::default());
-        self.encode_frame(&clamped_view, &resolve_view, &mut enc);
+        self.encode_frame(&clamped_view, &resolve_view, (w, h), &mut enc);
         enc.copy_texture_to_buffer(
             resolve.as_image_copy(),
             wgpu::TexelCopyBufferInfo {
@@ -3887,6 +4481,17 @@ fn box_in_frustum(planes: &[Vec4; 6], lo: Vec3, hi: Vec3) -> bool {
         let positive = Vec3::select(normal.cmpge(Vec3::ZERO), hi, lo);
         normal.dot(positive) + plane.w >= 0.
     })
+}
+
+fn halton(mut index: u32, base: u32) -> f32 {
+    let mut f = 1.0f32;
+    let mut r = 0.0f32;
+    while index > 0 {
+        f /= base as f32;
+        r += f * (index % base) as f32;
+        index /= base;
+    }
+    r
 }
 
 const CAMERA_FOV: f32 = 40f32.to_radians();
@@ -4470,7 +5075,7 @@ mod tests {
             fly_eye: Some([0., -5., 2.]),
             ..Default::default()
         };
-        gpu.encode_frame(&v, &out_view, &mut enc);
+        gpu.encode_frame(&v, &out_view, (128, 96), &mut enc);
         let t = gpu.target.as_ref().expect("target created");
         assert!(t.resolve.is_none());
         assert!(t.resolve_view.is_none());
@@ -4505,7 +5110,7 @@ mod tests {
             fly_eye: Some([0., -5., 2.]),
             ..Default::default()
         };
-        gpu.encode_frame(&v, &out_view, &mut enc);
+        gpu.encode_frame(&v, &out_view, (64, 48), &mut enc);
         let t = gpu.target.as_ref().expect("target created");
         assert!(t.resolve.is_none());
         assert!(t.readback.is_none());
@@ -4550,7 +5155,7 @@ mod tests {
         let view = tex.create_view(&Default::default());
         let v = View { width: 4, height: 4, msaa: false, ..Default::default() };
         let mut owner = owner;
-        owner.encode_frame(&v, &view, &mut enc);
+        owner.encode_frame(&v, &view, (4, 4), &mut enc);
         let idx = owner.queue.submit([enc.finish()]);
         assert!(owner.device.poll(wgpu::PollType::Wait {
             submission_index: Some(idx),
@@ -4592,7 +5197,7 @@ mod tests {
                 background: [0.5, 0.25, 0.75],
                 ..Default::default()
             };
-            gpu.encode_frame(&v, &view, &mut enc);
+            gpu.encode_frame(&v, &view, (4, 4), &mut enc);
             let readback = gpu.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("post readback"),
                 size: 256 * 4,
@@ -4627,5 +5232,142 @@ mod tests {
                 "channel {c} mismatch: srgb={srgb_px:?}, unorm={unorm_px:?}"
             );
         }
+    }
+
+    #[test]
+    fn taa_and_taau_resolve_present_and_release_cleanly() {
+        let Ok(base) = Gpu::new() else { return };
+        let bc_supported = base.device.features().contains(wgpu::Features::TEXTURE_COMPRESSION_BC);
+        let mut gpu = Gpu::new_with_device(
+            base.device.clone(),
+            base.queue.clone(),
+            bc_supported,
+            wgpu::TextureFormat::Bgra8Unorm,
+            false,
+        )
+        .expect("non-srgb taa gpu");
+
+        let read_tex_center = |gpu: &mut Gpu, tex: &wgpu::Texture, w: u32, h: u32| -> [u8; 4] {
+            let padded = (w * 4).div_ceil(256) * 256;
+            let readback = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("taa readback"),
+                size: padded as u64 * h as u64,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let mut enc = gpu.device.create_command_encoder(&Default::default());
+            enc.copy_texture_to_buffer(
+                tex.as_image_copy(),
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &readback,
+                    layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(padded), rows_per_image: Some(h) },
+                },
+                wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            );
+            let idx = gpu.queue.submit([enc.finish()]);
+            let slice = readback.slice(..);
+            slice.map_async(wgpu::MapMode::Read, |_| ());
+            let _ = gpu.device.poll(wgpu::PollType::Wait { submission_index: Some(idx), timeout: None });
+            let px = {
+                let data = slice.get_mapped_range().unwrap();
+                let off = (h / 2) as usize * padded as usize + (w / 2) as usize * 4;
+                [data[off], data[off + 1], data[off + 2], data[off + 3]]
+            };
+            readback.unmap();
+            px
+        };
+
+        // 1) Native TAA: 64x48 -> 64x48 across multiple frames with camera yaw motion.
+        let native_tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("taa native out"),
+            size: wgpu::Extent3d { width: 64, height: 48, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Bgra8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let native_view = native_tex.create_view(&Default::default());
+        for i in 0..4u32 {
+            let v = View {
+                width: 64,
+                height: 48,
+                yaw: -std::f32::consts::FRAC_PI_2 + i as f32 * 0.02,
+                pitch: 0.05,
+                daylight: true,
+                msaa: true,
+                taa: true,
+                taa_frame: i,
+                gtao: true,
+                fly_eye: Some([0., -5., 2.]),
+                ..Default::default()
+            };
+            let mut enc = gpu.device.create_command_encoder(&Default::default());
+            gpu.encode_frame(&v, &native_view, (64, 48), &mut enc);
+            let idx = gpu.queue.submit([enc.finish()]);
+            assert!(gpu.device.poll(wgpu::PollType::Wait { submission_index: Some(idx), timeout: None }).is_ok());
+            assert_eq!(gpu.target.as_ref().unwrap().samples, 1, "TAA must force single-sample HDR/depth");
+            let taa = gpu.taa.as_ref().expect("TAA target allocated");
+            assert_eq!((taa.w, taa.h), (64, 48));
+            assert_eq!(gpu.taa_valid_frames, i + 1);
+        }
+        let native_px = read_tex_center(&mut gpu, &native_tex, 64, 48);
+        assert!(native_px[..3].iter().any(|&c| c > 0), "native TAA output should be non-zero: {native_px:?}");
+        assert_eq!(native_px[3], 255);
+
+        // 2) TAAU: 64x48 internal -> 128x96 output on Bgra8Unorm.
+        let taau_tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("taau out"),
+            size: wgpu::Extent3d { width: 128, height: 96, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Bgra8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let taau_view = taau_tex.create_view(&Default::default());
+        for i in 0..3u32 {
+            let v = View {
+                width: 64,
+                height: 48,
+                yaw: -std::f32::consts::FRAC_PI_2 + i as f32 * 0.01,
+                pitch: 0.1,
+                daylight: true,
+                taa: true,
+                taa_frame: i,
+                gtao: true,
+                fly_eye: Some([0., -5., 2.]),
+                ..Default::default()
+            };
+            let mut enc = gpu.device.create_command_encoder(&Default::default());
+            gpu.encode_frame(&v, &taau_view, (128, 96), &mut enc);
+            let idx = gpu.queue.submit([enc.finish()]);
+            assert!(gpu.device.poll(wgpu::PollType::Wait { submission_index: Some(idx), timeout: None }).is_ok());
+            let taa = gpu.taa.as_ref().expect("TAAU target allocated");
+            assert_eq!((taa.w, taa.h), (128, 96));
+            assert_eq!(gpu.taa_valid_frames, i + 1);
+        }
+        let taau_px = read_tex_center(&mut gpu, &taau_tex, 128, 96);
+        assert!(taau_px[..3].iter().any(|&c| c > 0), "TAAU output should be non-zero: {taau_px:?}");
+        assert_eq!(taau_px[3], 255);
+
+        // 3) Toggling TAA off releases temporal history buffers and resets valid frames.
+        let v_off = View {
+            width: 64,
+            height: 48,
+            daylight: true,
+            msaa: false,
+            taa: false,
+            fly_eye: Some([0., -5., 2.]),
+            ..Default::default()
+        };
+        let mut enc = gpu.device.create_command_encoder(&Default::default());
+        gpu.encode_frame(&v_off, &native_view, (64, 48), &mut enc);
+        let idx = gpu.queue.submit([enc.finish()]);
+        assert!(gpu.device.poll(wgpu::PollType::Wait { submission_index: Some(idx), timeout: None }).is_ok());
+        assert!(gpu.taa.is_none(), "TAA buffers must be dropped when taa=false");
+        assert_eq!(gpu.taa_valid_frames, 0);
     }
 }

@@ -155,6 +155,10 @@ pub fn set_fidelity(key: &str, value: Fidelity) -> std::io::Result<()> {
     set(key, value.code())
 }
 
+pub fn has_key(key: &str) -> bool {
+    get(key).is_some()
+}
+
 pub fn bool_opt(key: &str, default: bool) -> bool {
     match get(key).as_deref() {
         Some("1" | "true" | "on") => true,

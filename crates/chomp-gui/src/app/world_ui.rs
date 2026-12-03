@@ -3562,6 +3562,8 @@ pub(super) struct WorldView {
     surface: Option<gpui::WgpuSurfaceHandle>,
     surface_view: Option<View>,
     sent_surface_size: Option<(u32, u32)>,
+    taa_settle: u8,
+    taa_frame: u32,
     fps_ema: f32,
     ms_ema: f32,
     last_surface_frame: Option<Instant>,
@@ -3675,6 +3677,8 @@ impl Chomp {
             surface,
             surface_view: None,
             sent_surface_size: None,
+            taa_settle: 0,
+            taa_frame: 0,
             fps_ema: 0.0,
             ms_ema: 0.0,
             last_surface_frame: None,
@@ -3920,34 +3924,11 @@ impl Chomp {
             };
         let horizon_tile_mask =
             horizon_tile_mask(w.tiled.as_ref(), w.view.fly_eye.map(Vec3::from));
-        let v = View {
-            width,
-            height,
-            background: bg,
-            daylight: self.map_fidelity.daylight(),
-            time_of_day: self.map_time_of_day,
-            weather: self.map_weather,
-            water: self.map_water,
-            shadows: self.map_shadows,
-            gtao: self.map_gtao,
-            clouds: self.map_clouds,
-            msaa: self.map_msaa,
-            far_horizon: w.tiled.as_ref().is_some_and(|t| t.horizon_ready),
-            local_lights,
-            local_light_colors,
-            horizon_tile_mask,
-            ..w.view
-        };
-        let surface_resized = w.viewer_uses_surface && w.sent_surface_size != surface_size;
-        if w.sent != Some(v) || surface_resized {
-            w.sent = Some(v);
-            w.sent_surface_size = surface_size;
-            if v.width > 0 && v.height > 0 {
-                viewer.view(v);
-            }
-        }
         if let Some(sf) = viewer.take_surface_frame().filter(|f| f.model == w.shown) {
             let first_frame = w.surface_view.is_none();
+            if self.map_aa == 1 && w.viewer_uses_surface && w.sent == Some(sf.view) {
+                w.taa_settle = w.taa_settle.saturating_sub(1);
+            }
             w.surface_view = Some(sf.view);
             let now_f = Instant::now();
             let frame_dt = w
@@ -3982,6 +3963,51 @@ impl Chomp {
                 cx.notify();
             }
         }
+        let mut v = View {
+            width,
+            height,
+            background: bg,
+            daylight: self.map_fidelity.daylight(),
+            time_of_day: self.map_time_of_day,
+            weather: self.map_weather,
+            water: self.map_water,
+            shadows: self.map_shadows,
+            gtao: self.map_gtao,
+            clouds: self.map_clouds,
+            msaa: self.map_aa == 2,
+            taa: self.map_aa == 1,
+            taa_frame: w.taa_frame,
+            far_horizon: w.tiled.as_ref().is_some_and(|t| t.horizon_ready),
+            local_lights,
+            local_light_colors,
+            horizon_tile_mask,
+            ..w.view
+        };
+        let surface_resized = w.viewer_uses_surface && w.sent_surface_size != surface_size;
+        let base_changed = w
+            .sent
+            .is_none_or(|prev| View { taa_frame: v.taa_frame, ..prev } != v)
+            || surface_resized;
+        if self.map_aa == 1 && w.viewer_uses_surface && v.width > 0 && v.height > 0 {
+            let in_flight = w.sent.is_some_and(|s| w.surface_view != Some(s));
+            if base_changed {
+                w.taa_settle = 12;
+                w.taa_frame = w.taa_frame.wrapping_add(1);
+                v.taa_frame = w.taa_frame;
+            } else if w.taa_settle > 0 && !in_flight {
+                w.taa_frame = w.taa_frame.wrapping_add(1);
+                v.taa_frame = w.taa_frame;
+            }
+        } else {
+            w.taa_settle = 0;
+        }
+        if w.sent != Some(v) || surface_resized {
+            w.sent = Some(v);
+            w.sent_surface_size = surface_size;
+            if v.width > 0 && v.height > 0 {
+                viewer.view(v);
+            }
+        }
         if let Some(f) = viewer.take_frame().filter(|f| f.model == w.shown)
             && let Some(img) = image::RgbaImage::from_raw(f.width, f.height, f.bgra)
         {
@@ -4014,6 +4040,9 @@ impl Chomp {
             while let Some((scene, tile)) = viewer.take_uploaded_tile() {
                 if scene != w.shown {
                     continue;
+                }
+                if self.map_aa == 1 && w.viewer_uses_surface {
+                    w.taa_settle = 8;
                 }
                 if tile == HORIZON_TILE_ID {
                     tiled.horizon_ready = true;
@@ -4579,9 +4608,15 @@ impl Chomp {
                             .is_some_and(|t| t.regions.contains_key(&tile))
                         {
                             viewer.world_tile_textures(w.shown, tile.id(), changes);
+                            if self.map_aa == 1 && w.viewer_uses_surface {
+                                w.taa_settle = 8;
+                            }
                         }
                     } else {
                         viewer.world_textures(w.shown, changes);
+                        if self.map_aa == 1 && w.viewer_uses_surface {
+                            w.taa_settle = 8;
+                        }
                     }
                 }
                 w.last_upload = Some(now);
@@ -5851,7 +5886,7 @@ impl Chomp {
                             ),
                     ),
             )
-            // MSAA toggle
+            // Anti-aliasing mode
             .child(
                 div()
                     .flex()
@@ -5872,15 +5907,14 @@ impl Chomp {
                             .rounded(px(4.))
                             .bg(t.bg_app)
                             .children(
-                                [(false, tr("Off")), (true, tr("4x"))]
+                                [(0u8, tr("Off")), (1u8, tr("TAA")), (2u8, tr("MSAA 4x"))]
                                     .into_iter()
-                                    .enumerate()
-                                    .map(|(i, (enabled, label))| {
-                                        let active = enabled == self.map_msaa;
+                                    .map(|(mode, label)| {
+                                        let active = mode == self.map_aa;
                                         div()
-                                            .id(("hud-msaa", i))
+                                            .id(("hud-aa", mode as usize))
                                             .py(px(3.))
-                                            .px(px(9.))
+                                            .px(px(8.))
                                             .rounded(px(3.))
                                             .cursor_pointer()
                                             .flex()
@@ -5891,11 +5925,13 @@ impl Chomp {
                                             .text_color(if active { t.text_on_light } else { t.text_muted })
                                             .hover(|el| if active { el } else { el.bg(t.bg_raised).text_color(t.text) })
                                             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                                if this.map_msaa != enabled {
-                                                    this.map_msaa = enabled;
-                                                    let _ = settings::set_bool_opt("map_msaa", enabled);
+                                                if this.map_aa != mode {
+                                                    this.map_aa = mode;
+                                                    let _ = settings::set_u8_opt("map_aa", mode);
                                                     if let Some(w) = this.world.as_mut() {
-                                                        w.view.msaa = enabled;
+                                                        w.view.msaa = mode == 2;
+                                                        w.view.taa = mode == 1;
+                                                        w.taa_settle = if mode == 1 && w.viewer_uses_surface { 8 } else { 0 };
                                                     }
                                                     cx.notify();
                                                 }
@@ -6870,7 +6906,10 @@ impl WorldView {
     }
 
     fn is_animating(&self) -> bool {
-        self.keys != 0 || self.velocity.length_squared() > 0.01 || self.drag.is_some()
+        self.keys != 0
+            || self.velocity.length_squared() > 0.01
+            || self.drag.is_some()
+            || self.taa_settle > 0
     }
 
     fn world_position(&self) -> Option<Vec3> {
