@@ -5762,6 +5762,13 @@ impl Chomp {
                     })),
             );
 
+        let active_res = w
+            .sent
+            .as_ref()
+            .or(w.surface_view.as_ref())
+            .filter(|v| v.width > 0 && v.height > 0)
+            .map(|v| format!("{}×{}", v.width, v.height));
+
         let graphics_section = div()
             .flex()
             .flex_col()
@@ -5779,35 +5786,50 @@ impl Chomp {
             .child(
                 div()
                     .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.))
+                    .flex_col()
+                    .gap(px(4.))
                     .child(
                         div()
-                            .text_size(px(11.))
-                            .text_color(t.text_muted)
-                            .child(tr("Resolution")),
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(t.text_muted)
+                                    .child(tr("Resolution")),
+                            )
+                            .children(active_res.map(|res| {
+                                ui::mono(t, res)
+                                    .text_size(px(11.))
+                                    .text_color(t.text_muted)
+                            })),
                     )
                     .child(
                         div()
                             .flex()
+                            .flex_wrap()
                             .gap(px(2.))
                             .p(px(2.))
                             .rounded(px(4.))
                             .bg(t.bg_app)
                             .children(
                                 [
-                                    (0u8, tr("Auto")),
+                                    (0u8, tr("Native")),
                                     (1u8, tr("720p")),
-                                    (2u8, tr("Native")),
+                                    (2u8, tr("1080p")),
+                                    (3u8, tr("1440p")),
+                                    (4u8, tr("4K")),
                                 ]
                                 .into_iter()
                                 .map(|(mode, label)| {
                                     let active = mode == self.map_resolution;
                                     div()
                                         .id(("hud-res", mode as usize))
+                                        .flex_1()
                                         .py(px(3.))
-                                        .px(px(7.))
+                                        .px(px(6.))
                                         .rounded(px(3.))
                                         .cursor_pointer()
                                         .flex()
@@ -6886,37 +6908,57 @@ impl WorldView {
     }
 }
 
+fn resolution_target_box(resolution_mode: u8) -> Option<(f32, f32)> {
+    match resolution_mode {
+        1 => Some((1280.0, 720.0)),
+        2 => Some((1920.0, 1080.0)),
+        3 => Some((2560.0, 1440.0)),
+        4 => Some((3840.0, 2160.0)),
+        _ => None,
+    }
+}
+
+fn scale_to_box(w: f32, h: f32, target_w: f32, target_h: f32) -> (u32, u32) {
+    let scale = (target_w / w).min(target_h / h);
+    (
+        ((w * scale).round() as u32).max(1),
+        ((h * scale).round() as u32).max(1),
+    )
+}
+
 fn surface_render_size(sw_w: u32, sw_h: u32, resolution_mode: u8) -> (u32, u32) {
     if sw_w == 0 || sw_h == 0 {
         return (0, 0);
     }
-    if resolution_mode == 1 {
-        let scale = 1.0_f32
-            .min(1280.0 / sw_w as f32)
-            .min(720.0 / sw_h as f32);
-        (
-            ((sw_w as f32 * scale).round() as u32).max(1),
-            ((sw_h as f32 * scale).round() as u32).max(1),
-        )
-    } else {
-        (sw_w, sw_h)
-    }
+    let Some((target_w, target_h)) = resolution_target_box(resolution_mode) else {
+        return (sw_w, sw_h);
+    };
+    scale_to_box(sw_w as f32, sw_h as f32, target_w, target_h)
 }
 
 fn viewport_size(width: f32, height: f32, moving: bool, resolution_mode: u8) -> (u32, u32) {
     if width < 1. || height < 1. {
         return (0, 0);
     }
-    let (limit_w, limit_h) = match resolution_mode {
-        1 => if moving { (854., 480.) } else { (1280., 720.) },
-        2 => (1920., 1200.),
-        _ => if moving { (960., 540.) } else { (1800., 1200.) },
+    if resolution_mode == 0 {
+        let (limit_w, limit_h) = if moving { (960., 540.) } else { (1800., 1200.) };
+        let scale = 1.0_f32.min(limit_w / width).min(limit_h / height);
+        return (
+            (width * scale).round().max(1.) as u32,
+            (height * scale).round().max(1.) as u32,
+        );
+    }
+    if resolution_mode == 1 && moving {
+        let scale = 1.0_f32.min(854.0 / width).min(480.0 / height);
+        return (
+            (width * scale).round().max(1.) as u32,
+            (height * scale).round().max(1.) as u32,
+        );
+    }
+    let Some((target_w, target_h)) = resolution_target_box(resolution_mode) else {
+        return (width.round().max(1.) as u32, height.round().max(1.) as u32);
     };
-    let scale = 1.0_f32.min(limit_w / width).min(limit_h / height);
-    (
-        (width * scale).round().max(1.) as u32,
-        (height * scale).round().max(1.) as u32,
-    )
+    scale_to_box(width, height, target_w, target_h)
 }
 
 pub(super) fn overview(region: &Region) -> View {
@@ -7119,6 +7161,50 @@ pub(super) fn intersect_instances<'a>(
         }
     }
     hit.map(|id| (id, best))
+}
+
+#[cfg(test)]
+#[test]
+fn surface_render_size_scales_and_preserves_aspect_ratio() {
+    // Zero dimensions stay zero.
+    assert_eq!(surface_render_size(0, 1080, 0), (0, 0));
+    assert_eq!(surface_render_size(1920, 0, 4), (0, 0));
+
+    // Mode 0 (Native) returns exact physical viewport dimensions.
+    assert_eq!(surface_render_size(1920, 1080, 0), (1920, 1080));
+    assert_eq!(surface_render_size(2560, 1440, 0), (2560, 1440));
+
+    // Downscaling (upscaled to surface on presentation): 1440p monitor -> 720p render target.
+    assert_eq!(surface_render_size(2560, 1440, 1), (1280, 720));
+    // Exact 1080p match.
+    assert_eq!(surface_render_size(1920, 1080, 2), (1920, 1080));
+    // Supersampling: 1080p monitor -> 1440p and 4K render targets.
+    assert_eq!(surface_render_size(1920, 1080, 3), (2560, 1440));
+    assert_eq!(surface_render_size(1920, 1080, 4), (3840, 2160));
+    // Supersampling: 720p window -> 1080p and 4K render targets.
+    assert_eq!(surface_render_size(1280, 720, 2), (1920, 1080));
+    assert_eq!(surface_render_size(1280, 720, 4), (3840, 2160));
+
+    // Non-16:9 viewports preserve exact aspect ratio inside the target box.
+    // 16:10 (1600x1000) fitted to 1080p (1920x1080) -> height-limited (1728x1080).
+    let (w16_10, h16_10) = surface_render_size(1600, 1000, 2);
+    assert_eq!((w16_10, h16_10), (1728, 1080));
+    assert!((w16_10 as f32 / h16_10 as f32 - 1.6).abs() < 0.005);
+
+    // 21:9 (2560x1080) fitted to 720p (1280x720) -> width-limited (1280x540).
+    let (w21_9, h21_9) = surface_render_size(2560, 1080, 1);
+    assert_eq!((w21_9, h21_9), (1280, 540));
+    assert!((w21_9 as f32 / h21_9 as f32 - (2560.0 / 1080.0)).abs() < 0.005);
+
+    // 21:9 (2560x1080) supersampled to 4K (3840x2160) -> width-limited (3840x1620).
+    assert_eq!(surface_render_size(2560, 1080, 4), (3840, 1620));
+
+    // CPU-readback fallback viewport_size handles modes 0..=4 cleanly.
+    assert_eq!(viewport_size(1920.0, 1080.0, false, 0), (1800, 1013));
+    assert_eq!(viewport_size(1920.0, 1080.0, false, 1), (1280, 720));
+    assert_eq!(viewport_size(1920.0, 1080.0, false, 2), (1920, 1080));
+    assert_eq!(viewport_size(1920.0, 1080.0, false, 3), (2560, 1440));
+    assert_eq!(viewport_size(1920.0, 1080.0, false, 4), (3840, 2160));
 }
 
 #[cfg(test)]

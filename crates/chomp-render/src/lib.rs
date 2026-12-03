@@ -688,11 +688,11 @@ fn run(rx: Receiver<Cmd>, shared: Arc<Mutex<Shared>>, target: Option<Box<dyn Sur
             });
         } else {
             let start = std::time::Instant::now();
-            let bgra = g.draw(&v);
+            let (fw, fh, bgra) = g.draw(&v);
             drawn = Some((*id, v));
             shared.lock().unwrap().frame = Some(Frame {
-                width: v.width,
-                height: v.height,
+                width: fw,
+                height: fh,
                 bgra,
                 model: *id,
                 view: v,
@@ -1560,7 +1560,24 @@ fn encode_output(c: vec3<f32>) -> vec4<f32> {
 }
 
 @fragment fn post_fs(v: PostVertex) -> @location(0) vec4<f32> {
-    let hdr = textureSample(hdr_tex, post_smp, v.uv).rgb;
+    let hdr_dims = vec2<f32>(textureDimensions(hdr_tex));
+    let uv_step = vec2<f32>(abs(dpdx(v.uv.x)), abs(dpdy(v.uv.y)));
+    let ratio = hdr_dims * uv_step;
+    var hdr: vec3<f32>;
+    if (ratio.x > 1.05 || ratio.y > 1.05) {
+        let o0 = vec2<f32>( 0.125, -0.375) * uv_step;
+        let o1 = vec2<f32>(-0.125,  0.375) * uv_step;
+        let o2 = vec2<f32>( 0.375,  0.125) * uv_step;
+        let o3 = vec2<f32>(-0.375, -0.125) * uv_step;
+        hdr = (
+            textureSampleLevel(hdr_tex, post_smp, v.uv + o0, 0.0).rgb +
+            textureSampleLevel(hdr_tex, post_smp, v.uv + o1, 0.0).rgb +
+            textureSampleLevel(hdr_tex, post_smp, v.uv + o2, 0.0).rgb +
+            textureSampleLevel(hdr_tex, post_smp, v.uv + o3, 0.0).rgb
+        ) * 0.25;
+    } else {
+        hdr = textureSampleLevel(hdr_tex, post_smp, v.uv, 0.0).rgb;
+    }
     if (u.eye.w <= 0.5) {
         return encode_output(hdr);
     }
@@ -1569,7 +1586,8 @@ fn encode_output(c: vec3<f32>) -> vec4<f32> {
     let d = textureLoad(depth_msaa, px, 0);
     var color = hdr;
     if (u.env_params.w > 0.5 && d > 1e-6) {
-        let p_c = reconstruct_world(v.uv, d);
+        let center_uv = (vec2<f32>(px) + 0.5) / vec2<f32>(dims);
+        let p_c = reconstruct_world(center_uv, d);
         let cam_dist = length(u.camera_position.xyz - p_c);
         let distance_fade = smoothstep(125.0, 65.0, cam_dist);
         if (distance_fade > 0.005) {
@@ -3286,8 +3304,19 @@ impl Gpu {
         }
     }
 
+    fn clamp_dimensions(&self, width: u32, height: u32) -> (u32, u32) {
+        let max_dim = self.device.limits().max_texture_dimension_2d.max(1);
+        let (mut w, mut h) = (width.max(1), height.max(1));
+        if w > max_dim || h > max_dim {
+            let scale = (max_dim as f32 / w as f32).min(max_dim as f32 / h as f32);
+            w = ((w as f32 * scale).floor() as u32).clamp(1, max_dim);
+            h = ((h as f32 * scale).floor() as u32).clamp(1, max_dim);
+        }
+        (w, h)
+    }
+
     fn encode_frame(&mut self, v: &View, out_view: &wgpu::TextureView, enc: &mut wgpu::CommandEncoder) {
-        let (w, h) = (v.width.max(1), v.height.max(1));
+        let (w, h) = self.clamp_dimensions(v.width, v.height);
         let samples = if v.msaa { SAMPLES } else { 1 };
         self.target(w, h, samples, false);
         let v = View { width: w, height: h, ..*v };
@@ -3571,11 +3600,11 @@ impl Gpu {
         }
     }
 
-    fn draw(&mut self, v: &View) -> Vec<u8> {
-        let (w, h) = (v.width, v.height);
-        if w == 0 || h == 0 {
-            return Vec::new();
+    fn draw(&mut self, v: &View) -> (u32, u32, Vec<u8>) {
+        if v.width == 0 || v.height == 0 {
+            return (0, 0, Vec::new());
         }
+        let (w, h) = self.clamp_dimensions(v.width, v.height);
         let samples = if v.msaa { SAMPLES } else { 1 };
         self.target(w, h, samples, true);
         let (resolve, resolve_view, readback, padded) = {
@@ -3587,8 +3616,9 @@ impl Gpu {
                 t.padded,
             )
         };
+        let clamped_view = View { width: w, height: h, ..*v };
         let mut enc = self.device.create_command_encoder(&Default::default());
-        self.encode_frame(v, &resolve_view, &mut enc);
+        self.encode_frame(&clamped_view, &resolve_view, &mut enc);
         enc.copy_texture_to_buffer(
             resolve.as_image_copy(),
             wgpu::TexelCopyBufferInfo {
@@ -3617,7 +3647,7 @@ impl Gpu {
         }
         readback.unmap();
         out.resize(row_bytes * h as usize, 0);
-        out
+        (w, h, out)
     }
 }
 
@@ -4446,8 +4476,48 @@ mod tests {
         assert!(t.resolve_view.is_none());
         assert!(t.readback.is_none());
         assert_eq!((t.w, t.h), (64, 48));
-        gpu.queue.submit([enc.finish()]);
-        let _ = gpu.device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None });
+        let idx = gpu.queue.submit([enc.finish()]);
+        assert!(gpu.device.poll(wgpu::PollType::Wait { submission_index: Some(idx), timeout: None }).is_ok());
+    }
+
+    #[test]
+    fn encode_frame_supersamples_and_downsamples_to_output_view() {
+        let Ok(mut gpu) = Gpu::new() else { return };
+        let out_tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("downsampled out"),
+            size: wgpu::Extent3d { width: 64, height: 48, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: COLOR,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let out_view = out_tex.create_view(&Default::default());
+        let mut enc = gpu.device.create_command_encoder(&Default::default());
+        // Render at 128x96 internal resolution and downsample to 64x48 output view.
+        let v = View {
+            width: 128,
+            height: 96,
+            daylight: true,
+            msaa: true,
+            gtao: true,
+            fly_eye: Some([0., -5., 2.]),
+            ..Default::default()
+        };
+        gpu.encode_frame(&v, &out_view, &mut enc);
+        let t = gpu.target.as_ref().expect("target created");
+        assert!(t.resolve.is_none());
+        assert!(t.readback.is_none());
+        assert_eq!((t.w, t.h), (128, 96));
+        let idx = gpu.queue.submit([enc.finish()]);
+        assert!(gpu.device.poll(wgpu::PollType::Wait { submission_index: Some(idx), timeout: None }).is_ok());
+
+        // Also verify GPU safety clamp prevents exceeding max_texture_dimension_2d.
+        let max_dim = gpu.device.limits().max_texture_dimension_2d;
+        let (cw, ch) = gpu.clamp_dimensions(max_dim * 2, max_dim);
+        assert!(cw <= max_dim && ch <= max_dim);
+        assert_eq!((cw, ch), (max_dim, (max_dim / 2).max(1)));
     }
 
     #[test]

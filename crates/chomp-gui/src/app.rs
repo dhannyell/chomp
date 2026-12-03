@@ -407,7 +407,7 @@ impl Chomp {
             map_time_of_day: 0,
             map_weather: 0,
             map_water: settings::bool_opt("map_water", true),
-            map_resolution: settings::u8_opt("map_resolution", 0, 2),
+            map_resolution: settings::u8_opt("map_resolution", 0, 4),
             map_msaa: settings::bool_opt("map_msaa", true),
             map_shadows: settings::u8_opt("map_shadows", 2, 2),
             map_gtao: settings::bool_opt("map_gtao", true),
