@@ -6,7 +6,10 @@
 //! varying size come first), a table of its arrays' offsets, which count
 //! from the table's start: eleven (unused ones 0) and -1, then nine more
 //! (the points' at +0x44); after them, at +0x58, the number of guide strands
-//! (u16) and at +0x5c the points per strand (u32). A point is four f16: x, y, z in the model's space and a
+//! (u16), at +0x5a the number of root triangles (u16) and at +0x5c the
+//! points per strand (u32). The root triangles (at the offset in +0x40) are
+//! three guide numbers each (u16): full hair is grown inside them, each
+//! strand a blend of the triangle's three guides. A point is four f16: x, y, z in the model's space and a
 //! fourth value (a weight; not used here). Every strand has the same
 //! number of points.
 //!
@@ -28,6 +31,8 @@ pub struct Strand {
 #[derive(Debug, Clone, Default)]
 pub struct Groom {
     pub strands: Vec<Strand>,
+    /// Triangles of three guides, by their roots, that hair is grown in.
+    pub triangles: Vec<[u16; 3]>,
 }
 
 fn u16_at(b: &[u8], at: usize) -> Option<u16> {
@@ -86,7 +91,18 @@ pub fn parse(b: &[u8]) -> Option<Groom> {
     }
     // Strands are continuous: a few millimetres between points.
     let segments: usize = strands.iter().map(|s| s.points.len().saturating_sub(1)).sum();
-    (segments == 0 || length / segments as f32 <= 0.05).then_some(Groom { strands })
+    if segments != 0 && length / segments as f32 > 0.05 {
+        return None;
+    }
+    let count = u16_at(b, t + 0x5a)? as usize;
+    let at = t + u32_at(b, t + 0x40)? as usize;
+    let triangles: Vec<[u16; 3]> = b
+        .get(at..at + count * 6)
+        .map(|d| d.chunks_exact(6).map(|c| [0, 2, 4].map(|k| u16::from_le_bytes([c[k], c[k + 1]]))).collect())
+        .unwrap_or_default();
+    // Not triangles after all: none, and strands grow between neighbours.
+    let triangles = if triangles.iter().flatten().all(|&g| (g as usize) < guides) { triangles } else { Vec::new() };
+    Some(Groom { strands, triangles })
 }
 
 fn dist(a: [f32; 3], b: [f32; 3]) -> f32 {
@@ -147,15 +163,47 @@ fn noise(a: u32, b: u32) -> f32 {
     (x >> 8) as f32 / (1u32 << 24) as f32
 }
 
-/// More strands between the guides: each new one blends a guide with its
-/// two nearest neighbours (by root) at random weights, point by point, as
-/// hair is grown between guides. `per_guide` new strands for each guide.
-pub fn grow(groom: &Groom, per_guide: usize) -> Vec<Strand> {
-    let s = &groom.strands;
-    let mut out = s.clone();
-    if s.len() < 3 || per_guide == 0 {
-        return out;
+/// The full hair: about `total` strands of `segments` segments, the guides
+/// among them. Each grown strand blends three guides at random weights,
+/// point by point: those of a root triangle, as many in each as its area
+/// gives; without triangles, a guide and its two nearest.
+pub fn grow(groom: &Groom, total: usize, segments: usize) -> Vec<Strand> {
+    // No more segments than the groom's longest strand has: brows stay short.
+    let segments = segments.min(groom.strands.iter().map(|g| g.points.len().saturating_sub(1)).max().unwrap_or(0));
+    let s: Vec<Strand> = groom.strands.iter().map(|g| g.even(segments)).collect();
+    if s.len() < 3 || total <= s.len() {
+        return s;
     }
+    let blend = |abc: [&Strand; 3], seed: u32, k: u32| {
+        let r1 = noise(seed, 2 * k).sqrt();
+        let r2 = noise(seed, 2 * k + 1);
+        let w = [1.0 - r1, (1.0 - r2) * r1, r2 * r1];
+        let n = abc.iter().map(|g| g.points.len()).min().unwrap_or(0);
+        Strand { points: (0..n).map(|p| [0, 1, 2].map(|c| (0..3).map(|g| w[g] * abc[g].points[p][c]).sum())).collect() }
+    };
+    let mut out = s.clone();
+    let extra = total - s.len();
+    if !groom.triangles.is_empty() {
+        let area = |t: &[u16; 3]| {
+            let [a, b, c] = t.map(|g| s[g as usize].points[0]);
+            let n = cross(sub(b, a), sub(c, a));
+            0.5 * (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt()
+        };
+        let areas: Vec<f32> = groom.triangles.iter().map(area).collect();
+        let sum: f32 = areas.iter().sum();
+        if sum > 0.0 {
+            for (i, (t, a)) in groom.triangles.iter().zip(&areas).enumerate() {
+                let want = a / sum * extra as f32;
+                // Whole strands; the fraction left decides one more.
+                let n = want as u32 + u32::from(noise(i as u32, 0xffff) < want.fract());
+                for k in 0..n {
+                    out.push(blend(t.map(|g| &s[g as usize]), i as u32, k));
+                }
+            }
+            return out;
+        }
+    }
+    let per_guide = extra / s.len();
     for (i, g) in s.iter().enumerate() {
         // The two nearest roots.
         let mut near = [(f32::MAX, 0usize); 2];
@@ -168,25 +216,19 @@ pub fn grow(groom: &Groom, per_guide: usize) -> Vec<Strand> {
                 }
             }
         }
-        let (a, b) = (&s[near[0].1], &s[near[1].1]);
-        for k in 0..per_guide {
-            let r1 = noise(i as u32, 2 * k as u32).sqrt();
-            let r2 = noise(i as u32, 2 * k as u32 + 1);
-            let w = [1.0 - r1, (1.0 - r2) * r1, r2 * r1];
-            let n = g.points.len().min(a.points.len()).min(b.points.len());
-            let points = (0..n).map(|p| [0, 1, 2].map(|c| w[0] * g.points[p][c] + w[1] * a.points[p][c] + w[2] * b.points[p][c])).collect();
-            out.push(Strand { points });
+        for k in 0..per_guide as u32 {
+            out.push(blend([g, &s[near[0].1], &s[near[1].1]], i as u32, k));
         }
     }
     out
 }
 
 impl Strand {
-    /// The strand with at most `segments` segments, its points spread evenly
-    /// along it.
-    pub fn resampled(&self, segments: usize) -> Strand {
+    /// The strand with `segments` segments, its points spread evenly along
+    /// it (as it is when it has fewer than two points).
+    pub fn even(&self, segments: usize) -> Strand {
         let p = &self.points;
-        if p.len() <= segments + 1 || segments == 0 {
+        if p.len() < 2 || segments == 0 {
             return self.clone();
         }
         let mut along = vec![0.0f32; p.len()];
@@ -210,12 +252,45 @@ impl Strand {
     }
 }
 
+/// A groom's strands, as [`grow`] gives them (its guides first), the middle
+/// they grow away from (of a head, an arm) and its root triangles.
+pub struct Grown {
+    pub strands: Vec<Strand>,
+    pub centre: [f32; 3],
+    pub triangles: Vec<[u16; 3]>,
+}
+
+/// How far above the skin the root triangles are drawn.
+const LIFT: f32 = 0.0006;
+
 /// Strands as flat ribbons `width` wide, each lying across the direction
-/// away from its group's centre (the middle of a head, an arm), so they face
-/// out; one material with the colour `tint`.
-pub fn ribbons(groups: &[(Vec<Strand>, [f32; 3])], width: f32, tint: [u8; 3]) -> mesh::Mesh {
+/// away from its group's centre, facing out; under them, the root triangles
+/// as a surface just off the skin, where the hair is thickest. One material
+/// with the colour `tint`.
+pub fn ribbons(groups: &[Grown], width: f32, tint: [u8; 3]) -> mesh::Mesh {
     let mut m = mesh::Mesh::default();
-    for (s, centre) in groups.iter().flat_map(|(g, c)| g.iter().map(move |s| (s, *c))) {
+    for g in groups {
+        let roots: Vec<[f32; 3]> = g.strands.iter().map(|s| s.points[0]).collect();
+        let first = m.positions.len() as u32;
+        let mut used = false;
+        for t in &g.triangles {
+            let Some(c) = t.iter().map(|&i| roots.get(i as usize).copied()).collect::<Option<Vec<_>>>() else { continue };
+            used = true;
+            let out = normalize(sub(c[0], g.centre));
+            let n = cross(sub(c[1], c[0]), sub(c[2], c[0]));
+            let order = if n[0] * out[0] + n[1] * out[1] + n[2] * out[2] >= 0.0 { [0, 1, 2] } else { [0, 2, 1] };
+            m.indices.extend(order.map(|k| first + t[k] as u32));
+        }
+        if used {
+            for r in &roots {
+                let out = normalize(sub(*r, g.centre));
+                m.positions.push([0, 1, 2].map(|c| r[c] + LIFT * out[c]));
+                m.normals.push(out);
+                m.uvs.push([0.5, 0.0]);
+            }
+        }
+    }
+    for (s, centre) in groups.iter().flat_map(|g| g.strands.iter().map(move |s| (s, g.centre))) {
         let n = s.points.len();
         if n < 2 {
             continue;
@@ -236,7 +311,8 @@ pub fn ribbons(groups: &[(Vec<Strand>, [f32; 3])], width: f32, tint: [u8; 3]) ->
         }
         for p in 0..n as u32 - 1 {
             let a = first + 2 * p;
-            m.indices.extend_from_slice(&[a, a + 2, a + 1, a + 1, a + 2, a + 3]);
+            // Wound to face out.
+            m.indices.extend_from_slice(&[a, a + 1, a + 2, a + 1, a + 3, a + 2]);
         }
     }
     let count = m.positions.len();
@@ -281,6 +357,11 @@ mod tests {
         // The offset table at 0x30.
         b[0x5c..0x60].copy_from_slice(&u32::MAX.to_le_bytes());
         b[0x88..0x8a].copy_from_slice(&2u16.to_le_bytes());
+        // One root triangle, at 0x30 + 0x150.
+        b[0x8a..0x8c].copy_from_slice(&1u16.to_le_bytes());
+        b[0x70..0x74].copy_from_slice(&0x150u32.to_le_bytes());
+        b[0x182..0x184].copy_from_slice(&1u16.to_le_bytes());
+        b[0x184..0x186].copy_from_slice(&1u16.to_le_bytes());
         b[0x8c..0x90].copy_from_slice(&3u32.to_le_bytes());
         b[0x74..0x78].copy_from_slice(&0x90u32.to_le_bytes());
         // Points at 0x30 + 0x90 = 0xc0: z falls 0.5, 0.49, 0.49 (a repeated tip).
@@ -291,10 +372,15 @@ mod tests {
         assert_eq!(g.strands.len(), 2);
         assert_eq!(g.strands[0].points, vec![[0.0, 0.0, 0.5], [0.0, 0.0, f16(0x37d7)]]);
         assert_eq!(g.strands[1].points.len(), 3);
-        let m = ribbons(&[(g.strands.clone(), [0.0, 1.0, 0.0])], 0.01, [1, 2, 3]);
+        let m = ribbons(&[Grown { strands: g.strands.clone(), centre: [0.0, 1.0, 0.0], triangles: Vec::new() }], 0.01, [1, 2, 3]);
         assert_eq!(m.positions.len(), 10);
         assert_eq!(m.indices.len(), 18);
+        // A ribbon faces away from the centre.
+        let [a, b, c] = [0, 1, 2].map(|k| m.positions[m.indices[k] as usize]);
+        let n = cross(sub(b, a), sub(c, a));
+        assert!(n[1] < 0.0);
+        assert_eq!(g.triangles, vec![[0, 1, 1]]);
         let long = Strand { points: (0..9).map(|k| [0.0, 0.0, k as f32]).collect() };
-        assert_eq!(long.resampled(4).points, (0..5).map(|k| [0.0, 0.0, 2.0 * k as f32]).collect::<Vec<_>>());
+        assert_eq!(long.even(4).points, (0..5).map(|k| [0.0, 0.0, 2.0 * k as f32]).collect::<Vec<_>>());
     }
 }

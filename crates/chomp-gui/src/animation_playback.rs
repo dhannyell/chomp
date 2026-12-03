@@ -156,10 +156,11 @@ fn build_rig(lib: &Library, ids: [u32; 2]) -> Result<Rig, String> {
     let bytes = read(lib, model_asset)?;
     let ttdb = lib.ttdb.unopened();
     let mut decoded = HashMap::new();
+    let side = crate::app::model_texture_side(crate::settings::fidelity("model_fidelity"));
     let mut rig = prepare_rig(&skeleton_data, &bytes, model_asset.size as usize, |materials| {
         materials
             .iter()
-            .map(|mat| crate::app::color_texture(lib, &ttdb, &mat.textures, &mut decoded))
+            .map(|mat| crate::app::preview_color_texture(lib, &ttdb, mat, &mut decoded, side))
             .collect()
     })?;
     if human_reference(lib).is_some_and(|(_, model)| model == ids[1]) {
@@ -171,7 +172,7 @@ fn build_rig(lib: &Library, ids: [u32; 2]) -> Result<Rig, String> {
             let a = asset(lib, id)?;
             let bytes = read(lib, a)?;
             let next = prepare_rig(&skeleton_data, &bytes, a.size as usize, |materials| {
-                materials.iter().map(|mat| crate::app::color_texture(lib, &ttdb, &mat.textures, &mut decoded)).collect()
+                materials.iter().map(|mat| crate::app::preview_color_texture(lib, &ttdb, mat, &mut decoded, side)).collect()
             })?;
             merge_models(&mut rig, next)?;
         }
@@ -292,6 +293,7 @@ where
     let rest = skin::world_transforms(&local(&animation::bind_pose(&bones)), &parents)?;
     let textures = textures_for(&m.materials);
     let model = Arc::new(Model {
+        normal_maps: Vec::new(),
         positions: m.positions,
         normals: m.normals,
         uvs: m.uvs,

@@ -97,6 +97,7 @@ fn main() -> Result<(), String> {
         &skin_matrices,
     )?;
     let draw = Model {
+        normal_maps: Vec::new(),
         positions: model.positions,
         normals: model.normals,
         uvs: model.uvs,
