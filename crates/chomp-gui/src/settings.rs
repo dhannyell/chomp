@@ -102,3 +102,78 @@ pub fn text_langs() -> Vec<String> {
         }
     }
 }
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum Fidelity {
+    Low,
+    #[default]
+    Balanced,
+    High,
+    Complete,
+}
+
+impl Fidelity {
+    pub const MODEL: [Self; 3] = [Self::Low, Self::Balanced, Self::High];
+    pub const MAP: [Self; 4] = [Self::Low, Self::Balanced, Self::High, Self::Complete];
+
+    pub fn daylight(self) -> bool {
+        matches!(self, Self::High | Self::Complete)
+    }
+
+    fn code(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Balanced => "balanced",
+            Self::High => "high",
+            Self::Complete => "complete",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Low => crate::i18n::tr("Low"),
+            Self::Balanced => crate::i18n::tr("Balanced"),
+            Self::High => crate::i18n::tr("High"),
+            Self::Complete => crate::i18n::tr("Complete"),
+        }
+    }
+}
+
+pub fn fidelity(key: &str) -> Fidelity {
+    let value = get(key);
+    #[cfg(test)]
+    let value = std::env::var(format!("CHOMP_TEST_{}", key.to_ascii_uppercase())).ok().or(value);
+    match value.as_deref() {
+        Some("low") => Fidelity::Low,
+        Some("high") => Fidelity::High,
+        Some("complete") if key == "map_fidelity" => Fidelity::Complete,
+        _ => Fidelity::Balanced,
+    }
+}
+
+pub fn set_fidelity(key: &str, value: Fidelity) -> std::io::Result<()> {
+    set(key, value.code())
+}
+
+pub fn bool_opt(key: &str, default: bool) -> bool {
+    match get(key).as_deref() {
+        Some("1" | "true" | "on") => true,
+        Some("0" | "false" | "off") => false,
+        _ => default,
+    }
+}
+
+pub fn set_bool_opt(key: &str, value: bool) -> std::io::Result<()> {
+    set(key, if value { "1" } else { "0" })
+}
+
+pub fn u8_opt(key: &str, default: u8, max: u8) -> u8 {
+    get(key)
+        .and_then(|v| v.parse::<u8>().ok())
+        .map(|v| v.min(max))
+        .unwrap_or(default)
+}
+
+pub fn set_u8_opt(key: &str, value: u8) -> std::io::Result<()> {
+    set(key, &value.to_string())
+}

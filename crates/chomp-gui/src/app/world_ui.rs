@@ -3798,6 +3798,7 @@ impl Chomp {
                             f32::from(b.size.height) * scale,
                             now.saturating_duration_since(w.last_motion)
                                 < Duration::from_millis(140),
+                            this.map_resolution,
                         );
                         let (local_lights, local_light_colors) = match (w.tiled.as_ref(), w.view.fly_eye.map(Vec3::from)) {
                             (Some(tiled), Some(eye)) => interior_local_lights(tiled, eye),
@@ -3813,6 +3814,10 @@ impl Chomp {
                             time_of_day: this.map_time_of_day,
                             weather: this.map_weather,
                             water: this.map_water,
+                            shadows: this.map_shadows,
+                            gtao: this.map_gtao,
+                            clouds: this.map_clouds,
+                            msaa: this.map_msaa,
                             far_horizon: w.tiled.as_ref().is_some_and(|t| t.horizon_ready),
                             local_lights,
                             local_light_colors,
@@ -5600,6 +5605,7 @@ impl Chomp {
                             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                 if this.map_water != enabled {
                                     this.map_water = enabled;
+                                    let _ = settings::set_bool_opt("map_water", enabled);
                                     if let Some(w) = this.world.as_mut() {
                                         w.view.water = enabled;
                                     }
@@ -5608,6 +5614,293 @@ impl Chomp {
                             }))
                             .child(label)
                     })),
+            );
+
+        let graphics_section = div()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .pt(px(8.))
+            .border_t_1()
+            .border_color(t.border)
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(t.text)
+                    .child(tr("Graphics")),
+            )
+            // Resolution scaling mode
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(t.text_muted)
+                            .child(tr("Resolution")),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(2.))
+                            .p(px(2.))
+                            .rounded(px(4.))
+                            .bg(t.bg_app)
+                            .children(
+                                [
+                                    (0u8, tr("Auto")),
+                                    (1u8, tr("720p")),
+                                    (2u8, tr("Native")),
+                                ]
+                                .into_iter()
+                                .map(|(mode, label)| {
+                                    let active = mode == self.map_resolution;
+                                    div()
+                                        .id(("hud-res", mode as usize))
+                                        .py(px(3.))
+                                        .px(px(7.))
+                                        .rounded(px(3.))
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_size(px(11.))
+                                        .bg(if active { t.accent } else { gpui::transparent_black() })
+                                        .text_color(if active { t.text_on_light } else { t.text_muted })
+                                        .hover(|el| if active { el } else { el.bg(t.bg_raised).text_color(t.text) })
+                                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                            if this.map_resolution != mode {
+                                                this.map_resolution = mode;
+                                                let _ = settings::set_u8_opt("map_resolution", mode);
+                                                cx.notify();
+                                            }
+                                        }))
+                                        .child(label)
+                                }),
+                            ),
+                    ),
+            )
+            // MSAA toggle
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(t.text_muted)
+                            .child(tr("Anti-aliasing")),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(2.))
+                            .p(px(2.))
+                            .rounded(px(4.))
+                            .bg(t.bg_app)
+                            .children(
+                                [(false, tr("Off")), (true, tr("4x"))]
+                                    .into_iter()
+                                    .enumerate()
+                                    .map(|(i, (enabled, label))| {
+                                        let active = enabled == self.map_msaa;
+                                        div()
+                                            .id(("hud-msaa", i))
+                                            .py(px(3.))
+                                            .px(px(9.))
+                                            .rounded(px(3.))
+                                            .cursor_pointer()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .text_size(px(11.))
+                                            .bg(if active { t.accent } else { gpui::transparent_black() })
+                                            .text_color(if active { t.text_on_light } else { t.text_muted })
+                                            .hover(|el| if active { el } else { el.bg(t.bg_raised).text_color(t.text) })
+                                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                                if this.map_msaa != enabled {
+                                                    this.map_msaa = enabled;
+                                                    let _ = settings::set_bool_opt("map_msaa", enabled);
+                                                    if let Some(w) = this.world.as_mut() {
+                                                        w.view.msaa = enabled;
+                                                    }
+                                                    cx.notify();
+                                                }
+                                            }))
+                                            .child(label)
+                                    }),
+                            ),
+                    ),
+            )
+            // Shadow quality
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(t.text_muted)
+                            .child(tr("Shadows")),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(2.))
+                            .p(px(2.))
+                            .rounded(px(4.))
+                            .bg(t.bg_app)
+                            .children(
+                                [
+                                    (0u8, tr("Off")),
+                                    (1u8, tr("Medium")),
+                                    (2u8, tr("High")),
+                                ]
+                                .into_iter()
+                                .map(|(level, label)| {
+                                    let active = level == self.map_shadows;
+                                    div()
+                                        .id(("hud-shadows", level as usize))
+                                        .py(px(3.))
+                                        .px(px(7.))
+                                        .rounded(px(3.))
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_size(px(11.))
+                                        .bg(if active { t.accent } else { gpui::transparent_black() })
+                                        .text_color(if active { t.text_on_light } else { t.text_muted })
+                                        .hover(|el| if active { el } else { el.bg(t.bg_raised).text_color(t.text) })
+                                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                            if this.map_shadows != level {
+                                                this.map_shadows = level;
+                                                let _ = settings::set_u8_opt("map_shadows", level);
+                                                if let Some(w) = this.world.as_mut() {
+                                                    w.view.shadows = level;
+                                                }
+                                                cx.notify();
+                                            }
+                                        }))
+                                        .child(label)
+                                }),
+                            ),
+                    ),
+            )
+            // Ambient occlusion (GTAO)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(t.text_muted)
+                            .child(tr("Ambient occlusion")),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(2.))
+                            .p(px(2.))
+                            .rounded(px(4.))
+                            .bg(t.bg_app)
+                            .children(
+                                [(true, tr("On")), (false, tr("Off"))]
+                                    .into_iter()
+                                    .enumerate()
+                                    .map(|(i, (enabled, label))| {
+                                        let active = enabled == self.map_gtao;
+                                        div()
+                                            .id(("hud-gtao", i))
+                                            .py(px(3.))
+                                            .px(px(9.))
+                                            .rounded(px(3.))
+                                            .cursor_pointer()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .text_size(px(11.))
+                                            .bg(if active { t.accent } else { gpui::transparent_black() })
+                                            .text_color(if active { t.text_on_light } else { t.text_muted })
+                                            .hover(|el| if active { el } else { el.bg(t.bg_raised).text_color(t.text) })
+                                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                                if this.map_gtao != enabled {
+                                                    this.map_gtao = enabled;
+                                                    let _ = settings::set_bool_opt("map_gtao", enabled);
+                                                    if let Some(w) = this.world.as_mut() {
+                                                        w.view.gtao = enabled;
+                                                    }
+                                                    cx.notify();
+                                                }
+                                            }))
+                                            .child(label)
+                                    }),
+                            ),
+                    ),
+            )
+            // Volumetric clouds
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(t.text_muted)
+                            .child(tr("Clouds")),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(2.))
+                            .p(px(2.))
+                            .rounded(px(4.))
+                            .bg(t.bg_app)
+                            .children(
+                                [(true, tr("On")), (false, tr("Off"))]
+                                    .into_iter()
+                                    .enumerate()
+                                    .map(|(i, (enabled, label))| {
+                                        let active = enabled == self.map_clouds;
+                                        div()
+                                            .id(("hud-clouds", i))
+                                            .py(px(3.))
+                                            .px(px(9.))
+                                            .rounded(px(3.))
+                                            .cursor_pointer()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .text_size(px(11.))
+                                            .bg(if active { t.accent } else { gpui::transparent_black() })
+                                            .text_color(if active { t.text_on_light } else { t.text_muted })
+                                            .hover(|el| if active { el } else { el.bg(t.bg_raised).text_color(t.text) })
+                                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                                if this.map_clouds != enabled {
+                                                    this.map_clouds = enabled;
+                                                    let _ = settings::set_bool_opt("map_clouds", enabled);
+                                                    if let Some(w) = this.world.as_mut() {
+                                                        w.view.clouds = enabled;
+                                                    }
+                                                    cx.notify();
+                                                }
+                                            }))
+                                            .child(label)
+                                    }),
+                            ),
+                    ),
             );
 
         let interior_section = if let Some((idx, entry, active, dist)) = nearby {
@@ -5900,6 +6193,7 @@ impl Chomp {
             .child(time_row)
             .child(weather_row)
             .child(water_row)
+            .child(graphics_section)
             .child(interior_section)
     }
 
@@ -6307,11 +6601,15 @@ impl WorldView {
     }
 }
 
-fn viewport_size(width: f32, height: f32, moving: bool) -> (u32, u32) {
+fn viewport_size(width: f32, height: f32, moving: bool, resolution_mode: u8) -> (u32, u32) {
     if width < 1. || height < 1. {
         return (0, 0);
     }
-    let (limit_w, limit_h) = if moving { (960., 540.) } else { (1800., 1200.) };
+    let (limit_w, limit_h) = match resolution_mode {
+        1 => if moving { (854., 480.) } else { (1280., 720.) },
+        2 => (1920., 1200.),
+        _ => if moving { (960., 540.) } else { (1800., 1200.) },
+    };
     let scale = 1.0_f32.min(limit_w / width).min(limit_h / height);
     (
         (width * scale).round().max(1.) as u32,
@@ -7230,6 +7528,10 @@ fn watkins_rendering_baseline() {
         .ok()
         .and_then(|s| s.parse::<u8>().ok())
         .unwrap_or(0);
+    let capture_msaa = std::env::var("CHOMP_CAPTURE_MSAA")
+        .ok()
+        .map(|s| s != "0" && s != "false")
+        .unwrap_or(true);
     let center = TileKey::at(eye.truncate());
     let loaded_keys = opening_tiles(eye.truncate());
     let mut capture_mask = 0u32;
@@ -7249,6 +7551,7 @@ fn watkins_rendering_baseline() {
         daylight: std::env::var_os("CHOMP_CAPTURE_DAYLIGHT").is_some(),
         time_of_day: capture_tod,
         weather: capture_weather,
+        msaa: capture_msaa,
         far_horizon: capture_horizon,
         fly_eye: Some(eye.to_array()),
         horizon_tile_mask: if capture_horizon {

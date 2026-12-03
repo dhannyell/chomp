@@ -217,6 +217,14 @@ pub struct View {
     pub water: bool,
     /// Atmosphere/cloud coverage preset: 0 = Clear, 1 = Cloudy, 2 = Overcast.
     pub weather: u8,
+    /// Sun shadow quality: 0 = Off, 1 = Medium (2 cascades), 2 = High (3 cascades + foliage).
+    pub shadows: u8,
+    /// Screen-space ambient occlusion (GTAO).
+    pub gtao: bool,
+    /// Volumetric sky clouds.
+    pub clouds: bool,
+    /// 4x multisample anti-aliasing (false uses 1x for lower VRAM and higher FPS).
+    pub msaa: bool,
     /// Up to 4 active local point lights: XYZ world position, W = radius (<= 0 disables).
     pub local_lights: [[f32; 4]; 4],
     /// Linear RGB color in XYZ and intensity in W for each local point light.
@@ -244,6 +252,10 @@ impl Default for View {
             far_horizon: false,
             water: true,
             weather: 0,
+            shadows: 2,
+            gtao: true,
+            clouds: true,
+            msaa: true,
             local_lights: [[0.; 4]; 4],
             local_light_colors: [[0.; 4]; 4],
             fly_eye: None,
@@ -762,6 +774,9 @@ fn sample_cascade_pcf(uv: vec2<f32>, layer: i32, cmp_z: f32, angle: f32, spread:
 }
 
 fn sun_visibility(world: vec3<f32>, normal: vec3<f32>, frag_xy: vec2<f32>) -> f32 {
+    if (u.sun_params.y < 0.5) {
+        return 1.0;
+    }
     let angle = fract(52.9829189 * fract(dot(frag_xy, vec2<f32>(0.06711056, 0.00583715)))) * 6.2831853;
     let texel = u.sun_params.w;
     let sun_dir = normalize(u.light.xyz);
@@ -781,6 +796,9 @@ fn sun_visibility(world: vec3<f32>, normal: vec3<f32>, frag_xy: vec2<f32>) -> f3
         return sample_cascade_pcf(uv1, 1, c1.z - (0.00100 + 0.00095 * slope), angle, texel * 1.30);
     }
 
+    if (u.sun_params.y < 1.5) {
+        return 1.0;
+    }
     let c2 = u.sun_clip[2] * vec4<f32>(world + normal * (0.38 + 0.72 * sin_theta), 1.0);
     let uv2 = c2.xy * vec2<f32>(0.5, -0.5) + 0.5;
     let inside = 1.0 - smoothstep(0.41, 0.49, max(abs(uv2.x - 0.5), abs(uv2.y - 0.5)));
@@ -1017,6 +1035,11 @@ fn shaded(i: VOut, front: bool, is_cutout: bool) -> vec4<f32> {
     if c.a <= 0.025 || is_horizon_clipped(i.world) { discard; }
     return vec4<f32>(c.rgb, smoothstep(0.025, 0.50, c.a));
 }
+@fragment fn cutout_1x(i: VOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+    let c = shaded(i, front, true);
+    if c.a < 0.35 || is_horizon_clipped(i.world) { discard; }
+    return vec4<f32>(c.rgb, 1.0);
+}
 @fragment fn solid(i: VOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     let c = shaded(i, front, false);
     if is_horizon_clipped(i.world) { discard; }
@@ -1195,7 +1218,7 @@ fn hg_phase(cos_theta: f32, g: f32) -> f32 {
     let mie = pow(sun_cos, 14.0) * 0.18 + pow(sun_cos, 96.0) * 0.45;
     let disc = smoothstep(0.9994, 0.9998, sun_cos) * 3.5 * (1.0 - smoothstep(1.0, 2.0, weather));
     sky += u.sun_color.rgb * (mie * sun_att + disc) * smoothstep(-0.08, 0.12, ray.z);
-    if (ray.z > 0.025) {
+    if (u.sun_params.x > 0.5 && ray.z > 0.025) {
         // Raymarch a curved 3D volumetric cumulus slab (1.2 km .. 2.7 km altitude).
         let planet_r = 95000.0;
         let cloud_lo = 1200.0;
@@ -1402,7 +1425,7 @@ fn aces_filmic(x: vec3<f32>) -> vec3<f32> {
     let px = clamp(vec2<i32>(v.uv * vec2<f32>(dims)), vec2<i32>(0), dims - vec2<i32>(1));
     let d = textureLoad(depth_msaa, px, 0);
     var color = hdr;
-    if (d > 1e-6) {
+    if (u.env_params.w > 0.5 && d > 1e-6) {
         let p_c = reconstruct_world(v.uv, d);
         let cam_dist = length(u.camera_position.xyz - p_c);
         let distance_fade = smoothstep(125.0, 65.0, cam_dist);
@@ -1466,8 +1489,9 @@ const SUN_RANGES: [f32; 3] = [22., 75., 210.];
 struct Target {
     w: u32,
     h: u32,
+    samples: u32,
     padded: u32,
-    msaa: wgpu::TextureView,
+    msaa: Option<wgpu::TextureView>,
     hdr_resolve: wgpu::TextureView,
     bloom_a: wgpu::TextureView,
     bloom_b: wgpu::TextureView,
@@ -1495,6 +1519,8 @@ struct Mesh {
     visibility_bounds: Option<(Vec3, Vec3)>,
     cast_shadows: bool,
     clip_loaded_tiles: bool,
+    /// Contiguous index ranges covering all baked static Solid geometry for 1-draw shadow passes.
+    baked_solid_shadows: Vec<(usize, std::ops::Range<u32>, u32)>,
 }
 
 struct DrawPart {
@@ -1508,6 +1534,7 @@ struct DrawPart {
     surface: Option<WorldSurface>,
     visibility: Option<(Vec3, f32)>,
     page: usize,
+    baked_solid: bool,
 }
 
 fn surface_layer(surface: Option<WorldSurface>) -> u8 {
@@ -1540,9 +1567,7 @@ struct UploadMesh<'a> {
     sphere: (Vec3, f32),
 }
 
-struct Gpu {
-    device: wgpu::Device,
-    queue: wgpu::Queue,
+struct SampledPipelines {
     pipeline: wgpu::RenderPipeline,
     solid_pipeline: wgpu::RenderPipeline,
     terrain_pipeline: wgpu::RenderPipeline,
@@ -1559,6 +1584,13 @@ struct Gpu {
     bloom_blur_pipeline: wgpu::RenderPipeline,
     post_pipeline: wgpu::RenderPipeline,
     post_layout: wgpu::BindGroupLayout,
+}
+
+struct Gpu {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    msaa_4x: SampledPipelines,
+    msaa_1x: SampledPipelines,
     post_sampler: wgpu::Sampler,
     sun_pipeline: wgpu::RenderPipeline,
     sun_cutout_pipeline: wgpu::RenderPipeline,
@@ -1567,6 +1599,7 @@ struct Gpu {
     sun_uniforms: [wgpu::Buffer; 3],
     sun_globals: [wgpu::BindGroup; 3],
     sun_cached_clip: [Option<Mat4>; 3],
+    sun_cached_shadows: u8,
     lines: Option<(wgpu::Buffer, u32)>,
     uniform: wgpu::Buffer,
     globals: wgpu::BindGroup,
@@ -1669,61 +1702,6 @@ impl MeshUploader {
         const EMPTY: [Vertex; 1] = [Vertex { pos: [0.; 3], normal: [0.; 3], uv: [0.; 2], tint: [255; 4] }];
         use wgpu::util::DeviceExt;
         let per_page = (self.device.limits().max_buffer_size as usize / std::mem::size_of::<Vertex>()).min(4_000_000);
-        let mut pages = vec![0..0];
-        if let Some(world) = world {
-            for draw in &world.draws {
-                let start = draw.vertices.start as usize;
-                let end = draw.vertices.end as usize;
-                let current = pages.last_mut().unwrap();
-                if end.saturating_sub(current.start) > per_page && current.end > current.start
-                    && start >= current.end
-                {
-                    pages.push(start..end);
-                } else {
-                    current.end = current.end.max(end);
-                }
-            }
-        } else {
-            pages[0].end = m.positions.len();
-        }
-        let vertices: Vec<_> = pages.into_iter().map(|page| {
-            let verts: Vec<Vertex> = page.clone().map(|i| Vertex {
-                pos: m.positions[i],
-                normal: m.normals.get(i).copied().unwrap_or([0., 0., 1.]),
-                uv: m.uvs.get(i).copied().unwrap_or_default(),
-                tint: world.and_then(|w| w.tints.get(i)).copied().unwrap_or([255; 4]),
-            }).collect();
-            let buffer = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("vertices"),
-                contents: bytemuck::cast_slice(if verts.is_empty() { &EMPTY[..] } else { &verts[..] }),
-                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-            });
-            let terrain = (!m.terrain_vertices.is_empty()).then(|| {
-                let mut vertices = vec![TerrainVertex::default(); page.len().max(1)];
-                let end = page.end.min(m.terrain_vertices.len());
-                if end > page.start {
-                    vertices[..end - page.start].copy_from_slice(&m.terrain_vertices[page.start..end]);
-                }
-                self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("terrain vertices"),
-                    contents: bytemuck::cast_slice(&vertices),
-                    usage: wgpu::BufferUsages::VERTEX,
-                })
-            });
-            (page.start as u32, buffer, terrain)
-        }).collect();
-        let ibuf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("indices"),
-            contents: bytemuck::cast_slice(if m.indices.is_empty() { &[0u32; 3] } else { &m.indices[..] }),
-            usage: wgpu::BufferUsages::INDEX,
-        });
-        let identity = [WorldTransform::IDENTITY];
-        let transforms = world.map_or(identity.as_slice(), |w| w.transforms.as_slice());
-        let instance_buffer = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("instances"),
-            contents: bytemuck::cast_slice(transforms),
-            usage: wgpu::BufferUsages::VERTEX,
-        });
         // One GPU texture per distinct picture (plus global cross-tile cache for keyed world textures).
         let mut uploaded_img: std::collections::HashMap<(*const Image, bool), Arc<wgpu::TextureView>> = std::collections::HashMap::new();
         let mut uploaded_world: std::collections::HashMap<(*const WorldTexture, bool), Arc<wgpu::TextureView>> = std::collections::HashMap::new();
@@ -1761,98 +1739,466 @@ impl MeshUploader {
                 }).clone()
         };
         let mut appearances = std::collections::HashMap::new();
-        let mut parts: Vec<_> = m
-            .parts
-            .iter()
-            .enumerate()
-            .map(|(i, &(start, count, mat))| {
-                let (tint, textured) = appearances.entry(mat).or_insert_with(|| {
-                    let base = match m.textures {
-                        TextureSource::Images(list) => list
-                            .get(mat as usize)
-                            .and_then(Option::as_ref)
-                            .filter(|i| i.width > 0 && i.height > 0)
-                            .map(|img| view_of_img(img, true)),
-                        TextureSource::World(list) => list
-                            .get(mat as usize)
-                            .and_then(Option::as_ref)
-                            .filter(|i| i.width > 0 && i.height > 0)
-                            .map(|tex| view_of_world(tex, true)),
-                    };
-                    let textured = base.map(|base| {
-                        let layers = m.terrain_layers.and_then(|layers| layers.get(&mat)).map(|layers| {
-                            std::array::from_fn(|i| view_of_world(&layers[i], i != 3))
-                        });
-                        let terrain_normals = if layers.is_some() {
-                            m.terrain_normals.and_then(|map| map.get(&mat)).map(|normals| {
-                                std::array::from_fn(|i| {
-                                    normals[i]
-                                        .as_ref()
-                                        .filter(|tex| tex.width > 0 && tex.height > 0)
-                                        .map(|tex| view_of_world(tex, false))
-                                        .unwrap_or_else(|| self.flat_normal.clone())
-                                })
-                            })
-                        } else {
-                            None
-                        };
-                        let normal_map = if layers.is_none() {
-                            match m.normal_maps {
-                                TextureSource::Images(list) => list
-                                    .get(mat as usize)
-                                    .and_then(Option::as_ref)
-                                    .filter(|image| image.width > 0 && image.height > 0)
-                                    .map(|image| view_of_img(image, false)),
-                                TextureSource::World(list) => list
-                                    .get(mat as usize)
-                                    .and_then(Option::as_ref)
-                                    .filter(|tex| tex.width > 0 && tex.height > 0)
-                                    .map(|tex| view_of_world(tex, false)),
-                            }
-                        } else {
-                            None
-                        };
-                        let pbr_map = if layers.is_none() {
-                            m.pbr_maps.and_then(|list| {
-                                list.get(mat as usize)
-                                    .and_then(Option::as_ref)
+        for &(_, _, mat) in m.parts {
+            appearances.entry(mat).or_insert_with(|| {
+                let base = match m.textures {
+                    TextureSource::Images(list) => list
+                        .get(mat as usize)
+                        .and_then(Option::as_ref)
+                        .filter(|i| i.width > 0 && i.height > 0)
+                        .map(|img| view_of_img(img, true)),
+                    TextureSource::World(list) => list
+                        .get(mat as usize)
+                        .and_then(Option::as_ref)
+                        .filter(|i| i.width > 0 && i.height > 0)
+                        .map(|tex| view_of_world(tex, true)),
+                };
+                let textured = base.map(|base| {
+                    let layers = m.terrain_layers.and_then(|layers| layers.get(&mat)).map(|layers| {
+                        std::array::from_fn(|i| view_of_world(&layers[i], i != 3))
+                    });
+                    let terrain_normals = if layers.is_some() {
+                        m.terrain_normals.and_then(|map| map.get(&mat)).map(|normals| {
+                            std::array::from_fn(|i| {
+                                normals[i]
+                                    .as_ref()
                                     .filter(|tex| tex.width > 0 && tex.height > 0)
                                     .map(|tex| view_of_world(tex, false))
+                                    .unwrap_or_else(|| self.flat_normal.clone())
                             })
-                        } else {
-                            None
-                        };
-                        if let Some(nm) = &normal_map {
-                            part_normals.insert(mat, nm.clone());
+                        })
+                    } else {
+                        None
+                    };
+                    let normal_map = if layers.is_none() {
+                        match m.normal_maps {
+                            TextureSource::Images(list) => list
+                                .get(mat as usize)
+                                .and_then(Option::as_ref)
+                                .filter(|image| image.width > 0 && image.height > 0)
+                                .map(|image| view_of_img(image, false)),
+                            TextureSource::World(list) => list
+                                .get(mat as usize)
+                                .and_then(Option::as_ref)
+                                .filter(|tex| tex.width > 0 && tex.height > 0)
+                                .map(|tex| view_of_world(tex, false)),
                         }
-                        if let Some(pm) = &pbr_map {
-                            part_pbrs.insert(mat, pm.clone());
-                        }
-                        self.material(
-                            [1., 1., 1.],
-                            Some(&base),
-                            layers.as_ref(),
-                            terrain_normals.as_ref(),
-                            normal_map.as_deref(),
-                            pbr_map.as_deref(),
-                        )
-                    });
-                    (self.tint(material_color(mat), None), textured)
+                    } else {
+                        None
+                    };
+                    let pbr_map = if layers.is_none() {
+                        m.pbr_maps.and_then(|list| {
+                            list.get(mat as usize)
+                                .and_then(Option::as_ref)
+                                .filter(|tex| tex.width > 0 && tex.height > 0)
+                                .map(|tex| view_of_world(tex, false))
+                        })
+                    } else {
+                        None
+                    };
+                    if let Some(nm) = &normal_map {
+                        part_normals.insert(mat, nm.clone());
+                    }
+                    if let Some(pm) = &pbr_map {
+                        part_pbrs.insert(mat, pm.clone());
+                    }
+                    self.material(
+                        [1., 1., 1.],
+                        Some(&base),
+                        layers.as_ref(),
+                        terrain_normals.as_ref(),
+                        normal_map.as_deref(),
+                        pbr_map.as_deref(),
+                    )
                 });
-                let draw = world.and_then(|w| w.draws.get(i));
-                DrawPart {
-                    start, count, material: mat, tint: tint.clone(), textured: textured.clone(),
-                    layered_terrain: m.terrain_layers.is_some_and(|layers| layers.contains_key(&mat)),
-                    instances: draw.map_or(0..1, |d| d.instances.clone()),
-                    surface: draw.map(|d| d.surface),
-                    visibility: draw.and_then(|d| d.visibility),
-                    page: draw.map_or(0, |d| vertices.partition_point(|(start, _, _)| *start <= d.vertices.start).saturating_sub(1)),
-                }
-            })
-            .collect();
+                (self.tint(material_color(mat), None), textured)
+            });
+        }
         if streamed && batch_bytes.get() != 0 {
             self.queue.submit([]);
         }
+
+        let Some(world) = world else {
+            // Standalone model preview path: preserve 1:1 vertex layout for live skinning (`update_pose`).
+            let verts: Vec<Vertex> = (0..m.positions.len()).map(|i| Vertex {
+                pos: m.positions[i],
+                normal: m.normals.get(i).copied().unwrap_or([0., 0., 1.]),
+                uv: m.uvs.get(i).copied().unwrap_or_default(),
+                tint: [255; 4],
+            }).collect();
+            let vbuf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("vertices"),
+                contents: bytemuck::cast_slice(if verts.is_empty() { &EMPTY[..] } else { &verts[..] }),
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            });
+            let ibuf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("indices"),
+                contents: bytemuck::cast_slice(if m.indices.is_empty() { &[0u32; 3] } else { &m.indices[..] }),
+                usage: wgpu::BufferUsages::INDEX,
+            });
+            let instance_buffer = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("instances"),
+                contents: bytemuck::cast_slice(&[WorldTransform::IDENTITY]),
+                usage: wgpu::BufferUsages::VERTEX,
+            });
+            let parts: Vec<DrawPart> = m.parts.iter().map(|&(start, count, mat)| {
+                let (tint, textured) = &appearances[&mat];
+                DrawPart {
+                    start, count, material: mat, tint: tint.clone(), textured: textured.clone(),
+                    layered_terrain: false, instances: 0..1, surface: None, visibility: None,
+                    page: 0, baked_solid: false,
+                }
+            }).collect();
+            let plain = self.tint(CLAY, None);
+            return Mesh {
+                vertices: vec![(0, vbuf, None)], ibuf, instance_buffer, parts,
+                world_textures: Default::default(), part_normals, part_pbrs,
+                _texture_refs: texture_refs, plain, sphere: m.sphere,
+                visibility_bounds: None, cast_shadows: true, clip_loaded_tiles: false,
+                baked_solid_shadows: Vec::new(),
+            };
+        };
+
+        // World tile / horizon path:
+        // 1) Bake single-instance static Solid/Cutout draws into tile space and batch all draws
+        //    sharing (surface, layered_terrain, material) into ONE draw call, plus record a
+        //    single contiguous index range per page for 1-draw static Solid shadow passes.
+        // 2) Merge repeated multi-instance layer-0 draws sharing the exact same batch key.
+        let has_terrain = !m.terrain_vertices.is_empty();
+        let make_page_bufs = |verts: &[Vertex], tverts: &[TerrainVertex]| -> (u32, wgpu::Buffer, Option<wgpu::Buffer>) {
+            let vbuf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("vertices"),
+                contents: bytemuck::cast_slice(if verts.is_empty() { &EMPTY[..] } else { verts }),
+                usage: wgpu::BufferUsages::VERTEX,
+            });
+            let tbuf = has_terrain.then(|| {
+                let fallback = [TerrainVertex::default()];
+                self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("terrain vertices"),
+                    contents: bytemuck::cast_slice(if tverts.is_empty() { &fallback[..] } else { tverts }),
+                    usage: wgpu::BufferUsages::VERTEX,
+                })
+            });
+            (0u32, vbuf, tbuf)
+        };
+        let mut vertices: Vec<(u32, wgpu::Buffer, Option<wgpu::Buffer>)> = Vec::new();
+        let mut gpu_indices: Vec<u32> = Vec::with_capacity(m.indices.len());
+        let mut parts: Vec<DrawPart> = Vec::new();
+        let mut baked_solid_shadows: Vec<(usize, std::ops::Range<u32>, u32)> = Vec::new();
+        let mut transforms = world.transforms.clone();
+        let baked_inst_idx = transforms.len() as u32;
+        transforms.push(WorldTransform::IDENTITY);
+
+        let mut baked_groups: std::collections::BTreeMap<(u8, bool, u16), Vec<usize>> = std::collections::BTreeMap::new();
+        #[allow(clippy::type_complexity)]
+        let mut unbaked_layer0: std::collections::BTreeMap<(u8, bool, u16, u32, u32, Option<[u32; 4]>), Vec<usize>> = std::collections::BTreeMap::new();
+        let mut unbaked_other: Vec<usize> = Vec::new();
+
+        for (i, &(_, count, mat)) in m.parts.iter().enumerate() {
+            if count == 0 {
+                continue;
+            }
+            let Some(draw) = world.draws.get(i) else { continue };
+            let layer = surface_layer(Some(draw.surface));
+            let layered_terrain = m.terrain_layers.is_some_and(|layers| layers.contains_key(&mat));
+            if layer == 0 {
+                let is_bakeable = matches!(draw.surface, WorldSurface::Solid | WorldSurface::Cutout)
+                    && draw.visibility.is_none()
+                    && draw.instances.len() == 1
+                    && world.transforms.get(draw.instances.start as usize).is_some_and(|t| {
+                        t.tint == [255; 4]
+                            && t.scale.iter().all(|c| c.is_finite() && c.abs() > 1e-6)
+                    });
+                if is_bakeable {
+                    let s_ord = if draw.surface == WorldSurface::Solid { 0u8 } else { 1u8 };
+                    baked_groups.entry((s_ord, layered_terrain, mat)).or_default().push(i);
+                } else {
+                    let s_ord = match draw.surface {
+                        WorldSurface::Solid => 0u8,
+                        WorldSurface::Cutout => 1,
+                        WorldSurface::Cable => 2,
+                        _ => 3,
+                    };
+                    let vis_key = draw.visibility.map(|(p, r)| [p.x.to_bits(), p.y.to_bits(), p.z.to_bits(), r.to_bits()]);
+                    unbaked_layer0
+                        .entry((s_ord, layered_terrain, mat, draw.instances.start, draw.instances.end, vis_key))
+                        .or_default()
+                        .push(i);
+                }
+            } else {
+                unbaked_other.push(i);
+            }
+        }
+
+        // Stage A: Emit baked single-instance static geometry grouped by (Solid|Cutout, terrain, material).
+        if !baked_groups.is_empty() {
+            let mut baked_verts: Vec<Vertex> = Vec::new();
+            let mut baked_terrain: Vec<TerrainVertex> = Vec::new();
+            let mut primary_remap: Vec<(u32, u32)> = vec![(u32::MAX, u32::MAX); m.positions.len()];
+            let mut overflow_remap: std::collections::HashMap<(u32, u32), u32> = std::collections::HashMap::new();
+            let mut cur_solid_start: Option<u32> = None;
+            let mut cur_solid_end: u32 = 0;
+
+            let flush_baked = |
+                vertices: &mut Vec<(u32, wgpu::Buffer, Option<wgpu::Buffer>)>,
+                baked_verts: &mut Vec<Vertex>,
+                baked_terrain: &mut Vec<TerrainVertex>,
+                primary_remap: &mut Vec<(u32, u32)>,
+                overflow_remap: &mut std::collections::HashMap<(u32, u32), u32>,
+                baked_solid_shadows: &mut Vec<(usize, std::ops::Range<u32>, u32)>,
+                cur_solid_start: &mut Option<u32>,
+                cur_solid_end: &mut u32,
+            | {
+                let page_idx = vertices.len();
+                vertices.push(make_page_bufs(baked_verts, baked_terrain));
+                if let Some(s) = cur_solid_start.take()
+                    && *cur_solid_end > s
+                {
+                    baked_solid_shadows.push((page_idx, s..*cur_solid_end, baked_inst_idx));
+                }
+                *cur_solid_end = 0;
+                baked_verts.clear();
+                baked_terrain.clear();
+                primary_remap.fill((u32::MAX, u32::MAX));
+                overflow_remap.clear();
+            };
+
+            for ((s_ord, layered_terrain, mat), part_ids) in baked_groups {
+                let surface = if s_ord == 0 { WorldSurface::Solid } else { WorldSurface::Cutout };
+                // Estimate upper bound on new vertices for this group; flush page if needed.
+                let group_indices_est: usize = part_ids.iter().map(|&pi| m.parts[pi].1 as usize).sum();
+                if !baked_verts.is_empty() && baked_verts.len() + group_indices_est > per_page {
+                    flush_baked(
+                        &mut vertices, &mut baked_verts, &mut baked_terrain,
+                        &mut primary_remap, &mut overflow_remap,
+                        &mut baked_solid_shadows, &mut cur_solid_start, &mut cur_solid_end,
+                    );
+                }
+                let page_idx = vertices.len();
+                let idx_start = gpu_indices.len() as u32;
+                for pi in part_ids {
+                    let (start, count, _) = m.parts[pi];
+                    let inst_idx = world.draws[pi].instances.start;
+                    let t = &world.transforms[inst_idx as usize];
+                    let q = glam::Quat::from_array(t.rotation);
+                    let trans = Vec3::from(t.translation);
+                    let scale = Vec3::from(t.scale);
+                    let inv_scale = Vec3::new(1.0 / scale.x, 1.0 / scale.y, 1.0 / scale.z);
+                    let slice = &m.indices[start as usize..(start + count) as usize];
+                    for &orig_v in slice {
+                        let slot = &mut primary_remap[orig_v as usize];
+                        let mapped = if slot.0 == inst_idx {
+                            slot.1
+                        } else if slot.0 == u32::MAX {
+                            let new_v = baked_verts.len() as u32;
+                            let p = Vec3::from(m.positions[orig_v as usize]);
+                            let n = Vec3::from(m.normals.get(orig_v as usize).copied().unwrap_or([0., 0., 1.]));
+                            baked_verts.push(Vertex {
+                                pos: (trans + q * (p * scale)).to_array(),
+                                normal: (q * (n * inv_scale)).to_array(),
+                                uv: m.uvs.get(orig_v as usize).copied().unwrap_or_default(),
+                                tint: world.tints.get(orig_v as usize).copied().unwrap_or([255; 4]),
+                            });
+                            if has_terrain {
+                                baked_terrain.push(m.terrain_vertices.get(orig_v as usize).copied().unwrap_or_default());
+                            }
+                            *slot = (inst_idx, new_v);
+                            new_v
+                        } else {
+                            *overflow_remap.entry((orig_v, inst_idx)).or_insert_with(|| {
+                                let new_v = baked_verts.len() as u32;
+                                let p = Vec3::from(m.positions[orig_v as usize]);
+                                let n = Vec3::from(m.normals.get(orig_v as usize).copied().unwrap_or([0., 0., 1.]));
+                                baked_verts.push(Vertex {
+                                    pos: (trans + q * (p * scale)).to_array(),
+                                    normal: (q * (n * inv_scale)).to_array(),
+                                    uv: m.uvs.get(orig_v as usize).copied().unwrap_or_default(),
+                                    tint: world.tints.get(orig_v as usize).copied().unwrap_or([255; 4]),
+                                });
+                                if has_terrain {
+                                    baked_terrain.push(m.terrain_vertices.get(orig_v as usize).copied().unwrap_or_default());
+                                }
+                                new_v
+                            })
+                        };
+                        gpu_indices.push(mapped);
+                    }
+                }
+                let idx_end = gpu_indices.len() as u32;
+                let idx_count = idx_end - idx_start;
+                if idx_count > 0 {
+                    if s_ord == 0 {
+                        cur_solid_start.get_or_insert(idx_start);
+                        cur_solid_end = idx_end;
+                    }
+                    let (tint, textured) = &appearances[&mat];
+                    parts.push(DrawPart {
+                        start: idx_start,
+                        count: idx_count,
+                        material: mat,
+                        tint: tint.clone(),
+                        textured: textured.clone(),
+                        layered_terrain,
+                        instances: baked_inst_idx..baked_inst_idx + 1,
+                        surface: Some(surface),
+                        visibility: None,
+                        page: page_idx,
+                        baked_solid: s_ord == 0,
+                    });
+                }
+            }
+            if !baked_verts.is_empty() {
+                flush_baked(
+                    &mut vertices, &mut baked_verts, &mut baked_terrain,
+                    &mut primary_remap, &mut overflow_remap,
+                    &mut baked_solid_shadows, &mut cur_solid_start, &mut cur_solid_end,
+                );
+            }
+        }
+
+        // Stage B: Emit remaining non-baked draws with compacted vertices and merged layer-0 batches.
+        if !unbaked_layer0.is_empty() || !unbaked_other.is_empty() {
+            let mut uverts: Vec<Vertex> = Vec::new();
+            let mut uterrain: Vec<TerrainVertex> = Vec::new();
+            let mut remap: Vec<u32> = vec![u32::MAX; m.positions.len()];
+            let flush_unbaked = |
+                vertices: &mut Vec<(u32, wgpu::Buffer, Option<wgpu::Buffer>)>,
+                uverts: &mut Vec<Vertex>,
+                uterrain: &mut Vec<TerrainVertex>,
+                remap: &mut Vec<u32>,
+            | {
+                vertices.push(make_page_bufs(uverts, uterrain));
+                uverts.clear();
+                uterrain.clear();
+                remap.fill(u32::MAX);
+            };
+            let push_indices = |
+                orig_slice: &[u32],
+                uverts: &mut Vec<Vertex>,
+                uterrain: &mut Vec<TerrainVertex>,
+                remap: &mut Vec<u32>,
+                gpu_indices: &mut Vec<u32>,
+            | {
+                for &orig_v in orig_slice {
+                    let slot = &mut remap[orig_v as usize];
+                    let mapped = if *slot != u32::MAX {
+                        *slot
+                    } else {
+                        let new_v = uverts.len() as u32;
+                        uverts.push(Vertex {
+                            pos: m.positions[orig_v as usize],
+                            normal: m.normals.get(orig_v as usize).copied().unwrap_or([0., 0., 1.]),
+                            uv: m.uvs.get(orig_v as usize).copied().unwrap_or_default(),
+                            tint: world.tints.get(orig_v as usize).copied().unwrap_or([255; 4]),
+                        });
+                        if has_terrain {
+                            uterrain.push(m.terrain_vertices.get(orig_v as usize).copied().unwrap_or_default());
+                        }
+                        *slot = new_v;
+                        new_v
+                    };
+                    gpu_indices.push(mapped);
+                }
+            };
+
+            for ((_, layered_terrain, mat, inst_start, inst_end, _), part_ids) in unbaked_layer0 {
+                let first = &world.draws[part_ids[0]];
+                let group_est: usize = part_ids.iter().map(|&pi| m.parts[pi].1 as usize).sum();
+                if !uverts.is_empty() && uverts.len() + group_est > per_page {
+                    flush_unbaked(&mut vertices, &mut uverts, &mut uterrain, &mut remap);
+                }
+                let page_idx = vertices.len();
+                let idx_start = gpu_indices.len() as u32;
+                for pi in part_ids {
+                    let (start, count, _) = m.parts[pi];
+                    push_indices(
+                        &m.indices[start as usize..(start + count) as usize],
+                        &mut uverts, &mut uterrain, &mut remap, &mut gpu_indices,
+                    );
+                }
+                let idx_count = gpu_indices.len() as u32 - idx_start;
+                if idx_count > 0 {
+                    let (tint, textured) = &appearances[&mat];
+                    parts.push(DrawPart {
+                        start: idx_start,
+                        count: idx_count,
+                        material: mat,
+                        tint: tint.clone(),
+                        textured: textured.clone(),
+                        layered_terrain,
+                        instances: inst_start..inst_end,
+                        surface: Some(first.surface),
+                        visibility: first.visibility,
+                        page: page_idx,
+                        baked_solid: false,
+                    });
+                }
+            }
+
+            // Preserve authored draw order for layer 1 & layer 2 (overlays, decals, translucent),
+            // merging adjacent identical draws seamlessly.
+            for pi in unbaked_other {
+                let (start, count, mat) = m.parts[pi];
+                let draw = &world.draws[pi];
+                if !uverts.is_empty() && uverts.len() + count as usize > per_page {
+                    flush_unbaked(&mut vertices, &mut uverts, &mut uterrain, &mut remap);
+                }
+                let page_idx = vertices.len();
+                let idx_start = gpu_indices.len() as u32;
+                push_indices(
+                    &m.indices[start as usize..(start + count) as usize],
+                    &mut uverts, &mut uterrain, &mut remap, &mut gpu_indices,
+                );
+                let idx_count = gpu_indices.len() as u32 - idx_start;
+                if idx_count == 0 {
+                    continue;
+                }
+                let layered_terrain = m.terrain_layers.is_some_and(|layers| layers.contains_key(&mat));
+                if let Some(prev) = parts.last_mut()
+                    && prev.start + prev.count == idx_start
+                    && prev.page == page_idx
+                    && prev.material == mat
+                    && prev.surface == Some(draw.surface)
+                    && prev.layered_terrain == layered_terrain
+                    && prev.instances == draw.instances
+                    && prev.visibility == draw.visibility
+                {
+                    prev.count += idx_count;
+                } else {
+                    let (tint, textured) = &appearances[&mat];
+                    parts.push(DrawPart {
+                        start: idx_start,
+                        count: idx_count,
+                        material: mat,
+                        tint: tint.clone(),
+                        textured: textured.clone(),
+                        layered_terrain,
+                        instances: draw.instances.clone(),
+                        surface: Some(draw.surface),
+                        visibility: draw.visibility,
+                        page: page_idx,
+                        baked_solid: false,
+                    });
+                }
+            }
+            if !uverts.is_empty() {
+                flush_unbaked(&mut vertices, &mut uverts, &mut uterrain, &mut remap);
+            }
+        }
+
+        if vertices.is_empty() {
+            vertices.push(make_page_bufs(&[], &[]));
+        }
+        let ibuf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("indices"),
+            contents: bytemuck::cast_slice(if gpu_indices.is_empty() { &[0u32; 3] } else { &gpu_indices[..] }),
+            usage: wgpu::BufferUsages::INDEX,
+        });
+        let instance_buffer = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("instances"),
+            contents: bytemuck::cast_slice(&transforms),
+            usage: wgpu::BufferUsages::VERTEX,
+        });
         parts.sort_by_key(|p| {
             let layer = surface_layer(p.surface);
             if layer == 0 {
@@ -1862,10 +2208,10 @@ impl MeshUploader {
                     Some(WorldSurface::Cable) => 2,
                     _ => 3,
                 };
-                (layer, surface_order, u8::from(p.layered_terrain), p.page, p.material)
+                (layer, surface_order, u8::from(!p.baked_solid), u8::from(p.layered_terrain), p.page, p.material)
             } else {
                 // Preserve authored overlay/decal/translucent draw order.
-                (layer, 0, 0, 0, 0)
+                (layer, 0, 0, 0, 0, 0)
             }
         });
         let plain = self.tint(CLAY, None);
@@ -1877,9 +2223,10 @@ impl MeshUploader {
             _texture_refs: texture_refs,
             plain,
             sphere: m.sphere,
-            visibility_bounds: world.and_then(|world| world.visibility_bounds),
-            cast_shadows: world.is_none_or(|world| world.cast_shadows),
-            clip_loaded_tiles: world.is_some_and(|world| world.clip_loaded_tiles),
+            visibility_bounds: world.visibility_bounds,
+            cast_shadows: world.cast_shadows,
+            clip_loaded_tiles: world.clip_loaded_tiles,
+            baked_solid_shadows,
         }
     }
 
@@ -2074,242 +2421,258 @@ impl Gpu {
             bind_group_layouts: &[Some(&global_layout), Some(&tint_layout), Some(&sun_map_layout)],
             ..Default::default()
         });
-        let make_pipeline = |surface, terrain| {
-            let coverage = surface == Some(WorldSurface::Coverage);
-            let cable = surface == Some(WorldSurface::Cable);
-            let overlay = matches!(surface, Some(WorldSurface::Overlay | WorldSurface::GroundDecal));
-            let translucent = surface == Some(WorldSurface::Translucent);
-            let blended = overlay || translucent;
-            let fragment = match surface {
-                Some(WorldSurface::Overlay) => "overlay",
-                Some(WorldSurface::GroundDecal) => "ground_decal",
-                Some(WorldSurface::Translucent) => "translucent",
-                Some(WorldSurface::Solid | WorldSurface::Coverage) => "solid",
-                Some(WorldSurface::Cable) => "cable_fs",
-                Some(WorldSurface::Cutout) => "cutout",
-                None => "fs",
-            };
-            let mut color = wgpu::ColorTargetState::from(HDR_COLOR);
-            if blended { color.blend = Some(wgpu::BlendState::ALPHA_BLENDING); }
-            if surface == Some(WorldSurface::Cutout) {
-                color.write_mask = wgpu::ColorWrites::COLOR;
-            }
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("mesh"),
-            layout: Some(&layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some(if coverage { "coverage" } else if cable { "cable_vs" } else if terrain { "terrain_vs" } else { "vs" }),
-                compilation_options: Default::default(),
-                buffers: &[
-                    Some(wgpu::VertexBufferLayout {
-                        array_stride: std::mem::size_of::<Vertex>() as u64,
-                        step_mode: wgpu::VertexStepMode::Vertex,
-                        attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2, 6 => Unorm8x4],
-                    }),
-                    Some(wgpu::VertexBufferLayout {
-                        array_stride: std::mem::size_of::<WorldTransform>() as u64,
-                        step_mode: wgpu::VertexStepMode::Instance,
-                        attributes: &wgpu::vertex_attr_array![3 => Float32x3, 4 => Float32x4, 5 => Float32x3, 9 => Unorm8x4],
-                    }),
-                    Some(wgpu::VertexBufferLayout {
-                        array_stride: std::mem::size_of::<TerrainVertex>() as u64,
-                        step_mode: wgpu::VertexStepMode::Vertex,
-                        attributes: &wgpu::vertex_attr_array![7 => Float32x2, 8 => Unorm8x4],
-                    }),
-                ][..if terrain { 3 } else { 2 }],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some(fragment),
-                compilation_options: Default::default(),
-                targets: &[Some(color)],
-            }),
-            primitive: wgpu::PrimitiveState { cull_mode: None, ..Default::default() },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: DEPTH,
-                depth_write_enabled: Some(!coverage && !blended),
-                depth_compare: Some(match surface {
-                    Some(WorldSurface::Coverage) => wgpu::CompareFunction::Equal,
-                    Some(WorldSurface::Overlay | WorldSurface::GroundDecal | WorldSurface::Translucent) => wgpu::CompareFunction::GreaterEqual,
-                    Some(_) => wgpu::CompareFunction::Greater,
-                    None => wgpu::CompareFunction::Less,
-                }),
-                stencil: Default::default(),
-                bias: if overlay {
-                    wgpu::DepthBiasState { constant: 4, slope_scale: 1., clamp: 0. }
-                } else { Default::default() },
-            }),
-            multisample: wgpu::MultisampleState {
-                count: SAMPLES, alpha_to_coverage_enabled: surface == Some(WorldSurface::Cutout),
-                ..Default::default()
-            },
-            multiview_mask: None,
-            cache: None,
-            })
-        };
-        let pipeline = make_pipeline(None, false);
-        let solid_pipeline = make_pipeline(Some(WorldSurface::Solid), false);
-        let terrain_pipeline = make_pipeline(Some(WorldSurface::Solid), true);
-        let cutout_pipeline = make_pipeline(Some(WorldSurface::Cutout), false);
-        let cable_pipeline = make_pipeline(Some(WorldSurface::Cable), false);
-        let overlay_pipeline = make_pipeline(Some(WorldSurface::Overlay), false);
-        let ground_decal_pipeline = make_pipeline(Some(WorldSurface::GroundDecal), false);
-        let translucent_pipeline = make_pipeline(Some(WorldSurface::Translucent), false);
-        let coverage_pipeline = make_pipeline(Some(WorldSurface::Coverage), false);
         let line_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("lines"), source: wgpu::ShaderSource::Wgsl(LINE_SHADER.into()) });
         let line_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(&global_layout)], ..Default::default() });
-        let line_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("lines"),
-            layout: Some(&line_layout),
-            vertex: wgpu::VertexState {
-                module: &line_shader,
-                entry_point: Some("vs"),
-                compilation_options: Default::default(),
-                buffers: &[Some(wgpu::VertexBufferLayout { array_stride: 12, step_mode: wgpu::VertexStepMode::Vertex, attributes: &wgpu::vertex_attr_array![0 => Float32x3] })],
-            },
-            fragment: Some(wgpu::FragmentState { module: &line_shader, entry_point: Some("fs"), compilation_options: Default::default(), targets: &[Some(HDR_COLOR.into())] }),
-            primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::LineList, ..Default::default() },
-            // Hidden behind the model, drawn over the surfaces they lie on.
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: DEPTH,
-                depth_write_enabled: Some(false),
-                depth_compare: Some(wgpu::CompareFunction::LessEqual),
-                stencil: Default::default(),
-                bias: Default::default(),
-            }),
-            multisample: wgpu::MultisampleState { count: SAMPLES, ..Default::default() },
-            multiview_mask: None,
-            cache: None,
-        });
         let sky_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("daylight sky"),
             source: wgpu::ShaderSource::Wgsl(SKY_SHADER.into()),
-        });
-        let sky_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("daylight sky"),
-            layout: Some(&line_layout),
-            vertex: wgpu::VertexState {
-                module: &sky_shader, entry_point: Some("vs"),
-                compilation_options: Default::default(), buffers: &[],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &sky_shader, entry_point: Some("fs"),
-                compilation_options: Default::default(), targets: &[Some(HDR_COLOR.into())],
-            }),
-            primitive: Default::default(),
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: DEPTH, depth_write_enabled: Some(false),
-                depth_compare: Some(wgpu::CompareFunction::Equal),
-                stencil: Default::default(), bias: Default::default(),
-            }),
-            multisample: wgpu::MultisampleState { count: SAMPLES, ..Default::default() },
-            multiview_mask: None,
-            cache: None,
         });
         let water_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("ocean water"),
             source: wgpu::ShaderSource::Wgsl(WATER_SHADER.into()),
         });
-        let mut water_target = wgpu::ColorTargetState::from(HDR_COLOR);
-        water_target.blend = Some(wgpu::BlendState::ALPHA_BLENDING);
-        let water_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("ocean water"),
-            layout: Some(&line_layout),
-            vertex: wgpu::VertexState {
-                module: &water_shader, entry_point: Some("vs"),
-                compilation_options: Default::default(), buffers: &[],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &water_shader, entry_point: Some("fs"),
-                compilation_options: Default::default(), targets: &[Some(water_target)],
-            }),
-            primitive: wgpu::PrimitiveState { cull_mode: None, ..Default::default() },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: DEPTH, depth_write_enabled: Some(false),
-                depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
-                stencil: Default::default(), bias: Default::default(),
-            }),
-            multisample: wgpu::MultisampleState { count: SAMPLES, ..Default::default() },
-            multiview_mask: None,
-            cache: None,
-        });
-        let post_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("post layout"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Depth,
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: true,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 3,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-            ],
-        });
-        let post_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("post process"),
+        let post_shader_msaa = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("post process msaa"),
             source: wgpu::ShaderSource::Wgsl(POST_SHADER.into()),
         });
-        let post_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("post pipeline layout"),
-            bind_group_layouts: &[Some(&global_layout), Some(&post_layout)],
-            ..Default::default()
+        let post_shader_1x_src = POST_SHADER.replace("texture_depth_multisampled_2d", "texture_depth_2d");
+        let post_shader_1x = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("post process 1x"),
+            source: wgpu::ShaderSource::Wgsl(post_shader_1x_src.into()),
         });
-        let make_post_pipeline = |label, entry, format| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(label),
-                layout: Some(&post_pipeline_layout),
+        let build_sampled = |samples: u32| -> SampledPipelines {
+            let make_pipeline = |surface, terrain| {
+                let coverage = surface == Some(WorldSurface::Coverage);
+                let cable = surface == Some(WorldSurface::Cable);
+                let overlay = matches!(surface, Some(WorldSurface::Overlay | WorldSurface::GroundDecal));
+                let translucent = surface == Some(WorldSurface::Translucent);
+                let blended = overlay || translucent;
+                let fragment = match surface {
+                    Some(WorldSurface::Overlay) => "overlay",
+                    Some(WorldSurface::GroundDecal) => "ground_decal",
+                    Some(WorldSurface::Translucent) => "translucent",
+                    Some(WorldSurface::Solid | WorldSurface::Coverage) => "solid",
+                    Some(WorldSurface::Cable) => "cable_fs",
+                    Some(WorldSurface::Cutout) => if samples > 1 { "cutout" } else { "cutout_1x" },
+                    None => "fs",
+                };
+                let mut color = wgpu::ColorTargetState::from(HDR_COLOR);
+                if blended { color.blend = Some(wgpu::BlendState::ALPHA_BLENDING); }
+                if surface == Some(WorldSurface::Cutout) {
+                    color.write_mask = wgpu::ColorWrites::COLOR;
+                }
+                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("mesh"),
+                layout: Some(&layout),
                 vertex: wgpu::VertexState {
-                    module: &post_shader,
-                    entry_point: Some("vs"),
+                    module: &shader,
+                    entry_point: Some(if coverage { "coverage" } else if cable { "cable_vs" } else if terrain { "terrain_vs" } else { "vs" }),
                     compilation_options: Default::default(),
-                    buffers: &[],
+                    buffers: &[
+                        Some(wgpu::VertexBufferLayout {
+                            array_stride: std::mem::size_of::<Vertex>() as u64,
+                            step_mode: wgpu::VertexStepMode::Vertex,
+                            attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2, 6 => Unorm8x4],
+                        }),
+                        Some(wgpu::VertexBufferLayout {
+                            array_stride: std::mem::size_of::<WorldTransform>() as u64,
+                            step_mode: wgpu::VertexStepMode::Instance,
+                            attributes: &wgpu::vertex_attr_array![3 => Float32x3, 4 => Float32x4, 5 => Float32x3, 9 => Unorm8x4],
+                        }),
+                        Some(wgpu::VertexBufferLayout {
+                            array_stride: std::mem::size_of::<TerrainVertex>() as u64,
+                            step_mode: wgpu::VertexStepMode::Vertex,
+                            attributes: &wgpu::vertex_attr_array![7 => Float32x2, 8 => Unorm8x4],
+                        }),
+                    ][..if terrain { 3 } else { 2 }],
                 },
                 fragment: Some(wgpu::FragmentState {
-                    module: &post_shader,
-                    entry_point: Some(entry),
+                    module: &shader,
+                    entry_point: Some(fragment),
                     compilation_options: Default::default(),
-                    targets: &[Some(format)],
+                    targets: &[Some(color)],
                 }),
-                primitive: Default::default(),
-                depth_stencil: None,
-                multisample: Default::default(),
+                primitive: wgpu::PrimitiveState { cull_mode: None, ..Default::default() },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: DEPTH,
+                    depth_write_enabled: Some(!coverage && !blended),
+                    depth_compare: Some(match surface {
+                        Some(WorldSurface::Coverage) => wgpu::CompareFunction::Equal,
+                        Some(WorldSurface::Overlay | WorldSurface::GroundDecal | WorldSurface::Translucent) => wgpu::CompareFunction::GreaterEqual,
+                        Some(_) => wgpu::CompareFunction::Greater,
+                        None => wgpu::CompareFunction::Less,
+                    }),
+                    stencil: Default::default(),
+                    bias: if overlay {
+                        wgpu::DepthBiasState { constant: 4, slope_scale: 1., clamp: 0. }
+                    } else { Default::default() },
+                }),
+                multisample: wgpu::MultisampleState {
+                    count: samples,
+                    alpha_to_coverage_enabled: samples > 1 && surface == Some(WorldSurface::Cutout),
+                    ..Default::default()
+                },
                 multiview_mask: None,
                 cache: None,
-            })
+                })
+            };
+            let pipeline = make_pipeline(None, false);
+            let solid_pipeline = make_pipeline(Some(WorldSurface::Solid), false);
+            let terrain_pipeline = make_pipeline(Some(WorldSurface::Solid), true);
+            let cutout_pipeline = make_pipeline(Some(WorldSurface::Cutout), false);
+            let cable_pipeline = make_pipeline(Some(WorldSurface::Cable), false);
+            let overlay_pipeline = make_pipeline(Some(WorldSurface::Overlay), false);
+            let ground_decal_pipeline = make_pipeline(Some(WorldSurface::GroundDecal), false);
+            let translucent_pipeline = make_pipeline(Some(WorldSurface::Translucent), false);
+            let coverage_pipeline = make_pipeline(Some(WorldSurface::Coverage), false);
+            let line_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("lines"),
+                layout: Some(&line_layout),
+                vertex: wgpu::VertexState {
+                    module: &line_shader,
+                    entry_point: Some("vs"),
+                    compilation_options: Default::default(),
+                    buffers: &[Some(wgpu::VertexBufferLayout { array_stride: 12, step_mode: wgpu::VertexStepMode::Vertex, attributes: &wgpu::vertex_attr_array![0 => Float32x3] })],
+                },
+                fragment: Some(wgpu::FragmentState { module: &line_shader, entry_point: Some("fs"), compilation_options: Default::default(), targets: &[Some(HDR_COLOR.into())] }),
+                primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::LineList, ..Default::default() },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: DEPTH,
+                    depth_write_enabled: Some(false),
+                    depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
+                multisample: wgpu::MultisampleState { count: samples, ..Default::default() },
+                multiview_mask: None,
+                cache: None,
+            });
+            let sky_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("daylight sky"),
+                layout: Some(&line_layout),
+                vertex: wgpu::VertexState {
+                    module: &sky_shader, entry_point: Some("vs"),
+                    compilation_options: Default::default(), buffers: &[],
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &sky_shader, entry_point: Some("fs"),
+                    compilation_options: Default::default(), targets: &[Some(HDR_COLOR.into())],
+                }),
+                primitive: Default::default(),
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: DEPTH, depth_write_enabled: Some(false),
+                    depth_compare: Some(wgpu::CompareFunction::Equal),
+                    stencil: Default::default(), bias: Default::default(),
+                }),
+                multisample: wgpu::MultisampleState { count: samples, ..Default::default() },
+                multiview_mask: None,
+                cache: None,
+            });
+            let mut water_target = wgpu::ColorTargetState::from(HDR_COLOR);
+            water_target.blend = Some(wgpu::BlendState::ALPHA_BLENDING);
+            let water_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("ocean water"),
+                layout: Some(&line_layout),
+                vertex: wgpu::VertexState {
+                    module: &water_shader, entry_point: Some("vs"),
+                    compilation_options: Default::default(), buffers: &[],
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &water_shader, entry_point: Some("fs"),
+                    compilation_options: Default::default(), targets: &[Some(water_target)],
+                }),
+                primitive: wgpu::PrimitiveState { cull_mode: None, ..Default::default() },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: DEPTH, depth_write_enabled: Some(false),
+                    depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
+                    stencil: Default::default(), bias: Default::default(),
+                }),
+                multisample: wgpu::MultisampleState { count: samples, ..Default::default() },
+                multiview_mask: None,
+                cache: None,
+            });
+            let post_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("post layout"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 2,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Depth,
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: samples > 1,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 3,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                        count: None,
+                    },
+                ],
+            });
+            let post_shader = if samples > 1 { &post_shader_msaa } else { &post_shader_1x };
+            let post_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("post pipeline layout"),
+                bind_group_layouts: &[Some(&global_layout), Some(&post_layout)],
+                ..Default::default()
+            });
+            let make_post_pipeline = |label, entry, format| {
+                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some(label),
+                    layout: Some(&post_pipeline_layout),
+                    vertex: wgpu::VertexState {
+                        module: post_shader,
+                        entry_point: Some("vs"),
+                        compilation_options: Default::default(),
+                        buffers: &[],
+                    },
+                    fragment: Some(wgpu::FragmentState {
+                        module: post_shader,
+                        entry_point: Some(entry),
+                        compilation_options: Default::default(),
+                        targets: &[Some(format)],
+                    }),
+                    primitive: Default::default(),
+                    depth_stencil: None,
+                    multisample: Default::default(),
+                    multiview_mask: None,
+                    cache: None,
+                })
+            };
+            let bloom_extract_pipeline = make_post_pipeline("bloom extract", "bloom_extract_fs", HDR_COLOR.into());
+            let bloom_blur_pipeline = make_post_pipeline("bloom blur", "bloom_blur_fs", HDR_COLOR.into());
+            let post_pipeline = make_post_pipeline("aces gtao post", "post_fs", COLOR.into());
+            SampledPipelines {
+                pipeline, solid_pipeline, terrain_pipeline, cutout_pipeline, cable_pipeline,
+                overlay_pipeline, ground_decal_pipeline, translucent_pipeline, coverage_pipeline,
+                line_pipeline, sky_pipeline, water_pipeline,
+                bloom_extract_pipeline, bloom_blur_pipeline, post_pipeline, post_layout,
+            }
         };
-        let bloom_extract_pipeline = make_post_pipeline("bloom extract", "bloom_extract_fs", HDR_COLOR.into());
-        let bloom_blur_pipeline = make_post_pipeline("bloom blur", "bloom_blur_fs", HDR_COLOR.into());
-        let post_pipeline = make_post_pipeline("aces gtao post", "post_fs", COLOR.into());
+        let msaa_4x = build_sampled(SAMPLES);
+        let msaa_1x = build_sampled(1);
         let post_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("post sampler"),
             address_mode_u: wgpu::AddressMode::ClampToEdge,
@@ -2380,10 +2743,9 @@ impl Gpu {
             cache: Arc::new(Mutex::new(std::collections::HashMap::new())),
         };
         Ok(Self {
-            device, queue, pipeline, solid_pipeline, terrain_pipeline, cutout_pipeline, cable_pipeline,
-            overlay_pipeline, ground_decal_pipeline, translucent_pipeline, coverage_pipeline, line_pipeline, sky_pipeline, water_pipeline,
-            bloom_extract_pipeline, bloom_blur_pipeline, post_pipeline, post_layout, post_sampler,
-            sun_pipeline, sun_cutout_pipeline, sun_depth_layers, sun_map, sun_uniforms, sun_globals, sun_cached_clip: [None; 3], lines: None,
+            device, queue, msaa_4x, msaa_1x, post_sampler,
+            sun_pipeline, sun_cutout_pipeline, sun_depth_layers, sun_map, sun_uniforms, sun_globals,
+            sun_cached_clip: [None; 3], sun_cached_shadows: 2, lines: None,
             uniform, globals, horizon_uniform, horizon_globals, uploader, target: None, mesh: None, tiles: Default::default(),
         })
     }
@@ -2441,8 +2803,8 @@ impl Gpu {
         self.queue.write_buffer(&mesh.vertices[0].1, 0, bytemuck::cast_slice(&vertices));
     }
 
-    fn target(&mut self, w: u32, h: u32) {
-        if self.target.as_ref().is_some_and(|t| t.w == w && t.h == h) {
+    fn target(&mut self, w: u32, h: u32, samples: u32) {
+        if self.target.as_ref().is_some_and(|t| t.w == w && t.h == h && t.samples == samples) {
             return;
         }
         let tex = |label, tw, th, format, samples, usage| {
@@ -2458,16 +2820,20 @@ impl Gpu {
             })
         };
         let (bw, bh) = ((w / 4).max(1), (h / 4).max(1));
-        let msaa = tex("hdr msaa", w, h, HDR_COLOR, SAMPLES, wgpu::TextureUsages::RENDER_ATTACHMENT).create_view(&Default::default());
+        let msaa = (samples > 1).then(|| {
+            tex("hdr msaa", w, h, HDR_COLOR, samples, wgpu::TextureUsages::RENDER_ATTACHMENT)
+                .create_view(&Default::default())
+        });
         let hdr_resolve = tex("hdr resolve", w, h, HDR_COLOR, 1, wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING).create_view(&Default::default());
         let bloom_a = tex("bloom a", bw, bh, HDR_COLOR, 1, wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING).create_view(&Default::default());
         let bloom_b = tex("bloom b", bw, bh, HDR_COLOR, 1, wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING).create_view(&Default::default());
         let resolve = tex("resolve", w, h, COLOR, 1, wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC);
-        let depth = tex("depth", w, h, DEPTH, SAMPLES, wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING).create_view(&Default::default());
+        let depth = tex("depth", w, h, DEPTH, samples, wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING).create_view(&Default::default());
+        let post_layout = if samples > 1 { &self.msaa_4x.post_layout } else { &self.msaa_1x.post_layout };
         let make_post_bg = |bloom_view: &wgpu::TextureView| {
             self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: None,
-                layout: &self.post_layout,
+                layout: post_layout,
                 entries: &[
                     wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&hdr_resolve) },
                     wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(bloom_view) },
@@ -2488,13 +2854,13 @@ impl Gpu {
         });
         let resolve_view = resolve.create_view(&Default::default());
         self.target = Some(Target {
-            w, h, padded, msaa, hdr_resolve, bloom_a, bloom_b,
+            w, h, samples, padded, msaa, hdr_resolve, bloom_a, bloom_b,
             bloom_extract_bg, bloom_blur_bg, post_bg,
             resolve, resolve_view, depth, readback,
         });
     }
 
-    fn draw_mesh(&self, pass: &mut wgpu::RenderPass<'_>, mesh: &Mesh, v: &View, layer: u8) {
+    fn draw_mesh(&self, pass: &mut wgpu::RenderPass<'_>, p: &SampledPipelines, mesh: &Mesh, v: &View, layer: u8) {
         let start = mesh.parts.partition_point(|part| surface_layer(part.surface) < layer);
         let end = mesh.parts.partition_point(|part| surface_layer(part.surface) <= layer);
         if start == end {
@@ -2506,7 +2872,7 @@ impl Gpu {
         pass.set_vertex_buffer(1, mesh.instance_buffer.slice(..));
         let mut current_surface = (None, false);
         let mut current_look: *const wgpu::BindGroup = std::ptr::null();
-        pass.set_pipeline(&self.pipeline);
+        pass.set_pipeline(&p.pipeline);
         for part in &mesh.parts[start..end] {
             if let (Some(eye), Some((point, reach))) = (eye, part.visibility)
                 && eye.distance_squared(point) > reach * reach
@@ -2524,15 +2890,15 @@ impl Gpu {
                 && mesh.vertices[page].2.is_some();
             if (part.surface, terrain) != current_surface {
                 current_surface = (part.surface, terrain);
-                pass.set_pipeline(if terrain { &self.terrain_pipeline } else { match part.surface {
-                    Some(WorldSurface::Solid) => &self.solid_pipeline,
-                    Some(WorldSurface::Cutout) => &self.cutout_pipeline,
-                    Some(WorldSurface::Cable) => &self.cable_pipeline,
-                    Some(WorldSurface::Overlay) => &self.overlay_pipeline,
-                    Some(WorldSurface::GroundDecal) => &self.ground_decal_pipeline,
-                    Some(WorldSurface::Translucent) => &self.translucent_pipeline,
-                    Some(WorldSurface::Coverage) => &self.coverage_pipeline,
-                    _ => &self.pipeline,
+                pass.set_pipeline(if terrain { &p.terrain_pipeline } else { match part.surface {
+                    Some(WorldSurface::Solid) => &p.solid_pipeline,
+                    Some(WorldSurface::Cutout) => &p.cutout_pipeline,
+                    Some(WorldSurface::Cable) => &p.cable_pipeline,
+                    Some(WorldSurface::Overlay) => &p.overlay_pipeline,
+                    Some(WorldSurface::GroundDecal) => &p.ground_decal_pipeline,
+                    Some(WorldSurface::Translucent) => &p.translucent_pipeline,
+                    Some(WorldSurface::Coverage) => &p.coverage_pipeline,
+                    _ => &p.pipeline,
                 } });
             }
             let texture = mesh.world_textures.get(&part.material).map(|(bg, _)| bg).or(part.textured.as_ref());
@@ -2551,7 +2917,7 @@ impl Gpu {
         }
     }
 
-    fn draw_sun_depth_cascade(&self, enc: &mut wgpu::CommandEncoder, cascade: usize, clip: Mat4, main: Option<&Mesh>) {
+    fn draw_sun_depth_cascade(&self, enc: &mut wgpu::CommandEncoder, cascade: usize, clip: Mat4, main: Option<&Mesh>, allow_cutouts: bool) {
         let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("sun depth"),
             color_attachments: &[],
@@ -2567,7 +2933,7 @@ impl Gpu {
         pass.set_pipeline(&self.sun_pipeline);
         pass.set_bind_group(0, &self.sun_globals[cascade], &[]);
         let planes = frustum(clip);
-        let render_cutouts = cascade == 0;
+        let render_cutouts = allow_cutouts && cascade == 0;
         for mesh in main.into_iter().chain(self.tiles.values()) {
             if !mesh.cast_shadows {
                 continue;
@@ -2580,9 +2946,24 @@ impl Gpu {
             pass.set_index_buffer(mesh.ibuf.slice(..), wgpu::IndexFormat::Uint32);
             pass.set_vertex_buffer(1, mesh.instance_buffer.slice(..));
             let mut page = usize::MAX;
+            // Submit all baked static Solid geometry for this tile in one draw call per page.
+            if !mesh.baked_solid_shadows.is_empty() {
+                if cutout_mode {
+                    cutout_mode = false;
+                    current_cutout_bg = std::ptr::null();
+                    pass.set_pipeline(&self.sun_pipeline);
+                }
+                for (bpage, range, binst) in &mesh.baked_solid_shadows {
+                    if page != *bpage {
+                        page = *bpage;
+                        pass.set_vertex_buffer(0, mesh.vertices[page].1.slice(..));
+                    }
+                    pass.draw_indexed(range.clone(), -(mesh.vertices[page].0 as i32), *binst..*binst + 1);
+                }
+            }
             for part in mesh.parts.iter().take_while(|part| surface_layer(part.surface) == 0) {
-                // Skip distance-culled ground grass scatter from shadow maps.
-                if part.visibility.is_some() {
+                // Skip distance-culled grass scatter and already-batched static Solid geometry.
+                if part.visibility.is_some() || part.baked_solid {
                     continue;
                 }
                 let is_cutout = match part.surface {
@@ -2618,10 +2999,16 @@ impl Gpu {
 
     fn draw(&mut self, v: &View) -> Vec<u8> {
         let (w, h) = (v.width, v.height);
-        self.target(w, h);
+        let samples = if v.msaa { SAMPLES } else { 1 };
+        self.target(w, h, samples);
+        if self.sun_cached_shadows != v.shadows {
+            self.sun_cached_shadows = v.shadows;
+            self.sun_cached_clip = [None; 3];
+        }
         let main = self.mesh.as_ref().map(|(_, mesh)| mesh);
         let (cam, light, eye_dir) = camera(main.map_or(WORLD_TILES_BOUNDS, |mesh| mesh.sphere), v);
         let t = self.target.as_ref().unwrap();
+        let p = if samples > 1 { &self.msaa_4x } else { &self.msaa_1x };
         let lin = |c: f32| if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) };
         let daylight = v.daylight && v.fly_eye.is_some();
         let color = v.background.map(lin);
@@ -2673,11 +3060,17 @@ impl Gpu {
         };
         // Amortize moving shadow-cascade updates: always fill uninitialized cascades immediately,
         // but refresh at most one already-cached cascade per frame so flight stays smooth.
+        let cascade_count: usize = match v.shadows {
+            0 => 0,
+            1 => 2,
+            _ => 3,
+        };
+        let allow_cutout_shadows = v.shadows >= 2;
         let mut active_sun_clip = desired_sun_clip;
         let mut cascades_to_render = [false; 3];
-        if daylight {
+        if daylight && cascade_count > 0 {
             let mut updated_cached = false;
-            for cascade in 0..3 {
+            for cascade in 0..cascade_count {
                 match self.sun_cached_clip[cascade] {
                     None => {
                         cascades_to_render[cascade] = true;
@@ -2708,8 +3101,8 @@ impl Gpu {
             sun_color: Vec3::from(sun_rgb).extend(fog_far).to_array(),
             sky_zenith: Vec3::from(zenith_rgb).extend(exposure).to_array(),
             sun_clip: active_sun_clip.map(|m| m.to_cols_array_2d()),
-            sun_params: [0., w as f32, v.time_of_day as f32, 1. / SUN_MAP_SIZE as f32],
-            env_params: [v.weather as f32, 0.0, f32::from(v.water), 0.0],
+            sun_params: [f32::from(v.clouds), v.shadows as f32, v.time_of_day as f32, 1. / SUN_MAP_SIZE as f32],
+            env_params: [v.weather as f32, 0.0, f32::from(v.water), f32::from(v.gtao)],
             local_lights: v.local_lights,
             local_light_colors: v.local_light_colors,
             horizon_clip: [0, 0, 128, 0],
@@ -2729,28 +3122,33 @@ impl Gpu {
             }
             box_in_frustum(&planes, lo, hi)
         }).collect();
-        if daylight {
-            for cascade in 0..3 {
+        if daylight && cascade_count > 0 {
+            for cascade in 0..cascade_count {
                 if cascades_to_render[cascade] {
                     let clip = active_sun_clip[cascade];
                     let mut cu = u;
                     cu.mvp = clip.to_cols_array_2d();
                     self.queue.write_buffer(&self.sun_uniforms[cascade], 0, bytemuck::bytes_of(&cu));
-                    self.draw_sun_depth_cascade(&mut enc, cascade, clip, main);
+                    self.draw_sun_depth_cascade(&mut enc, cascade, clip, main, allow_cutout_shadows);
                     self.sun_cached_clip[cascade] = Some(clip);
                 }
             }
         }
         {
+            let (color_view, resolve_target, color_store) = if let Some(msaa) = t.msaa.as_ref() {
+                (msaa, Some(&t.hdr_resolve), wgpu::StoreOp::Discard)
+            } else {
+                (&t.hdr_resolve, None, wgpu::StoreOp::Store)
+            };
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("mesh"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &t.msaa,
+                    view: color_view,
                     depth_slice: None,
-                    resolve_target: Some(&t.hdr_resolve),
+                    resolve_target,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color { r: bg[0], g: bg[1], b: bg[2], a: 1.0 }),
-                        store: wgpu::StoreOp::Discard,
+                        store: color_store,
                     },
                 })],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
@@ -2760,7 +3158,7 @@ impl Gpu {
                 }),
                 ..Default::default()
             });
-            pass.set_pipeline(&self.pipeline);
+            pass.set_pipeline(&p.pipeline);
             pass.set_bind_group(0, &self.globals, &[]);
             pass.set_bind_group(2, &self.sun_map, &[]);
             let mut using_horizon_globals = false;
@@ -2774,16 +3172,16 @@ impl Gpu {
                             &[],
                         );
                     }
-                    self.draw_mesh(&mut pass, mesh, v, layer);
+                    self.draw_mesh(&mut pass, p, mesh, v, layer);
                 }
                 // Draw volumetric sky after opaque layer 0 with depth Equal (0.0) so hardware
                 // Early-Z skips every pixel occluded by buildings, roads, and terrain.
                 if layer == 0 && daylight {
-                    pass.set_pipeline(&self.sky_pipeline);
+                    pass.set_pipeline(&p.sky_pipeline);
                     pass.set_bind_group(0, &self.globals, &[]);
                     pass.draw(0..3, 0..1);
                     using_horizon_globals = false;
-                    pass.set_pipeline(&self.pipeline);
+                    pass.set_pipeline(&p.pipeline);
                     pass.set_bind_group(2, &self.sun_map, &[]);
                 }
             }
@@ -2791,12 +3189,12 @@ impl Gpu {
                 pass.set_bind_group(0, &self.globals, &[]);
             }
             if daylight && v.water {
-                pass.set_pipeline(&self.water_pipeline);
+                pass.set_pipeline(&p.water_pipeline);
                 pass.set_bind_group(0, &self.globals, &[]);
                 pass.draw(0..6, 0..1);
             }
             if let Some((points, n)) = self.lines.as_ref() {
-                pass.set_pipeline(&self.line_pipeline);
+                pass.set_pipeline(&p.line_pipeline);
                 pass.set_bind_group(0, &self.globals, &[]);
                 pass.set_vertex_buffer(0, points.slice(..));
                 pass.draw(0..*n, 0..1);
@@ -2814,7 +3212,7 @@ impl Gpu {
                 depth_stencil_attachment: None,
                 ..Default::default()
             });
-            pass.set_pipeline(&self.bloom_extract_pipeline);
+            pass.set_pipeline(&p.bloom_extract_pipeline);
             pass.set_bind_group(0, &self.globals, &[]);
             pass.set_bind_group(1, &t.bloom_extract_bg, &[]);
             pass.draw(0..3, 0..1);
@@ -2831,7 +3229,7 @@ impl Gpu {
                 depth_stencil_attachment: None,
                 ..Default::default()
             });
-            pass.set_pipeline(&self.bloom_blur_pipeline);
+            pass.set_pipeline(&p.bloom_blur_pipeline);
             pass.set_bind_group(0, &self.globals, &[]);
             pass.set_bind_group(1, &t.bloom_blur_bg, &[]);
             pass.draw(0..3, 0..1);
@@ -2848,7 +3246,7 @@ impl Gpu {
                 depth_stencil_attachment: None,
                 ..Default::default()
             });
-            pass.set_pipeline(&self.post_pipeline);
+            pass.set_pipeline(&p.post_pipeline);
             pass.set_bind_group(0, &self.globals, &[]);
             pass.set_bind_group(1, &t.post_bg, &[]);
             pass.draw(0..3, 0..1);
@@ -3589,5 +3987,82 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(5));
         };
         assert_ne!(lined.bgra, moved.bgra, "lines should change the rendered picture");
+    }
+
+    #[test]
+    fn graphics_options_and_static_draw_batching_work() {
+        let Ok(gpu) = Gpu::new() else { return };
+        let rgba = |pixel: [u8; 4]| Arc::new(WorldTexture::from_image(Image { width: 1, height: 1, rgba: pixel.to_vec() }));
+        let tex = rgba([180, 140, 120, 255]);
+        // Two separate single-instance Solid draws sharing material 0 must batch into 1 DrawPart + 1 baked shadow range.
+        let instances = WorldInstances {
+            transforms: vec![
+                WorldTransform { translation: [-1.5, 0., 0.], ..WorldTransform::IDENTITY },
+                WorldTransform { translation: [1.5, 0., 0.], ..WorldTransform::IDENTITY },
+            ],
+            tints: vec![[255; 4]; 6],
+            draws: vec![
+                WorldDraw { instances: 0..1, vertices: 0..3, visibility: None, surface: WorldSurface::Solid },
+                WorldDraw { instances: 1..2, vertices: 3..6, visibility: None, surface: WorldSurface::Solid },
+            ],
+            bounds: (Vec3::ZERO, 4.),
+            visibility_bounds: None,
+            cast_shadows: true,
+            clip_loaded_tiles: false,
+        };
+        let mesh = gpu.uploader.make_mesh(UploadMesh {
+            positions: &[[-1., 0., -1.], [1., 0., -1.], [0., 0., 1.], [-1., 0., -1.], [1., 0., -1.], [0., 0., 1.]],
+            normals: &[[0., -1., 0.]; 6],
+            uvs: &[[0., 1.], [1., 1.], [0.5, 0.], [0., 1.], [1., 1.], [0.5, 0.]],
+            indices: &[0, 1, 2, 3, 4, 5],
+            parts: &[(0, 3, 0), (3, 3, 0)],
+            textures: TextureSource::World(&[Some(tex)]),
+            normal_maps: TextureSource::World(&[]),
+            pbr_maps: None,
+            terrain_layers: None,
+            terrain_normals: None,
+            terrain_vertices: &[],
+            sphere: (Vec3::ZERO, 4.),
+        }, Some(&instances), false);
+        assert_eq!(mesh.parts.len(), 1, "two static Solid draws with same material must merge into 1 DrawPart");
+        assert_eq!(mesh.baked_solid_shadows.len(), 1, "baked static Solid draws must emit 1 shadow range");
+        assert_eq!(mesh.baked_solid_shadows[0].1.len(), 6);
+
+        // Verify live toggle between 4x MSAA and 1x MSAA + shadows/gtao/clouds off.
+        let mut viewer = Viewer::new();
+        let model = viewer.show_world(WorldUpload {
+            geometry: Arc::new(WorldGeometry {
+                positions: vec![[-1., 0., -1.], [1., 0., -1.], [0., 0., 1.], [-1., 0., -1.], [1., 0., -1.], [0., 0., 1.]],
+                indices: vec![0, 1, 2, 3, 4, 5],
+            }),
+            normals: vec![[0., -1., 0.]; 6],
+            uvs: vec![[0., 1.], [1., 1.], [0.5, 0.], [0., 1.], [1., 1.], [0.5, 0.]],
+            parts: vec![(0, 3, 0), (3, 3, 0)],
+            textures: vec![Some(rgba([180, 140, 120, 255]))],
+            normal_maps: Vec::new(),
+            pbr_maps: Vec::new(),
+            terrain_layers: Default::default(),
+            terrain_normals: Default::default(),
+            terrain_vertices: Vec::new(),
+            instances,
+        });
+        for (msaa, shadows, gtao, clouds) in [(true, 2, true, true), (false, 0, false, false), (false, 1, true, false)] {
+            let v = View {
+                width: 64, height: 48, yaw: -std::f32::consts::FRAC_PI_2, pitch: 0.,
+                daylight: true, msaa, shadows, gtao, clouds, fly_eye: Some([0., -5., 0.]),
+                ..Default::default()
+            };
+            viewer.view(v);
+            let start = std::time::Instant::now();
+            loop {
+                if let Some(frame) = viewer.take_frame().filter(|f| f.model == model && f.view == v) {
+                    assert_eq!(frame.bgra.len(), 64 * 48 * 4);
+                    break;
+                }
+                assert!(viewer.error().is_none(), "GPU error: {:?}", viewer.error());
+                assert!(start.elapsed() < std::time::Duration::from_secs(20));
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
     }
 }

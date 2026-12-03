@@ -232,6 +232,7 @@ pub struct Chomp {
     /// The selected video's player and its latest picture.
     /// The video fills the window (and the screen).
     fullscreen: bool,
+    world_fullscreen: bool,
     video: Option<Video>,
     /// The selected sound bank and the sound being shown.
     sounds: Option<Sounds>,
@@ -284,6 +285,11 @@ pub struct Chomp {
     map_time_of_day: u8,
     map_weather: u8,
     map_water: bool,
+    map_resolution: u8,
+    map_msaa: bool,
+    map_shadows: u8,
+    map_gtao: bool,
+    map_clouds: bool,
     map_show_interiors: bool,
     model_fidelity: settings::Fidelity,
     world: Option<world_ui::WorldView>,
@@ -373,6 +379,7 @@ impl Chomp {
             anim_setup: false,
             anim_rig: None,
             fullscreen: false,
+            world_fullscreen: false,
             stale: Vec::new(),
             extracting: 0,
             mp4: None,
@@ -397,7 +404,12 @@ impl Chomp {
             map_fidelity: settings::fidelity("map_fidelity"),
             map_time_of_day: 0,
             map_weather: 0,
-            map_water: true,
+            map_water: settings::bool_opt("map_water", true),
+            map_resolution: settings::u8_opt("map_resolution", 0, 2),
+            map_msaa: settings::bool_opt("map_msaa", true),
+            map_shadows: settings::u8_opt("map_shadows", 2, 2),
+            map_gtao: settings::bool_opt("map_gtao", true),
+            map_clouds: settings::bool_opt("map_clouds", true),
             map_show_interiors: false,
             model_fidelity: settings::fidelity("model_fidelity"),
             world_catalog: None,
@@ -1822,6 +1834,12 @@ impl Render for Chomp {
         for img in self.stale.drain(..) {
             let _ = window.drop_image(img);
         }
+        if self.world_fullscreen && (self.screen != Screen::World || self.world.is_none()) {
+            self.world_fullscreen = false;
+            if window.is_fullscreen() {
+                window.toggle_fullscreen();
+            }
+        }
         if self.fullscreen {
             if let Some(v) = self.video.as_ref().filter(|v| Some(v.id) == self.current_id()) {
                 let h = f32::from(window.viewport_size().height);
@@ -1845,18 +1863,27 @@ impl Render for Chomp {
                 window.toggle_fullscreen();
             }
         }
-        if self.screen == Screen::World && let Some(w) = self.world.as_ref().filter(|w| w.viewport_expanded && !w.cartographic) {
+        if self.world_fullscreen && let Some(w) = self.world.as_ref() {
             return div().key_context("Chomp World").track_focus(&w.focus).size_full().flex().flex_col()
+                .relative().overflow_hidden()
                 .bg(t.bg_app).text_color(t.text).font_family(t.font_ui.clone()).text_size(px(14.))
-                .on_action(cx.listener(|this, _: &Escape, window, cx| this.toggle_world_fullscreen(window, cx)))
-                .on_action(cx.listener(|this, _: &FocusSearch, window, cx| {
-                    this.focus_world_search(window);
-                    cx.notify();
+                .on_action(cx.listener(|this, _: &Escape, window, cx| {
+                    if this.world.as_ref().is_some_and(|w| w.cartographic) {
+                        this.close_cartography(window, cx);
+                    } else if !this.dismiss_world_selection(cx) {
+                        this.toggle_world_fullscreen(window, cx);
+                    }
                 }))
                 .on_action(cx.listener(|this, _: &WorldFullscreen, window, cx| this.toggle_world_fullscreen(window, cx)))
                 .on_action(cx.listener(|this, _: &WorldMap, window, cx| this.toggle_world_map(window, cx)))
                 .child(self.world_screen(&t, window, cx))
-                .child(self.prompt_bar(&t, l, window)).into_any_element();
+                .child(div().absolute().right(px(16.)).bottom(px(16.)).bg(t.bg_surface).child(
+                    ui::button(&t, "world-exit-fullscreen", tr("Exit fullscreen"), Variant::Secondary)
+                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                            this.toggle_world_fullscreen(window, cx);
+                        }))
+                ))
+                .into_any_element();
         }
         let body = match self.screen {
             Screen::Home => self.home(&t, l, cx).into_any_element(),
@@ -1919,6 +1946,8 @@ impl Render for Chomp {
                     this.dock_floating_preview(cx);
                 } else if this.screen == Screen::World && this.world.as_ref().is_some_and(|w| w.cartographic) {
                     this.close_cartography(window, cx);
+                } else if this.screen == Screen::World && this.dismiss_world_selection(cx) {
+                    return;
                 } else if this.search_focus.is_focused(window) {
                     if this.query.is_empty() {
                         window.focus(&this.list_focus);
@@ -4752,11 +4781,18 @@ fn billboard_art_in_model_preview() {
 }
 
 /// A mesh as the viewer draws it, and the textures it uses.
-fn render_model(lib: &Library, mut m: chomp_vfs::mesh::Mesh, asset_name: Option<&str>) -> (chomp_render::Model, Vec<ModelTex>) {
+fn render_model(lib: &Library, m: chomp_vfs::mesh::Mesh, asset_name: Option<&str>) -> (chomp_render::Model, Vec<ModelTex>) {
+    let fidelity = settings::fidelity("model_fidelity");
+    let normals = fidelity == settings::Fidelity::High
+        || std::env::var_os("CHOMP_EXPERIMENTAL_MODEL_NORMALS").is_some();
+    render_model_at_size(lib, m, asset_name, model_texture_side(fidelity), normals)
+}
+
+fn render_model_at_size(
+    lib: &Library, mut m: chomp_vfs::mesh::Mesh, asset_name: Option<&str>, side: u32, normals: bool,
+) -> (chomp_render::Model, Vec<ModelTex>) {
     let ttdb = lib.ttdb.unopened();
     let mut decoded = HashMap::new();
-    let fidelity = settings::fidelity("model_fidelity");
-    let side = model_texture_side(fidelity);
     let billboard: HashMap<_, _> = asset_name.into_iter().flat_map(|name| {
         m.materials.iter().enumerate().filter_map(move |(slot, material)| {
             material.billboard_art(name).map(|(hash, uv)| (slot, (hash, uv)))
@@ -4804,9 +4840,7 @@ fn render_model(lib: &Library, mut m: chomp_vfs::mesh::Mesh, asset_name: Option<
     }
     // Color textures first, the biggest first.
     used.sort_by_key(|t| (!t.color, std::cmp::Reverse(t.width as u64 * t.height as u64)));
-    let normal_maps = if fidelity == settings::Fidelity::High
-        || std::env::var_os("CHOMP_EXPERIMENTAL_MODEL_NORMALS").is_some()
-    {
+    let normal_maps = if normals {
         preview_normal_maps(&ttdb, &m.materials)
     } else {
         Vec::new()
