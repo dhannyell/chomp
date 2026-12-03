@@ -105,15 +105,15 @@ pub(super) fn is_map(a: &Asset) -> bool {
 
 struct SelectedInstance {
     asset: u32,
+    placement_asset: u32,
     position: Vec3,
     lod: u8,
     anchor: Vec2,
-    preview: selection::SelectionPreview,
 }
 
 struct Instance {
     id: u32,
-    member: Option<usize>,
+    placement_asset: u32,
     lod: u8,
     center: Vec3,
     radius: f32,
@@ -150,6 +150,7 @@ fn signage_lod(name: &str) -> bool {
 
 struct MapCopy {
     distance: f32,
+    placement_asset: u32,
     lod: u8,
     grass: bool,
     transform: WorldTransform,
@@ -910,18 +911,19 @@ fn read_world_area(
             .assets
             .get(id as usize)
             .filter(|a| valid_map(a) || (tile.is_some() && a.format.contains("heightmap")))
-            .and_then(|a| Some((a, if tile.is_some() { Vec::new() } else { read(a)? }))),
+            .and_then(|a| Some((id, a, if tile.is_some() { Vec::new() } else { read(a)? }))),
         None => lib
             .assets
             .iter()
-            .filter(|a| valid_map(a) && navigable(a))
+            .enumerate()
+            .filter(|(_, a)| valid_map(a) && navigable(a))
             .take(160)
-            .find_map(|a| {
+            .find_map(|(id, a)| {
                 let poses = read(a)?;
-                (poses.iter().filter(|p| detailed(p)).count() >= 5).then_some((a, poses))
+                (poses.iter().filter(|p| detailed(p)).count() >= 5).then_some((id as u32, a, poses))
             }),
     };
-    let (seed, seed_poses) = seed
+    let (seed_id, seed, seed_poses) = seed
         .ok_or_else(|| tr("No supported map region with matching models was found.").to_string())?;
     progress.store(5, Ordering::Relaxed);
     let (min, max) = seed_poses.iter().fold(
@@ -994,14 +996,15 @@ fn read_world_area(
         }
         cells += usize::from(poses.len() > before);
     };
-    add_cell(seed, read_near(seed).unwrap_or(seed_poses), true);
+    add_cell((seed_id, seed), read_near(seed).unwrap_or(seed_poses), true);
     let district = seed
         .dir
         .rsplit_once('/')
         .map(|(parent, _)| parent)
         .unwrap_or(&seed.dir);
     let district_prefix = format!("{district}/");
-    let same_archive = |a: &&Asset| a.file == seed.file && !std::ptr::eq(*a, seed) && valid_map(a);
+    let same_archive = |(id, a): &(u32, &Asset)| *id != seed_id && a.file == seed.file && valid_map(a);
+    let all_cells = || lib.assets.iter().enumerate().map(|(id, a)| (id as u32, a));
     let mut terrain_sectors = std::collections::HashSet::new();
     let spatial_cells = stream
         .map(|(catalog, _)| {
@@ -1011,15 +1014,13 @@ fn read_world_area(
                 .filter(|cell| {
                     cell.intersects(center, radius + if tile.is_some() { 96. } else { 0. })
                 })
-                .map(|cell| &lib.assets[cell.asset as usize])
+                .map(|cell| (cell.asset, &lib.assets[cell.asset as usize]))
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
-    let mut cells_to_read: Vec<_> = lib
-        .assets
-        .iter()
+    let mut cells_to_read: Vec<_> = all_cells()
         .filter(same_archive)
-        .filter(|a| {
+        .filter(|(_, a)| {
             tile.is_none()
                 && ((stream.is_none() && a.dir.starts_with(&district_prefix) && navigable(a))
                     || terrain_path(&a.dir) && a.dir.ends_with("_metadata"))
@@ -1028,19 +1029,19 @@ fn read_world_area(
     let nearby_districts: HashSet<_> = spatial_cells
         .iter()
         .copied()
-        .filter(|a| navigable(a))
-        .filter_map(|a| a.dir.rsplit_once('/').map(|(parent, _)| parent))
+        .filter(|(_, a)| navigable(a))
+        .filter_map(|(_, a)| a.dir.rsplit_once('/').map(|(parent, _)| parent))
         .collect();
     if tile.is_some() {
         cells_to_read.extend(
             spatial_cells
                 .iter()
                 .copied()
-                .filter(|a| !std::ptr::eq(*a, seed) && valid_map(a)),
+                .filter(|(id, a)| *id != seed_id && valid_map(a)),
         );
     } else if stream.is_some() {
         // A batch's geometry can extend beyond the cell's entity bounds.
-        cells_to_read.extend(lib.assets.iter().filter(same_archive).filter(|a| {
+        cells_to_read.extend(all_cells().filter(same_archive).filter(|(_, a)| {
             navigable(a)
                 && a.dir
                     .rsplit_once('/')
@@ -1053,7 +1054,7 @@ fn read_world_area(
         cells_to_read
             .into_par_iter()
             .map(|cell| {
-                let entries = read_near(cell);
+                let entries = read_near(cell.1);
                 let done = read_done.fetch_add(1, Ordering::Relaxed) + 1;
                 if done % 8 == 0 || done == cell_count {
                     progress.store(5 + (done * 17 / cell_count) as u8, Ordering::Relaxed);
@@ -1066,23 +1067,23 @@ fn read_world_area(
         let Some(entries) = entries else {
             continue;
         };
-        if terrain_path(&cell.dir) {
+        if terrain_path(&cell.1.dir) {
             let is_near = entries
                 .iter()
                 .any(|p| xy_distance_squared(center, p.position) <= (radius + 180.).powi(2));
             if !is_near {
                 continue;
             }
-            terrain_sectors.insert(terrain_area(cell));
+            terrain_sectors.insert(terrain_area(cell.1));
         }
         add_cell(cell, entries, false);
     }
-    for cell in lib.assets.iter().filter(same_archive).filter(|a| {
+    for cell in all_cells().filter(same_archive).filter(|(_, a)| {
         tile.is_none()
             && a.dir.ends_with("_instance_placement")
             && terrain_sectors.contains(terrain_area(a))
     }) {
-        if let Some(entries) = read_near(cell) {
+        if let Some(entries) = read_near(cell.1) {
             add_cell(cell, entries, false);
         }
     }
@@ -1371,7 +1372,7 @@ fn read_world_area(
     let mut models = std::collections::BTreeMap::<ModelRef, Vec<MapCopy>>::new();
     let mut unresolved = 0;
     let mut lod_copies = 0;
-    for (distance, cell, placement) in poses {
+    for (distance, (placement_asset, cell), placement) in poses {
         let rank = |id: u32| {
             let asset = &lib.assets[id as usize];
             (
@@ -1412,6 +1413,7 @@ fn read_world_area(
         }
         models.entry(id).or_default().push(MapCopy {
             distance,
+            placement_asset,
             lod: placement.lod,
             grass: placement.kind == chomp_vfs::world_map::PlacementKind::Grass,
             transform: WorldTransform {
@@ -2083,7 +2085,7 @@ fn read_world_area(
                 }
                 instances.push(Instance {
                     id: id.entry,
-                    member: id.member,
+                    placement_asset: copy.placement_asset,
                     lod: copy.lod,
                     center,
                     radius: (half_size * scale).length().max(0.1),
@@ -2199,7 +2201,7 @@ fn append_heightmaps(
     center: Vec3,
     radius: f32,
     mesh: &mut WorldMeshBuf,
-    tile_assets: Option<&[&Asset]>,
+    tile_assets: Option<&[(u32, &Asset)]>,
     max_vertices: usize,
 ) -> bool {
     let start = mesh.indices.len();
@@ -2215,7 +2217,7 @@ fn append_heightmaps(
     let assets = tile_assets
         .into_iter()
         .flatten()
-        .copied()
+        .map(|(_, asset)| *asset)
         .chain(lib.assets.iter().take(if tile_assets.is_some() {
             0
         } else {
@@ -2742,6 +2744,7 @@ fn read_interior(
         let pos = Vec3::from(placement.position);
         models.entry(id).or_default().push(MapCopy {
             distance: pos.distance_squared(center),
+            placement_asset: entry.typ_asset,
             lod: placement.lod,
             grass: false,
             transform: WorldTransform {
@@ -2949,7 +2952,7 @@ fn read_interior(
                 Vec3::from(transform.translation) + orientation * (local_center * scale);
             instances.push(Instance {
                 id: id.entry,
-                member: id.member,
+                placement_asset: copy.placement_asset,
                 lod: copy.lod,
                 center: inst_center,
                 radius: (half_size * scale).length().max(0.1),
@@ -3532,7 +3535,6 @@ pub(super) struct WorldView {
     focus_listeners: Vec<gpui::Subscription>,
     pub(super) focus: FocusHandle,
     selected: Option<SelectedInstance>,
-    selection_viewer: Option<Viewer>,
     detail_busy: bool,
     detail_last: Option<(Instant, Vec3, f32, f32)>,
     detail_active: HashMap<Option<TileKey>, HashSet<u16>>,
@@ -3573,7 +3575,6 @@ impl Chomp {
         let catalog = self.world_catalog.clone();
         let use_tiles = asset.is_none() || travel.is_some();
         self.release_cartography_details();
-        self.dismiss_world_selection(cx);
         let mut previous = self.world.take();
         let retired = previous.as_mut().and_then(|w| w.viewer.take());
         let tile_reader = previous
@@ -3632,7 +3633,6 @@ impl Chomp {
             drag: None,
             focus,
             selected: None,
-            selection_viewer: None,
             keys: 0,
             fast: false,
             velocity: Vec3::ZERO,
@@ -3890,7 +3890,6 @@ impl Chomp {
                                 }
                             }
                         }
-                        w.poll_selection_preview(&mut this.stale, cx);
                         if w.frame.is_some() {
                             this.load_world_catalog(cx);
                         }
@@ -6199,7 +6198,7 @@ impl Chomp {
 
     pub(super) fn dismiss_world_selection(&mut self, cx: &mut Context<Self>) -> bool {
         let Some(world) = self.world.as_mut() else { return false };
-        if !world.clear_selection_preview(&mut self.stale) {
+        if world.selected.take().is_none() {
             return false;
         }
         if let Some(viewer) = &world.viewer {
@@ -6234,9 +6233,14 @@ impl Chomp {
                 .child(ui::kind_tag(t, asset.kind))
                 .child(div().text_size(px(11.)).text_color(t.text_muted)
                     .child(trf("Placement LOD {}", &[&selection.lod]))))
-            .child(ui::mono(t, asset.dir.clone()).text_size(px(11.)).text_color(t.text_muted).truncate())
+            .child(ui::mono(t, trf("Model archive: {}", &[&asset.dir])).text_size(px(11.)).text_color(t.text_muted).truncate())
+            .children(self.assets().get(selection.placement_asset as usize).map(|source| {
+                div().flex().flex_col().gap(px(2.))
+                    .child(div().text_size(px(11.)).text_color(t.text_muted).child(tr("Placement source")))
+                    .child(ui::mono(t, source.name.clone()).text_size(px(12.)).truncate())
+                    .child(ui::mono(t, source.dir.clone()).text_size(px(11.)).text_color(t.text_muted).truncate())
+            }))
             .child(ui::mono(t, format!("X {x:.1}  Y {y:.1}  Z {z:.1}")).text_size(px(12.)))
-            .child(self.world_selection_thumbnail(t, &selection.preview, cx))
             .child(ui::button(t, "world-selection-open", tr("Open in search"), Variant::Secondary)
                 .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                     this.screen = Screen::Browser;
@@ -6365,16 +6369,13 @@ impl Chomp {
                     if distance < 5. {
                         let picked = pick(w, e.position);
                         let anchor = selection::viewport_anchor(w.area.get().0, e.position);
-                        let selected = picked.as_ref().map(|(instance, region, _)| (
-                            SelectedInstance {
-                                asset: instance.id,
-                                position: region.origin + Vec3::from(instance.transform.translation),
-                                lod: instance.lod,
-                                anchor,
-                                preview: selection::SelectionPreview::new(),
-                            },
-                            instance.member,
-                        ));
+                        let selected = picked.as_ref().map(|(instance, region, _)| SelectedInstance {
+                            asset: instance.id,
+                            placement_asset: instance.placement_asset,
+                            position: region.origin + Vec3::from(instance.transform.translation),
+                            lod: instance.lod,
+                            anchor,
+                        });
                         if let Some(viewer) = &w.viewer {
                             let lines = picked.map_or_else(Vec::new, |(instance, region, offset)| {
                                 let eye = w.world_position().unwrap_or(region.origin)
@@ -6383,11 +6384,7 @@ impl Chomp {
                             });
                             viewer.lines(w.shown, Arc::new(lines));
                         }
-                        w.clear_selection_preview(&mut this.stale);
-                        if let Some((selection, member)) = selected {
-                            w.selected = Some(selection);
-                            this.load_selection_preview(member, cx);
-                        }
+                        w.selected = selected;
                         cx.notify();
                     }
                 }))

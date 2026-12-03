@@ -4781,16 +4781,9 @@ fn billboard_art_in_model_preview() {
 }
 
 /// A mesh as the viewer draws it, and the textures it uses.
-fn render_model(lib: &Library, m: chomp_vfs::mesh::Mesh, asset_name: Option<&str>) -> (chomp_render::Model, Vec<ModelTex>) {
+fn render_model(lib: &Library, mut m: chomp_vfs::mesh::Mesh, asset_name: Option<&str>) -> (chomp_render::Model, Vec<ModelTex>) {
     let fidelity = settings::fidelity("model_fidelity");
-    let normals = fidelity == settings::Fidelity::High
-        || std::env::var_os("CHOMP_EXPERIMENTAL_MODEL_NORMALS").is_some();
-    render_model_at_size(lib, m, asset_name, model_texture_side(fidelity), normals)
-}
-
-fn render_model_at_size(
-    lib: &Library, mut m: chomp_vfs::mesh::Mesh, asset_name: Option<&str>, side: u32, normals: bool,
-) -> (chomp_render::Model, Vec<ModelTex>) {
+    let side = model_texture_side(fidelity);
     let ttdb = lib.ttdb.unopened();
     let mut decoded = HashMap::new();
     let billboard: HashMap<_, _> = asset_name.into_iter().flat_map(|name| {
@@ -4840,7 +4833,9 @@ fn render_model_at_size(
     }
     // Color textures first, the biggest first.
     used.sort_by_key(|t| (!t.color, std::cmp::Reverse(t.width as u64 * t.height as u64)));
-    let normal_maps = if normals {
+    let normal_maps = if fidelity == settings::Fidelity::High
+        || std::env::var_os("CHOMP_EXPERIMENTAL_MODEL_NORMALS").is_some()
+    {
         preview_normal_maps(&ttdb, &m.materials)
     } else {
         Vec::new()
