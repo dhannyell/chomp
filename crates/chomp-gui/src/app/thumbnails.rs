@@ -86,14 +86,11 @@ impl Chomp {
                 let image = cx
                     .background_executor()
                     .spawn(async move {
-                        let mut image = if asset.format.as_ref() == "Bink 2" {
+                        let image = if asset.format.as_ref() == "Bink 2" {
                             small_video(&path, &asset)
                         } else {
                             small_texture(&path, &asset)
                         }?;
-                        for pixel in image.pixels_mut() {
-                            pixel.0.swap(0, 2);
-                        }
                         Some(Arc::new(RenderImage::new(vec![image::Frame::new(image)])))
                     })
                     .await;

@@ -2,14 +2,14 @@ use super::*;
 use glam::{Vec2, Vec3};
 use std::collections::BTreeMap;
 
-// Chomp's palette, in the BGRA layout GPUI expects from the renderer.
+// Chomp's palette, in the RGBA layout wgpui's polychrome atlas expects.
 const COLORS: [[u8; 4]; 6] = [
-    [100, 64, 35, 255],
-    [129, 86, 46, 255],
-    [157, 127, 78, 255],
-    [106, 144, 111, 255],
-    [133, 133, 148, 255],
-    [200, 223, 230, 255],
+    [35, 64, 100, 255],
+    [46, 86, 129, 255],
+    [78, 127, 157, 255],
+    [111, 144, 106, 255],
+    [148, 133, 133, 255],
+    [230, 223, 200, 255],
 ];
 
 struct MapMesh {
@@ -428,11 +428,7 @@ fn map_cartography_from_install() {
     );
     assert!(map.triangles > 3_000_000);
     let pixels = map.image.as_bytes(0).unwrap();
-    for color in [
-        [106, 144, 111, 255],
-        [133, 133, 148, 255],
-        [200, 223, 230, 255],
-    ] {
+    for color in [COLORS[3], COLORS[4], COLORS[5]] {
         assert!(
             pixels.chunks_exact(4).any(|p| p == color),
             "missing layer {color:?}"
@@ -468,10 +464,7 @@ fn map_cartography_from_install() {
         assert!(visible > 100_000);
         assert!(detail.position(Vec2::new(450., 300.)).is_some());
         if let Some(dir) = std::env::var_os("CHOMP_CARTOGRAPHY_DETAIL_DIR") {
-            let mut pixels = detail.image.as_bytes(0).unwrap().to_vec();
-            for pixel in pixels.chunks_exact_mut(4) {
-                pixel.swap(0, 2);
-            }
+            let pixels = detail.image.as_bytes(0).unwrap().to_vec();
             let output = std::path::PathBuf::from(dir).join(if tilted {
                 "map-tilted.png"
             } else {
@@ -485,10 +478,7 @@ fn map_cartography_from_install() {
     }
     if let Some(path) = std::env::var_os("CHOMP_CARTOGRAPHY_IMAGE") {
         let dimensions = map.image.size(0);
-        let mut rgba = pixels.to_vec();
-        for pixel in rgba.chunks_exact_mut(4) {
-            pixel.swap(0, 2);
-        }
+        let rgba = pixels.to_vec();
         image::RgbaImage::from_raw(dimensions.width.0 as u32, dimensions.height.0 as u32, rgba)
             .unwrap()
             .save(path)

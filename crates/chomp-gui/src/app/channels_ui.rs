@@ -29,7 +29,7 @@ fn may_be_normal(c: Codec) -> bool {
     matches!(c, Codec::Bc1 | Codec::Bc2 | Codec::Bc3 | Codec::Bc7 | Codec::Rgba8 | Codec::Bgra8 | Codec::Rg8)
 }
 
-/// The picture (RGBA) as shown, in the BGRA the window wants.
+/// The picture (RGBA) as shown, in the RGBA layout wgpui expects.
 fn paint(rgba: &[u8], channel: Channel, normal: bool) -> Vec<u8> {
     let mut out = Vec::with_capacity(rgba.len());
     for p in rgba.chunks_exact(4) {
@@ -45,7 +45,7 @@ fn paint(rgba: &[u8], channel: Channel, normal: bool) -> Vec<u8> {
             Channel::Blue => [b, b, b, 255],
             Channel::Alpha => [a, a, a, 255],
         };
-        out.extend([b, g, r, a]);
+        out.extend([r, g, b, a]);
     }
     out
 }
@@ -249,12 +249,12 @@ mod tests {
     #[test]
     fn channels_and_normal_maps() {
         let px = [10, 20, 30, 40];
-        // Out in BGRA.
-        assert_eq!(paint(&px, Channel::Rgba, false), [30, 20, 10, 40]);
-        assert_eq!(paint(&px, Channel::Rgb, false), [30, 20, 10, 255]);
+        // Out in RGBA.
+        assert_eq!(paint(&px, Channel::Rgba, false), [10, 20, 30, 40]);
+        assert_eq!(paint(&px, Channel::Rgb, false), [10, 20, 30, 255]);
         assert_eq!(paint(&px, Channel::Alpha, false), [40, 40, 40, 255]);
         assert_eq!(paint(&px, Channel::Green, false), [20, 20, 20, 255]);
         // A flat normal points straight out.
-        assert_eq!(paint(&[128, 128, 0, 0], Channel::Rgba, true), [254, 128, 128, 255]);
+        assert_eq!(paint(&[128, 128, 0, 0], Channel::Rgba, true), [128, 128, 254, 255]);
     }
 }

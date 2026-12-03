@@ -392,9 +392,9 @@ fn to_bgra(f: &bink2::VideoFrame) -> Vec<u8> {
                 g = (g * a + bg * (255 - a)) / 255;
                 r = (r * a + bg * (255 - a)) / 255;
             }
-            o[x * 4] = b as u8;
+            o[x * 4] = r as u8;
             o[x * 4 + 1] = g as u8;
-            o[x * 4 + 2] = r as u8;
+            o[x * 4 + 2] = b as u8;
             o[x * 4 + 3] = 255;
         }
     }

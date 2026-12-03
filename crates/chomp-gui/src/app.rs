@@ -1172,10 +1172,7 @@ fn pso_lines(b: &[u8]) -> Vec<SharedString> {
 fn heightmap_picture(b: &[u8]) -> Option<(Arc<RenderImage>, SharedString)> {
     let m = chomp_vfs::pamh::parse(b).ok()?;
     let scale = (512 / m.width.max(m.height)).max(1);
-    let (w, h, mut px) = m.picture(scale);
-    for p in px.chunks_exact_mut(4) {
-        p.swap(0, 2); // RGBA -> BGRA
-    }
+    let (w, h, px) = m.picture(scale);
     let img = image::RgbaImage::from_raw(w as u32, h as u32, px)?;
     let (lo, hi) = m.range();
     let caption = trf(
@@ -3516,10 +3513,7 @@ impl Chomp {
                     }
                     let sz = img.size(0);
                     let (w, h) = (i32::from(sz.width) as u32, i32::from(sz.height) as u32);
-                    let mut px = img.as_bytes(0).ok_or(tr("empty image"))?.to_vec();
-                    for q in px.chunks_exact_mut(4) {
-                        q.swap(0, 2); // BGRA -> RGBA
-                    }
+                    let px = img.as_bytes(0).ok_or(tr("empty image"))?.to_vec();
                     image::save_buffer(&out, &px, w, h, image::ExtendedColorType::Rgba8).map_err(|e| e.to_string())
                 })
                 .await;
@@ -5256,14 +5250,17 @@ impl Chomp {
                 changed = true;
             }
         }
-        if let Some(f) = r.take_frame().filter(|f| f.model == m.shown)
-            && let Some(img) = image::RgbaImage::from_raw(f.width, f.height, f.bgra)
-        {
-            if let Some(old) = m.image.replace(Arc::new(RenderImage::new(vec![image::Frame::new(img)]))) {
-                self.stale.push(old);
+        if let Some(mut f) = r.take_frame().filter(|f| f.model == m.shown) {
+            for p in f.bgra.chunks_exact_mut(4) {
+                p.swap(0, 2); // BGRA -> RGBA for wgpui RenderImage
             }
-            m.ms = f.ms;
-            changed = true;
+            if let Some(img) = image::RgbaImage::from_raw(f.width, f.height, f.bgra) {
+                if let Some(old) = m.image.replace(Arc::new(RenderImage::new(vec![image::Frame::new(img)]))) {
+                    self.stale.push(old);
+                }
+                m.ms = f.ms;
+                changed = true;
+            }
         }
         if m.error.is_none()
             && let Some(e) = r.error()

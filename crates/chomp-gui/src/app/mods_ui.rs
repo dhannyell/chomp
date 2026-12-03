@@ -123,9 +123,7 @@ impl Chomp {
                 let ttdb = lib.ttdb.unopened();
                 let (store, index) = ttdb.find(hash)?;
                 let image = super::model_color_image(&lib, hash, store, index, &mut Default::default(), 1024)?;
-                let mut pixels = image.rgba.clone();
-                pixels.chunks_exact_mut(4).for_each(|p| p.swap(0, 2));
-                let rgba = image::RgbaImage::from_raw(image.width, image.height, pixels)?;
+                let rgba = image::RgbaImage::from_raw(image.width, image.height, image.rgba.clone())?;
                 Some(std::sync::Arc::new(gpui::RenderImage::new(vec![image::Frame::new(rgba)])))
             }).await;
             this.update(cx, |this, cx| {
@@ -200,9 +198,7 @@ impl Chomp {
                     let picture = (|| {
                         let (store, index) = ttdb.find(hash)?;
                         let image = super::model_color_image(&lib, hash, store, index, &mut Default::default(), 64)?;
-                        let mut pixels = image.rgba.clone();
-                        pixels.chunks_exact_mut(4).for_each(|p| p.swap(0, 2));
-                        let frame = image::RgbaImage::from_raw(image.width, image.height, pixels)?;
+                        let frame = image::RgbaImage::from_raw(image.width, image.height, image.rgba.clone())?;
                         Some(std::sync::Arc::new(gpui::RenderImage::new(vec![image::Frame::new(frame)])))
                     })();
                     (hash, picture)

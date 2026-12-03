@@ -4017,24 +4017,27 @@ impl Chomp {
                 viewer.view(v);
             }
         }
-        if let Some(f) = viewer.take_frame().filter(|f| f.model == w.shown)
-            && let Some(img) = image::RgbaImage::from_raw(f.width, f.height, f.bgra)
-        {
-            if let Some((_, old)) = w.frame.replace((
-                f.view,
-                Arc::new(RenderImage::new(vec![image::Frame::new(img)])),
-            )) {
-                self.stale.push(old);
+        if let Some(mut f) = viewer.take_frame().filter(|f| f.model == w.shown) {
+            for p in f.bgra.chunks_exact_mut(4) {
+                p.swap(0, 2); // BGRA -> RGBA for wgpui RenderImage
             }
-            if w.tiled
-                .as_ref()
-                .is_none_or(|tiled| tiled.opening.is_empty())
-                && let Some(old) = w.travel_frame.take()
-            {
-                self.stale.push(old);
-            }
-            if from_timer {
-                cx.notify();
+            if let Some(img) = image::RgbaImage::from_raw(f.width, f.height, f.bgra) {
+                if let Some((_, old)) = w.frame.replace((
+                    f.view,
+                    Arc::new(RenderImage::new(vec![image::Frame::new(img)])),
+                )) {
+                    self.stale.push(old);
+                }
+                if w.tiled
+                    .as_ref()
+                    .is_none_or(|tiled| tiled.opening.is_empty())
+                    && let Some(old) = w.travel_frame.take()
+                {
+                    self.stale.push(old);
+                }
+                if from_timer {
+                    cx.notify();
+                }
             }
         }
         if w.error.is_none()
