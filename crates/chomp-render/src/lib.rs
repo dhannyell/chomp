@@ -838,10 +838,22 @@ fn hemisphere_skylight(n: vec3<f32>) -> vec3<f32> {
 fn distance_haze(world: vec3<f32>) -> f32 {
     let distance = length(world.xy - u.camera_position.xy);
     let weather = clamp(u.env_params.x, 0.0, 2.0);
-    let near = mix(240.0, 115.0, weather * 0.5);
     let far = max(u.sun_color.w, 378.0);
-    let base = smoothstep(near, far, distance);
-    let overcast_haze = weather * 0.14 * smoothstep(28.0, 220.0, distance);
+    var base = 0.0;
+    if (far > 1000.0) {
+        // Gentle exponential aerial perspective for long 10+ km horizons so 1-6 km
+        // skyline buildings stay crisp while smoothly dissolving into the far horizon.
+        let near = mix(360.0, 150.0, weather * 0.5);
+        let d = max(distance - near, 0.0);
+        let k = mix(2.35, 3.6, weather * 0.5) / max(far - near, 1.0);
+        let exp_haze = 1.0 - exp(-d * k);
+        let far_cap = smoothstep(far * 0.72, far, distance);
+        base = max(exp_haze, far_cap * 0.92);
+    } else {
+        let near = mix(240.0, 115.0, weather * 0.5);
+        base = smoothstep(near, far, distance);
+    }
+    let overcast_haze = weather * 0.12 * smoothstep(45.0, 320.0, distance);
     return clamp(base + overcast_haze, 0.0, 0.94) * u.fog_color.w;
 }
 
@@ -1059,29 +1071,74 @@ struct SkyVertex { @builtin(position) pos: vec4<f32>, @location(0) ndc: vec2<f32
     let p = array(vec2<f32>(-1.0,-1.0), vec2<f32>(3.0,-1.0), vec2<f32>(-1.0,3.0))[index];
     return SkyVertex(vec4<f32>(p, 0.0, 1.0), p);
 }
-fn cloud_hash(p: vec2<f32>) -> f32 {
-    return fract(sin(dot(p, vec2<f32>(127.1, 311.7))) * 43758.5453123);
+fn cloud_hash3(p: vec3<i32>) -> f32 {
+    var x = bitcast<u32>(p.x) * 374761393u + bitcast<u32>(p.y) * 668265263u + bitcast<u32>(p.z) * 2147483647u;
+    x = (x ^ (x >> 13u)) * 1274126177u;
+    x = x ^ (x >> 16u);
+    return f32(x & 0x00ffffffu) * (1.0 / 16777216.0);
 }
-fn cloud_noise(p: vec2<f32>) -> f32 {
-    let i = floor(p);
-    let f = fract(p);
-    let u2 = f * f * (3.0 - 2.0 * f);
-    let a = cloud_hash(i);
-    let b = cloud_hash(i + vec2<f32>(1.0, 0.0));
-    let c = cloud_hash(i + vec2<f32>(0.0, 1.0));
-    let d = cloud_hash(i + vec2<f32>(1.0, 1.0));
-    return mix(mix(a, b, u2.x), mix(c, d, u2.x), u2.y);
+fn cloud_noise3(p: vec3<f32>) -> f32 {
+    let i = vec3<i32>(floor(p));
+    let f = p - floor(p);
+    let q = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+    let n000 = cloud_hash3(i + vec3<i32>(0, 0, 0));
+    let n100 = cloud_hash3(i + vec3<i32>(1, 0, 0));
+    let n010 = cloud_hash3(i + vec3<i32>(0, 1, 0));
+    let n110 = cloud_hash3(i + vec3<i32>(1, 1, 0));
+    let n001 = cloud_hash3(i + vec3<i32>(0, 0, 1));
+    let n101 = cloud_hash3(i + vec3<i32>(1, 0, 1));
+    let n011 = cloud_hash3(i + vec3<i32>(0, 1, 1));
+    let n111 = cloud_hash3(i + vec3<i32>(1, 1, 1));
+    let nx00 = mix(n000, n100, q.x);
+    let nx10 = mix(n010, n110, q.x);
+    let nx01 = mix(n001, n101, q.x);
+    let nx11 = mix(n011, n111, q.x);
+    return mix(mix(nx00, nx10, q.y), mix(nx01, nx11, q.y), q.z);
 }
-fn cloud_fbm(p_in: vec2<f32>) -> f32 {
+fn cloud_fbm3(p_in: vec3<f32>, octaves: i32) -> f32 {
     var p = p_in;
     var acc = 0.0;
-    var amp = 0.5;
-    for (var k = 0; k < 3; k = k + 1) {
-        acc += amp * cloud_noise(p);
-        p = p * 2.07 + vec2<f32>(17.3, 9.1);
-        amp *= 0.5;
+    var amp = 0.54;
+    var norm = 0.0;
+    for (var k = 0; k < 4; k = k + 1) {
+        if (k >= octaves) { break; }
+        let n = cloud_noise3(p);
+        // Sculpted cumulus billow: rounded cauliflower domes rather than blurry haze.
+        let billow = 1.0 - abs(n * 2.0 - 1.0);
+        acc += amp * mix(n, billow * billow, 0.42);
+        norm += amp;
+        let rx = p.x * 0.80 - p.y * 0.60;
+        let ry = p.x * 0.60 + p.y * 0.80;
+        p = vec3<f32>(rx, ry, p.z * 0.94 + p.x * 0.22) * 2.08 + vec3<f32>(19.7, -13.1, 7.3);
+        amp *= 0.47;
     }
-    return acc;
+    return acc / max(norm, 1e-4);
+}
+fn cloud_density(world_p: vec3<f32>, h_frac: f32, weather: f32, octaves: i32) -> f32 {
+    // Classic cumulus vertical profile: crisp flat base, taller rounded anvil/dome top.
+    let height_profile = smoothstep(0.0, 0.14, h_frac) * smoothstep(1.0, 0.28, h_frac);
+    if (height_profile <= 0.001) { return 0.0; }
+    let base_p = vec3<f32>(world_p.x * 0.00052, world_p.y * 0.00052, world_p.z * 0.00095);
+    let shape = cloud_fbm3(base_p + vec3<f32>(3.1, -1.7, 0.4), octaves);
+    // Clear sky = distinct puffy cumulus (~28%), Cloudy = dramatic broken deck (~52%), Overcast = thick blanket (~82%).
+    let w01 = clamp(weather * 0.5, 0.0, 1.0);
+    let coverage = mix(0.60, 0.37, w01);
+    let softness = mix(0.11, 0.17, w01);
+    var d = smoothstep(coverage, coverage + softness, shape) * height_profile;
+    if (octaves >= 4 && d > 0.005) {
+        let e1 = cloud_noise3(base_p * 3.8 + vec3<f32>(11.3, 5.9, -4.1));
+        let e2 = cloud_noise3(base_p * 8.4 + vec3<f32>(-7.1, 14.2, 3.7));
+        let billow_erode = (1.0 - e1) * 0.65 + (1.0 - e2) * 0.35;
+        // Erode edges strongly while preserving dense opaque cloud cores.
+        let edge_factor = clamp(1.0 - d * 0.85, 0.15, 1.0);
+        d = clamp((d - billow_erode * 0.34 * edge_factor) * 1.45, 0.0, 1.0);
+    }
+    return d;
+}
+fn hg_phase(cos_theta: f32, g: f32) -> f32 {
+    let g2 = g * g;
+    let denom = max(1.0 + g2 - 2.0 * g * cos_theta, 0.05);
+    return (1.0 - g2) / (4.0 * 3.14159265 * pow(denom, 1.5));
 }
 @fragment fn fs(v: SkyVertex) -> @location(0) vec4<f32> {
     let pt = u.inv_mvp * vec4<f32>(v.ndc, 0.5, 1.0);
@@ -1089,22 +1146,70 @@ fn cloud_fbm(p_in: vec2<f32>) -> f32 {
     let horizon = u.fog_color.rgb;
     let zenith = u.sky_zenith.rgb;
     var sky = mix(horizon, zenith, smoothstep(0.0, 0.52, ray.z));
-    let sun_cos = max(dot(ray, normalize(u.light.xyz)), 0.0);
+    let sun_dir = normalize(u.light.xyz);
+    let sun_cos = max(dot(ray, sun_dir), 0.0);
     let weather = clamp(u.env_params.x, 0.0, 2.0);
     let sun_att = 1.0 - weather * 0.35;
     let mie = pow(sun_cos, 14.0) * 0.18 + pow(sun_cos, 96.0) * 0.45;
     let disc = smoothstep(0.9994, 0.9998, sun_cos) * 3.5 * (1.0 - smoothstep(1.0, 2.0, weather));
     sky += u.sun_color.rgb * (mie * sun_att + disc) * smoothstep(-0.08, 0.12, ray.z);
-    if (ray.z > 0.01) {
-        let dome_uv = ray.xy / (ray.z + 0.16) * 1.45;
-        let f = cloud_fbm(dome_uv + vec2<f32>(0.42, 0.19));
-        let cover_lo = mix(0.56, 0.28, weather * 0.5);
-        let cover_hi = mix(0.78, 0.56, weather * 0.5);
-        let density = smoothstep(cover_lo, cover_hi, f) * smoothstep(0.01, 0.22, ray.z);
-        let cloud_base = zenith * 0.72 + horizon * 0.55;
-        let cloud_lit = u.sun_color.rgb * (0.48 + 0.32 * pow(sun_cos, 6.0));
-        let cloud_color = mix(cloud_base, cloud_lit, smoothstep(0.35, 0.85, f));
-        sky = mix(sky, cloud_color, clamp(density * (0.62 + weather * 0.16), 0.0, 0.92));
+    if (ray.z > 0.015) {
+        // Raymarch a curved 3D volumetric cumulus slab (1.2 km .. 2.7 km altitude).
+        let planet_r = 95000.0;
+        let cloud_lo = 1200.0;
+        let cloud_hi = 2700.0;
+        let cam_alt = max(u.camera_position.z, 0.0);
+        let r0 = planet_r + cam_alt;
+        let b = r0 * ray.z;
+        let r_lo = planet_r + cloud_lo;
+        let r_hi = planet_r + cloud_hi;
+        let t_enter = max(0.0, -b + sqrt(max(b * b + (r_lo * r_lo - r0 * r0), 0.0)));
+        let t_exit = min(-b + sqrt(max(b * b + (r_hi * r_hi - r0 * r0), 0.0)), 26000.0);
+        if (t_exit > t_enter + 20.0) {
+            let steps = 16;
+            let dt = (t_exit - t_enter) / f32(steps);
+            let jitter = fract(52.9829189 * fract(dot(v.pos.xy, vec2<f32>(0.06711056, 0.00583715))));
+            let phase = mix(hg_phase(dot(ray, sun_dir), 0.68), hg_phase(dot(ray, sun_dir), -0.22), 0.30);
+            let phase_boost = 0.72 + clamp(phase * 3.6, 0.0, 2.8);
+            let sigma = mix(0.0042, 0.0058, weather * 0.5);
+            var trans = 1.0;
+            var light_acc = vec3<f32>(0.0);
+            for (var s = 0; s < 16; s = s + 1) {
+                if (trans < 0.015) { break; }
+                let t = t_enter + (f32(s) + jitter) * dt;
+                let wp = u.camera_position.xyz + ray * t;
+                let alt = length(vec3<f32>(wp.x - u.camera_position.x, wp.y - u.camera_position.y, r0 + ray.z * t)) - planet_r;
+                let h_frac = clamp((alt - cloud_lo) / (cloud_hi - cloud_lo), 0.0, 1.0);
+                let d = cloud_density(wp, h_frac, weather, 4);
+                if (d > 0.004) {
+                    // Three-tap directional sun self-shadowing for crisp bright tops & dramatic dark undersides.
+                    let sp1 = wp + sun_dir * 160.0;
+                    let sp2 = wp + sun_dir * 420.0;
+                    let sp3 = wp + sun_dir * 860.0;
+                    let h1 = clamp(h_frac + sun_dir.z * (160.0 / (cloud_hi - cloud_lo)), 0.0, 1.0);
+                    let h2 = clamp(h_frac + sun_dir.z * (420.0 / (cloud_hi - cloud_lo)), 0.0, 1.0);
+                    let h3 = clamp(h_frac + sun_dir.z * (860.0 / (cloud_hi - cloud_lo)), 0.0, 1.0);
+                    let sun_od = (
+                        cloud_density(sp1, h1, weather, 2) * 180.0
+                        + cloud_density(sp2, h2, weather, 2) * 320.0
+                        + cloud_density(sp3, h3, weather, 1) * 440.0
+                    ) * sigma * 1.35;
+                    let direct_att = max(exp(-sun_od * 1.45), exp(-sun_od * 0.25) * 0.30);
+                    let powder = mix(0.58, 1.0, 1.0 - exp(-d * dt * sigma * 4.0));
+                    let sun_lit = u.sun_color.rgb * direct_att * powder * phase_boost * (0.95 - weather * 0.14);
+                    let amb_bot = zenith * 0.22 + horizon * 0.28;
+                    let amb_top = zenith * 0.90 + horizon * 0.52;
+                    let ambient = mix(amb_bot, amb_top, smoothstep(0.05, 0.85, h_frac));
+                    let step_trans = exp(-d * dt * sigma);
+                    light_acc += trans * (sun_lit + ambient) * (1.0 - step_trans);
+                    trans *= step_trans;
+                }
+            }
+            let cloud_alpha = (1.0 - trans) * smoothstep(0.015, 0.12, ray.z);
+            let aerial = exp(-t_enter * 0.000048);
+            let cloud_rgb = mix(horizon * cloud_alpha, light_acc, aerial);
+            sky = sky * (1.0 - cloud_alpha) + cloud_rgb;
+        }
     }
     let ground = vec3<f32>(0.10, 0.12, 0.13);
     return vec4<f32>(mix(sky, ground, smoothstep(0.08, 0.35, -ray.z)), 1.0);
@@ -1164,7 +1269,13 @@ struct WaterOut { @builtin(position) pos: vec4<f32>, @location(0) world: vec3<f3
     let water_body = mix(shallow, deep, clamp(ndotv, 0.0, 1.0)) * (u.sky_zenith.rgb * 0.8 + u.sun_color.rgb * 0.35 * max(l.z, 0.1));
     let lit = mix(water_body, sky_refl, clamp(fresnel * 0.92, 0.04, 0.92)) + u.sun_color.rgb * spec;
     let far = max(u.sun_color.w, 378.0);
-    let haze = clamp(smoothstep(240.0, far, length(w.world.xy - u.camera_position.xy)), 0.0, 0.94);
+    let water_dist = length(w.world.xy - u.camera_position.xy);
+    var haze = smoothstep(240.0, far, water_dist);
+    if (far > 1000.0) {
+        let k = 2.35 / max(far - 360.0, 1.0);
+        haze = max(1.0 - exp(-max(water_dist - 360.0, 0.0) * k), smoothstep(far * 0.72, far, water_dist) * 0.92);
+    }
+    haze = clamp(haze, 0.0, 0.94);
     let alpha = clamp(mix(0.84, 0.98, fresnel), 0.80, 0.98);
     return vec4<f32>(mix(lit, u.fog_color.rgb, haze), alpha);
 }
@@ -2484,8 +2595,8 @@ impl Gpu {
         } else {
             [Mat4::IDENTITY; 3]
         };
-        let fog_far = if v.far_horizon { 1450.0 } else { 378.0 };
-        let tile_cull = if v.far_horizon { 1800.0 } else { 378.0 };
+        let fog_far = if v.far_horizon { 11_000.0 } else { 378.0 };
+        let tile_cull = if v.far_horizon { 14_000.0 } else { 378.0 };
         let u = Uniforms {
             mvp: cam.to_cols_array_2d(),
             inv_mvp: cam.inverse().to_cols_array_2d(),
@@ -2900,7 +3011,7 @@ fn camera((center, radius): (Vec3, f32), v: &View) -> (Mat4, Vec3, Vec3) {
     let target = center + (right * v.pan[0] + up * v.pan[1]) * radius;
     let (eye, target, near, far) = if let Some(eye) = v.fly_eye {
         let eye = Vec3::from(eye);
-        let far_cap = if v.far_horizon { 2400. } else { 500. };
+        let far_cap = if v.far_horizon { 16_000. } else { 500. };
         (eye, eye - dir, 0.15, (eye.distance(center) + radius * 2.).max(far_cap))
     } else {
         (target + dir * dist, target, (dist - radius * 1.5).max(radius * 0.002), dist + radius * 1.5)

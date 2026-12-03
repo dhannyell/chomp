@@ -1,6 +1,9 @@
 use super::world_cartography::{CartographyDetail, DetailView};
 use super::world_catalog::{CatalogInterior, WorldCatalog, navigable, terrain_path};
 use super::*;
+
+#[path = "world_selection.rs"]
+mod selection;
 use chomp_render::{
     BcFormat, Shading, View, Viewer, WorldDraw, WorldGeometry, WorldInstances, WorldSurface,
     WorldTexture, WorldTextureData, WorldTransform, WorldUpload,
@@ -31,9 +34,9 @@ const INTERIOR_LOAD_DISTANCE: f32 = 32.;
 const INTERIOR_HUD_DISTANCE: f32 = 40.;
 const INTERIOR_EVICT_DISTANCE: f32 = 48.;
 const MAX_ACTIVE_INTERIORS: usize = 3;
-const HORIZON_RADIUS: f32 = 1500.;
-const HORIZON_INNER_CUTOFF: f32 = 140.;
-const HORIZON_REFRESH_DISTANCE: f32 = 250.;
+const HORIZON_RADIUS: f32 = 12_000.;
+const HORIZON_INNER_CUTOFF: f32 = 130.;
+const HORIZON_REFRESH_DISTANCE: f32 = 450.;
 
 fn interior_tile_id(index: usize) -> u64 {
     INTERIOR_TILE_BIT | (index as u64)
@@ -80,8 +83,18 @@ pub(super) fn is_map(a: &Asset) -> bool {
     a.format.starts_with("resource 0x49 ") || a.name.ends_with(".#map")
 }
 
+struct SelectedInstance {
+    asset: u32,
+    position: Vec3,
+    lod: u8,
+    anchor: Vec2,
+    preview: selection::SelectionPreview,
+}
+
 struct Instance {
     id: u32,
+    member: Option<usize>,
+    lod: u8,
     center: Vec3,
     radius: f32,
     indices: std::ops::Range<usize>,
@@ -117,6 +130,7 @@ fn signage_lod(name: &str) -> bool {
 
 struct MapCopy {
     distance: f32,
+    lod: u8,
     grass: bool,
     transform: WorldTransform,
 }
@@ -565,8 +579,8 @@ const FAR_GROUND_TEXTURE_BYTES: usize = 512 << 10;
 const LARGE_TEXTURE_SIDE: u32 = 512;
 const BASE_EXTRA_BYTES: usize = 48 << 20;
 const NEAR_TEXTURE_SIDE: u32 = 1024;
-const NEAR_TEXTURES: usize = 64;
-const NEAR_DISTANCE: f32 = 42.;
+const NEAR_TEXTURES: usize = 96;
+const NEAR_DISTANCE: f32 = 72.;
 
 fn world_texture_gpu(
     hash: u64,
@@ -1339,6 +1353,7 @@ fn read_world_area(
         }
         models.entry(id).or_default().push(MapCopy {
             distance,
+            lod: placement.lod,
             grass: placement.kind == chomp_vfs::world_map::PlacementKind::Grass,
             transform: WorldTransform {
                 translation: (Vec3::from(placement.position) - center).to_array(),
@@ -1546,11 +1561,18 @@ fn read_world_area(
                 tile_texture_bytes
             };
         }
+        const PLANAR_UV_SET: usize = usize::MAX;
         let pieces: Vec<_> = part
             .parts
             .iter()
             .filter_map(|piece| {
                 let descriptor = part.materials.get(piece.shader as usize);
+                let bucket = descriptor.map_or(1, |m| m.render_bucket);
+                // RAGE9 render_bucket bit 6 (0x40) marks water-surface scum/vegetation overlays
+                // that require native water-surface blending; drawing them opaque occludes rivers.
+                if bucket & 64 != 0 {
+                    return None;
+                }
                 let (material, uv) = materials.material(
                     &mut mesh,
                     id,
@@ -1560,20 +1582,48 @@ fn read_world_area(
                     &item.name,
                     default_material,
                 );
-                let uv = if descriptor.is_some_and(|m| m.shader_hash == 0x360e_396b)
-                    && part.indices[piece.start as usize..(piece.start + piece.count) as usize]
+                let piece_indices =
+                    &part.indices[piece.start as usize..(piece.start + piece.count) as usize];
+                let is_layered = materials.terrain_layers.contains_key(&material);
+                let uv = if (is_layered || descriptor.is_some_and(|m| m.shader_hash == 0x360e_396b))
+                    && piece_indices
                         .iter()
                         .any(|&i| part.uv_sets[1][i as usize] != [0., 0.])
                 {
                     1
+                } else if is_layered && uv == 0 {
+                    // Some 4-layer terrain shaders store macro [0..1] lookup UVs in uv_sets[0]
+                    // without a secondary tiling UV channel; synthesize 4 m planar tiling UVs
+                    // whenever UV density is macro-stretched (< 0.08 repeats/m on patches > 6 m).
+                    let (mut p_lo, mut p_hi) = (Vec2::splat(f32::INFINITY), Vec2::splat(f32::NEG_INFINITY));
+                    let (mut u_lo, mut u_hi) = (Vec2::splat(f32::INFINITY), Vec2::splat(f32::NEG_INFINITY));
+                    for &i in piece_indices {
+                        let p = part.positions[i as usize];
+                        let q = Vec2::new(p[0], p[1]);
+                        p_lo = p_lo.min(q);
+                        p_hi = p_hi.max(q);
+                        let t = Vec2::from_array(part.uvs[i as usize]);
+                        u_lo = u_lo.min(t);
+                        u_hi = u_hi.max(t);
+                    }
+                    let world_span = (p_hi.x - p_lo.x).max(p_hi.y - p_lo.y);
+                    let uv_span = (u_hi.x - u_lo.x).max(u_hi.y - u_lo.y);
+                    if world_span > 6.0 && uv_span < world_span * 0.08 {
+                        PLANAR_UV_SET
+                    } else {
+                        uv
+                    }
                 } else {
                     uv
                 };
-                let bucket = descriptor.map_or(1, |m| m.render_bucket);
                 #[cfg(test)]
                 if tracing_materials {
-                    let indices = &part.indices[piece.start as usize..(piece.start + piece.count) as usize];
-                    let uv_values = if uv == 0 { &part.uvs } else { &part.uv_sets[uv] };
+                    let indices = piece_indices;
+                    let uv_values = if uv == 0 || uv >= part.uv_sets.len() {
+                        &part.uvs
+                    } else {
+                        &part.uv_sets[uv]
+                    };
                     let (lo, hi) = indices.iter().filter_map(|&i| uv_values.get(i as usize)).fold(
                         (Vec2::splat(f32::INFINITY), Vec2::splat(f32::NEG_INFINITY)),
                         |(lo, hi), &p| (lo.min(Vec2::from_array(p)), hi.max(Vec2::from_array(p))),
@@ -1671,8 +1721,15 @@ fn read_world_area(
                     continue;
                 }
                 let start = piece.start as usize;
-                for &vertex in &part.indices[start..start + piece.count as usize] {
-                    uvs[vertex as usize] = part.uv_sets[*uv_set][vertex as usize];
+                if *uv_set == PLANAR_UV_SET {
+                    for &vertex in &part.indices[start..start + piece.count as usize] {
+                        let p = part.positions[vertex as usize];
+                        uvs[vertex as usize] = [p[0] * 0.25, p[1] * 0.25];
+                    }
+                } else {
+                    for &vertex in &part.indices[start..start + piece.count as usize] {
+                        uvs[vertex as usize] = part.uv_sets[*uv_set][vertex as usize];
+                    }
                 }
             }
             mesh.uvs.extend(uvs);
@@ -1685,10 +1742,19 @@ fn read_world_area(
             }
             terrain_vertices.resize(mesh.positions.len(), chomp_render::TerrainVertex::default());
             let start = piece.start as usize;
-            for &vertex in &part.indices[start..start + piece.count as usize] {
+            let piece_indices = &part.indices[start..start + piece.count as usize];
+            let has_uv2 = piece_indices
+                .iter()
+                .any(|&v| part.uv_sets[2][v as usize] != [0., 0.]);
+            for &vertex in piece_indices {
                 let i = vertex as usize;
+                let lookup_uv = if has_uv2 {
+                    part.uv_sets[2][i]
+                } else {
+                    part.uvs[i]
+                };
                 terrain_vertices[base as usize + i] = chomp_render::TerrainVertex {
-                    lookup_uv: part.uv_sets[2][i],
+                    lookup_uv,
                     weights: part.terrain_weights.get(i).copied().unwrap_or([0; 4]),
                 };
             }
@@ -1742,18 +1808,18 @@ fn read_world_area(
         }
         distinct += 1;
         let mut groups =
-            std::collections::BTreeMap::<Option<(i32, i32)>, Vec<WorldTransform>>::new();
+            std::collections::BTreeMap::<Option<(i32, i32)>, Vec<MapCopy>>::new();
         for copy in copies {
             let [x, y, _] = copy.transform.translation;
             let key = (copy.grass && !complete)
                 .then(|| ((x / 24.).floor() as i32, (y / 24.).floor() as i32));
-            groups.entry(key).or_default().push(copy.transform);
+            groups.entry(key).or_default().push(copy);
         }
         for (tile, copies) in groups {
             let start = transforms.len() as u32;
             let end = start + copies.len() as u32;
             let visibility = tile.map(|(x, y)| {
-                let z = copies[0].translation[2];
+                let z = copies[0].transform.translation[2];
                 (
                     Vec3::new(x as f32 * 24. + 12., y as f32 * 24. + 12., z),
                     GRASS_DISTANCE + 18.,
@@ -1768,7 +1834,8 @@ fn read_world_area(
                     surface,
                 });
             }
-            for transform in copies {
+            for copy in copies {
+                let transform = copy.transform;
                 let orientation = Quat::from_array(transform.rotation);
                 let scale = Vec3::from(transform.scale);
                 let center =
@@ -1789,6 +1856,8 @@ fn read_world_area(
                 }
                 instances.push(Instance {
                     id: id.entry,
+                    member: id.member,
+                    lod: copy.lod,
                     center,
                     radius: (half_size * scale).length().max(0.1),
                     indices: indices.clone(),
@@ -2421,6 +2490,7 @@ fn read_interior(
         let pos = Vec3::from(placement.position);
         models.entry(id).or_default().push(MapCopy {
             distance: pos.distance_squared(center),
+            lod: placement.lod,
             grass: false,
             transform: WorldTransform {
                 translation: (pos - center).to_array(),
@@ -2537,6 +2607,10 @@ fn read_interior(
             .iter()
             .filter_map(|piece| {
                 let descriptor = part.materials.get(piece.shader as usize);
+                let bucket = descriptor.map_or(1, |m| m.render_bucket);
+                if bucket & 64 != 0 {
+                    return None;
+                }
                 let (material, uv) = materials.material(
                     &mut mesh,
                     id,
@@ -2546,7 +2620,6 @@ fn read_interior(
                     &item.name,
                     chomp_render::WORLD_BUILDING_MATERIAL,
                 );
-                let bucket = descriptor.map_or(1, |m| m.render_bucket);
                 let surface = if descriptor.is_some_and(|m| m.is_cable()) {
                     WorldSurface::Cable
                 } else if bucket & 4 != 0 {
@@ -2623,6 +2696,8 @@ fn read_interior(
                 Vec3::from(transform.translation) + orientation * (local_center * scale);
             instances.push(Instance {
                 id: id.entry,
+                member: id.member,
+                lod: copy.lod,
                 center: inst_center,
                 radius: (half_size * scale).length().max(0.1),
                 indices: indices.clone(),
@@ -2700,7 +2775,7 @@ fn read_interior(
 }
 
 /// Builds the global low-detail SLOD horizon ring (`HORIZON_INNER_CUTOFF..HORIZON_RADIUS`)
-/// around `center` from `.#map` files containing `lodLevel` in `2..=4`.
+/// around `center` from `.#map` files containing `lodLevel` in `1..=4 | 6` using native RAGE `lodDist` bands.
 fn read_horizon(
     lib: &Library,
     catalog: &WorldCatalog,
@@ -2721,9 +2796,6 @@ fn read_horizon(
         return Err("No SLOD cells near camera.".into());
     }
     let mut poses = Vec::new();
-    let min_d2 = HORIZON_INNER_CUTOFF * HORIZON_INNER_CUTOFF;
-    let max_d2 = HORIZON_RADIUS * HORIZON_RADIUS;
-    let lod1_max_d2 = 650.0 * 650.0;
     for asset_id in cells {
         let asset = &lib.assets[asset_id];
         let Ok(data) = decoded_resource(lib, asset) else {
@@ -2734,8 +2806,19 @@ fn read_horizon(
         };
         for p in list {
             let d2 = Vec2::new(p.position[0], p.position[1]).distance_squared(center);
-            let limit_d2 = if p.lod == 1 { lod1_max_d2 } else { max_d2 };
-            if (min_d2..=limit_d2).contains(&d2) {
+            let (min_d, default_max, cap_max) = match p.lod {
+                6 => (1500.0f32, 12_000.0f32, HORIZON_RADIUS),
+                4 => (850.0, 6_000.0, HORIZON_RADIUS),
+                3 => (420.0, 2_500.0, 5_000.0),
+                2 => (200.0, 1_100.0, 1_800.0),
+                _ => (HORIZON_INNER_CUTOFF, 480.0, 650.0),
+            };
+            let max_d = if p.lod_dist > min_d {
+                p.lod_dist.min(cap_max)
+            } else {
+                default_max.min(cap_max)
+            };
+            if d2 >= min_d * min_d && d2 <= max_d * max_d {
                 poses.push((d2, asset_id, p));
             }
         }
@@ -2818,11 +2901,15 @@ fn read_horizon(
                     })
             });
         let Some(id) = model else { continue };
-        // Tier 0 = SLOD 3..=4 (giant skyline/terrain blocks), Tier 1 = SLOD 2, Tier 2 = LOD 1 mid-range.
+        // Tier order with per-tier vertex reservations so no distance ring can starve another:
+        // 0 = SLOD4 (1.5-12 km landmass), 1 = SLOD1 (200-1.6 km near city/terrain),
+        // 2 = SLOD3 (850-10 km far towers), 3 = SLOD2 (420-4.5 km mid blocks), 4 = LOD (130-600 m).
         let tier = match placement.lod {
-            3..=4 => 0u8,
+            6 => 0u8,
             2 => 1u8,
-            _ => 2u8,
+            4 => 2u8,
+            3 => 3u8,
+            _ => 4u8,
         };
         let entry = models.entry(id).or_insert_with(|| (tier, d2, Vec::new()));
         entry.0 = entry.0.min(tier);
@@ -2843,8 +2930,11 @@ fn read_horizon(
         .collect();
     ordered.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
 
-    const HORIZON_MAX_VERTICES: usize = 1_200_000;
-    const HORIZON_MAX_INDICES: usize = 4_000_000;
+    const HORIZON_MAX_VERTICES: usize = 2_000_000;
+    const HORIZON_MAX_INDICES: usize = 6_600_000;
+    // Per-tier vertex caps ensure immediate mid-range SLOD1 (200..1600 m) AND far 12 km SLOD3/4 both fit.
+    const TIER_VERTEX_CAPS: [usize; 5] = [320_000, 680_000, 340_000, 460_000, 350_000];
+    let mut tier_verts = [0usize; 5];
     let mut mesh = WorldMeshBuf {
         positions: Vec::new(),
         normals: Vec::new(),
@@ -2865,10 +2955,10 @@ fn read_horizon(
         terrain_side: 64,
         normal_side: 0,
         pbr_side: 0,
-        byte_limit: 16 << 20,
+        byte_limit: 24 << 20,
         normal_byte_limit: 0,
         pbr_byte_limit: 0,
-        material_limit: 1024,
+        material_limit: 1536,
         terrain_blend: None,
         terrain_lookup: None,
         terrain_dpm_blend: false,
@@ -2901,15 +2991,22 @@ fn read_horizon(
     let mut dict_bytes = 0usize;
     const MAX_DICT_BUF_BYTES: usize = 96 << 20;
 
-    for (_, _, id, copies) in ordered {
-        if total_instances >= 80_000 {
+    for (tier, _, id, copies) in ordered {
+        if total_instances >= 120_000 {
             break;
         }
+        let tier_idx = (tier as usize).min(TIER_VERTEX_CAPS.len() - 1);
+        let tier_room = TIER_VERTEX_CAPS[tier_idx].saturating_sub(tier_verts[tier_idx]);
+        if tier_room < 3 {
+            continue;
+        }
         let item = &lib.assets[id.entry as usize];
-        let available = HORIZON_MAX_VERTICES.saturating_sub(mesh.positions.len());
+        let available = HORIZON_MAX_VERTICES
+            .saturating_sub(mesh.positions.len())
+            .min(tier_room);
         let available_indices = HORIZON_MAX_INDICES.saturating_sub(mesh.indices.len());
         if available < 3 || available_indices < 3 {
-            break;
+            continue;
         }
         let cache_key = (id.entry, id.member, true);
         let cached = catalog.mesh_cache.lock().unwrap().get(cache_key);
@@ -2966,9 +3063,11 @@ fn read_horizon(
         };
         if mesh.positions.len() + part.positions.len() > HORIZON_MAX_VERTICES
             || mesh.indices.len() + part.indices.len() > HORIZON_MAX_INDICES
+            || tier_verts[tier_idx] + part.positions.len() > TIER_VERTEX_CAPS[tier_idx]
         {
             continue;
         }
+        tier_verts[tier_idx] += part.positions.len();
         let default_mat = if terrain_path(&item.dir) {
             chomp_render::WORLD_TERRAIN_MATERIAL
         } else {
@@ -2983,7 +3082,7 @@ fn read_horizon(
                     return None;
                 }
                 let bucket = descriptor.map_or(1, |m| m.render_bucket);
-                if bucket & 4 != 0 {
+                if bucket & (4 | 64) != 0 {
                     return None;
                 }
                 let (material, uv) = materials.material(
@@ -3142,7 +3241,6 @@ fn tile_camera(point: Vec3, heading: Option<View>) -> View {
 
 pub(super) struct WorldView {
     pub(super) cartographic: bool,
-    pub(super) viewport_expanded: bool,
     map_area: Rc<Cell<Bounds<Pixels>>>,
     map_status: Option<SharedString>,
     travel_press: Option<gpui::Point<Pixels>>,
@@ -3177,13 +3275,13 @@ pub(super) struct WorldView {
     last_motion: Instant,
     focus_listeners: Vec<gpui::Subscription>,
     pub(super) focus: FocusHandle,
-    selected: Option<u32>,
-    detail_tile: Option<TileKey>,
+    selected: Option<SelectedInstance>,
+    selection_viewer: Option<Viewer>,
     detail_busy: bool,
-    detail_last: Option<(Instant, Vec3)>,
-    detail_active: HashSet<u16>,
-    detail_unavailable: HashSet<u16>,
-    detail_uploads: VecDeque<TextureChange>,
+    detail_last: Option<(Instant, Vec3, f32, f32)>,
+    detail_active: HashMap<Option<TileKey>, HashSet<u16>>,
+    detail_unavailable: HashMap<Option<TileKey>, HashSet<u16>>,
+    detail_uploads: VecDeque<(Option<TileKey>, TextureChange)>,
     last_upload: Option<Instant>,
     hud_options_open: bool,
 }
@@ -3219,6 +3317,7 @@ impl Chomp {
         let catalog = self.world_catalog.clone();
         let use_tiles = asset.is_none() || travel.is_some();
         self.release_cartography_details();
+        self.dismiss_world_selection(cx);
         let mut previous = self.world.take();
         let retired = previous.as_mut().and_then(|w| w.viewer.take());
         let tile_reader = previous
@@ -3245,7 +3344,6 @@ impl Chomp {
         let area = Rc::new(Cell::new((Bounds::default(), 1., [0.1; 3])));
         self.world = Some(WorldView {
             cartographic: false,
-            viewport_expanded: false,
             map_area: Rc::new(Cell::new(Bounds::default())),
             map_status: None,
             travel_press: None,
@@ -3278,17 +3376,17 @@ impl Chomp {
             drag: None,
             focus,
             selected: None,
+            selection_viewer: None,
             keys: 0,
             fast: false,
             velocity: Vec3::ZERO,
             tick: Instant::now(),
             last_motion: Instant::now(),
             focus_listeners: Vec::new(),
-            detail_tile: None,
             detail_busy: false,
             detail_last: None,
-            detail_active: HashSet::new(),
-            detail_unavailable: HashSet::new(),
+            detail_active: HashMap::new(),
+            detail_unavailable: HashMap::new(),
             detail_uploads: VecDeque::new(),
             last_upload: None,
             hud_options_open,
@@ -3510,12 +3608,18 @@ impl Chomp {
                                     }
                                 } else if tiled.uploading.is_some_and(|key| key.id() == tile) {
                                     let key = tiled.uploading.take().unwrap();
-                                    if let Some(region) = tiled.prepared_region.take() {
-                                        tiled.regions.insert(key, region);
+                                    if let Some((detail, region)) = tiled.prepared_region.take() {
+                                        tiled.regions.insert(key, (detail, region));
+                                        w.detail_active.remove(&Some(key));
+                                        w.detail_unavailable.remove(&Some(key));
+                                        if detail == TileDetail::Near {
+                                            w.detail_last = None;
+                                        }
                                     }
                                 }
                             }
                         }
+                        w.poll_selection_preview(&mut this.stale, cx);
                         if w.frame.is_some() {
                             this.load_world_catalog(cx);
                         }
@@ -3544,24 +3648,27 @@ impl Chomp {
         if tiled.loading.is_some() || tiled.uploading.is_some() || now < tiled.next_probe {
             return;
         }
-        tiled.next_probe = now + Duration::from_millis(60);
+        tiled.next_probe = now + Duration::from_millis(16);
         let Some(eye) = w.view.fly_eye.map(Vec3::from) else {
             return;
         };
+        let eye_xy = eye.truncate();
+        let eye_tile = TileKey::at(eye_xy);
         let height = w.region.as_ref().map_or(eye.z, |r| r.origin.z);
         let direction = look_back(w.view.yaw, w.view.pitch);
         let distance = if direction.z > 0.15 {
-            ((eye.z - height) / direction.z).clamp(0., 400.)
+            ((eye.z - height) / direction.z).clamp(0., 80.)
         } else {
             0.
         };
         let focus = (eye - direction * distance).truncate();
         let focal_tile = TileKey::at(focus);
-        if let Some((_, region)) = tiled.regions.get(&focal_tile) {
+        if let Some((_, region)) = tiled.regions.get(&eye_tile).or_else(|| tiled.regions.get(&focal_tile)) {
             w.region = Some(region.clone());
         }
-        let critical = if tiled.opening.is_empty() {
-            coverage_tiles(eye.truncate(), focus, w.velocity.truncate())
+        let opening = !tiled.opening.is_empty();
+        let critical = if !opening {
+            coverage_tiles(eye_xy, focus, w.velocity.truncate())
         } else {
             tiled.opening.retain(|key| {
                 !tiled.regions.contains_key(key)
@@ -3580,27 +3687,42 @@ impl Chomp {
             tiled.opening.clone()
         };
         let mut near = desired_tiles(focus, w.velocity.truncate());
+        if !near.contains(&eye_tile) {
+            near.insert(0, eye_tile);
+            near.truncate(RESIDENT_TILES);
+        }
         if self.map_fidelity == settings::Fidelity::Complete {
-            let eye = eye.truncate();
             let half = Vec2::splat(TILE_SIDE * 0.5);
             near.retain(|key| {
+                if *key == eye_tile || *key == focal_tile {
+                    return true;
+                }
                 let center = key.center();
-                eye.distance_squared(eye.clamp(center - half, center + half)) <= (TILE_SIDE * 1.15).powi(2)
+                eye_xy.distance_squared(eye_xy.clamp(center - half, center + half))
+                    <= (TILE_SIDE * 1.25).powi(2)
             });
         }
+        // Order near tiles strictly closest-to-camera first so nearby objects upgrade immediately.
+        near.sort_by(|a, b| {
+            let da = if *a == eye_tile { -1. } else { a.center().distance_squared(eye_xy) };
+            let db = if *b == eye_tile { -1. } else { b.center().distance_squared(eye_xy) };
+            da.total_cmp(&db)
+        });
         let far = distant_tiles(focus, -direction.truncate(), &near);
         let wanted =
             |key: &TileKey| near.contains(key) || far.contains(key) || critical.contains(key);
         tiled.empty.retain(|(key, _)| wanted(key));
-        let coverage_task = critical.iter().copied().find_map(|key| {
-            if tiled.regions.contains_key(&key) {
-                return None;
-            }
-            [TileDetail::Far, TileDetail::Near]
-                .into_iter()
-                .find(|detail| !tiled.empty.contains(&(key, *detail)))
-                .map(|detail| (key, detail))
-        });
+        let opening_task = opening.then(|| {
+            critical.iter().copied().find_map(|key| {
+                if tiled.regions.contains_key(&key) {
+                    return None;
+                }
+                [TileDetail::Far, TileDetail::Near]
+                    .into_iter()
+                    .find(|detail| !tiled.empty.contains(&(key, *detail)))
+                    .map(|detail| (key, detail))
+            })
+        }).flatten();
         let near_task = near.iter().copied().find(|key| {
             !tiled.empty.contains(&(*key, TileDetail::Near))
                 && tiled
@@ -3608,6 +3730,17 @@ impl Chomp {
                     .get(key)
                     .is_none_or(|(level, _)| *level == TileDetail::Far)
         });
+        let coverage_task = (!opening).then(|| {
+            critical.iter().copied().find_map(|key| {
+                if tiled.regions.contains_key(&key) || near.contains(&key) {
+                    return None;
+                }
+                [TileDetail::Far, TileDetail::Near]
+                    .into_iter()
+                    .find(|detail| !tiled.empty.contains(&(key, *detail)))
+                    .map(|detail| (key, detail))
+            })
+        }).flatten();
         let far_task = far.iter().copied().find(|key| {
             !tiled.empty.contains(&(*key, TileDetail::Far)) && !tiled.regions.contains_key(key)
         });
@@ -3625,51 +3758,46 @@ impl Chomp {
             .filter(|(level, _)| *level == TileDetail::Near)
             .count()
             >= RESIDENT_TILES;
-        // Keep solid coverage ahead of the camera before upgrading geometry
-        // or demoting cells it has already passed.
-        let task = if coverage_task.is_some() {
-            coverage_task
-        } else if near_full && near_task.is_some() && dirty_far.is_some() {
-            dirty_far.map(|key| (key, TileDetail::Far))
-        } else {
-            let near_ready = near
-                .iter()
-                .filter(|key| tiled.regions.contains_key(key))
-                .count();
-            if near_ready >= 6
-                && !tiled.regions.is_empty()
-                && tiled.regions.len() < 17
-                && near_task != Some(focal_tile)
-            {
-                far_task
-                    .map(|key| (key, TileDetail::Far))
-                    .or(near_task.map(|key| (key, TileDetail::Near)))
-            } else {
-                near_task
-                    .map(|key| (key, TileDetail::Near))
-                    .or(far_task.or(dirty_far).map(|key| (key, TileDetail::Far)))
-            }
-        };
+        // Always prioritize upgrading nearby tiles directly to HD (`Near`) before streaming distant `Far` tiles.
+        let task = opening_task
+            .or_else(|| near_task.map(|key| (key, TileDetail::Near)))
+            .or(coverage_task)
+            .or_else(|| far_task.map(|key| (key, TileDetail::Far)))
+            .or_else(|| dirty_far.map(|key| (key, TileDetail::Far)));
         let Some((key, detail)) = task else { return };
         let needs_room = !tiled.regions.contains_key(&key)
             && tiled.regions.len() >= RESIDENT_TILES + DISTANT_TILES;
-        if needs_room || (near_full && detail == TileDetail::Near) {
-            let Some(old) = tiled
+        let needs_near_slot = near_full
+            && detail == TileDetail::Near
+            && tiled
                 .regions
-                .iter()
-                .filter(|(old, (quality, _))| {
-                    *old != &focal_tile
-                        && (!wanted(old) || (coverage_task.is_some() && !critical.contains(old)))
-                        && (!near_full
-                            || detail != TileDetail::Near
-                            || *quality == TileDetail::Near)
-                })
-                .map(|(&old, _)| old)
-                .max_by(|a, b| {
-                    a.center()
-                        .distance_squared(focus)
-                        .total_cmp(&b.center().distance_squared(focus))
-                })
+                .get(&key)
+                .is_none_or(|(level, _)| *level != TileDetail::Near);
+        if needs_room || needs_near_slot {
+            let key_dist = key.center().distance_squared(eye_xy);
+            let pick = |allow_wanted: bool, allow_near_set: bool| {
+                tiled
+                    .regions
+                    .iter()
+                    .filter(|(old, (quality, _))| {
+                        **old != eye_tile
+                            && **old != focal_tile
+                            && **old != key
+                            && (!needs_near_slot || *quality == TileDetail::Near)
+                            && (allow_wanted || !wanted(old))
+                            && (allow_near_set || !near.contains(old))
+                            && (!allow_near_set || old.center().distance_squared(eye_xy) > key_dist)
+                    })
+                    .map(|(&old, _)| old)
+                    .max_by(|a, b| {
+                        a.center()
+                            .distance_squared(eye_xy)
+                            .total_cmp(&b.center().distance_squared(eye_xy))
+                    })
+            };
+            let Some(old) = pick(false, false)
+                .or_else(|| pick(true, false))
+                .or_else(|| pick(true, true))
             else {
                 return;
             };
@@ -3684,6 +3812,8 @@ impl Chomp {
                     .next()
                     .map(|(_, region)| region.clone());
             }
+            w.detail_active.remove(&Some(old));
+            w.detail_unavailable.remove(&Some(old));
             viewer.world_tile(w.shown, old.id(), None);
         }
         tiled.loading = Some(key);
@@ -3973,111 +4103,159 @@ impl Chomp {
 
     fn refresh_world_textures(&mut self, now: Instant, cx: &mut Context<Self>) {
         let Some(w) = self.world.as_mut() else { return };
-        let tile = w.tiled.as_ref().and_then(|_| {
-            w.region
-                .as_ref()
-                .map(|region| TileKey::at(region.origin.truncate()))
-        });
-        if w.detail_tile != tile {
-            if w.detail_busy {
-                return;
-            }
-            if let (Some(viewer), Some(old)) = (&w.viewer, w.detail_tile) {
-                let reset = w.detail_active.drain().map(|id| (id, None)).collect();
-                viewer.world_tile_textures(w.shown, old.id(), reset);
-            }
-            w.detail_tile = tile;
-            w.detail_last = None;
-            w.detail_unavailable.clear();
-            w.detail_uploads.clear();
-        }
-        if tile.is_some_and(|key| {
-            w.tiled
-                .as_ref()
-                .and_then(|tiled| tiled.regions.get(&key))
-                .is_none_or(|(detail, _)| *detail == TileDetail::Far)
-        }) {
-            return;
-        }
         if !w.detail_uploads.is_empty() {
             if w.last_upload
-                .is_none_or(|then| now.duration_since(then) >= Duration::from_millis(32))
+                .is_none_or(|then| now.duration_since(then) >= Duration::from_millis(16))
                 && let Some(viewer) = &w.viewer
             {
-                let count = w
-                    .detail_uploads
-                    .len()
-                    .min(if tile.is_some() { 1 } else { 4 });
-                let changes = w.detail_uploads.drain(..count).collect();
-                if let Some(tile) = tile {
-                    viewer.world_tile_textures(w.shown, tile.id(), changes);
-                } else {
-                    viewer.world_textures(w.shown, changes);
+                let mut per_tile: HashMap<Option<TileKey>, Vec<TextureChange>> = HashMap::new();
+                let count = w.detail_uploads.len().min(6);
+                for _ in 0..count {
+                    if let Some((tile_key, change)) = w.detail_uploads.pop_front() {
+                        per_tile.entry(tile_key).or_default().push(change);
+                    }
+                }
+                for (tile_key, changes) in per_tile {
+                    if let Some(tile) = tile_key {
+                        if w.tiled
+                            .as_ref()
+                            .is_some_and(|t| t.regions.contains_key(&tile))
+                        {
+                            viewer.world_tile_textures(w.shown, tile.id(), changes);
+                        }
+                    } else {
+                        viewer.world_textures(w.shown, changes);
+                    }
                 }
                 w.last_upload = Some(now);
             }
             return;
         }
-        let (Some(eye), Some(textures)) = (
-            w.view.fly_eye.map(Vec3::from),
-            w.region.as_ref().map(|region| region.textures.clone()),
-        ) else {
+        let Some(eye) = w.view.fly_eye.map(Vec3::from) else {
             return;
         };
-        let offset = if tile.is_some() {
-            w.region.as_ref().unwrap().origin
-        } else {
-            Vec3::ZERO
-        };
+        let yaw = w.view.yaw;
+        let pitch = w.view.pitch;
         if w.detail_busy
             || w.frame.is_none()
-            || w.detail_last.is_some_and(|(then, previous)| {
-                now.duration_since(then) < Duration::from_millis(350)
-                    || eye.distance_squared(previous) < 36.
+            || w.detail_last.is_some_and(|(then, prev_eye, prev_yaw, prev_pitch)| {
+                now.duration_since(then) < Duration::from_millis(200)
+                    || (eye.distance_squared(prev_eye) < 9.
+                        && (yaw - prev_yaw).abs() < 0.25
+                        && (pitch - prev_pitch).abs() < 0.25)
             })
         {
             return;
         }
+        // Collect all loaded Near tiles whose bounding square is within NEAR_DISTANCE of the camera,
+        // or the single non-tiled region when viewing a standalone map asset.
+        let mut targets: Vec<(Option<TileKey>, Vec3, Arc<RegionTextures>)> = Vec::new();
+        if let Some(tiled) = &w.tiled {
+            let eye_xy = eye.truncate();
+            let half = Vec2::splat(TILE_SIDE * 0.5);
+            let reach = NEAR_DISTANCE + 24.;
+            for (&key, (detail, region)) in &tiled.regions {
+                if *detail != TileDetail::Near {
+                    continue;
+                }
+                let center = key.center();
+                let d2 = eye_xy.distance_squared(eye_xy.clamp(center - half, center + half));
+                if d2 <= reach * reach {
+                    targets.push((Some(key), region.origin, region.textures.clone()));
+                }
+            }
+            // Evict HD texture overrides from far-away Near tiles to keep VRAM bounded.
+            let target_keys: HashSet<Option<TileKey>> = targets.iter().map(|(k, _, _)| *k).collect();
+            let stale_keys: Vec<Option<TileKey>> = w
+                .detail_active
+                .keys()
+                .copied()
+                .filter(|k| !target_keys.contains(k))
+                .collect();
+            for stale in stale_keys {
+                if let Some(old_active) = w.detail_active.remove(&stale)
+                    && let (Some(viewer), Some(tile)) = (&w.viewer, stale)
+                    && tiled.regions.contains_key(&tile)
+                {
+                    let reset = old_active.into_iter().map(|id| (id, None)).collect();
+                    viewer.world_tile_textures(w.shown, tile.id(), reset);
+                }
+                w.detail_unavailable.remove(&stale);
+            }
+            targets.sort_by(|a, b| {
+                a.1.truncate()
+                    .distance_squared(eye_xy)
+                    .total_cmp(&b.1.truncate().distance_squared(eye_xy))
+            });
+        } else if let Some(region) = &w.region {
+            targets.push((None, Vec3::ZERO, region.textures.clone()));
+        }
+        if targets.is_empty() {
+            return;
+        }
         w.detail_busy = true;
-        w.detail_last = Some((now, eye));
+        w.detail_last = Some((now, eye, yaw, pitch));
         let area = w.area.clone();
-        let active = w.detail_active.clone();
-        let unavailable = w.detail_unavailable.clone();
-        let original_textures = textures.clone();
         let side = match self.map_fidelity {
             settings::Fidelity::Low => 256,
             settings::Fidelity::Balanced => NEAR_TEXTURE_SIDE,
             settings::Fidelity::High | settings::Fidelity::Complete => 2048,
         };
+        let jobs: Vec<_> = targets
+            .into_iter()
+            .map(|(key, origin, textures)| {
+                let active = w.detail_active.get(&key).cloned().unwrap_or_default();
+                let unavailable = w.detail_unavailable.get(&key).cloned().unwrap_or_default();
+                (key, origin, textures, active, unavailable)
+            })
+            .collect();
         cx.spawn(async move |this, cx| {
-            let update = cx
+            let results = cx
                 .background_executor()
-                .spawn(async move { nearby_textures(&textures, eye - offset, active, unavailable, side) })
+                .spawn(async move {
+                    jobs.into_iter()
+                        .map(|(key, origin, textures, active, unavailable)| {
+                            let update = nearby_textures(&textures, eye - origin, active, unavailable, side);
+                            (key, textures, update)
+                        })
+                        .collect::<Vec<_>>()
+                })
                 .await;
             let _ = this.update(cx, |this, _| {
                 let Some(w) = this.world.as_mut().filter(|w| Rc::ptr_eq(&w.area, &area)) else {
                     return;
                 };
                 w.detail_busy = false;
-                if w.region
-                    .as_ref()
-                    .is_none_or(|region| !Arc::ptr_eq(&region.textures, &original_textures))
-                {
-                    w.detail_last = None;
-                    return;
-                }
-                w.detail_unavailable = update.unavailable;
                 if this.screen != Screen::World
                     || w.view
                         .fly_eye
                         .map(Vec3::from)
-                        .is_none_or(|current| current.distance_squared(eye) > 144.)
+                        .is_none_or(|current| current.distance_squared(eye) > 256.)
                 {
                     w.detail_last = None;
                     return;
                 }
-                w.detail_active = update.active;
-                w.detail_uploads.extend(update.changes);
+                for (key, original_textures, update) in results {
+                    let still_same = match key {
+                        Some(tile) => w.tiled.as_ref().is_some_and(|t| {
+                            t.regions
+                                .get(&tile)
+                                .is_some_and(|(_, r)| Arc::ptr_eq(&r.textures, &original_textures))
+                        }),
+                        None => w
+                            .region
+                            .as_ref()
+                            .is_some_and(|r| Arc::ptr_eq(&r.textures, &original_textures)),
+                    };
+                    if !still_same {
+                        continue;
+                    }
+                    w.detail_unavailable.insert(key, update.unavailable);
+                    w.detail_active.insert(key, update.active);
+                    for change in update.changes {
+                        w.detail_uploads.push_back((key, change));
+                    }
+                }
             });
         })
         .detach();
@@ -4243,16 +4421,18 @@ impl Chomp {
     }
 
     pub(super) fn toggle_world_fullscreen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(w) = self
-            .world
-            .as_mut()
-            .filter(|w| !w.cartographic && w.region.is_some())
-        {
-            w.viewport_expanded = !w.viewport_expanded;
-            window.focus(&w.focus);
-            cx.notify();
+        let Some(w) = self.world.as_ref() else { return };
+        if !self.world_fullscreen && (w.cartographic || w.region.is_none()) {
+            return;
         }
+        self.world_fullscreen = !self.world_fullscreen;
+        if window.is_fullscreen() != self.world_fullscreen {
+            window.toggle_fullscreen();
+        }
+        window.focus(&w.focus);
+        cx.notify();
     }
+
     pub(super) fn toggle_world_map(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.world.as_ref().is_some_and(|w| w.cartographic) {
             self.close_cartography(window, cx);
@@ -5423,6 +5603,55 @@ impl Chomp {
             .child(interior_section)
     }
 
+    pub(super) fn dismiss_world_selection(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(world) = self.world.as_mut() else { return false };
+        if !world.clear_selection_preview(&mut self.stale) {
+            return false;
+        }
+        if let Some(viewer) = &world.viewer {
+            viewer.lines(world.shown, Arc::new(Vec::new()));
+        }
+        cx.notify();
+        true
+    }
+
+    fn world_selection_panel(&self, world: &WorldView, t: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let selection = world.selected.as_ref()?;
+        let id = selection.asset;
+        let asset = self.assets().get(id as usize)?;
+        let [x, y, z] = selection.position.to_array();
+        let bounds = world.area.get().0;
+        let [left, top, width, height] = selection::panel_rect(selection.anchor, bounds.size);
+        Some(div().id("world-selection-panel").occlude().absolute()
+            .left(px(left)).top(px(top)).w(px(width)).max_h(px(height))
+            .overflow_y_scroll().flex().flex_col().gap(px(8.)).p(px(12.))
+            .border_1().border_color(t.border_strong).rounded(px(3.))
+            .bg(t.bg_surface.opacity(0.96))
+            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+            .child(div().flex().items_center().gap(px(8.))
+                .child(ui::display(t, asset.name.clone(), 15.).flex_1().min_w_0().truncate())
+                .child(ui::button(t, "close-world-selection", tr("Close"), Variant::Ghost)
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.dismiss_world_selection(cx);
+                        if let Some(world) = &this.world { window.focus(&world.focus); }
+                    }))))
+            .child(div().flex().items_center().gap(px(8.))
+                .child(ui::kind_tag(t, asset.kind))
+                .child(div().text_size(px(11.)).text_color(t.text_muted)
+                    .child(trf("Placement LOD {}", &[&selection.lod]))))
+            .child(ui::mono(t, asset.dir.clone()).text_size(px(11.)).text_color(t.text_muted).truncate())
+            .child(ui::mono(t, format!("X {x:.1}  Y {y:.1}  Z {z:.1}")).text_size(px(12.)))
+            .child(self.world_selection_thumbnail(t, &selection.preview, cx))
+            .child(ui::button(t, "world-selection-open", tr("Open in search"), Variant::Secondary)
+                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    this.screen = Screen::Browser;
+                    this.reveal(id, cx);
+                    window.focus(&this.list_focus);
+                })))
+            .into_any_element())
+    }
+
     pub(super) fn world_screen(
         &self,
         t: &Theme,
@@ -5486,21 +5715,20 @@ impl Chomp {
             .or_else(|| w.travel_frame.clone());
         let bg = gpui::Rgba::from(t.bg_raised);
         let picture = world_picture(frame, Some(w.area.clone()), [bg.r, bg.g, bg.b]);
-        let selected = w
-            .selected
-            .and_then(|i| self.assets().get(i as usize))
-            .map(|a| a.name.clone());
-        div().flex().flex_1().size_full().min_h_0().flex_col().gap(px(10.)).when(!w.viewport_expanded, |d| d.p(px(16.)))
-            .children((!w.viewport_expanded).then(|| div().flex().items_center().gap(px(12.))
+        div().flex().flex_1().size_full().min_h_0().flex_col().gap(px(10.)).when(!self.world_fullscreen, |d| d.p(px(16.)))
+            .children((!self.world_fullscreen).then(|| div().flex().items_center().gap(px(12.))
                 .child(ui::display(t, tr("World map"), 23.))
                 .child(ui::mono(t, region.name.clone()).text_color(t.text_muted))
                 .child(div().text_size(px(12.)).child(trf("{} of {} placements · {} map files", &[&region.instances.len(), &region.total, &region.cells])))
                 .child(div().text_size(px(12.)).text_color(t.text_muted).child(trf("{} terrain models · {} unique assets", &[&region.ground_count, &region.distinct])))
                 .children(region.terrain.then(|| div().text_size(px(12.)).text_color(t.text_muted).child(tr("Approximate terrain"))))))
-            .children((!w.viewport_expanded).then(|| self.world_search(w, t, window, cx)))
-            .children(w.error.clone().map(|e| div().text_color(t.danger).child(e)))
+            .children((!self.world_fullscreen).then(|| self.world_search(w, t, window, cx)))
+            .children((!self.world_fullscreen).then_some(w.error.clone()).flatten()
+                .map(|e| div().text_color(t.danger).child(e)))
             .child(div().id("world-viewport").track_focus(&w.focus).flex_1().min_h_0().relative().overflow_hidden().bg(t.bg_raised).child(picture)
                 .children((!opening && w.frame.is_some()).then(|| self.world_hud(w, region, t, cx)))
+                .children((!opening && w.frame.is_some() && !w.hud_options_open)
+                    .then(|| self.world_selection_panel(w, t, cx)).flatten())
                 .children((!opening && w.frame.is_some()).then(|| self.world_hud_options(w, t, cx)))
                 .children(((opening || w.frame.is_none()) && w.error.is_none()).then(|| {
                     if w.travel_frame.is_some() {
@@ -5542,7 +5770,17 @@ impl Chomp {
                     let Some((_, distance)) = w.drag.take() else { return };
                     if distance < 5. {
                         let picked = pick(w, e.position);
-                        let selected = picked.as_ref().map(|(instance, _, _)| instance.id);
+                        let anchor = selection::viewport_anchor(w.area.get().0, e.position);
+                        let selected = picked.as_ref().map(|(instance, region, _)| (
+                            SelectedInstance {
+                                asset: instance.id,
+                                position: region.origin + Vec3::from(instance.transform.translation),
+                                lod: instance.lod,
+                                anchor,
+                                preview: selection::SelectionPreview::new(),
+                            },
+                            instance.member,
+                        ));
                         if let Some(viewer) = &w.viewer {
                             let lines = picked.map_or_else(Vec::new, |(instance, region, offset)| {
                                 let eye = w.world_position().unwrap_or(region.origin)
@@ -5551,7 +5789,11 @@ impl Chomp {
                             });
                             viewer.lines(w.shown, Arc::new(lines));
                         }
-                        w.selected = selected;
+                        w.clear_selection_preview(&mut this.stale);
+                        if let Some((selection, member)) = selected {
+                            w.selected = Some(selection);
+                            this.load_selection_preview(member, cx);
+                        }
                         cx.notify();
                     }
                 }))
@@ -5581,7 +5823,7 @@ impl Chomp {
                 .on_modifiers_changed(cx.listener(|this, e: &gpui::ModifiersChangedEvent, _, _| {
                     if let Some(w) = this.world.as_mut() { w.fast = e.modifiers.shift; }
                 })))
-            .children((!w.viewport_expanded).then(|| div().flex().items_center().gap(px(12.))
+            .children((!self.world_fullscreen).then(|| div().flex().items_center().gap(px(12.))
                 .child(div().flex_1().text_size(px(12.)).text_color(t.text_muted)
                     .child(tr("Drag to look · WASD to fly · Q/E for altitude · Shift to speed up · click a model to select")))
                 .child(ui::button(t, "world-reset", tr("Reset view"), Variant::Secondary)
@@ -5597,13 +5839,7 @@ impl Chomp {
                             w.stop_moving();
                             cx.notify();
                         }
-                    })))
-                .children(selected)
-                .children(w.selected.map(|id| ui::button(t, "world-open", tr("Open asset"), Variant::Primary)
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.screen = Screen::Browser;
-                        this.reveal(id, cx);
-                    }))))))
+                    })))))
             .into_any_element()
     }
 }
@@ -6682,13 +6918,22 @@ fn watkins_rendering_baseline() {
         Vec3::new(-6466., 3304., 10.)
     };
     let capture_horizon = std::env::var_os("CHOMP_CAPTURE_HORIZON").is_some();
+    let capture_pitch = std::env::var("CHOMP_CAPTURE_PITCH")
+        .ok()
+        .and_then(|s| s.parse::<f32>().ok())
+        .unwrap_or(if overhead { 1.05 } else { 0.035 });
+    let capture_weather = std::env::var("CHOMP_CAPTURE_WEATHER")
+        .ok()
+        .and_then(|s| s.parse::<u8>().ok())
+        .unwrap_or(0);
     let view = View {
         width: 1920,
         height: 1080,
         yaw: (270.0f32 - heading).to_radians(),
-        pitch: if overhead { 1.05 } else { 0.035 },
+        pitch: capture_pitch,
         background: [0.153, 0.157, 0.204],
         daylight: std::env::var_os("CHOMP_CAPTURE_DAYLIGHT").is_some(),
+        weather: capture_weather,
         far_horizon: capture_horizon,
         fly_eye: Some(eye.to_array()),
         ..View::default()

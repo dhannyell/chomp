@@ -750,7 +750,10 @@ fn geometry(r: &Res, at: usize, shader: u16, mesh: &mut Mesh, map_materials: boo
     if map_materials {
         let material = mesh.materials.get(shader as usize);
         let palette = material.map(|m| m.map_palette.as_slice()).unwrap_or_default();
-        let layered_terrain = material.is_some_and(|m| matches!(m.shader_hash, 0x360e_396b | 0x61e0_9df7));
+        let layered_terrain = material.is_some_and(|m| {
+            m.terrain_layer_textures().is_some()
+                || matches!(m.shader_hash, 0x360e_396b | 0x61e0_9df7)
+        });
         if layered_terrain
             && let Some((at, 0x26)) = slot(12)
             && need(at, 4).is_ok()

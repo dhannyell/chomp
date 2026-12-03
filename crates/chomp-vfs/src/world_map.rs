@@ -18,6 +18,8 @@ pub struct Placement {
     pub rotation: [f32; 4],
     pub scale: [f32; 3],
     pub lod: u8,
+    /// Native RAGE `lodDist` in meters (0.0 when absent or batch-instanced).
+    pub lod_dist: f32,
     pub kind: PlacementKind,
     /// Per-instance linear tint/AO: RGB sRGB color multiplier (255 = neutral), A natural AO (255 = full sky).
     pub tint: [u8; 4],
@@ -217,6 +219,11 @@ impl<'a> Map<'a> {
         } else {
             [-rx, -ry, -rz, rw]
         };
+        let lod_dist = if self.field(class, 0x60, 0x21) {
+            f32_at(record, 0x60).filter(|&d| d > 0.0 && d <= 50_000.0).unwrap_or(0.0)
+        } else {
+            0.0
+        };
         let pose = Placement {
             model, kind,
             name: u32_at(record, 0x44)?,
@@ -224,6 +231,7 @@ impl<'a> Map<'a> {
             rotation,
             scale: [f32_at(record, 0x54)?, f32_at(record, 0x54)?, f32_at(record, 0x58)?],
             lod: *record.get(0x7e)?,
+            lod_dist,
             tint: [255; 4],
         };
         (pose.scale.iter().all(|s| (0.001..=100.).contains(s))
@@ -330,6 +338,7 @@ impl<'a> Map<'a> {
                     rotation: rotation.to_array(),
                     scale: scale.to_array(),
                     lod: 5,
+                    lod_dist: 0.0,
                     kind,
                     tint,
                 });
@@ -418,17 +427,17 @@ pub fn placements(data: &[u8], virtual_size: usize) -> Option<Vec<Placement>> {
     (!result.is_empty()).then_some(result)
 }
 
-/// Low-detail / horizon entity placements (`lodLevel` in `1..=4`) from a map file.
+/// Low-detail / horizon entity placements (`lodLevel` in `1..=4 | 6`, including SLOD4) from a map file.
 pub fn slod_placements(data: &[u8], virtual_size: usize) -> Option<Vec<Placement>> {
     let result: Vec<_> = Map::read(data, virtual_size)?
         .entities()
         .into_iter()
-        .filter(|p| p.kind == PlacementKind::Entity && matches!(p.lod, 1..=4))
+        .filter(|p| p.kind == PlacementKind::Entity && matches!(p.lod, 1..=4 | 6))
         .collect();
     (!result.is_empty()).then_some(result)
 }
 
-/// Bounds of distant LOD/SLOD entities (`lodLevel` in `1..=4`) in a map file, if any.
+/// Bounds of distant LOD/SLOD entities (`lodLevel` in `1..=4 | 6`) in a map file, if any.
 pub fn slod_bounds(data: &[u8], virtual_size: usize) -> Option<([f32; 3], [f32; 3])> {
     let map = Map::read(data, virtual_size)?;
     let mut lo = Vec3::splat(f32::INFINITY);
@@ -437,7 +446,7 @@ pub fn slod_bounds(data: &[u8], virtual_size: usize) -> Option<([f32; 3], [f32; 
     for entity in map
         .entities()
         .into_iter()
-        .filter(|p| p.kind == PlacementKind::Entity && matches!(p.lod, 1..=4))
+        .filter(|p| p.kind == PlacementKind::Entity && matches!(p.lod, 1..=4 | 6))
     {
         let p = Vec3::from(entity.position);
         if p.is_finite() {

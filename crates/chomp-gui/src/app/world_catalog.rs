@@ -169,7 +169,7 @@ fn discover_world_cells(lib: &Library) -> (Vec<CellBounds>, Vec<CellBounds>) {
     let slods_cache = if slod_candidates.is_empty() {
         None
     } else {
-        cache_path_named(lib, &slod_candidates, "slods-v3")
+        cache_path_named(lib, &slod_candidates, "slods-v4")
     };
     let mut slod_cells = if slod_candidates.is_empty() {
         Some(Vec::new())
@@ -177,7 +177,7 @@ fn discover_world_cells(lib: &Library) -> (Vec<CellBounds>, Vec<CellBounds>) {
         slods_cache.as_deref().and_then(|p| {
             let hit = read_cell_cache(p, lib, slod_asset)?;
             if let Some(dir) = p.parent() {
-                prune_stale_cache(dir, "slods-", "slods-v3-");
+                prune_stale_cache(dir, "slods-", "slods-v4-");
             }
             Some(hit)
         })
@@ -262,7 +262,7 @@ fn discover_world_cells(lib: &Library) -> (Vec<CellBounds>, Vec<CellBounds>) {
         if let Some(path) = &slods_cache
             && !discovered_slods.is_empty()
         {
-            let _ = save_cell_cache(path, &discovered_slods, "slods-", "slods-v3-");
+            let _ = save_cell_cache(path, &discovered_slods, "slods-", "slods-v4-");
         }
         slod_cells = Some(discovered_slods);
     }
