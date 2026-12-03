@@ -10,6 +10,8 @@
 
 pub mod skin;
 
+pub use wgpu;
+
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, Weak};
 
@@ -276,6 +278,28 @@ pub struct Frame {
     pub ms: f32,
 }
 
+/// Zero-copy GPU surface target (for example, `wgpui::WgpuSurfaceHandle`).
+pub trait SurfaceTarget: Send + 'static {
+    fn device(&self) -> wgpu::Device;
+    fn queue(&self) -> wgpu::Queue;
+    fn format(&self) -> wgpu::TextureFormat;
+    fn size(&self) -> (u32, u32);
+    fn acquire_back_view(&self) -> Option<(wgpu::TextureView, (u32, u32))>;
+    fn is_present_pending(&self) -> bool {
+        false
+    }
+    fn present(&self);
+    fn is_closed(&self) -> bool;
+}
+
+/// Telemetry for the latest frame rendered directly into a [`SurfaceTarget`].
+#[derive(Clone, Copy)]
+pub struct SurfaceFrameStats {
+    pub model: u64,
+    pub view: View,
+    pub ms: f32,
+}
+
 enum Scene {
     Model(Arc<Model>),
     World(Option<Box<WorldUpload>>),
@@ -295,6 +319,7 @@ enum Cmd {
 #[derive(Default)]
 struct Shared {
     frame: Option<Frame>,
+    surface_frame: Option<SurfaceFrameStats>,
     error: Option<String>,
     uploaded_tiles: std::collections::VecDeque<(u64, u64)>,
 }
@@ -318,7 +343,21 @@ impl Viewer {
         let (tx, rx) = channel();
         let shared = Arc::new(Mutex::new(Shared::default()));
         let s = shared.clone();
-        let thread = std::thread::Builder::new().name("chomp-render".into()).spawn(move || run(rx, s)).expect("render thread");
+        let thread = std::thread::Builder::new().name("chomp-render".into()).spawn(move || run(rx, s, None)).expect("render thread");
+        Self { thread, tx, shared, next: 0 }
+    }
+
+    /// Creates a viewer that renders directly into a shared-device [`SurfaceTarget`]
+    /// with zero readback and zero device destruction on drop.
+    pub fn new_surface(target: impl SurfaceTarget) -> Self {
+        let (tx, rx) = channel();
+        let shared = Arc::new(Mutex::new(Shared::default()));
+        let s = shared.clone();
+        let target: Box<dyn SurfaceTarget> = Box::new(target);
+        let thread = std::thread::Builder::new()
+            .name("chomp-render-surface".into())
+            .spawn(move || run(rx, s, Some(target)))
+            .expect("render surface thread");
         Self { thread, tx, shared, next: 0 }
     }
 
@@ -393,25 +432,43 @@ impl Viewer {
         self.shared.lock().unwrap().frame.take()
     }
 
+    /// The latest presented surface frame telemetry since the last call, if any.
+    pub fn take_surface_frame(&self) -> Option<SurfaceFrameStats> {
+        self.shared.lock().unwrap().surface_frame.take()
+    }
+
     /// Why nothing can be drawn (no GPU, ...).
     pub fn error(&self) -> Option<String> {
         self.shared.lock().unwrap().error.clone()
     }
 }
 
-fn run(rx: Receiver<Cmd>, shared: Arc<Mutex<Shared>>) {
+fn run(rx: Receiver<Cmd>, shared: Arc<Mutex<Shared>>, target: Option<Box<dyn SurfaceTarget>>) {
+    const MAX_CONCURRENT_MESH_UPLOADS: usize = 2;
     let mut gpu: Option<Gpu> = None;
     let mut model: Option<(u64, Scene)> = None;
     let mut view: Option<View> = None;
     let mut pending_tiles = std::collections::VecDeque::new();
-    let mut building: Option<(u64, u64, std::thread::JoinHandle<Mesh>)> = None;
+    let mut building: Vec<(u64, u64, std::thread::JoinHandle<Mesh>)> = Vec::new();
     let mut pending_pose: Option<Arc<skin::Deformed>> = None;
     let mut pending_textures = std::collections::BTreeMap::new();
     let mut drawn: Option<(u64, View)> = None;
+    let mut drawn_surface_size: Option<(u32, u32)> = None;
     let mut lines: Arc<Vec<[f32; 3]>> = Default::default();
     let mut new_lines = false;
+    let mut surface_retry = false;
     loop {
-        let first = if building.is_some() {
+        if target.as_ref().is_some_and(|t| t.is_closed()) {
+            break;
+        }
+        let first = if surface_retry {
+            surface_retry = false;
+            match rx.recv_timeout(std::time::Duration::from_millis(1)) {
+                Ok(cmd) => Some(cmd),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        } else if !building.is_empty() {
             match rx.recv_timeout(std::time::Duration::from_millis(4)) {
                 Ok(cmd) => Some(cmd),
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
@@ -474,20 +531,25 @@ fn run(rx: Receiver<Cmd>, shared: Arc<Mutex<Shared>>) {
                 Cmd::View(v) => view = Some(v),
             }
         }
-        if building.as_ref().is_some_and(|(_, _, job)| job.is_finished()) {
-            let (scene, tile, job) = building.take().unwrap();
-            match job.join() {
-                Ok(mesh) if model.as_ref().is_some_and(|(id, mode)| *id == scene && matches!(mode, Scene::Tiles)) => {
-                    let gpu = gpu.as_mut().unwrap();
-                    gpu.tiles.insert(tile, mesh);
-                    gpu.sun_cached_clip = [None; 3];
-                    shared.lock().unwrap().uploaded_tiles.push_back((scene, tile));
-                    drawn = None;
+        let mut idx = 0;
+        while idx < building.len() {
+            if building[idx].2.is_finished() {
+                let (scene, tile, job) = building.swap_remove(idx);
+                match job.join() {
+                    Ok(mesh) if model.as_ref().is_some_and(|(id, mode)| *id == scene && matches!(mode, Scene::Tiles)) => {
+                        let gpu = gpu.as_mut().unwrap();
+                        gpu.tiles.insert(tile, mesh);
+                        gpu.sun_cached_clip = [None; 3];
+                        shared.lock().unwrap().uploaded_tiles.push_back((scene, tile));
+                        drawn = None;
+                    }
+                    Err(_) => {
+                        shared.lock().unwrap().error = Some("Map tile upload failed.".into());
+                    }
+                    _ => {}
                 }
-                Err(_) => {
-                    shared.lock().unwrap().error = Some("Map tile upload failed.".into());
-                }
-                _ => {}
+            } else {
+                idx += 1;
             }
         }
         let (Some((id, scene)), Some(v)) = (model.as_mut(), view) else {
@@ -497,13 +559,31 @@ fn run(rx: Receiver<Cmd>, shared: Arc<Mutex<Shared>>) {
                 g.sun_cached_clip = [None; 3];
             }
             drawn = None;
+            drawn_surface_size = None;
             continue;
         };
-        if v.width == 0 || v.height == 0 || (drawn == Some((*id, v)) && pending_tiles.is_empty()) {
+        let surface_resized = target
+            .as_deref()
+            .is_some_and(|t| drawn_surface_size != Some(t.size()));
+        if v.width == 0
+            || v.height == 0
+            || (drawn == Some((*id, v)) && pending_tiles.is_empty() && !surface_resized)
+        {
             continue;
         }
         if gpu.is_none() {
-            match Gpu::new() {
+            let init = if let Some(t) = target.as_deref() {
+                if t.is_closed() {
+                    break;
+                }
+                let device = t.device();
+                let queue = t.queue();
+                let bc_supported = device.features().contains(wgpu::Features::TEXTURE_COMPRESSION_BC);
+                Gpu::new_with_device(device, queue, bc_supported, t.format(), false)
+            } else {
+                Gpu::new()
+            };
+            match init {
                 Ok(g) => gpu = Some(g),
                 Err(e) => {
                     shared.lock().unwrap().error = Some(e);
@@ -513,8 +593,12 @@ fn run(rx: Receiver<Cmd>, shared: Arc<Mutex<Shared>>) {
         }
         let g = gpu.as_mut().unwrap();
         if matches!(scene, Scene::Tiles) {
-            while building.is_none() {
-                let Some((tile, upload)) = pending_tiles.pop_front() else { break };
+            while building.len() < MAX_CONCURRENT_MESH_UPLOADS {
+                let Some(&(tile, _)) = pending_tiles.front() else { break };
+                if building.iter().any(|(_, active_tile, _)| *active_tile == tile) {
+                    break;
+                }
+                let (tile, upload) = pending_tiles.pop_front().unwrap();
                 if let Some(upload) = upload {
                     let uploader = g.uploader.clone();
                     let job = std::thread::spawn(move || uploader.make_mesh(UploadMesh {
@@ -528,11 +612,9 @@ fn run(rx: Receiver<Cmd>, shared: Arc<Mutex<Shared>>) {
                         terrain_normals: Some(&upload.terrain_normals),
                         terrain_vertices: &upload.terrain_vertices,
                     }, Some(&upload.instances), true));
-                    building = Some((*id, tile, job));
-                } else {
-                    if g.tiles.remove(&tile).is_some() {
-                        g.sun_cached_clip = [None; 3];
-                    }
+                    building.push((*id, tile, job));
+                } else if g.tiles.remove(&tile).is_some() {
+                    g.sun_cached_clip = [None; 3];
                 }
             }
             if g.tiles.is_empty() {
@@ -576,12 +658,49 @@ fn run(rx: Receiver<Cmd>, shared: Arc<Mutex<Shared>>) {
         for ((tile, material), image) in std::mem::take(&mut pending_textures) {
             g.world_texture(tile, material, image.as_deref());
         }
-        let t = std::time::Instant::now();
-        let bgra = g.draw(&v);
-        drawn = Some((*id, v));
-        shared.lock().unwrap().frame = Some(Frame { width: v.width, height: v.height, bgra, model: *id, view: v, ms: t.elapsed().as_secs_f32() * 1000. });
+        if let Some(t) = target.as_deref() {
+            if t.is_closed() {
+                break;
+            }
+            if t.is_present_pending() {
+                surface_retry = true;
+                continue;
+            }
+            let Some((out_view, (sw_w, sw_h))) = t.acquire_back_view() else {
+                surface_retry = true;
+                continue;
+            };
+            if sw_w == 0 || sw_h == 0 {
+                surface_retry = true;
+                continue;
+            }
+            let start = std::time::Instant::now();
+            let mut enc = g.device.create_command_encoder(&Default::default());
+            g.encode_frame(&v, &out_view, &mut enc);
+            g.queue.submit([enc.finish()]);
+            t.present();
+            drawn = Some((*id, v));
+            drawn_surface_size = Some((sw_w, sw_h));
+            shared.lock().unwrap().surface_frame = Some(SurfaceFrameStats {
+                model: *id,
+                view: v,
+                ms: start.elapsed().as_secs_f32() * 1000.,
+            });
+        } else {
+            let start = std::time::Instant::now();
+            let bgra = g.draw(&v);
+            drawn = Some((*id, v));
+            shared.lock().unwrap().frame = Some(Frame {
+                width: v.width,
+                height: v.height,
+                bgra,
+                model: *id,
+                view: v,
+                ms: start.elapsed().as_secs_f32() * 1000.,
+            });
+        }
     }
-    if let Some((_, _, job)) = building {
+    for (_, _, job) in building {
         let _ = job.join();
     }
 
@@ -903,7 +1022,7 @@ fn distance_haze(world: vec3<f32>) -> f32 {
     return clamp(base + overcast_haze, 0.0, 0.94) * u.fog_color.w;
 }
 
-fn shaded(i: VOut, front: bool, is_cutout: bool) -> vec4<f32> {
+fn shaded(i: VOut, front: bool, cutout_cutoff: f32) -> vec4<f32> {
     let geom_n = normalize(i.n);
     // Geometry seen from behind (single-sided planes) is lit as its front.
     let face_n = select(-geom_n, geom_n, front);
@@ -912,6 +1031,11 @@ fn shaded(i: VOut, front: bool, is_cutout: bool) -> vec4<f32> {
     let py = dpdy(i.world);
     let tx = dpdx(i.uv);
     let ty = dpdy(i.uv);
+    let ltx = dpdx(i.lookup_uv);
+    let lty = dpdy(i.lookup_uv);
+
+    let to_cam = u.camera_position.xyz - i.world;
+    let cam_dist_sq = dot(to_cam, to_cam);
 
     var alpha = 1.0;
     var albedo = tint.rgb;
@@ -922,42 +1046,45 @@ fn shaded(i: VOut, front: bool, is_cutout: bool) -> vec4<f32> {
     var sss = 0.0;
 
     if (tint.w == 2.0 || tint.w == 5.0) {
-        let lookup = textureSample(layer_lookup, smp, i.lookup_uv).rgb;
+        let lookup = textureSampleGrad(layer_lookup, smp, i.lookup_uv, ltx, lty).rgb;
         let secondary = mix(lookup, i.weights.rgb, i.weights.a);
         let base_from_lookup = clamp(1.0 - dot(lookup, vec3<f32>(1.0)), 0.0, 1.0);
         let base_from_vertex = clamp(1.0 - dot(i.weights.rgb, vec3<f32>(1.0)), 0.0, 1.0);
         let weights = vec4<f32>(mix(base_from_lookup, base_from_vertex, i.weights.a), secondary);
         let total_w = max(dot(weights, vec4<f32>(1.0)), 0.001);
         albedo = (
-            textureSample(tex, smp, i.uv).rgb * weights.x
-            + textureSample(layer1, smp, i.uv).rgb * weights.y
-            + textureSample(layer2, smp, i.uv).rgb * weights.z
-            + textureSample(layer3, smp, i.uv).rgb * weights.w
+            textureSampleGrad(tex, smp, i.uv, tx, ty).rgb * weights.x
+            + textureSampleGrad(layer1, smp, i.uv, tx, ty).rgb * weights.y
+            + textureSampleGrad(layer2, smp, i.uv, tx, ty).rgb * weights.z
+            + textureSampleGrad(layer3, smp, i.uv, tx, ty).rgb * weights.w
         ) / total_w;
         vertex_color = vec3<f32>(1.0);
         roughness = 0.84;
         spec_f0 = 0.032;
-        if (tint.w == 5.0) {
-            let n0 = textureSample(tnorm0, smp, i.uv).rg * 2.0 - 1.0;
-            let n1 = textureSample(tnorm1, smp, i.uv).rg * 2.0 - 1.0;
-            let n2 = textureSample(tnorm2, smp, i.uv).rg * 2.0 - 1.0;
-            let n3 = textureSample(tnorm3, smp, i.uv).rg * 2.0 - 1.0;
+        if (tint.w == 5.0 && cam_dist_sq < 25600.0) {
+            let n0 = textureSampleGrad(tnorm0, smp, i.uv, tx, ty).rg * 2.0 - 1.0;
+            let n1 = textureSampleGrad(tnorm1, smp, i.uv, tx, ty).rg * 2.0 - 1.0;
+            let n2 = textureSampleGrad(tnorm2, smp, i.uv, tx, ty).rg * 2.0 - 1.0;
+            let n3 = textureSampleGrad(tnorm3, smp, i.uv, tx, ty).rg * 2.0 - 1.0;
             let blended_rg = (n0 * weights.x + n1 * weights.y + n2 * weights.z + n3 * weights.w) / total_w;
             n = perturb_normal(n, blended_rg, px, py, tx, ty);
         }
     } else if (tint.w > 0.5) {
-        let t = textureSample(tex, smp, i.uv);
+        let t = textureSampleGrad(tex, smp, i.uv, tx, ty);
         alpha = t.a;
+        if (cutout_cutoff > 0.0 && alpha <= cutout_cutoff) {
+            return vec4<f32>(0.0, 0.0, 0.0, alpha);
+        }
         albedo = t.rgb;
         if (tint.w == 3.0 || tint.w == 4.0) {
-            let rg = textureSample(layer1, smp, i.uv).rg * 2.0 - 1.0;
+            let rg = textureSampleGrad(layer1, smp, i.uv, tx, ty).rg * 2.0 - 1.0;
             n = perturb_normal(n, rg, px, py, tx, ty);
         }
         if (tint.w == 4.0) {
-            let pbr = textureSample(layer2, smp, i.uv);
+            let pbr = textureSampleGrad(layer2, smp, i.uv, tx, ty);
             roughness = clamp(pbr.g, 0.08, 0.96);
             spec_f0 = clamp(0.08 * pbr.b, 0.015, 0.08);
-            if (is_cutout) {
+            if (cutout_cutoff > 0.0) {
                 sss = pbr.r;
             } else if (pbr.b > 0.65) {
                 metalness = clamp((pbr.r - 0.35) / 0.65, 0.0, 1.0);
@@ -970,8 +1097,7 @@ fn shaded(i: VOut, front: bool, is_cutout: bool) -> vec4<f32> {
     var c: vec3<f32>;
     if (u.eye.w > 0.5) {
         let l = normalize(u.light.xyz);
-        let to_cam = u.camera_position.xyz - i.world;
-        let v = normalize(select(vec3<f32>(0.0, 0.0, 1.0), to_cam, dot(to_cam, to_cam) > 1e-6));
+        let v = normalize(select(vec3<f32>(0.0, 0.0, 1.0), to_cam, cam_dist_sq > 1e-6));
         let ndotl = max(dot(n, l), 0.0);
         let ndotv = max(dot(n, v), 0.001);
         let sun_vis = sun_visibility(i.world, face_n, i.pos.xy);
@@ -991,7 +1117,7 @@ fn shaded(i: VOut, front: bool, is_cutout: bool) -> vec4<f32> {
         let env_spec = sample_sky_env(refl, roughness, skylight) * f_env * ao * ibl_weight;
 
         var sss_light = vec3<f32>(0.0);
-        if (is_cutout && sss > 0.01) {
+        if (cutout_cutoff > 0.0 && sss > 0.01) {
             let back = pow(max(dot(v, -l), 0.0), 3.0);
             let wrap = max(dot(-n, l) * 0.5 + 0.5, 0.0);
             sss_light = base_color * u.sun_color.rgb * (back * 0.36 + wrap * 0.10) * sss * sun_vis * ao;
@@ -1026,27 +1152,33 @@ fn shaded(i: VOut, front: bool, is_cutout: bool) -> vec4<f32> {
 }
 
 @fragment fn fs(i: VOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
-    let c = shaded(i, front, false);
+    let c = shaded(i, front, 0.35);
     if c.a < 0.35 || is_horizon_clipped(i.world) { discard; }
     return vec4<f32>(c.rgb, 1.0);
 }
 @fragment fn cutout(i: VOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
-    let c = shaded(i, front, true);
+    let c = shaded(i, front, 0.025);
     if c.a <= 0.025 || is_horizon_clipped(i.world) { discard; }
     return vec4<f32>(c.rgb, smoothstep(0.025, 0.50, c.a));
 }
 @fragment fn cutout_1x(i: VOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
-    let c = shaded(i, front, true);
+    let c = shaded(i, front, 0.35);
     if c.a < 0.35 || is_horizon_clipped(i.world) { discard; }
     return vec4<f32>(c.rgb, 1.0);
 }
+// No `discard` in `solid` so DX12/Vulkan/Metal keep hardware Early-Z active for all opaque world geometry.
 @fragment fn solid(i: VOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
-    let c = shaded(i, front, false);
+    let c = shaded(i, front, 0.0);
+    return vec4<f32>(c.rgb, 1.0);
+}
+// Horizon-only opaque entry point that clips pixels overlapping the 5x5 resident tile ring.
+@fragment fn solid_horizon(i: VOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+    let c = shaded(i, front, 0.0);
     if is_horizon_clipped(i.world) { discard; }
     return vec4<f32>(c.rgb, 1.0);
 }
 @fragment fn cable_fs(i: VOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
-    let c = shaded(i, front, false);
+    let c = shaded(i, front, 0.0);
     if (tint.w < 0.5) {
         let dark = vec3<f32>(0.055, 0.058, 0.062);
         return vec4<f32>(mix(dark, u.fog_color.rgb, distance_haze(i.world)), 1.0);
@@ -1054,12 +1186,12 @@ fn shaded(i: VOut, front: bool, is_cutout: bool) -> vec4<f32> {
     return vec4<f32>(c.rgb, 1.0);
 }
 @fragment fn ground_decal(i: VOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
-    let c = shaded(i, front, false);
+    let c = shaded(i, front, 0.0);
     // The native shader also multiplies by an external coverage factor.
     return vec4<f32>(c.rgb, c.a * 0.24);
 }
 @fragment fn overlay(i: VOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
-    return shaded(i, front, false);
+    return shaded(i, front, 0.0);
 }
 @fragment fn translucent(i: VOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     var n = normalize(i.n);
@@ -1416,10 +1548,21 @@ fn aces_filmic(x: vec3<f32>) -> vec3<f32> {
     return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
+fn linear_to_srgb(c: vec3<f32>) -> vec3<f32> {
+    let x = clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
+    let lo = x * 12.92;
+    let hi = 1.055 * pow(x, vec3<f32>(1.0 / 2.4)) - 0.055;
+    return select(hi, lo, x <= vec3<f32>(0.0031308));
+}
+
+fn encode_output(c: vec3<f32>) -> vec4<f32> {
+    return vec4<f32>(c, 1.0); // encode_output
+}
+
 @fragment fn post_fs(v: PostVertex) -> @location(0) vec4<f32> {
     let hdr = textureSample(hdr_tex, post_smp, v.uv).rgb;
     if (u.eye.w <= 0.5) {
-        return vec4<f32>(hdr, 1.0);
+        return encode_output(hdr);
     }
     let dims = vec2<i32>(textureDimensions(depth_msaa));
     let px = clamp(vec2<i32>(v.uv * vec2<f32>(dims)), vec2<i32>(0), dims - vec2<i32>(1));
@@ -1467,7 +1610,7 @@ fn aces_filmic(x: vec3<f32>) -> vec3<f32> {
     let bloom = textureSample(bloom_tex, post_smp, v.uv).rgb;
     color += bloom * 0.15;
     color *= u.sky_zenith.w;
-    return vec4<f32>(aces_filmic(color), 1.0);
+    return encode_output(aces_filmic(color));
 }
 "#;
 
@@ -1498,10 +1641,10 @@ struct Target {
     bloom_extract_bg: wgpu::BindGroup,
     bloom_blur_bg: wgpu::BindGroup,
     post_bg: wgpu::BindGroup,
-    resolve: wgpu::Texture,
-    resolve_view: wgpu::TextureView,
+    resolve: Option<wgpu::Texture>,
+    resolve_view: Option<wgpu::TextureView>,
     depth: wgpu::TextureView,
-    readback: wgpu::Buffer,
+    readback: Option<wgpu::Buffer>,
 }
 
 struct Mesh {
@@ -1509,6 +1652,7 @@ struct Mesh {
     ibuf: wgpu::Buffer,
     instance_buffer: wgpu::Buffer,
     parts: Vec<DrawPart>,
+    layer_ranges: [std::ops::Range<usize>; 3],
     world_textures: std::collections::HashMap<u16, (wgpu::BindGroup, Arc<wgpu::TextureView>)>,
     part_normals: std::collections::HashMap<u16, Arc<wgpu::TextureView>>,
     part_pbrs: std::collections::HashMap<u16, Arc<wgpu::TextureView>>,
@@ -1533,8 +1677,47 @@ struct DrawPart {
     instances: std::ops::Range<u32>,
     surface: Option<WorldSurface>,
     visibility: Option<(Vec3, f32)>,
+    bounds: Option<(Vec3, Vec3)>,
     page: usize,
     baked_solid: bool,
+}
+
+#[derive(Default)]
+struct FrameProfileStats {
+    draws: [u32; 3],
+    culled: u32,
+    tris: u64,
+    pipe_switches: u32,
+    bg_switches: u32,
+    shadow_cascades: u32,
+}
+
+fn profile_render_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("CHOMP_PROFILE_RENDER").is_some())
+}
+
+fn instanced_aabb(llo: Vec3, lhi: Vec3, transforms: &[WorldTransform]) -> Option<(Vec3, Vec3)> {
+    if !llo.is_finite() || !lhi.is_finite() || transforms.is_empty() {
+        return None;
+    }
+    let local_center = (llo + lhi) * 0.5;
+    let local_half = (lhi - llo) * 0.5;
+    let mut lo = Vec3::splat(f32::INFINITY);
+    let mut hi = Vec3::splat(f32::NEG_INFINITY);
+    for t in transforms {
+        let q = glam::Quat::from_array(t.rotation);
+        let scale = Vec3::from(t.scale);
+        let trans = Vec3::from(t.translation);
+        let scaled_half = (local_half * scale).abs();
+        let center = trans + q * (local_center * scale);
+        let ext = (q * Vec3::X).abs() * scaled_half.x
+            + (q * Vec3::Y).abs() * scaled_half.y
+            + (q * Vec3::Z).abs() * scaled_half.z;
+        lo = lo.min(center - ext);
+        hi = hi.max(center + ext);
+    }
+    (lo.is_finite() && hi.is_finite()).then_some((lo, hi))
 }
 
 fn surface_layer(surface: Option<WorldSurface>) -> u8 {
@@ -1570,6 +1753,7 @@ struct UploadMesh<'a> {
 struct SampledPipelines {
     pipeline: wgpu::RenderPipeline,
     solid_pipeline: wgpu::RenderPipeline,
+    horizon_solid_pipeline: wgpu::RenderPipeline,
     terrain_pipeline: wgpu::RenderPipeline,
     cutout_pipeline: wgpu::RenderPipeline,
     cable_pipeline: wgpu::RenderPipeline,
@@ -1589,6 +1773,7 @@ struct SampledPipelines {
 struct Gpu {
     device: wgpu::Device,
     queue: wgpu::Queue,
+    owns_device: bool,
     msaa_4x: SampledPipelines,
     msaa_1x: SampledPipelines,
     post_sampler: wgpu::Sampler,
@@ -1846,12 +2031,14 @@ impl MeshUploader {
                 DrawPart {
                     start, count, material: mat, tint: tint.clone(), textured: textured.clone(),
                     layered_terrain: false, instances: 0..1, surface: None, visibility: None,
-                    page: 0, baked_solid: false,
+                    bounds: None, page: 0, baked_solid: false,
                 }
             }).collect();
+            let n_parts = parts.len();
             let plain = self.tint(CLAY, None);
             return Mesh {
                 vertices: vec![(0, vbuf, None)], ibuf, instance_buffer, parts,
+                layer_ranges: [0..n_parts, n_parts..n_parts, n_parts..n_parts],
                 world_textures: Default::default(), part_normals, part_pbrs,
                 _texture_refs: texture_refs, plain, sphere: m.sphere,
                 visibility_bounds: None, cast_shadows: true, clip_loaded_tiles: false,
@@ -1889,7 +2076,10 @@ impl MeshUploader {
         let baked_inst_idx = transforms.len() as u32;
         transforms.push(WorldTransform::IDENTITY);
 
-        let mut baked_groups: std::collections::BTreeMap<(u8, bool, u16), Vec<usize>> = std::collections::BTreeMap::new();
+        // Bucket Stage A draws by (surface, terrain, spatial_cell, material).
+        // Normal 128m tiles use cell (0, 0) for maximum batching; the 360-degree 12km horizon
+        // buckets into 1024m spatial cells so per-part frustum culling rejects ~75% of offscreen horizon.
+        let mut baked_groups: std::collections::BTreeMap<(u8, bool, i32, i32, u16), Vec<usize>> = std::collections::BTreeMap::new();
         #[allow(clippy::type_complexity)]
         let mut unbaked_layer0: std::collections::BTreeMap<(u8, bool, u16, u32, u32, Option<[u32; 4]>), Vec<usize>> = std::collections::BTreeMap::new();
         let mut unbaked_other: Vec<usize> = Vec::new();
@@ -1911,7 +2101,13 @@ impl MeshUploader {
                     });
                 if is_bakeable {
                     let s_ord = if draw.surface == WorldSurface::Solid { 0u8 } else { 1u8 };
-                    baked_groups.entry((s_ord, layered_terrain, mat)).or_default().push(i);
+                    let (cx, cy) = if world.clip_loaded_tiles {
+                        let tr = world.transforms[draw.instances.start as usize].translation;
+                        ((tr[0] / 1024.0).floor() as i32, (tr[1] / 1024.0).floor() as i32)
+                    } else {
+                        (0, 0)
+                    };
+                    baked_groups.entry((s_ord, layered_terrain, cx, cy, mat)).or_default().push(i);
                 } else {
                     let s_ord = match draw.surface {
                         WorldSurface::Solid => 0u8,
@@ -1963,7 +2159,7 @@ impl MeshUploader {
                 overflow_remap.clear();
             };
 
-            for ((s_ord, layered_terrain, mat), part_ids) in baked_groups {
+            for ((s_ord, layered_terrain, _, _, mat), part_ids) in baked_groups {
                 let surface = if s_ord == 0 { WorldSurface::Solid } else { WorldSurface::Cutout };
                 // Estimate upper bound on new vertices for this group; flush page if needed.
                 let group_indices_est: usize = part_ids.iter().map(|&pi| m.parts[pi].1 as usize).sum();
@@ -1976,6 +2172,8 @@ impl MeshUploader {
                 }
                 let page_idx = vertices.len();
                 let idx_start = gpu_indices.len() as u32;
+                let mut part_lo = Vec3::splat(f32::INFINITY);
+                let mut part_hi = Vec3::splat(f32::NEG_INFINITY);
                 for pi in part_ids {
                     let (start, count, _) = m.parts[pi];
                     let inst_idx = world.draws[pi].instances.start;
@@ -1992,9 +2190,10 @@ impl MeshUploader {
                         } else if slot.0 == u32::MAX {
                             let new_v = baked_verts.len() as u32;
                             let p = Vec3::from(m.positions[orig_v as usize]);
+                            let wp = trans + q * (p * scale);
                             let n = Vec3::from(m.normals.get(orig_v as usize).copied().unwrap_or([0., 0., 1.]));
                             baked_verts.push(Vertex {
-                                pos: (trans + q * (p * scale)).to_array(),
+                                pos: wp.to_array(),
                                 normal: (q * (n * inv_scale)).to_array(),
                                 uv: m.uvs.get(orig_v as usize).copied().unwrap_or_default(),
                                 tint: world.tints.get(orig_v as usize).copied().unwrap_or([255; 4]),
@@ -2008,9 +2207,10 @@ impl MeshUploader {
                             *overflow_remap.entry((orig_v, inst_idx)).or_insert_with(|| {
                                 let new_v = baked_verts.len() as u32;
                                 let p = Vec3::from(m.positions[orig_v as usize]);
+                                let wp = trans + q * (p * scale);
                                 let n = Vec3::from(m.normals.get(orig_v as usize).copied().unwrap_or([0., 0., 1.]));
                                 baked_verts.push(Vertex {
-                                    pos: (trans + q * (p * scale)).to_array(),
+                                    pos: wp.to_array(),
                                     normal: (q * (n * inv_scale)).to_array(),
                                     uv: m.uvs.get(orig_v as usize).copied().unwrap_or_default(),
                                     tint: world.tints.get(orig_v as usize).copied().unwrap_or([255; 4]),
@@ -2021,6 +2221,9 @@ impl MeshUploader {
                                 new_v
                             })
                         };
+                        let wp = Vec3::from(baked_verts[mapped as usize].pos);
+                        part_lo = part_lo.min(wp);
+                        part_hi = part_hi.max(wp);
                         gpu_indices.push(mapped);
                     }
                 }
@@ -2042,6 +2245,7 @@ impl MeshUploader {
                         instances: baked_inst_idx..baked_inst_idx + 1,
                         surface: Some(surface),
                         visibility: None,
+                        bounds: part_lo.is_finite().then_some((part_lo, part_hi)),
                         page: page_idx,
                         baked_solid: s_ord == 0,
                     });
@@ -2078,15 +2282,21 @@ impl MeshUploader {
                 uterrain: &mut Vec<TerrainVertex>,
                 remap: &mut Vec<u32>,
                 gpu_indices: &mut Vec<u32>,
+                local_lo: &mut Vec3,
+                local_hi: &mut Vec3,
             | {
                 for &orig_v in orig_slice {
+                    let pos = m.positions[orig_v as usize];
+                    let p = Vec3::from(pos);
+                    *local_lo = local_lo.min(p);
+                    *local_hi = local_hi.max(p);
                     let slot = &mut remap[orig_v as usize];
                     let mapped = if *slot != u32::MAX {
                         *slot
                     } else {
                         let new_v = uverts.len() as u32;
                         uverts.push(Vertex {
-                            pos: m.positions[orig_v as usize],
+                            pos,
                             normal: m.normals.get(orig_v as usize).copied().unwrap_or([0., 0., 1.]),
                             uv: m.uvs.get(orig_v as usize).copied().unwrap_or_default(),
                             tint: world.tints.get(orig_v as usize).copied().unwrap_or([255; 4]),
@@ -2109,16 +2319,20 @@ impl MeshUploader {
                 }
                 let page_idx = vertices.len();
                 let idx_start = gpu_indices.len() as u32;
+                let mut local_lo = Vec3::splat(f32::INFINITY);
+                let mut local_hi = Vec3::splat(f32::NEG_INFINITY);
                 for pi in part_ids {
                     let (start, count, _) = m.parts[pi];
                     push_indices(
                         &m.indices[start as usize..(start + count) as usize],
                         &mut uverts, &mut uterrain, &mut remap, &mut gpu_indices,
+                        &mut local_lo, &mut local_hi,
                     );
                 }
                 let idx_count = gpu_indices.len() as u32 - idx_start;
                 if idx_count > 0 {
                     let (tint, textured) = &appearances[&mat];
+                    let bounds = instanced_aabb(local_lo, local_hi, &transforms[inst_start as usize..inst_end as usize]);
                     parts.push(DrawPart {
                         start: idx_start,
                         count: idx_count,
@@ -2129,6 +2343,7 @@ impl MeshUploader {
                         instances: inst_start..inst_end,
                         surface: Some(first.surface),
                         visibility: first.visibility,
+                        bounds,
                         page: page_idx,
                         baked_solid: false,
                     });
@@ -2145,14 +2360,22 @@ impl MeshUploader {
                 }
                 let page_idx = vertices.len();
                 let idx_start = gpu_indices.len() as u32;
+                let mut local_lo = Vec3::splat(f32::INFINITY);
+                let mut local_hi = Vec3::splat(f32::NEG_INFINITY);
                 push_indices(
                     &m.indices[start as usize..(start + count) as usize],
                     &mut uverts, &mut uterrain, &mut remap, &mut gpu_indices,
+                    &mut local_lo, &mut local_hi,
                 );
                 let idx_count = gpu_indices.len() as u32 - idx_start;
                 if idx_count == 0 {
                     continue;
                 }
+                let bounds = if draw.surface == WorldSurface::Coverage {
+                    None
+                } else {
+                    instanced_aabb(local_lo, local_hi, &transforms[draw.instances.start as usize..draw.instances.end as usize])
+                };
                 let layered_terrain = m.terrain_layers.is_some_and(|layers| layers.contains_key(&mat));
                 if let Some(prev) = parts.last_mut()
                     && prev.start + prev.count == idx_start
@@ -2164,6 +2387,10 @@ impl MeshUploader {
                     && prev.visibility == draw.visibility
                 {
                     prev.count += idx_count;
+                    prev.bounds = match (prev.bounds, bounds) {
+                        (Some((a_lo, a_hi)), Some((b_lo, b_hi))) => Some((a_lo.min(b_lo), a_hi.max(b_hi))),
+                        _ => None,
+                    };
                 } else {
                     let (tint, textured) = &appearances[&mat];
                     parts.push(DrawPart {
@@ -2176,6 +2403,7 @@ impl MeshUploader {
                         instances: draw.instances.clone(),
                         surface: Some(draw.surface),
                         visibility: draw.visibility,
+                        bounds,
                         page: page_idx,
                         baked_solid: false,
                     });
@@ -2214,9 +2442,13 @@ impl MeshUploader {
                 (layer, 0, 0, 0, 0, 0)
             }
         });
+        let l0_end = parts.partition_point(|p| surface_layer(p.surface) == 0);
+        let l1_end = parts.partition_point(|p| surface_layer(p.surface) <= 1);
+        let layer_ranges = [0..l0_end, l0_end..l1_end, l1_end..parts.len()];
         let plain = self.tint(CLAY, None);
         Mesh {
             vertices, ibuf, instance_buffer, parts,
+            layer_ranges,
             world_textures: Default::default(),
             part_normals,
             part_pbrs,
@@ -2234,7 +2466,9 @@ impl MeshUploader {
 
 impl Drop for Gpu {
     fn drop(&mut self) {
-        self.device.destroy();
+        if self.owns_device {
+            self.device.destroy();
+        }
     }
 }
 
@@ -2255,6 +2489,16 @@ impl Gpu {
             ..Default::default()
         }))
         .map_err(|e| format!("no GPU device: {e}"))?;
+        Self::new_with_device(device, queue, bc_supported, COLOR, true)
+    }
+
+    fn new_with_device(
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+        bc_supported: bool,
+        output_format: wgpu::TextureFormat,
+        owns_device: bool,
+    ) -> Result<Self, String> {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("mesh"), source: wgpu::ShaderSource::Wgsl(SHADER.into()) });
         let uniform_layout = |vis| {
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -2431,17 +2675,26 @@ impl Gpu {
             label: Some("ocean water"),
             source: wgpu::ShaderSource::Wgsl(WATER_SHADER.into()),
         });
+        let post_src = if output_format.is_srgb() {
+            POST_SHADER.to_string()
+        } else {
+            assert!(POST_SHADER.contains("// encode_output"));
+            POST_SHADER.replace(
+                "return vec4<f32>(c, 1.0); // encode_output",
+                "return vec4<f32>(linear_to_srgb(c), 1.0);",
+            )
+        };
         let post_shader_msaa = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("post process msaa"),
-            source: wgpu::ShaderSource::Wgsl(POST_SHADER.into()),
+            source: wgpu::ShaderSource::Wgsl(post_src.as_str().into()),
         });
-        let post_shader_1x_src = POST_SHADER.replace("texture_depth_multisampled_2d", "texture_depth_2d");
+        let post_shader_1x_src = post_src.replace("texture_depth_multisampled_2d", "texture_depth_2d");
         let post_shader_1x = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("post process 1x"),
             source: wgpu::ShaderSource::Wgsl(post_shader_1x_src.into()),
         });
         let build_sampled = |samples: u32| -> SampledPipelines {
-            let make_pipeline = |surface, terrain| {
+            let make_pipeline = |surface, terrain, horizon_clip: bool| {
                 let coverage = surface == Some(WorldSurface::Coverage);
                 let cable = surface == Some(WorldSurface::Cable);
                 let overlay = matches!(surface, Some(WorldSurface::Overlay | WorldSurface::GroundDecal));
@@ -2451,6 +2704,7 @@ impl Gpu {
                     Some(WorldSurface::Overlay) => "overlay",
                     Some(WorldSurface::GroundDecal) => "ground_decal",
                     Some(WorldSurface::Translucent) => "translucent",
+                    Some(WorldSurface::Solid) if horizon_clip => "solid_horizon",
                     Some(WorldSurface::Solid | WorldSurface::Coverage) => "solid",
                     Some(WorldSurface::Cable) => "cable_fs",
                     Some(WorldSurface::Cutout) => if samples > 1 { "cutout" } else { "cutout_1x" },
@@ -2516,15 +2770,16 @@ impl Gpu {
                 cache: None,
                 })
             };
-            let pipeline = make_pipeline(None, false);
-            let solid_pipeline = make_pipeline(Some(WorldSurface::Solid), false);
-            let terrain_pipeline = make_pipeline(Some(WorldSurface::Solid), true);
-            let cutout_pipeline = make_pipeline(Some(WorldSurface::Cutout), false);
-            let cable_pipeline = make_pipeline(Some(WorldSurface::Cable), false);
-            let overlay_pipeline = make_pipeline(Some(WorldSurface::Overlay), false);
-            let ground_decal_pipeline = make_pipeline(Some(WorldSurface::GroundDecal), false);
-            let translucent_pipeline = make_pipeline(Some(WorldSurface::Translucent), false);
-            let coverage_pipeline = make_pipeline(Some(WorldSurface::Coverage), false);
+            let pipeline = make_pipeline(None, false, false);
+            let solid_pipeline = make_pipeline(Some(WorldSurface::Solid), false, false);
+            let horizon_solid_pipeline = make_pipeline(Some(WorldSurface::Solid), false, true);
+            let terrain_pipeline = make_pipeline(Some(WorldSurface::Solid), true, false);
+            let cutout_pipeline = make_pipeline(Some(WorldSurface::Cutout), false, false);
+            let cable_pipeline = make_pipeline(Some(WorldSurface::Cable), false, false);
+            let overlay_pipeline = make_pipeline(Some(WorldSurface::Overlay), false, false);
+            let ground_decal_pipeline = make_pipeline(Some(WorldSurface::GroundDecal), false, false);
+            let translucent_pipeline = make_pipeline(Some(WorldSurface::Translucent), false, false);
+            let coverage_pipeline = make_pipeline(Some(WorldSurface::Coverage), false, false);
             let line_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("lines"),
                 layout: Some(&line_layout),
@@ -2663,9 +2918,9 @@ impl Gpu {
             };
             let bloom_extract_pipeline = make_post_pipeline("bloom extract", "bloom_extract_fs", HDR_COLOR.into());
             let bloom_blur_pipeline = make_post_pipeline("bloom blur", "bloom_blur_fs", HDR_COLOR.into());
-            let post_pipeline = make_post_pipeline("aces gtao post", "post_fs", COLOR.into());
+            let post_pipeline = make_post_pipeline("aces gtao post", "post_fs", output_format.into());
             SampledPipelines {
-                pipeline, solid_pipeline, terrain_pipeline, cutout_pipeline, cable_pipeline,
+                pipeline, solid_pipeline, horizon_solid_pipeline, terrain_pipeline, cutout_pipeline, cable_pipeline,
                 overlay_pipeline, ground_decal_pipeline, translucent_pipeline, coverage_pipeline,
                 line_pipeline, sky_pipeline, water_pipeline,
                 bloom_extract_pipeline, bloom_blur_pipeline, post_pipeline, post_layout,
@@ -2743,7 +2998,7 @@ impl Gpu {
             cache: Arc::new(Mutex::new(std::collections::HashMap::new())),
         };
         Ok(Self {
-            device, queue, msaa_4x, msaa_1x, post_sampler,
+            device, queue, owns_device, msaa_4x, msaa_1x, post_sampler,
             sun_pipeline, sun_cutout_pipeline, sun_depth_layers, sun_map, sun_uniforms, sun_globals,
             sun_cached_clip: [None; 3], sun_cached_shadows: 2, lines: None,
             uniform, globals, horizon_uniform, horizon_globals, uploader, target: None, mesh: None, tiles: Default::default(),
@@ -2803,8 +3058,10 @@ impl Gpu {
         self.queue.write_buffer(&mesh.vertices[0].1, 0, bytemuck::cast_slice(&vertices));
     }
 
-    fn target(&mut self, w: u32, h: u32, samples: u32) {
-        if self.target.as_ref().is_some_and(|t| t.w == w && t.h == h && t.samples == samples) {
+    fn target(&mut self, w: u32, h: u32, samples: u32, need_readback: bool) {
+        if self.target.as_ref().is_some_and(|t| {
+            t.w == w && t.h == h && t.samples == samples && (!need_readback || t.readback.is_some())
+        }) {
             return;
         }
         let tex = |label, tw, th, format, samples, usage| {
@@ -2827,7 +3084,6 @@ impl Gpu {
         let hdr_resolve = tex("hdr resolve", w, h, HDR_COLOR, 1, wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING).create_view(&Default::default());
         let bloom_a = tex("bloom a", bw, bh, HDR_COLOR, 1, wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING).create_view(&Default::default());
         let bloom_b = tex("bloom b", bw, bh, HDR_COLOR, 1, wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING).create_view(&Default::default());
-        let resolve = tex("resolve", w, h, COLOR, 1, wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC);
         let depth = tex("depth", w, h, DEPTH, samples, wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING).create_view(&Default::default());
         let post_layout = if samples > 1 { &self.msaa_4x.post_layout } else { &self.msaa_1x.post_layout };
         let make_post_bg = |bloom_view: &wgpu::TextureView| {
@@ -2845,14 +3101,20 @@ impl Gpu {
         let bloom_extract_bg = make_post_bg(&bloom_b);
         let bloom_blur_bg = make_post_bg(&bloom_a);
         let post_bg = make_post_bg(&bloom_b);
-        let padded = (w * 4).div_ceil(256) * 256;
-        let readback = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("readback"),
-            size: padded as u64 * h as u64,
-            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let resolve_view = resolve.create_view(&Default::default());
+        let (padded, resolve, resolve_view, readback) = if need_readback {
+            let resolve = tex("resolve", w, h, COLOR, 1, wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC);
+            let resolve_view = resolve.create_view(&Default::default());
+            let padded = (w * 4).div_ceil(256) * 256;
+            let readback = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("readback"),
+                size: padded as u64 * h as u64,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            (padded, Some(resolve), Some(resolve_view), Some(readback))
+        } else {
+            (0, None, None, None)
+        };
         self.target = Some(Target {
             w, h, samples, padded, msaa, hdr_resolve, bloom_a, bloom_b,
             bloom_extract_bg, bloom_blur_bg, post_bg,
@@ -2860,23 +3122,39 @@ impl Gpu {
         });
     }
 
-    fn draw_mesh(&self, pass: &mut wgpu::RenderPass<'_>, p: &SampledPipelines, mesh: &Mesh, v: &View, layer: u8) {
-        let start = mesh.parts.partition_point(|part| surface_layer(part.surface) < layer);
-        let end = mesh.parts.partition_point(|part| surface_layer(part.surface) <= layer);
-        if start == end {
+    fn draw_mesh(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        p: &SampledPipelines,
+        mesh: &Mesh,
+        v: &View,
+        layer: u8,
+        planes: &[Vec4; 6],
+        stats: &mut FrameProfileStats,
+    ) {
+        let range = mesh.layer_ranges[layer as usize].clone();
+        if range.is_empty() {
             return;
         }
         let mut page = usize::MAX;
         let eye = v.fly_eye.map(Vec3::from);
         pass.set_index_buffer(mesh.ibuf.slice(..), wgpu::IndexFormat::Uint32);
         pass.set_vertex_buffer(1, mesh.instance_buffer.slice(..));
-        let mut current_surface = (None, false);
+        let mut current_surface: (Option<WorldSurface>, bool, bool) = (None, false, false);
         let mut current_look: *const wgpu::BindGroup = std::ptr::null();
         pass.set_pipeline(&p.pipeline);
-        for part in &mesh.parts[start..end] {
+        let horizon_clip = mesh.clip_loaded_tiles;
+        for part in &mesh.parts[range] {
             if let (Some(eye), Some((point, reach))) = (eye, part.visibility)
                 && eye.distance_squared(point) > reach * reach
             {
+                stats.culled += 1;
+                continue;
+            }
+            if let Some((lo, hi)) = part.bounds
+                && !box_in_frustum(planes, lo, hi)
+            {
+                stats.culled += 1;
                 continue;
             }
             if page != part.page {
@@ -2888,9 +3166,11 @@ impl Gpu {
             }
             let terrain = part.layered_terrain && v.shading == Shading::Textured
                 && mesh.vertices[page].2.is_some();
-            if (part.surface, terrain) != current_surface {
-                current_surface = (part.surface, terrain);
-                pass.set_pipeline(if terrain { &p.terrain_pipeline } else { match part.surface {
+            let use_horizon_solid = horizon_clip && !terrain && part.surface == Some(WorldSurface::Solid);
+            if (part.surface, terrain, use_horizon_solid) != current_surface {
+                current_surface = (part.surface, terrain, use_horizon_solid);
+                stats.pipe_switches += 1;
+                pass.set_pipeline(if terrain { &p.terrain_pipeline } else if use_horizon_solid { &p.horizon_solid_pipeline } else { match part.surface {
                     Some(WorldSurface::Solid) => &p.solid_pipeline,
                     Some(WorldSurface::Cutout) => &p.cutout_pipeline,
                     Some(WorldSurface::Cable) => &p.cable_pipeline,
@@ -2911,8 +3191,12 @@ impl Gpu {
             let look_ptr: *const wgpu::BindGroup = look;
             if look_ptr != current_look {
                 current_look = look_ptr;
+                stats.bg_switches += 1;
                 pass.set_bind_group(1, look, &[]);
             }
+            let inst_count = part.instances.end - part.instances.start;
+            stats.draws[layer as usize] += 1;
+            stats.tris += (part.count as u64 / 3) * inst_count as u64;
             pass.draw_indexed(part.start..part.start + part.count, -(mesh.vertices[page].0 as i32), part.instances.clone());
         }
     }
@@ -2961,9 +3245,14 @@ impl Gpu {
                     pass.draw_indexed(range.clone(), -(mesh.vertices[page].0 as i32), *binst..*binst + 1);
                 }
             }
-            for part in mesh.parts.iter().take_while(|part| surface_layer(part.surface) == 0) {
-                // Skip distance-culled grass scatter and already-batched static Solid geometry.
+            for part in &mesh.parts[mesh.layer_ranges[0].clone()] {
+                // Skip distance-culled grass scatter, already-batched static Solid geometry, and off-frustum parts.
                 if part.visibility.is_some() || part.baked_solid {
+                    continue;
+                }
+                if let Some((lo, hi)) = part.bounds
+                    && !box_in_frustum(&planes, lo, hi)
+                {
                     continue;
                 }
                 let is_cutout = match part.surface {
@@ -2997,16 +3286,17 @@ impl Gpu {
         }
     }
 
-    fn draw(&mut self, v: &View) -> Vec<u8> {
-        let (w, h) = (v.width, v.height);
+    fn encode_frame(&mut self, v: &View, out_view: &wgpu::TextureView, enc: &mut wgpu::CommandEncoder) {
+        let (w, h) = (v.width.max(1), v.height.max(1));
         let samples = if v.msaa { SAMPLES } else { 1 };
-        self.target(w, h, samples);
+        self.target(w, h, samples, false);
+        let v = View { width: w, height: h, ..*v };
         if self.sun_cached_shadows != v.shadows {
             self.sun_cached_shadows = v.shadows;
             self.sun_cached_clip = [None; 3];
         }
         let main = self.mesh.as_ref().map(|(_, mesh)| mesh);
-        let (cam, light, eye_dir) = camera(main.map_or(WORLD_TILES_BOUNDS, |mesh| mesh.sphere), v);
+        let (cam, light, eye_dir) = camera(main.map_or(WORLD_TILES_BOUNDS, |mesh| mesh.sphere), &v);
         let t = self.target.as_ref().unwrap();
         let p = if samples > 1 { &self.msaa_4x } else { &self.msaa_1x };
         let lin = |c: f32| if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) };
@@ -3111,17 +3401,31 @@ impl Gpu {
         let mut hu = u;
         hu.horizon_clip = v.horizon_tile_mask;
         self.queue.write_buffer(&self.horizon_uniform, 0, bytemuck::bytes_of(&hu));
-        let mut enc = self.device.create_command_encoder(&Default::default());
-        // Reject tiles outside the view or entirely behind the distance fog.
+        let encode_start = std::time::Instant::now();
+        let mut stats = FrameProfileStats::default();
+        // Reject tiles outside the view or entirely behind the distance fog, then sort
+        // front-to-back (with the 12 km horizon last) so hardware Early-Z rejects occluded geometry.
         let planes = frustum(cam);
         let camera_xy = Vec3::from(v.fly_eye.unwrap_or_default()).truncate();
-        let visible: Vec<_> = self.tiles.values().filter(|mesh| {
+        let mut visible: Vec<_> = self.tiles.values().filter(|mesh| {
             let Some((lo, hi)) = mesh.visibility_bounds else { return true };
             if camera_xy.distance_squared(camera_xy.clamp(lo.truncate(), hi.truncate())) > tile_cull * tile_cull {
                 return false;
             }
             box_in_frustum(&planes, lo, hi)
         }).collect();
+        visible.sort_unstable_by(|a, b| {
+            a.clip_loaded_tiles.cmp(&b.clip_loaded_tiles).then_with(|| {
+                let dist = |m: &Mesh| {
+                    if let Some((lo, hi)) = m.visibility_bounds {
+                        camera_xy.distance_squared(camera_xy.clamp(lo.truncate(), hi.truncate()))
+                    } else {
+                        m.sphere.0.truncate().distance_squared(camera_xy)
+                    }
+                };
+                dist(a).total_cmp(&dist(b))
+            })
+        });
         if daylight && cascade_count > 0 {
             for cascade in 0..cascade_count {
                 if cascades_to_render[cascade] {
@@ -3129,8 +3433,9 @@ impl Gpu {
                     let mut cu = u;
                     cu.mvp = clip.to_cols_array_2d();
                     self.queue.write_buffer(&self.sun_uniforms[cascade], 0, bytemuck::bytes_of(&cu));
-                    self.draw_sun_depth_cascade(&mut enc, cascade, clip, main, allow_cutout_shadows);
+                    self.draw_sun_depth_cascade(enc, cascade, clip, main, allow_cutout_shadows);
                     self.sun_cached_clip[cascade] = Some(clip);
+                    stats.shadow_cascades += 1;
                 }
             }
         }
@@ -3172,7 +3477,7 @@ impl Gpu {
                             &[],
                         );
                     }
-                    self.draw_mesh(&mut pass, p, mesh, v, layer);
+                    self.draw_mesh(&mut pass, p, mesh, &v, layer, &planes, &mut stats);
                 }
                 // Draw volumetric sky after opaque layer 0 with depth Equal (0.0) so hardware
                 // Early-Z skips every pixel occluded by buildings, roads, and terrain.
@@ -3238,7 +3543,7 @@ impl Gpu {
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("aces gtao post"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &t.resolve_view,
+                    view: out_view,
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
@@ -3251,16 +3556,49 @@ impl Gpu {
             pass.set_bind_group(1, &t.post_bg, &[]);
             pass.draw(0..3, 0..1);
         }
+        if profile_render_enabled() {
+            static COUNTER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if n.is_multiple_of(60) {
+                eprintln!(
+                    "[chomp-render] {}x{} msaa={}x | tiles={}/{} | draws L0={} L1={} L2={} culled={} | tris={}k | shadows={} | pipe={} bg={} | cpu_encode={:.2}ms",
+                    w, h, samples, visible.len(), self.tiles.len(),
+                    stats.draws[0], stats.draws[1], stats.draws[2], stats.culled,
+                    stats.tris / 1000, stats.shadow_cascades, stats.pipe_switches, stats.bg_switches,
+                    encode_start.elapsed().as_secs_f32() * 1000.0,
+                );
+            }
+        }
+    }
+
+    fn draw(&mut self, v: &View) -> Vec<u8> {
+        let (w, h) = (v.width, v.height);
+        if w == 0 || h == 0 {
+            return Vec::new();
+        }
+        let samples = if v.msaa { SAMPLES } else { 1 };
+        self.target(w, h, samples, true);
+        let (resolve, resolve_view, readback, padded) = {
+            let t = self.target.as_ref().unwrap();
+            (
+                t.resolve.as_ref().unwrap().clone(),
+                t.resolve_view.as_ref().unwrap().clone(),
+                t.readback.as_ref().unwrap().clone(),
+                t.padded,
+            )
+        };
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        self.encode_frame(v, &resolve_view, &mut enc);
         enc.copy_texture_to_buffer(
-            t.resolve.as_image_copy(),
+            resolve.as_image_copy(),
             wgpu::TexelCopyBufferInfo {
-                buffer: &t.readback,
-                layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(t.padded), rows_per_image: Some(h) },
+                buffer: &readback,
+                layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(padded), rows_per_image: Some(h) },
             },
             wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
         );
         let frame_submission = self.queue.submit([enc.finish()]);
-        let slice = t.readback.slice(..);
+        let slice = readback.slice(..);
         slice.map_async(wgpu::MapMode::Read, |_| ());
         let _ = self.device.poll(wgpu::PollType::Wait {
             submission_index: Some(frame_submission),
@@ -3269,15 +3607,15 @@ impl Gpu {
         let row_bytes = (w * 4) as usize;
         let mut out = Vec::with_capacity(row_bytes * h as usize);
         if let Ok(data) = slice.get_mapped_range() {
-            if t.padded as usize == row_bytes {
+            if padded as usize == row_bytes {
                 out.extend_from_slice(&data[..row_bytes * h as usize]);
             } else {
-                for row in data.chunks(t.padded as usize).take(h as usize) {
+                for row in data.chunks(padded as usize).take(h as usize) {
                     out.extend_from_slice(&row[..row_bytes]);
                 }
             }
         }
-        t.readback.unmap();
+        readback.unmap();
         out.resize(row_bytes * h as usize, 0);
         out
     }
@@ -4025,8 +4363,20 @@ mod tests {
             sphere: (Vec3::ZERO, 4.),
         }, Some(&instances), false);
         assert_eq!(mesh.parts.len(), 1, "two static Solid draws with same material must merge into 1 DrawPart");
+        assert_eq!(mesh.layer_ranges[0], 0..1);
+        assert!(mesh.parts[0].bounds.is_some(), "baked DrawPart must record world-space AABB for frustum culling");
         assert_eq!(mesh.baked_solid_shadows.len(), 1, "baked static Solid draws must emit 1 shadow range");
         assert_eq!(mesh.baked_solid_shadows[0].1.len(), 6);
+
+        let rot90 = WorldTransform {
+            translation: [10., 20., 30.],
+            rotation: [0., 0., std::f32::consts::FRAC_1_SQRT_2, std::f32::consts::FRAC_1_SQRT_2],
+            scale: [2., 3., 1.],
+            tint: [255; 4],
+        };
+        let (lo, hi) = instanced_aabb(Vec3::ZERO, Vec3::ONE, &[rot90]).expect("finite AABB");
+        assert!((lo - Vec3::new(7., 20., 30.)).length() < 1e-4);
+        assert!((hi - Vec3::new(10., 22., 31.)).length() < 1e-4);
 
         // Verify live toggle between 4x MSAA and 1x MSAA + shadows/gtao/clouds off.
         let mut viewer = Viewer::new();
@@ -4063,6 +4413,149 @@ mod tests {
                 assert!(start.elapsed() < std::time::Duration::from_secs(20));
                 std::thread::sleep(std::time::Duration::from_millis(5));
             }
+        }
+    }
+
+    #[test]
+    fn encode_frame_skips_readback_and_upscales_to_output_view() {
+        let Ok(mut gpu) = Gpu::new() else { return };
+        let out_tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("native out"),
+            size: wgpu::Extent3d { width: 128, height: 96, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: COLOR,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let out_view = out_tex.create_view(&Default::default());
+        let mut enc = gpu.device.create_command_encoder(&Default::default());
+        // Render at scaled 64x48 into 128x96 output view without allocating readback buffers.
+        let v = View {
+            width: 64,
+            height: 48,
+            daylight: true,
+            msaa: false,
+            fly_eye: Some([0., -5., 2.]),
+            ..Default::default()
+        };
+        gpu.encode_frame(&v, &out_view, &mut enc);
+        let t = gpu.target.as_ref().expect("target created");
+        assert!(t.resolve.is_none());
+        assert!(t.resolve_view.is_none());
+        assert!(t.readback.is_none());
+        assert_eq!((t.w, t.h), (64, 48));
+        gpu.queue.submit([enc.finish()]);
+        let _ = gpu.device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None });
+    }
+
+    #[test]
+    fn shared_device_gpu_drop_does_not_destroy_borrowed_device() {
+        let Ok(owner) = Gpu::new() else { return };
+        let bc_supported = owner.device.features().contains(wgpu::Features::TEXTURE_COMPRESSION_BC);
+        let borrowed = Gpu::new_with_device(
+            owner.device.clone(),
+            owner.queue.clone(),
+            bc_supported,
+            wgpu::TextureFormat::Bgra8Unorm,
+            false,
+        )
+        .expect("borrowed device gpu");
+        drop(borrowed);
+
+        // If `drop(borrowed)` had called `device.destroy()`, submitting and polling on `owner`
+        // would fail or lose the device.
+        let mut enc = owner.device.create_command_encoder(&Default::default());
+        let tex = owner.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("alive check"),
+            size: wgpu::Extent3d { width: 4, height: 4, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: COLOR,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let view = tex.create_view(&Default::default());
+        let v = View { width: 4, height: 4, msaa: false, ..Default::default() };
+        let mut owner = owner;
+        owner.encode_frame(&v, &view, &mut enc);
+        let idx = owner.queue.submit([enc.finish()]);
+        assert!(owner.device.poll(wgpu::PollType::Wait {
+            submission_index: Some(idx),
+            timeout: None,
+        }).is_ok());
+    }
+
+    #[test]
+    fn non_srgb_and_srgb_post_pipelines_match_encoded_output() {
+        let Ok(mut srgb_gpu) = Gpu::new() else { return };
+        let bc_supported = srgb_gpu.device.features().contains(wgpu::Features::TEXTURE_COMPRESSION_BC);
+        let mut unorm_gpu = Gpu::new_with_device(
+            srgb_gpu.device.clone(),
+            srgb_gpu.queue.clone(),
+            bc_supported,
+            wgpu::TextureFormat::Bgra8Unorm,
+            false,
+        )
+        .expect("non-srgb gpu");
+
+        let read_pixel = |gpu: &mut Gpu, format: wgpu::TextureFormat| -> [u8; 4] {
+            let tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("post out"),
+                size: wgpu::Extent3d { width: 4, height: 4, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            });
+            let view = tex.create_view(&Default::default());
+            let mut enc = gpu.device.create_command_encoder(&Default::default());
+            let v = View {
+                width: 4,
+                height: 4,
+                daylight: false,
+                msaa: false,
+                background: [0.5, 0.25, 0.75],
+                ..Default::default()
+            };
+            gpu.encode_frame(&v, &view, &mut enc);
+            let readback = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("post readback"),
+                size: 256 * 4,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            enc.copy_texture_to_buffer(
+                tex.as_image_copy(),
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &readback,
+                    layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(256), rows_per_image: Some(4) },
+                },
+                wgpu::Extent3d { width: 4, height: 4, depth_or_array_layers: 1 },
+            );
+            let idx = gpu.queue.submit([enc.finish()]);
+            let slice = readback.slice(..);
+            slice.map_async(wgpu::MapMode::Read, |_| ());
+            let _ = gpu.device.poll(wgpu::PollType::Wait { submission_index: Some(idx), timeout: None });
+            let px = {
+                let data = slice.get_mapped_range().unwrap();
+                [data[0], data[1], data[2], data[3]]
+            };
+            readback.unmap();
+            px
+        };
+
+        let srgb_px = read_pixel(&mut srgb_gpu, wgpu::TextureFormat::Bgra8UnormSrgb);
+        let unorm_px = read_pixel(&mut unorm_gpu, wgpu::TextureFormat::Bgra8Unorm);
+        for c in 0..4 {
+            assert!(
+                srgb_px[c].abs_diff(unorm_px[c]) <= 1,
+                "channel {c} mismatch: srgb={srgb_px:?}, unorm={unorm_px:?}"
+            );
         }
     }
 }
