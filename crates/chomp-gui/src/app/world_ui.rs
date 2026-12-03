@@ -3535,10 +3535,18 @@ impl chomp_render::SurfaceTarget for GpuiSurfaceTarget {
     }
 }
 
+const MINIMAP_WIDTH: f32 = 248.;
+const MINIMAP_HEIGHT: f32 = 160.;
+const MINIMAP_SCALE: f32 = 0.85;
+const MINIMAP_OVERSCAN: f32 = 1.6;
+const MAP_DETAIL_OVERSCAN: f32 = 1.25;
+const MAP_TILT_COS: f32 = 0.867_819_2; // 0.52f32.cos(), matching DetailView::axes
+
 pub(super) struct WorldView {
     pub(super) cartographic: bool,
     map_area: Rc<Cell<Bounds<Pixels>>>,
     map_status: Option<SharedString>,
+    map_drag: Option<gpui::Point<Pixels>>,
     travel_press: Option<gpui::Point<Pixels>>,
     map_center: Vec2,
     map_zoom: f32,
@@ -3654,6 +3662,7 @@ impl Chomp {
             cartographic: false,
             map_area: Rc::new(Cell::new(Bounds::default())),
             map_status: None,
+            map_drag: None,
             travel_press: None,
             map_center: Vec2::ZERO,
             map_zoom: 1.,
@@ -4938,6 +4947,7 @@ impl Chomp {
         w.cartographic = true;
         w.stop_moving();
         w.drag = None;
+        w.map_drag = None;
         w.map_status = None;
         w.travel_press = None;
         if let Some(map) = &self.world_cartography
@@ -4956,6 +4966,7 @@ impl Chomp {
         };
         w.cartographic = false;
         w.drag = None;
+        w.map_drag = None;
         window.focus(&w.focus, cx);
         cx.notify();
     }
@@ -4984,28 +4995,38 @@ impl Chomp {
             return;
         }
         let cartographic = w.cartographic;
-        let (center, scale, width, height, dpi, tilted) = if cartographic {
+        let (center, scale, width, height, dpi, tilted, min_shift) = if cartographic {
             let bounds = w.map_area.get();
             if w.map_zoom < 3. || bounds.size.width <= px(1.) || bounds.size.height <= px(1.) {
                 return;
             }
             let (_, scale) = map.layout(bounds, w.map_center, w.map_zoom);
+            let min_shift = if w.map_drag.is_some() { 64. } else { 12. };
             (
                 w.map_center,
                 scale,
-                f32::from(bounds.size.width),
-                f32::from(bounds.size.height),
+                f32::from(bounds.size.width) * MAP_DETAIL_OVERSCAN,
+                f32::from(bounds.size.height) * MAP_DETAIL_OVERSCAN,
                 w.map_dpi.get(),
                 w.map_tilt && w.map_zoom >= 6.,
+                min_shift,
             )
         } else {
-            if w.tiled.as_ref().is_some_and(|t| !t.opening.is_empty()) || w.frame.is_none() {
+            if w.tiled.as_ref().is_some_and(|t| !t.opening.is_empty()) || !w.has_presented() {
                 return;
             }
             let Some(position) = w.world_position() else {
                 return;
             };
-            (position.truncate(), 0.35, 188., 132., w.area.get().1, false)
+            (
+                position.truncate(),
+                MINIMAP_SCALE,
+                MINIMAP_WIDTH * MINIMAP_OVERSCAN,
+                MINIMAP_HEIGHT * MINIMAP_OVERSCAN,
+                w.area.get().1.clamp(1., 2.),
+                false,
+                28.,
+            )
         };
         let density = dpi.max(1.).min(1536. / width.max(height));
         let width = (width * density).round().max(1.) as u32;
@@ -5027,8 +5048,7 @@ impl Chomp {
                 && old.view.height == height
                 && old.view.tilted == tilted
                 && (old.view.scale - request.scale).abs() < 0.001
-                && old.view.center.distance(center) * request.scale
-                    < if cartographic { 12. } else { 20. }
+                && old.view.center.distance(center) * scale < min_shift
         }) {
             return;
         }
@@ -5255,7 +5275,7 @@ impl Chomp {
                                 rect.size.height * (projected.y / d.view.height as f32),
                             );
                     }
-                    paint_map_marker(window, p, forward, marker, marker_edge);
+                    paint_map_marker(window, p, forward, marker, marker_edge, 1.0);
                 }
             },
         )
@@ -5271,9 +5291,11 @@ impl Chomp {
                     .child(map_surface)
                     .on_mouse_down(
                         gpui::MouseButton::Left,
-                        cx.listener(|this, e: &gpui::MouseDownEvent, _, _| {
+                        cx.listener(|this, e: &gpui::MouseDownEvent, window, cx| {
                             if let Some(w) = this.world.as_mut() {
-                                w.drag = Some((e.position, 0.));
+                                window.focus(&w.focus, cx);
+                                w.map_drag = Some(e.position);
+                                cx.stop_propagation();
                             }
                         }),
                     )
@@ -5282,24 +5304,29 @@ impl Chomp {
                         else {
                             return;
                         };
-                        let Some((last, _)) = w.drag else {
+                        let Some(last) = w.map_drag else {
                             return;
                         };
+                        if e.pressed_button != Some(gpui::MouseButton::Left) {
+                            w.map_drag = None;
+                            return;
+                        }
                         let delta = Vec2::new(
                             f32::from(e.position.x - last.x),
                             f32::from(e.position.y - last.y),
                         );
                         let (_, scale) = map.layout(w.map_area.get(), w.map_center, w.map_zoom);
-                        w.map_center = (w.map_center + Vec2::new(-delta.x, delta.y) / scale)
+                        let tilted = w.map_tilt && w.map_zoom >= 6.;
+                        w.map_center = (w.map_center + map_pan_delta(delta, scale, tilted))
                             .clamp(map.min, map.max);
-                        w.drag = Some((e.position, 0.));
+                        w.map_drag = Some(e.position);
                         cx.notify();
                     }))
                     .on_mouse_up(
                         gpui::MouseButton::Left,
                         cx.listener(|this, _: &gpui::MouseUpEvent, _, _| {
                             if let Some(w) = this.world.as_mut() {
-                                w.drag = None;
+                                w.map_drag = None;
                             }
                         }),
                     )
@@ -5307,7 +5334,7 @@ impl Chomp {
                         gpui::MouseButton::Left,
                         cx.listener(|this, _: &gpui::MouseUpEvent, _, _| {
                             if let Some(w) = this.world.as_mut() {
-                                w.drag = None;
+                                w.map_drag = None;
                             }
                         }),
                     )
@@ -5317,13 +5344,29 @@ impl Chomp {
                             return;
                         };
                         let area = w.map_area.get();
-                        let before = map.coordinate(area, w.map_center, w.map_zoom, e.position);
+                        let old_tilted = w.map_tilt && w.map_zoom >= 6.;
+                        let before = map_screen_to_world(
+                            map,
+                            area,
+                            w.map_center,
+                            w.map_zoom,
+                            old_tilted,
+                            e.position,
+                        );
                         w.map_zoom = (w.map_zoom
                             * (f32::from(e.delta.pixel_delta(px(22.)).y) * 0.004)
                                 .clamp(-1., 1.)
                                 .exp())
                         .clamp(1., 64.);
-                        let after = map.coordinate(area, w.map_center, w.map_zoom, e.position);
+                        let new_tilted = w.map_tilt && w.map_zoom >= 6.;
+                        let after = map_screen_to_world(
+                            map,
+                            area,
+                            w.map_center,
+                            w.map_zoom,
+                            new_tilted,
+                            e.position,
+                        );
                         w.map_center = (w.map_center + before - after).clamp(map.min, map.max);
                         cx.notify();
                     }))
@@ -5355,7 +5398,7 @@ impl Chomp {
                             let Some(press) = w.travel_press.take() else {
                                 return;
                             };
-                            if w.drag.is_some()
+                            if w.map_drag.is_some()
                                 || (position.x - press.x).abs() > px(5.)
                                 || (position.y - press.y).abs() > px(5.)
                             {
@@ -5405,6 +5448,7 @@ impl Chomp {
                             if let Some(w) = this.world.as_mut() {
                                 w.cartographic = false;
                                 w.drag = None;
+                                w.map_drag = None;
                                 window.focus(&w.focus, cx);
                             }
                             this.start_world(None, Some(WorldTravel { center, camera: None }), cx);
@@ -5441,11 +5485,12 @@ impl Chomp {
                 |_, _, _| (),
                 move |bounds, _, window, _| {
                     let center = bounds.center();
-                    let layout = map.layout_at_scale(bounds, position.truncate(), 0.35);
+                    let layout = map.layout_at_scale(bounds, position.truncate(), MINIMAP_SCALE);
                     let _ =
                         window.paint_image(layout, Corners::default(), map.image.clone(), 0, false);
                     if let Some(detail) = &detail
-                        && let Some(rect) = detail_layout(detail, bounds, position.truncate(), 0.35)
+                        && let Some(rect) =
+                            detail_layout(detail, bounds, position.truncate(), MINIMAP_SCALE)
                     {
                         let _ = window.paint_image(
                             rect,
@@ -5455,7 +5500,7 @@ impl Chomp {
                             false,
                         );
                     }
-                    paint_map_marker(window, center, forward, marker, marker_edge);
+                    paint_map_marker(window, center, forward, marker, marker_edge, 0.85);
                 },
             )
             .size_full()
@@ -5464,7 +5509,7 @@ impl Chomp {
             .absolute()
             .bottom(px(14.))
             .left(px(14.))
-            .w(px(188.))
+            .w(px(MINIMAP_WIDTH))
             .rounded(px(6.))
             .border_1()
             .border_color(t.border_strong)
@@ -5474,7 +5519,7 @@ impl Chomp {
                 div()
                     .id("world-hud-map")
                     .occlude()
-                    .h(px(132.))
+                    .h(px(MINIMAP_HEIGHT))
                     .overflow_hidden()
                     .cursor_pointer()
                     .bg(t.bg_raised)
@@ -7013,20 +7058,43 @@ pub(super) fn overview(region: &Region) -> View {
     }
 }
 
-fn detail_layout(
-    detail: &CartographyDetail,
+fn map_pan_delta(delta: Vec2, scale: f32, tilted: bool) -> Vec2 {
+    let scale = scale.max(1e-6);
+    let y_scale = if tilted { scale * MAP_TILT_COS } else { scale };
+    Vec2::new(-delta.x / scale, delta.y / y_scale)
+}
+
+fn map_screen_to_world(
+    map: &super::world_cartography::Cartography,
+    area: Bounds<Pixels>,
+    center: Vec2,
+    zoom: f32,
+    tilted: bool,
+    position: gpui::Point<Pixels>,
+) -> Vec2 {
+    let (_, scale) = map.layout(area, center, zoom);
+    let mid = area.center();
+    let offset = Vec2::new(
+        f32::from(position.x - mid.x),
+        f32::from(position.y - mid.y),
+    );
+    let y_scale = if tilted { scale * MAP_TILT_COS } else { scale };
+    Vec2::new(center.x + offset.x / scale, center.y - offset.y / y_scale)
+}
+
+fn detail_view_layout(
+    view: DetailView,
     viewport: Bounds<Pixels>,
     center: Vec2,
     scale: f32,
 ) -> Option<Bounds<Pixels>> {
-    let view = detail.view;
     let factor = scale / view.scale;
     let width = view.width as f32 * factor;
     let height = view.height as f32 * factor;
-    if width < 0.7 * f32::from(viewport.size.width)
-        || width > 1.4 * f32::from(viewport.size.width)
-        || height < 0.7 * f32::from(viewport.size.height)
-        || height > 1.4 * f32::from(viewport.size.height)
+    if width < 0.65 * f32::from(viewport.size.width)
+        || width > 2.4 * f32::from(viewport.size.width)
+        || height < 0.65 * f32::from(viewport.size.height)
+        || height > 2.4 * f32::from(viewport.size.height)
     {
         return None;
     }
@@ -7038,16 +7106,26 @@ fn detail_layout(
     ))
 }
 
+fn detail_layout(
+    detail: &CartographyDetail,
+    viewport: Bounds<Pixels>,
+    center: Vec2,
+    scale: f32,
+) -> Option<Bounds<Pixels>> {
+    detail_view_layout(detail.view, viewport, center, scale)
+}
+
 fn paint_map_marker(
     window: &mut Window,
     origin: gpui::Point<Pixels>,
     forward: Vec2,
     color: gpui::Hsla,
     border: gpui::Hsla,
+    scale: f32,
 ) {
     let forward = Vec2::new(forward.x, -forward.y);
     let side = forward.perp();
-    for (radius, tint) in [(11., border), (8., color)] {
+    for (radius, tint) in [(11. * scale, border), (8. * scale, color)] {
         let at = |p: Vec2| origin + point(px(p.x * radius), px(p.y * radius));
         let mut arrow = gpui::PathBuilder::fill();
         arrow.move_to(at(forward));
@@ -7200,6 +7278,34 @@ pub(super) fn intersect_instances<'a>(
         }
     }
     hit.map(|id| (id, best))
+}
+
+#[cfg(test)]
+#[test]
+fn map_pan_and_overscanned_minimap_detail_layout_work() {
+    let flat = map_pan_delta(Vec2::new(40., 20.), 2.0, false);
+    assert!((flat - Vec2::new(-20., 10.)).length() < 1e-5);
+
+    let tilted = map_pan_delta(Vec2::new(40., 20.), 2.0, true);
+    assert!((tilted.x + 20.).abs() < 1e-5);
+    assert!((tilted.y - 10. / 0.52f32.cos()).abs() < 1e-4);
+
+    let viewport = Bounds::new(point(px(0.), px(0.)), size(px(MINIMAP_WIDTH), px(MINIMAP_HEIGHT)));
+    let overscan_w = (MINIMAP_WIDTH * MINIMAP_OVERSCAN).round() as u32;
+    let overscan_h = (MINIMAP_HEIGHT * MINIMAP_OVERSCAN).round() as u32;
+    let view = DetailView {
+        center: Vec2::new(100., 200.),
+        scale: MINIMAP_SCALE,
+        width: overscan_w,
+        height: overscan_h,
+        tilted: false,
+    };
+    let rect = detail_view_layout(view, viewport, Vec2::new(110., 190.), MINIMAP_SCALE)
+        .expect("overscanned minimap detail must be accepted by detail_view_layout");
+    assert!((f32::from(rect.size.width) - overscan_w as f32).abs() < 0.5);
+    assert!((f32::from(rect.size.height) - overscan_h as f32).abs() < 0.5);
+    // Detail at wildly mismatched scale is still rejected.
+    assert!(detail_view_layout(view, viewport, Vec2::new(100., 200.), MINIMAP_SCALE * 4.0).is_none());
 }
 
 #[cfg(test)]
