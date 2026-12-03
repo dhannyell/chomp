@@ -9,8 +9,27 @@ use chomp_render::{
     WorldTexture, WorldTextureData, WorldTransform, WorldUpload,
 };
 use glam::{Quat, Vec2, Vec3, Vec4};
+use rayon::prelude::*;
 use std::collections::{HashSet, VecDeque};
+use std::sync::OnceLock;
 use std::sync::atomic::AtomicU8;
+
+/// Bounded worker pool for background map/mesh/texture decoding so streaming never saturates
+/// all CPU cores or starves the UI and GPU render threads during flight.
+fn streaming_pool() -> &'static rayon::ThreadPool {
+    static POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let cores = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4);
+        let threads = (cores / 2).clamp(2, 4);
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .thread_name(|i| format!("chomp-stream-{i}"))
+            .build()
+            .expect("create streaming thread pool")
+    })
+}
 
 const MAX_VERTICES: usize = 12_000_000;
 const MAX_INDICES: usize = 42_000_000;
@@ -20,8 +39,9 @@ const GRASS_DISTANCE: f32 = 85.;
 const MAP_COLORS: usize = 12;
 
 const TILE_SIDE: f32 = 128.;
-const RESIDENT_TILES: usize = 12;
-const DISTANT_TILES: usize = 24;
+/// Exact 3×3 inner HD ring (`9`) + outer 5×5 Far ring (`16`) = 25 tiles matching the 5×5 GPU horizon mask.
+const RESIDENT_TILES: usize = 9;
+const DISTANT_TILES: usize = 16;
 const TILE_VERTICES: usize = 1_050_000;
 const TILE_INDICES: usize = 3_500_000;
 const TILE_INSTANCES: usize = 140_000;
@@ -35,8 +55,8 @@ const INTERIOR_HUD_DISTANCE: f32 = 40.;
 const INTERIOR_EVICT_DISTANCE: f32 = 48.;
 const MAX_ACTIVE_INTERIORS: usize = 3;
 const HORIZON_RADIUS: f32 = 12_000.;
-const HORIZON_INNER_CUTOFF: f32 = 130.;
-const HORIZON_REFRESH_DISTANCE: f32 = 450.;
+const HORIZON_INNER_CUTOFF: f32 = 200.;
+const HORIZON_REFRESH_DISTANCE: f32 = 320.;
 
 fn interior_tile_id(index: usize) -> u64 {
     INTERIOR_TILE_BIT | (index as u64)
@@ -210,6 +230,7 @@ struct WorldMaterials<'a> {
     terrain_images: HashMap<(u64, u32), Arc<WorldTexture>>,
     normal_cache: HashMap<u64, Option<Arc<WorldTexture>>>,
     pbr_cache: HashMap<u64, Option<Arc<WorldTexture>>>,
+    predecoded_textures: HashMap<(u64, u32, WorldTextureKind), (Arc<WorldTexture>, u32)>,
     detail_limit: usize,
     database: Arc<chomp_vfs::ttdb::Database>,
     textures: HashMap<WorldTextureSource, Option<u16>>,
@@ -224,6 +245,20 @@ struct WorldMaterials<'a> {
 }
 
 impl WorldMaterials<'_> {
+    fn decode_texture(
+        &self,
+        hash: u64,
+        limit: u32,
+        kind: WorldTextureKind,
+    ) -> Option<(Arc<WorldTexture>, u32)> {
+        if let Some(hit) = self.predecoded_textures.get(&(hash, limit, kind)) {
+            return Some(hit.clone());
+        }
+        let (store, index) = self.database.find(hash)?;
+        let (tex, level) = world_texture_gpu(hash, store, index, limit, kind)?;
+        Some((Arc::new(tex), level))
+    }
+
     fn load_normal_hash(&mut self, mut hash: u64, side: u32) -> Option<Arc<WorldTexture>> {
         if side == 0 || hash == 0 || self.normal_bytes >= self.normal_byte_limit {
             return None;
@@ -235,14 +270,13 @@ impl WorldMaterials<'_> {
             return cached.clone();
         }
         let loaded = (|| {
-            let (store, index) = self.database.find(hash)?;
-            let (tex, _) = world_texture_gpu(hash, store, index, side, WorldTextureKind::Color)?;
+            let (tex, _) = self.decode_texture(hash, side, WorldTextureKind::Color)?;
             let sz = tex.byte_len();
             if self.normal_bytes.saturating_add(sz) > self.normal_byte_limit {
                 return None;
             }
             self.normal_bytes += sz;
-            Some(Arc::new(tex))
+            Some(tex)
         })();
         self.normal_cache.insert(hash, loaded.clone());
         loaded
@@ -265,14 +299,13 @@ impl WorldMaterials<'_> {
             return cached.clone();
         }
         let loaded = (|| {
-            let (store, index) = self.database.find(hash)?;
-            let (tex, _) = world_texture_gpu(hash, store, index, self.pbr_side, WorldTextureKind::Color)?;
+            let (tex, _) = self.decode_texture(hash, self.pbr_side, WorldTextureKind::Color)?;
             let sz = tex.byte_len();
             if self.pbr_bytes.saturating_add(sz) > self.pbr_byte_limit {
                 return None;
             }
             self.pbr_bytes += sz;
-            Some(Arc::new(tex))
+            Some(tex)
         })();
         self.pbr_cache.insert(hash, loaded.clone());
         loaded
@@ -337,13 +370,11 @@ impl WorldMaterials<'_> {
                                 let image = if let Some(picture) = self.terrain_images.get(&key).or_else(|| new.get(&key)) {
                                     picture.clone()
                                 } else {
-                                    let (store, index) = self.database.find(hash)?;
-                                    let (picture, _) = world_texture_gpu(hash, store, index, limit, WorldTextureKind::Color)?;
+                                    let (picture, _) = self.decode_texture(hash, limit, WorldTextureKind::Color)?;
                                     used += picture.byte_len();
                                     if used > self.byte_limit {
                                         return None;
                                     }
-                                    let picture = Arc::new(picture);
                                     new.insert(key, picture.clone());
                                     picture
                                 };
@@ -400,6 +431,11 @@ impl WorldMaterials<'_> {
                 .chain(slots);
             let glyph = descriptor.sign_glyph_atlas();
             let advert = descriptor.billboard_art(asset_name);
+            let terrain_fallback = self
+                .terrain_blend
+                .is_none()
+                .then(|| descriptor.terrain_layer_textures().map(|hashes| hashes[0]))
+                .flatten();
             let candidates = glyph
                 .map(|(hash, uv)| {
                     (
@@ -418,6 +454,15 @@ impl WorldMaterials<'_> {
                             kind: WorldTextureKind::Color,
                         },
                         uv,
+                    )
+                }))
+                .chain(terrain_fallback.map(|hash| {
+                    (
+                        WorldTextureSource {
+                            hash,
+                            kind: WorldTextureKind::Color,
+                        },
+                        0,
                     )
                 }))
                 .chain(color_hashes.copied().map(|hash| {
@@ -476,12 +521,12 @@ impl WorldMaterials<'_> {
                                 && self.extra_bytes + (target * target) as usize <= self.detail_limit
                         });
                         let (picture, _level) = detail
-                            .and_then(|target| world_texture_gpu(source.hash, store, index, target, source.kind))
-                            .or_else(|| world_texture_gpu(source.hash, store, index, side, source.kind))?;
+                            .and_then(|target| self.decode_texture(source.hash, target, source.kind))
+                            .or_else(|| self.decode_texture(source.hash, side, source.kind))?;
                         let number = mesh.textures.len() as u16;
                         let pic_bytes = picture.byte_len();
                         if self.bytes.saturating_add(pic_bytes) > self.byte_limit {
-                            let (small, level) = world_texture_gpu(source.hash, store, index, 64, source.kind)?;
+                            let (small, level) = self.decode_texture(source.hash, 64, source.kind)?;
                             let small_bytes = small.byte_len();
                             if self.bytes.saturating_add(small_bytes) > self.byte_limit {
                                 return None;
@@ -492,7 +537,7 @@ impl WorldMaterials<'_> {
                             }
                             #[cfg(test)]
                             self.chosen.insert(number, (source, level));
-                            mesh.textures.push(Some(Arc::new(small)));
+                            mesh.textures.push(Some(small));
                             mesh.normal_maps.resize(mesh.textures.len(), None);
                             mesh.pbr_maps.resize(mesh.textures.len(), None);
                             return Some(number);
@@ -506,7 +551,7 @@ impl WorldMaterials<'_> {
                         }
                         #[cfg(test)]
                         self.chosen.insert(number, (source, _level));
-                        mesh.textures.push(Some(Arc::new(picture)));
+                        mesh.textures.push(Some(picture));
                         let nm = self.load_normal_map(descriptor);
                         let pbr = self.load_pbr_map(descriptor);
                         mesh.normal_maps.resize(mesh.textures.len(), None);
@@ -1003,9 +1048,22 @@ fn read_world_area(
         }));
     }
     let cell_count = cells_to_read.len().max(1);
-    for (index, cell) in cells_to_read.into_iter().enumerate() {
-        progress.store(5 + (index * 17 / cell_count) as u8, Ordering::Relaxed);
-        let Some(entries) = read_near(cell) else {
+    let read_done = std::sync::atomic::AtomicUsize::new(0);
+    let decoded_cells: Vec<_> = streaming_pool().install(|| {
+        cells_to_read
+            .into_par_iter()
+            .map(|cell| {
+                let entries = read_near(cell);
+                let done = read_done.fetch_add(1, Ordering::Relaxed) + 1;
+                if done % 8 == 0 || done == cell_count {
+                    progress.store(5 + (done * 17 / cell_count) as u8, Ordering::Relaxed);
+                }
+                (cell, entries)
+            })
+            .collect()
+    });
+    for (cell, entries) in decoded_cells {
+        let Some(entries) = entries else {
             continue;
         };
         if terrain_path(&cell.dir) {
@@ -1103,6 +1161,7 @@ fn read_world_area(
         terrain_images: HashMap::new(),
         normal_cache: HashMap::new(),
         pbr_cache: HashMap::new(),
+        predecoded_textures: HashMap::new(),
         aliases: stream.map(|(catalog, _)| &catalog.aliases),
         base_side: if far {
             32
@@ -1407,9 +1466,226 @@ fn read_world_area(
     let mut sign_anchors = Vec::new();
     let mut grass_instances: usize = 0;
     let model_count = models.len().max(1);
+    // Pre-decode all uncached models in parallel, grouping dictionary members by entry so
+    // each `.#dd` archive file is decompressed once across all worker threads.
+    let mut predecoded: HashMap<ModelRef, Arc<chomp_vfs::mesh::Mesh>> =
+        HashMap::with_capacity(models.len());
+    let mut to_decode_by_entry: HashMap<u32, Vec<Option<usize>>> = HashMap::new();
+    {
+        let mut cache_guard = stream.map(|(catalog, _)| catalog.mesh_cache.lock().unwrap());
+        for (id, _) in &models {
+            if let Some(cache) = cache_guard.as_mut()
+                && let Some(hit) = cache.get((id.entry, id.member, far))
+            {
+                predecoded.insert(*id, hit);
+                continue;
+            }
+            let item = &lib.assets[id.entry as usize];
+            if !complete && (item.stored > 64 << 20 || item.size > 64 << 20) {
+                continue;
+            }
+            to_decode_by_entry
+                .entry(id.entry)
+                .or_default()
+                .push(id.member);
+        }
+    }
+    let decode_jobs: Vec<(u32, Vec<Option<usize>>)> = to_decode_by_entry.into_iter().collect();
+    let base_preferred = if complete {
+        if far { 0 } else { usize::MAX }
+    } else if far {
+        280
+    } else {
+        (max_vertices * 4 / model_count).max(2200)
+    };
+    let decode_done = std::sync::atomic::AtomicUsize::new(0);
+    let decode_total = decode_jobs.len().max(1);
+    let decoded_models: Vec<(ModelRef, Arc<chomp_vfs::mesh::Mesh>)> = streaming_pool().install(|| {
+        decode_jobs
+            .into_par_iter()
+            .flat_map_iter(|(entry, members)| {
+                let item = &lib.assets[entry as usize];
+                let ground = far && ground_model(item);
+                let (v_lim, i_lim) = if ground && !complete {
+                    (80_000usize, 300_000usize)
+                } else {
+                    (max_vertices, max_indices)
+                };
+                let fragment = item.format.contains("fragment");
+                let mut out = Vec::new();
+                if let Ok(data) = decoded_resource(lib, item) {
+                    for member in members {
+                        let decoded = if tile.is_none() {
+                            chomp_vfs::mesh::world_drawable(
+                                &data,
+                                item.size as usize,
+                                fragment,
+                                member,
+                            )
+                            .ok()
+                        } else {
+                            chomp_vfs::mesh::world_drawable_budgeted(
+                                &data,
+                                item.size as usize,
+                                fragment,
+                                member,
+                                base_preferred,
+                                if ground { v_lim.saturating_mul(2) } else { v_lim },
+                                if ground { i_lim.saturating_mul(2) } else { i_lim },
+                            )
+                            .ok()
+                        };
+                        if let Some(mut decoded) = decoded {
+                            if ground && decoded.positions.len() > 1800 {
+                                simplify_distant_ground(&mut decoded);
+                            }
+                            out.push((ModelRef { entry, member }, Arc::new(decoded)));
+                        }
+                    }
+                }
+                let done = decode_done.fetch_add(1, Ordering::Relaxed) + 1;
+                if done % 16 == 0 || done == decode_total {
+                    progress.store(35 + (done * 25 / decode_total) as u8, Ordering::Relaxed);
+                }
+                out
+            })
+            .collect()
+    });
+    if let Some((catalog, _)) = stream {
+        let mut cache = catalog.mesh_cache.lock().unwrap();
+        for (id, arc) in &decoded_models {
+            cache.insert((id.entry, id.member, far), arc.clone());
+        }
+    }
+    predecoded.extend(decoded_models);
+    if !far && !predecoded.is_empty() {
+        // Pre-decode unique BC/RGBA textures for this tile in parallel across CPU cores so
+        // Near tile streaming is not bottlenecked by single-threaded mip detiling.
+        let alias_of = |h: u64| {
+            materials
+                .aliases
+                .and_then(|map| map.get(&h))
+                .copied()
+                .unwrap_or(h)
+        };
+        let mut tex_jobs: HashSet<(u64, u32, WorldTextureKind)> = HashSet::new();
+        for (id, _) in &models {
+            let Some(part) = predecoded.get(id) else {
+                continue;
+            };
+            let item = &lib.assets[id.entry as usize];
+            let (min, max) = part.positions.iter().fold(
+                (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY)),
+                |(min, max), &p| (min.min(Vec3::from(p)), max.max(Vec3::from(p))),
+            );
+            let half_size = (max - min) * 0.5;
+            let color_side = if !low && half_size.length_squared() >= 16. {
+                LARGE_TEXTURE_SIDE
+            } else {
+                materials.base_side
+            };
+            let mut seen_shaders = HashSet::new();
+            for piece in &part.parts {
+                if !seen_shaders.insert(piece.shader) {
+                    continue;
+                }
+                let Some(descriptor) = part.materials.get(piece.shader as usize) else {
+                    continue;
+                };
+                if descriptor.render_bucket & 64 != 0 {
+                    continue;
+                }
+                if materials.terrain_gpu
+                    && materials.terrain_blend.is_some()
+                    && (materials.terrain_dpm_blend || descriptor.shader_hash != 0x61e0_9df7)
+                    && let Some(hashes) = descriptor.terrain_layer_textures()
+                {
+                    for (i, h) in hashes.into_iter().enumerate() {
+                        let limit = if i == 4 {
+                            materials.terrain_lookup_side
+                        } else {
+                            materials.terrain_side
+                        };
+                        tex_jobs.insert((alias_of(h), limit, WorldTextureKind::Color));
+                    }
+                    if materials.normal_side > 0
+                        && let Some(nhashes) = descriptor.terrain_layer_normals()
+                    {
+                        let nside = materials.normal_side.min(materials.terrain_side);
+                        for h in nhashes.into_iter().filter(|&h| h != 0) {
+                            tex_jobs.insert((alias_of(h), nside, WorldTextureKind::Color));
+                        }
+                    }
+                    continue;
+                }
+                if let Some((hash, _)) = descriptor.sign_glyph_atlas() {
+                    let gside = if materials.base_side >= 64 {
+                        LARGE_TEXTURE_SIDE
+                    } else {
+                        materials.base_side
+                    };
+                    tex_jobs.insert((alias_of(hash), gside, WorldTextureKind::Glyph));
+                } else {
+                    let advert = descriptor.billboard_art(&item.name).map(|(h, _)| h);
+                    let slots = if descriptor.base_color_slots.is_empty() {
+                        &descriptor.textures[..]
+                    } else {
+                        &[]
+                    };
+                    let first_color = advert.into_iter().chain(
+                        descriptor
+                            .base_color_slots
+                            .iter()
+                            .filter_map(|&i| descriptor.textures.get(i))
+                            .chain(slots)
+                            .copied(),
+                    );
+                    let assigned = !descriptor.base_color_slots.is_empty() || advert.is_some();
+                    for raw_hash in first_color.filter(|&h| h != 0) {
+                        let h = alias_of(raw_hash);
+                        if let Some((store, idx)) = materials.database.find(h) {
+                            let fmt = store.texture(idx).format;
+                            if is_srgb(fmt)
+                                || (assigned
+                                    && matches!(
+                                        fmt,
+                                        28 | 71 | 74 | 75 | 77 | 87 | 88 | 91 | 93 | 98
+                                    ))
+                            {
+                                tex_jobs.insert((h, color_side, WorldTextureKind::Color));
+                                break;
+                            }
+                        }
+                    }
+                }
+                if materials.normal_side > 0
+                    && let Some(nh) = descriptor.normal_map()
+                {
+                    tex_jobs.insert((alias_of(nh), materials.normal_side, WorldTextureKind::Color));
+                }
+                if materials.pbr_side > 0
+                    && let Some(ph) = descriptor.pbr_map()
+                {
+                    tex_jobs.insert((alias_of(ph), materials.pbr_side, WorldTextureKind::Color));
+                }
+            }
+        }
+        let db = &materials.database;
+        let decoded_textures: Vec<_> = streaming_pool().install(|| {
+            tex_jobs
+                .into_par_iter()
+                .filter_map(|(hash, limit, kind)| {
+                    let (store, idx) = db.find(hash)?;
+                    let (tex, level) = world_texture_gpu(hash, store, idx, limit, kind)?;
+                    Some(((hash, limit, kind), (Arc::new(tex), level)))
+                })
+                .collect()
+        });
+        materials.predecoded_textures = decoded_textures.into_iter().collect();
+    }
     for (index, (id, mut copies)) in models.into_iter().enumerate() {
         if index % 16 == 0 {
-            progress.store(35 + (index * 55 / model_count) as u8, Ordering::Relaxed);
+            progress.store(60 + (index * 30 / model_count) as u8, Ordering::Relaxed);
         }
         let item = &lib.assets[id.entry as usize];
         let sign = signage(&item.name);
@@ -1468,58 +1744,9 @@ fn read_world_area(
             budget += copies.len();
             continue;
         }
-        let cache_key = (id.entry, id.member, far);
-        let cached_part = stream.and_then(|(catalog, _)| {
-            catalog.mesh_cache.lock().unwrap().get(cache_key)
-        });
-        let part: Arc<chomp_vfs::mesh::Mesh> = if let Some(hit) = cached_part {
-            hit
-        } else {
-            let geometry = || {
-                if !complete && (item.stored > 64 << 20 || item.size > 64 << 20) {
-                    return None;
-                }
-                let data = decoded_resource(lib, item).ok()?;
-                let fragment = item.format.contains("fragment");
-                if tile.is_none() {
-                    return chomp_vfs::mesh::world_drawable(
-                        &data,
-                        item.size as usize,
-                        fragment,
-                        id.member,
-                    )
-                    .ok();
-                }
-                let preferred = if complete {
-                    if far { 0 } else { usize::MAX }
-                } else if far {
-                    280
-                } else {
-                    (available * 4 / (model_count - index)).max(2200)
-                };
-                chomp_vfs::mesh::world_drawable_budgeted(
-                    &data,
-                    item.size as usize,
-                    fragment,
-                    id.member,
-                    preferred,
-                    if ground { available.saturating_mul(2) } else { available },
-                    if ground { available_indices.saturating_mul(2) } else { available_indices },
-                )
-                .ok()
-            };
-            let Some(mut decoded) = geometry() else {
-                unreadable += copies.len();
-                continue;
-            };
-            if ground && decoded.positions.len() > 1800 {
-                simplify_distant_ground(&mut decoded);
-            }
-            let arc = Arc::new(decoded);
-            if let Some((catalog, _)) = stream {
-                catalog.mesh_cache.lock().unwrap().insert(cache_key, arc.clone());
-            }
-            arc
+        let Some(part) = predecoded.get(&id).cloned() else {
+            unreadable += copies.len();
+            continue;
         };
         if mesh.positions.len() + part.positions.len() > vertex_limit
             || mesh.indices.len() + part.indices.len() > index_limit
@@ -1926,6 +2153,7 @@ fn read_world_area(
             bounds: camera_bounds,
             visibility_bounds: None,
             cast_shadows: true,
+            clip_loaded_tiles: false,
         },
     };
     let name = if tile.is_some() {
@@ -2325,6 +2553,28 @@ fn interior_local_lights(tiled: &TiledWorld, eye: Vec3) -> ([[f32; 4]; 4], [[f32
     (lights, colors)
 }
 
+/// Builds a 5x5 occupancy bitmask of currently resident world tiles centered on the camera's
+/// tile so the GPU can discard any overlapping low-detail horizon geometry pixel-perfectly.
+fn horizon_tile_mask(tiled: Option<&TiledWorld>, eye: Option<Vec3>) -> [i32; 4] {
+    let (Some(tiled), Some(eye)) = (tiled, eye) else {
+        return [0, 0, TILE_SIDE as i32, 0];
+    };
+    let center = TileKey::at(eye.truncate());
+    let mut mask = 0u32;
+    for dy in -2..=2i32 {
+        for dx in -2..=2i32 {
+            if tiled
+                .regions
+                .contains_key(&TileKey(center.0 + dx, center.1 + dy))
+            {
+                let bit = ((dy + 2) * 5 + (dx + 2)) as u32;
+                mask |= 1u32 << bit;
+            }
+        }
+    }
+    [center.0, center.1, TILE_SIDE as i32, mask as i32]
+}
+
 struct InteriorLoadResult {
     region: Region,
     upload: WorldUpload,
@@ -2333,12 +2583,14 @@ struct InteriorLoadResult {
     current_room: Option<usize>,
 }
 
+const MAX_CONCURRENT_TILE_LOADS: usize = 2;
+
 struct TiledWorld {
     catalog: Arc<WorldCatalog>,
     regions: HashMap<TileKey, (TileDetail, Arc<Region>)>,
-    loading: Option<TileKey>,
-    uploading: Option<TileKey>,
-    prepared_region: Option<(TileDetail, Arc<Region>)>,
+    loading: HashSet<TileKey>,
+    uploading: Option<(TileKey, Option<(TileDetail, Arc<Region>)>)>,
+    ready_uploads: VecDeque<(TileKey, TileDetail, Arc<Region>, WorldUpload)>,
     opening: Vec<TileKey>,
     empty: HashSet<(TileKey, TileDetail)>,
     next_probe: Instant,
@@ -2537,6 +2789,7 @@ fn read_interior(
         terrain_images: HashMap::new(),
         normal_cache: HashMap::new(),
         pbr_cache: HashMap::new(),
+        predecoded_textures: HashMap::new(),
         detail_limit: if complete { usize::MAX } else { 12 << 20 },
         database: catalog.textures.clone(),
         textures: HashMap::new(),
@@ -2740,6 +2993,7 @@ fn read_interior(
             bounds: (center, entry.radius),
             visibility_bounds: Some((vis_lo, vis_hi)),
             cast_shadows: true,
+            clip_loaded_tiles: false,
         },
     };
     let region = Region {
@@ -2810,7 +3064,7 @@ fn read_horizon(
                 6 => (1500.0f32, 12_000.0f32, HORIZON_RADIUS),
                 4 => (850.0, 6_000.0, HORIZON_RADIUS),
                 3 => (420.0, 2_500.0, 5_000.0),
-                2 => (200.0, 1_100.0, 1_800.0),
+                2 => (260.0, 1_100.0, 1_800.0),
                 _ => (HORIZON_INNER_CUTOFF, 480.0, 650.0),
             };
             let max_d = if p.lod_dist > min_d {
@@ -2930,10 +3184,10 @@ fn read_horizon(
         .collect();
     ordered.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
 
-    const HORIZON_MAX_VERTICES: usize = 2_000_000;
-    const HORIZON_MAX_INDICES: usize = 6_600_000;
-    // Per-tier vertex caps ensure immediate mid-range SLOD1 (200..1600 m) AND far 12 km SLOD3/4 both fit.
-    const TIER_VERTEX_CAPS: [usize; 5] = [320_000, 680_000, 340_000, 460_000, 350_000];
+    const HORIZON_MAX_VERTICES: usize = 1_200_000;
+    const HORIZON_MAX_INDICES: usize = 4_200_000;
+    // Per-tier vertex caps ensure immediate mid-range SLOD1 (260..1600 m) AND far 12 km SLOD3/4 both fit.
+    const TIER_VERTEX_CAPS: [usize; 5] = [220_000, 380_000, 220_000, 250_000, 130_000];
     let mut tier_verts = [0usize; 5];
     let mut mesh = WorldMeshBuf {
         positions: Vec::new(),
@@ -2969,6 +3223,7 @@ fn read_horizon(
         terrain_images: HashMap::new(),
         normal_cache: HashMap::new(),
         pbr_cache: HashMap::new(),
+        predecoded_textures: HashMap::new(),
         detail_limit: 0,
         database: catalog.textures.clone(),
         textures: HashMap::new(),
@@ -3171,6 +3426,7 @@ fn read_horizon(
             bounds: (center3, HORIZON_RADIUS),
             visibility_bounds: None,
             cast_shadows: false,
+            clip_loaded_tiles: true,
         },
     })
 }
@@ -3472,9 +3728,9 @@ impl Chomp {
                                 w.tiled = Some(TiledWorld {
                                     catalog: catalog.clone(),
                                     regions: [(key, (TileDetail::Near, region.clone()))].into(),
-                                    loading: None,
-                                    uploading: Some(key),
-                                    prepared_region: None,
+                                    loading: HashSet::new(),
+                                    uploading: Some((key, None)),
+                                    ready_uploads: VecDeque::new(),
                                     opening: opening_tiles(point.truncate()),
                                     empty: HashSet::new(),
                                     next_probe: Instant::now(),
@@ -3547,6 +3803,8 @@ impl Chomp {
                             (Some(tiled), Some(eye)) => interior_local_lights(tiled, eye),
                             _ => ([[0.; 4]; 4], [[0.; 4]; 4]),
                         };
+                        let horizon_tile_mask =
+                            horizon_tile_mask(w.tiled.as_ref(), w.view.fly_eye.map(Vec3::from));
                         let v = View {
                             width,
                             height,
@@ -3558,6 +3816,7 @@ impl Chomp {
                             far_horizon: w.tiled.as_ref().is_some_and(|t| t.horizon_ready),
                             local_lights,
                             local_light_colors,
+                            horizon_tile_mask,
                             ..w.view
                         };
                         if w.sent != Some(v) {
@@ -3606,15 +3865,22 @@ impl Chomp {
                                         active.region = Some(region);
                                         cx.notify();
                                     }
-                                } else if tiled.uploading.is_some_and(|key| key.id() == tile) {
-                                    let key = tiled.uploading.take().unwrap();
-                                    if let Some((detail, region)) = tiled.prepared_region.take() {
+                                } else if tiled.uploading.as_ref().is_some_and(|(key, _)| key.id() == tile) {
+                                    let (key, prepared) = tiled.uploading.take().unwrap();
+                                    if let Some((detail, region)) = prepared {
                                         tiled.regions.insert(key, (detail, region));
                                         w.detail_active.remove(&Some(key));
                                         w.detail_unavailable.remove(&Some(key));
                                         if detail == TileDetail::Near {
                                             w.detail_last = None;
                                         }
+                                    }
+                                    if let Some((next_key, next_detail, next_region, next_upload)) =
+                                        tiled.ready_uploads.pop_front()
+                                    {
+                                        viewer.world_tile(w.shown, next_key.id(), Some(next_upload));
+                                        tiled.uploading =
+                                            Some((next_key, Some((next_detail, next_region))));
                                     }
                                 }
                             }
@@ -3645,7 +3911,18 @@ impl Chomp {
         let Some(tiled) = w.tiled.as_mut() else {
             return;
         };
-        if tiled.loading.is_some() || tiled.uploading.is_some() || now < tiled.next_probe {
+        if tiled.uploading.is_none()
+            && let Some((next_key, next_detail, next_region, next_upload)) =
+                tiled.ready_uploads.pop_front()
+        {
+            let viewer = w.viewer.as_ref().unwrap();
+            viewer.world_tile(w.shown, next_key.id(), Some(next_upload));
+            tiled.uploading = Some((next_key, Some((next_detail, next_region))));
+        }
+        if tiled.loading.len() >= MAX_CONCURRENT_TILE_LOADS
+            || tiled.ready_uploads.len() >= MAX_CONCURRENT_TILE_LOADS
+            || now < tiled.next_probe
+        {
             return;
         }
         tiled.next_probe = now + Duration::from_millis(16);
@@ -3686,7 +3963,8 @@ impl Chomp {
             }
             tiled.opening.clone()
         };
-        let mut near = desired_tiles(focus, w.velocity.truncate());
+        let vel_xy = w.velocity.truncate();
+        let mut near = desired_tiles(focus, vel_xy);
         if !near.contains(&eye_tile) {
             near.insert(0, eye_tile);
             near.truncate(RESIDENT_TILES);
@@ -3702,19 +3980,32 @@ impl Chomp {
                     <= (TILE_SIDE * 1.25).powi(2)
             });
         }
-        // Order near tiles strictly closest-to-camera first so nearby objects upgrade immediately.
+        // Prioritize the tile under the camera first, then blend eye distance with forward
+        // velocity prediction so fast flight upgrades tiles ahead before the camera enters them.
+        let forward_target = eye_xy + (vel_xy * 2.5).clamp_length_max(TILE_SIDE * 1.4);
         near.sort_by(|a, b| {
-            let da = if *a == eye_tile { -1. } else { a.center().distance_squared(eye_xy) };
-            let db = if *b == eye_tile { -1. } else { b.center().distance_squared(eye_xy) };
-            da.total_cmp(&db)
+            let score = |key: TileKey| {
+                if key == eye_tile {
+                    -1.
+                } else {
+                    let c = key.center();
+                    c.distance_squared(eye_xy) * 0.55 + c.distance_squared(forward_target) * 0.45
+                }
+            };
+            score(*a).total_cmp(&score(*b))
         });
         let far = distant_tiles(focus, -direction.truncate(), &near);
         let wanted =
             |key: &TileKey| near.contains(key) || far.contains(key) || critical.contains(key);
         tiled.empty.retain(|(key, _)| wanted(key));
+        let in_flight = |key: &TileKey| {
+            tiled.loading.contains(key)
+                || tiled.uploading.as_ref().is_some_and(|(k, _)| k == key)
+                || tiled.ready_uploads.iter().any(|(k, _, _, _)| k == key)
+        };
         let opening_task = opening.then(|| {
             critical.iter().copied().find_map(|key| {
-                if tiled.regions.contains_key(&key) {
+                if tiled.regions.contains_key(&key) || in_flight(&key) {
                     return None;
                 }
                 [TileDetail::Far, TileDetail::Near]
@@ -3724,7 +4015,8 @@ impl Chomp {
             })
         }).flatten();
         let near_task = near.iter().copied().find(|key| {
-            !tiled.empty.contains(&(*key, TileDetail::Near))
+            !in_flight(key)
+                && !tiled.empty.contains(&(*key, TileDetail::Near))
                 && tiled
                     .regions
                     .get(key)
@@ -3732,7 +4024,7 @@ impl Chomp {
         });
         let coverage_task = (!opening).then(|| {
             critical.iter().copied().find_map(|key| {
-                if tiled.regions.contains_key(&key) || near.contains(&key) {
+                if tiled.regions.contains_key(&key) || near.contains(&key) || in_flight(&key) {
                     return None;
                 }
                 [TileDetail::Far, TileDetail::Near]
@@ -3742,11 +4034,14 @@ impl Chomp {
             })
         }).flatten();
         let far_task = far.iter().copied().find(|key| {
-            !tiled.empty.contains(&(*key, TileDetail::Far)) && !tiled.regions.contains_key(key)
+            !in_flight(key)
+                && !tiled.empty.contains(&(*key, TileDetail::Far))
+                && !tiled.regions.contains_key(key)
         });
         let viewer = w.viewer.as_ref().unwrap();
         let dirty_far = far.iter().rev().copied().find(|key| {
-            !tiled.empty.contains(&(*key, TileDetail::Far))
+            !in_flight(key)
+                && !tiled.empty.contains(&(*key, TileDetail::Far))
                 && tiled
                     .regions
                     .get(key)
@@ -3783,6 +4078,7 @@ impl Chomp {
                         **old != eye_tile
                             && **old != focal_tile
                             && **old != key
+                            && !in_flight(old)
                             && (!needs_near_slot || *quality == TileDetail::Near)
                             && (allow_wanted || !wanted(old))
                             && (allow_near_set || !near.contains(old))
@@ -3816,15 +4112,13 @@ impl Chomp {
             w.detail_unavailable.remove(&Some(old));
             viewer.world_tile(w.shown, old.id(), None);
         }
-        tiled.loading = Some(key);
+        tiled.loading.insert(key);
         let catalog = tiled.catalog.clone();
         let area = w.area.clone();
-        let reader = w.tile_reader.clone();
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    let _reservation = reader.lock().unwrap();
                     read_tile_detail(&lib, &catalog, key, height, detail, &AtomicU8::new(0))
                 })
                 .await;
@@ -3835,13 +4129,19 @@ impl Chomp {
                 let Some(tiled) = w.tiled.as_mut() else {
                     return;
                 };
-                tiled.loading = None;
+                tiled.loading.remove(&key);
                 match result {
                     Ok((region, upload)) => {
-                        let viewer = w.viewer.as_ref().unwrap();
-                        viewer.world_tile(w.shown, key.id(), Some(upload));
-                        tiled.prepared_region = Some((detail, Arc::new(region)));
-                        tiled.uploading = Some(key);
+                        let region = Arc::new(region);
+                        if tiled.uploading.is_none() {
+                            let viewer = w.viewer.as_ref().unwrap();
+                            viewer.world_tile(w.shown, key.id(), Some(upload));
+                            tiled.uploading = Some((key, Some((detail, region))));
+                        } else {
+                            tiled
+                                .ready_uploads
+                                .push_back((key, detail, region, upload));
+                        }
                     }
                     Err(_) => {
                         tiled.empty.insert((key, detail));
@@ -6926,6 +7226,20 @@ fn watkins_rendering_baseline() {
         .ok()
         .and_then(|s| s.parse::<u8>().ok())
         .unwrap_or(0);
+    let capture_tod = std::env::var("CHOMP_CAPTURE_TIME_OF_DAY")
+        .ok()
+        .and_then(|s| s.parse::<u8>().ok())
+        .unwrap_or(0);
+    let center = TileKey::at(eye.truncate());
+    let loaded_keys = opening_tiles(eye.truncate());
+    let mut capture_mask = 0u32;
+    for key in &loaded_keys {
+        let dx = key.0 - center.0;
+        let dy = key.1 - center.1;
+        if (-2..=2).contains(&dx) && (-2..=2).contains(&dy) {
+            capture_mask |= 1u32 << ((dy + 2) * 5 + (dx + 2));
+        }
+    }
     let view = View {
         width: 1920,
         height: 1080,
@@ -6933,12 +7247,17 @@ fn watkins_rendering_baseline() {
         pitch: capture_pitch,
         background: [0.153, 0.157, 0.204],
         daylight: std::env::var_os("CHOMP_CAPTURE_DAYLIGHT").is_some(),
+        time_of_day: capture_tod,
         weather: capture_weather,
         far_horizon: capture_horizon,
         fly_eye: Some(eye.to_array()),
+        horizon_tile_mask: if capture_horizon {
+            [center.0, center.1, TILE_SIDE as i32, capture_mask as i32]
+        } else {
+            [0, 0, TILE_SIDE as i32, 0]
+        },
         ..View::default()
     };
-    let center = TileKey::at(eye.truncate());
     let mut viewer = Viewer::new();
     let scene = viewer.show_world_tiles();
     viewer.view(view);
@@ -7007,7 +7326,17 @@ fn watkins_rendering_baseline() {
     }
     if capture_horizon {
         let hstart = Instant::now();
-        match read_horizon(&lib, &catalog, eye.truncate(), settings::fidelity("map_fidelity")) {
+        let horizon_origin = if let Ok(off) = std::env::var("CHOMP_CAPTURE_HORIZON_OFFSET") {
+            let parts: Vec<f32> = off.split(',').filter_map(|s| s.trim().parse().ok()).collect();
+            if parts.len() == 2 {
+                eye.truncate() + Vec2::new(parts[0], parts[1])
+            } else {
+                eye.truncate()
+            }
+        } else {
+            eye.truncate()
+        };
+        match read_horizon(&lib, &catalog, horizon_origin, settings::fidelity("map_fidelity")) {
             Ok(upload) => {
                 println!(
                     "Horizon built in {} ms: {} verts, {} indices, {} draws",

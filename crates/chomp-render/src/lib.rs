@@ -55,6 +55,8 @@ pub struct WorldInstances {
     pub bounds: (Vec3, f32),
     pub visibility_bounds: Option<(Vec3, Vec3)>,
     pub cast_shadows: bool,
+    /// Discards fragments inside loaded world tiles described by [`View::horizon_tile_mask`].
+    pub clip_loaded_tiles: bool,
 }
 
 pub struct WorldDraw {
@@ -221,6 +223,9 @@ pub struct View {
     pub local_light_colors: [[f32; 4]; 4],
     /// World-space eye for free flight. None uses the orbit camera.
     pub fly_eye: Option<[f32; 3]>,
+    /// 5x5 occupancy mask of loaded world tiles `[center_tx, center_ty, tile_side, mask_bits]`
+    /// used to discard overlapping low-detail horizon fragments.
+    pub horizon_tile_mask: [i32; 4],
 }
 
 impl Default for View {
@@ -242,6 +247,7 @@ impl Default for View {
             local_lights: [[0.; 4]; 4],
             local_light_colors: [[0.; 4]; 4],
             fly_eye: None,
+            horizon_tile_mask: [0, 0, 128, 0],
         }
     }
 }
@@ -600,6 +606,8 @@ struct Uniforms {
     env_params: [f32; 4],
     local_lights: [[f32; 4]; 4],
     local_light_colors: [[f32; 4]; 4],
+    /// [center_tx, center_ty, tile_side, 25-bit occupancy mask] for horizon tile clipping.
+    horizon_clip: [i32; 4],
 }
 
 #[repr(C)]
@@ -624,6 +632,7 @@ struct U {
     env_params: vec4<f32>,
     local_lights: array<vec4<f32>, 4>,
     local_light_colors: array<vec4<f32>, 4>,
+    horizon_clip: vec4<i32>,
 };
 @group(0) @binding(0) var<uniform> u: U;
 @group(1) @binding(0) var<uniform> tint: vec4<f32>;
@@ -755,25 +764,44 @@ fn sample_cascade_pcf(uv: vec2<f32>, layer: i32, cmp_z: f32, angle: f32, spread:
 fn sun_visibility(world: vec3<f32>, normal: vec3<f32>, frag_xy: vec2<f32>) -> f32 {
     let angle = fract(52.9829189 * fract(dot(frag_xy, vec2<f32>(0.06711056, 0.00583715)))) * 6.2831853;
     let texel = u.sun_params.w;
+    let sun_dir = normalize(u.light.xyz);
+    let ndotl = clamp(dot(normal, sun_dir), 0.06, 1.0);
+    let sin_theta = sqrt(max(1.0 - ndotl * ndotl, 0.0));
+    let slope = clamp(sin_theta / ndotl, 0.0, 4.5);
 
-    let c0 = u.sun_clip[0] * vec4<f32>(world + normal * 0.025, 1.0);
+    let c0 = u.sun_clip[0] * vec4<f32>(world + normal * (0.045 + 0.085 * sin_theta), 1.0);
     let uv0 = c0.xy * vec2<f32>(0.5, -0.5) + 0.5;
     if (c0.z >= 0.0 && c0.z <= 1.0 && uv0.x > 0.02 && uv0.x < 0.98 && uv0.y > 0.02 && uv0.y < 0.98) {
-        return sample_cascade_pcf(uv0, 0, c0.z - 0.00035, angle, texel * 1.45);
+        return sample_cascade_pcf(uv0, 0, c0.z - (0.00050 + 0.00055 * slope), angle, texel * 1.45);
     }
 
-    let c1 = u.sun_clip[1] * vec4<f32>(world + normal * 0.06, 1.0);
+    let c1 = u.sun_clip[1] * vec4<f32>(world + normal * (0.14 + 0.28 * sin_theta), 1.0);
     let uv1 = c1.xy * vec2<f32>(0.5, -0.5) + 0.5;
     if (c1.z >= 0.0 && c1.z <= 1.0 && uv1.x > 0.02 && uv1.x < 0.98 && uv1.y > 0.02 && uv1.y < 0.98) {
-        return sample_cascade_pcf(uv1, 1, c1.z - 0.00060, angle, texel * 1.30);
+        return sample_cascade_pcf(uv1, 1, c1.z - (0.00100 + 0.00095 * slope), angle, texel * 1.30);
     }
 
-    let c2 = u.sun_clip[2] * vec4<f32>(world + normal * 0.16, 1.0);
+    let c2 = u.sun_clip[2] * vec4<f32>(world + normal * (0.38 + 0.72 * sin_theta), 1.0);
     let uv2 = c2.xy * vec2<f32>(0.5, -0.5) + 0.5;
     let inside = 1.0 - smoothstep(0.41, 0.49, max(abs(uv2.x - 0.5), abs(uv2.y - 0.5)));
     if (inside <= 0.0 || c2.z < 0.0 || c2.z > 1.0) { return 1.0; }
-    let lit = sample_cascade_pcf(uv2, 2, c2.z - 0.00120, angle, texel * 1.15);
+    let lit = sample_cascade_pcf(uv2, 2, c2.z - (0.00180 + 0.00145 * slope), angle, texel * 1.15);
     return mix(1.0, lit, inside);
+}
+
+fn is_horizon_clipped(world: vec3<f32>) -> bool {
+    let mask = bitcast<u32>(u.horizon_clip.w);
+    if (mask == 0u) {
+        return false;
+    }
+    let tile_side = max(f32(u.horizon_clip.z), 1.0);
+    let tx = i32(floor(world.x / tile_side)) - u.horizon_clip.x;
+    let ty = i32(floor(world.y / tile_side)) - u.horizon_clip.y;
+    if (tx >= -2 && tx <= 2 && ty >= -2 && ty <= 2) {
+        let bit = u32((ty + 2) * 5 + (tx + 2));
+        return (mask & (1u << bit)) != 0u;
+    }
+    return false;
 }
 
 fn perturb_normal(
@@ -859,9 +887,9 @@ fn distance_haze(world: vec3<f32>) -> f32 {
 
 fn shaded(i: VOut, front: bool, is_cutout: bool) -> vec4<f32> {
     let geom_n = normalize(i.n);
-    var n = geom_n;
     // Geometry seen from behind (single-sided planes) is lit as its front.
-    if (!front) { n = -n; }
+    let face_n = select(-geom_n, geom_n, front);
+    var n = face_n;
     let px = dpdx(i.world);
     let py = dpdy(i.world);
     let tx = dpdx(i.uv);
@@ -928,7 +956,7 @@ fn shaded(i: VOut, front: bool, is_cutout: bool) -> vec4<f32> {
         let v = normalize(select(vec3<f32>(0.0, 0.0, 1.0), to_cam, dot(to_cam, to_cam) > 1e-6));
         let ndotl = max(dot(n, l), 0.0);
         let ndotv = max(dot(n, v), 0.001);
-        let sun_vis = sun_visibility(i.world, geom_n, i.pos.xy);
+        let sun_vis = sun_visibility(i.world, face_n, i.pos.xy);
         let sun_color = u.sun_color.rgb * sun_vis;
         let skylight = hemisphere_skylight(n);
 
@@ -981,16 +1009,18 @@ fn shaded(i: VOut, front: bool, is_cutout: bool) -> vec4<f32> {
 
 @fragment fn fs(i: VOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     let c = shaded(i, front, false);
-    if c.a < 0.35 { discard; }
+    if c.a < 0.35 || is_horizon_clipped(i.world) { discard; }
     return vec4<f32>(c.rgb, 1.0);
 }
 @fragment fn cutout(i: VOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     let c = shaded(i, front, true);
-    if c.a <= 0.025 { discard; }
+    if c.a <= 0.025 || is_horizon_clipped(i.world) { discard; }
     return vec4<f32>(c.rgb, smoothstep(0.025, 0.50, c.a));
 }
 @fragment fn solid(i: VOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
-    return vec4<f32>(shaded(i, front, false).rgb, 1.0);
+    let c = shaded(i, front, false);
+    if is_horizon_clipped(i.world) { discard; }
+    return vec4<f32>(c.rgb, 1.0);
 }
 @fragment fn cable_fs(i: VOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     let c = shaded(i, front, false);
@@ -1064,6 +1094,7 @@ struct U {
     env_params: vec4<f32>,
     local_lights: array<vec4<f32>, 4>,
     local_light_colors: array<vec4<f32>, 4>,
+    horizon_clip: vec4<i32>,
 };
 @group(0) @binding(0) var<uniform> u: U;
 struct SkyVertex { @builtin(position) pos: vec4<f32>, @location(0) ndc: vec2<f32> };
@@ -1114,26 +1145,37 @@ fn cloud_fbm3(p_in: vec3<f32>, octaves: i32) -> f32 {
     }
     return acc / max(norm, 1e-4);
 }
-fn cloud_density(world_p: vec3<f32>, h_frac: f32, weather: f32, octaves: i32) -> f32 {
-    // Classic cumulus vertical profile: crisp flat base, taller rounded anvil/dome top.
-    let height_profile = smoothstep(0.0, 0.14, h_frac) * smoothstep(1.0, 0.28, h_frac);
+fn cloud_density(world_p: vec3<f32>, h_frac: f32, weather: f32, detail_aa: f32) -> f32 {
+    // Classic cumulus vertical profile: soft flat base, rounded dome top.
+    let height_profile = smoothstep(0.0, 0.24, h_frac) * smoothstep(1.0, 0.26, h_frac);
     if (height_profile <= 0.001) { return 0.0; }
-    let base_p = vec3<f32>(world_p.x * 0.00052, world_p.y * 0.00052, world_p.z * 0.00095);
-    let shape = cloud_fbm3(base_p + vec3<f32>(3.1, -1.7, 0.4), octaves);
-    // Clear sky = distinct puffy cumulus (~28%), Cloudy = dramatic broken deck (~52%), Overcast = thick blanket (~82%).
+    let base_p = vec3<f32>(world_p.x * 0.00044, world_p.y * 0.00044, world_p.z * 0.00050);
+    let n0 = cloud_noise3(base_p + vec3<f32>(3.1, -1.7, 0.4));
+    let n1 = cloud_noise3(base_p * 2.08 + vec3<f32>(19.7, -13.1, 7.3));
+    let raw = n0 * 0.68 + n1 * 0.32;
+    let shape = raw * raw * (3.0 - 2.0 * raw);
+    // Clear sky = open blue sky with distinct fair-weather cumulus (~25%),
+    // Cloudy = broken cumulus deck (~55%), Overcast = dense blanket (~85%).
     let w01 = clamp(weather * 0.5, 0.0, 1.0);
-    let coverage = mix(0.60, 0.37, w01);
-    let softness = mix(0.11, 0.17, w01);
+    let coverage = mix(0.60, 0.32, w01);
+    let softness = mix(0.20, 0.24, w01);
     var d = smoothstep(coverage, coverage + softness, shape) * height_profile;
-    if (octaves >= 4 && d > 0.005) {
-        let e1 = cloud_noise3(base_p * 3.8 + vec3<f32>(11.3, 5.9, -4.1));
-        let e2 = cloud_noise3(base_p * 8.4 + vec3<f32>(-7.1, 14.2, 3.7));
-        let billow_erode = (1.0 - e1) * 0.65 + (1.0 - e2) * 0.35;
-        // Erode edges strongly while preserving dense opaque cloud cores.
-        let edge_factor = clamp(1.0 - d * 0.85, 0.15, 1.0);
-        d = clamp((d - billow_erode * 0.34 * edge_factor) * 1.45, 0.0, 1.0);
+    if (detail_aa > 0.01 && d > 0.005) {
+        let e1 = cloud_noise3(base_p * 3.2 + vec3<f32>(11.3, 5.9, -4.1));
+        let erode_strength = mix(0.16, 0.22, w01) * detail_aa;
+        let edge_factor = clamp(1.0 - d * 0.72, 0.24, 1.0);
+        d = clamp((d - (1.0 - e1) * erode_strength * edge_factor) * (1.0 + 0.20 * detail_aa), 0.0, 1.0);
     }
     return d;
+}
+fn cloud_shadow_sample(world_p: vec3<f32>, h_frac: f32, weather: f32) -> f32 {
+    let height_profile = smoothstep(0.0, 0.24, h_frac) * smoothstep(1.0, 0.26, h_frac);
+    if (height_profile <= 0.001) { return 0.0; }
+    let base_p = vec3<f32>(world_p.x * 0.00044, world_p.y * 0.00044, world_p.z * 0.00050);
+    let raw = cloud_noise3(base_p + vec3<f32>(3.1, -1.7, 0.4));
+    let w01 = clamp(weather * 0.5, 0.0, 1.0);
+    let coverage = mix(0.56, 0.30, w01);
+    return smoothstep(coverage, coverage + 0.24, raw) * height_profile;
 }
 fn hg_phase(cos_theta: f32, g: f32) -> f32 {
     let g2 = g * g;
@@ -1153,7 +1195,7 @@ fn hg_phase(cos_theta: f32, g: f32) -> f32 {
     let mie = pow(sun_cos, 14.0) * 0.18 + pow(sun_cos, 96.0) * 0.45;
     let disc = smoothstep(0.9994, 0.9998, sun_cos) * 3.5 * (1.0 - smoothstep(1.0, 2.0, weather));
     sky += u.sun_color.rgb * (mie * sun_att + disc) * smoothstep(-0.08, 0.12, ray.z);
-    if (ray.z > 0.015) {
+    if (ray.z > 0.025) {
         // Raymarch a curved 3D volumetric cumulus slab (1.2 km .. 2.7 km altitude).
         let planet_r = 95000.0;
         let cloud_lo = 1200.0;
@@ -1164,49 +1206,44 @@ fn hg_phase(cos_theta: f32, g: f32) -> f32 {
         let r_lo = planet_r + cloud_lo;
         let r_hi = planet_r + cloud_hi;
         let t_enter = max(0.0, -b + sqrt(max(b * b + (r_lo * r_lo - r0 * r0), 0.0)));
-        let t_exit = min(-b + sqrt(max(b * b + (r_hi * r_hi - r0 * r0), 0.0)), 26000.0);
+        let t_exit_raw = -b + sqrt(max(b * b + (r_hi * r_hi - r0 * r0), 0.0));
+        // Lightweight 20-step deterministic midpoint march with Nyquist detail attenuation:
+        // zero dithering, zero slicing bands, and ~10x fewer noise evaluations per pixel.
+        let t_exit = min(t_exit_raw, min(t_enter + 4400.0, 22000.0));
         if (t_exit > t_enter + 20.0) {
-            let steps = 16;
+            let steps = 20;
             let dt = (t_exit - t_enter) / f32(steps);
-            let jitter = fract(52.9829189 * fract(dot(v.pos.xy, vec2<f32>(0.06711056, 0.00583715))));
-            let phase = mix(hg_phase(dot(ray, sun_dir), 0.68), hg_phase(dot(ray, sun_dir), -0.22), 0.30);
-            let phase_boost = 0.72 + clamp(phase * 3.6, 0.0, 2.8);
-            let sigma = mix(0.0042, 0.0058, weather * 0.5);
+            let detail_aa = 1.0 - smoothstep(95.0, 210.0, dt);
+            let phase = mix(hg_phase(dot(ray, sun_dir), 0.65), hg_phase(dot(ray, sun_dir), -0.22), 0.30);
+            let phase_boost = 0.75 + clamp(phase * 3.4, 0.0, 2.6);
+            let sigma = mix(0.0052, 0.0066, weather * 0.5);
+            let amb_bot = zenith * 0.25 + horizon * 0.30;
+            let amb_top = zenith * 0.90 + horizon * 0.52;
             var trans = 1.0;
             var light_acc = vec3<f32>(0.0);
-            for (var s = 0; s < 16; s = s + 1) {
-                if (trans < 0.015) { break; }
-                let t = t_enter + (f32(s) + jitter) * dt;
+            for (var s = 0; s < 20; s = s + 1) {
+                if (trans < 0.02) { break; }
+                let t = t_enter + (f32(s) + 0.5) * dt;
                 let wp = u.camera_position.xyz + ray * t;
                 let alt = length(vec3<f32>(wp.x - u.camera_position.x, wp.y - u.camera_position.y, r0 + ray.z * t)) - planet_r;
                 let h_frac = clamp((alt - cloud_lo) / (cloud_hi - cloud_lo), 0.0, 1.0);
-                let d = cloud_density(wp, h_frac, weather, 4);
-                if (d > 0.004) {
-                    // Three-tap directional sun self-shadowing for crisp bright tops & dramatic dark undersides.
-                    let sp1 = wp + sun_dir * 160.0;
-                    let sp2 = wp + sun_dir * 420.0;
-                    let sp3 = wp + sun_dir * 860.0;
-                    let h1 = clamp(h_frac + sun_dir.z * (160.0 / (cloud_hi - cloud_lo)), 0.0, 1.0);
-                    let h2 = clamp(h_frac + sun_dir.z * (420.0 / (cloud_hi - cloud_lo)), 0.0, 1.0);
-                    let h3 = clamp(h_frac + sun_dir.z * (860.0 / (cloud_hi - cloud_lo)), 0.0, 1.0);
-                    let sun_od = (
-                        cloud_density(sp1, h1, weather, 2) * 180.0
-                        + cloud_density(sp2, h2, weather, 2) * 320.0
-                        + cloud_density(sp3, h3, weather, 1) * 440.0
-                    ) * sigma * 1.35;
-                    let direct_att = max(exp(-sun_od * 1.45), exp(-sun_od * 0.25) * 0.30);
-                    let powder = mix(0.58, 1.0, 1.0 - exp(-d * dt * sigma * 4.0));
+                let d = cloud_density(wp, h_frac, weather, detail_aa);
+                if (d > 0.003) {
+                    // Single-tap directional sun self-shadowing + vertical height shading.
+                    let sp = wp + sun_dir * 340.0;
+                    let hs = clamp(h_frac + sun_dir.z * (340.0 / (cloud_hi - cloud_lo)), 0.0, 1.0);
+                    let sun_od = (cloud_shadow_sample(sp, hs, weather) * 520.0 + d * 180.0 * (1.0 - h_frac)) * sigma * 1.4;
+                    let direct_att = max(exp(-sun_od * 1.35), exp(-sun_od * 0.25) * 0.34);
+                    let powder = mix(0.66, 1.0, 1.0 - exp(-d * dt * sigma * 3.4));
                     let sun_lit = u.sun_color.rgb * direct_att * powder * phase_boost * (0.95 - weather * 0.14);
-                    let amb_bot = zenith * 0.22 + horizon * 0.28;
-                    let amb_top = zenith * 0.90 + horizon * 0.52;
                     let ambient = mix(amb_bot, amb_top, smoothstep(0.05, 0.85, h_frac));
                     let step_trans = exp(-d * dt * sigma);
                     light_acc += trans * (sun_lit + ambient) * (1.0 - step_trans);
                     trans *= step_trans;
                 }
             }
-            let cloud_alpha = (1.0 - trans) * smoothstep(0.015, 0.12, ray.z);
-            let aerial = exp(-t_enter * 0.000048);
+            let cloud_alpha = (1.0 - trans) * smoothstep(0.025, 0.18, ray.z);
+            let aerial = exp(-t_enter * 0.000058);
             let cloud_rgb = mix(horizon * cloud_alpha, light_acc, aerial);
             sky = sky * (1.0 - cloud_alpha) + cloud_rgb;
         }
@@ -1231,6 +1268,7 @@ struct U {
     env_params: vec4<f32>,
     local_lights: array<vec4<f32>, 4>,
     local_light_colors: array<vec4<f32>, 4>,
+    horizon_clip: vec4<i32>,
 };
 @group(0) @binding(0) var<uniform> u: U;
 struct WaterOut { @builtin(position) pos: vec4<f32>, @location(0) world: vec3<f32> };
@@ -1296,6 +1334,7 @@ struct U {
     env_params: vec4<f32>,
     local_lights: array<vec4<f32>, 4>,
     local_light_colors: array<vec4<f32>, 4>,
+    horizon_clip: vec4<i32>,
 };
 @group(0) @binding(0) var<uniform> u: U;
 @group(1) @binding(0) var hdr_tex: texture_2d<f32>;
@@ -1369,47 +1408,36 @@ fn aces_filmic(x: vec3<f32>) -> vec3<f32> {
         let distance_fade = smoothstep(125.0, 65.0, cam_dist);
         if (distance_fade > 0.005) {
             let p_r = load_world(px + vec2<i32>(1, 0), dims, p_c);
-            let p_l = load_world(px - vec2<i32>(1, 0), dims, p_c);
             let p_d = load_world(px + vec2<i32>(0, 1), dims, p_c);
-            let p_u = load_world(px - vec2<i32>(0, 1), dims, p_c);
-            let dr = p_r - p_c;
-            let dl = p_c - p_l;
-            let dx = select(dl, dr, dot(dr, dr) < dot(dl, dl) && dot(dr, dr) > 1e-8);
-            let dd = p_d - p_c;
-            let du = p_c - p_u;
-            let dy = select(du, dd, dot(dd, dd) < dot(du, du) && dot(dd, dd) > 1e-8);
-            var n = cross(dx, -dy);
+            var n = cross(p_r - p_c, p_c - p_d);
             let nl = length(n);
             if (nl > 1e-6) {
                 n = n / nl;
                 let view_vec = normalize(u.camera_position.xyz - p_c);
                 if (dot(n, view_vec) < 0.0) { n = -n; }
-                let px_radius = clamp((1.35 / max(cam_dist * u.light.w * 2.0, 0.25)) * f32(dims.y), 3.0, 24.0);
+                let px_radius = clamp((1.20 / max(cam_dist * u.light.w * 2.0, 0.25)) * f32(dims.y), 2.5, 18.0);
                 let jitter = fract(52.9829189 * fract(dot(vec2<f32>(px), vec2<f32>(0.06711056, 0.00583715))));
                 let base_angle = jitter * 6.2831853;
                 var occ = 0.0;
                 for (var dir_i = 0; dir_i < 4; dir_i = dir_i + 1) {
                     let ang = base_angle + f32(dir_i) * 1.5707963;
-                    let dir = vec2<f32>(cos(ang), sin(ang));
-                    for (var step_i = 0; step_i < 2; step_i = step_i + 1) {
-                        let scale = select(1.0, 0.38, step_i == 0);
-                        let spx = clamp(px + vec2<i32>(dir * (px_radius * scale)), vec2<i32>(0), dims - vec2<i32>(1));
-                        let sd = textureLoad(depth_msaa, spx, 0);
-                        if (sd > 1e-6) {
-                            let suv = (vec2<f32>(spx) + 0.5) / vec2<f32>(dims);
-                            let p_s = reconstruct_world(suv, sd);
-                            let delta = p_s - p_c;
-                            let dist = length(delta);
-                            if (dist > 0.03 && dist < 2.2) {
-                                let horizon = max(dot(n, delta / dist) - 0.14, 0.0);
-                                let falloff = 1.0 - smoothstep(0.65, 2.2, dist);
-                                occ += horizon * falloff;
-                            }
+                    let scale = select(1.0, 0.45, (dir_i & 1) == 0);
+                    let spx = clamp(px + vec2<i32>(vec2<f32>(cos(ang), sin(ang)) * (px_radius * scale)), vec2<i32>(0), dims - vec2<i32>(1));
+                    let sd = textureLoad(depth_msaa, spx, 0);
+                    if (sd > 1e-6) {
+                        let suv = (vec2<f32>(spx) + 0.5) / vec2<f32>(dims);
+                        let p_s = reconstruct_world(suv, sd);
+                        let delta = p_s - p_c;
+                        let dist = length(delta);
+                        if (dist > 0.03 && dist < 2.2) {
+                            let horizon = max(dot(n, delta / dist) - 0.14, 0.0);
+                            let falloff = 1.0 - smoothstep(0.65, 2.2, dist);
+                            occ += horizon * falloff;
                         }
                     }
                 }
-                let gtao = clamp(1.0 - (occ / 8.0) * 1.35 * distance_fade, 0.45, 1.0);
-                color *= mix(1.0, gtao, 0.72);
+                let gtao = clamp(1.0 - (occ / 4.0) * 1.30 * distance_fade, 0.45, 1.0);
+                color *= mix(1.0, gtao, 0.70);
             }
         }
     }
@@ -1466,6 +1494,7 @@ struct Mesh {
     sphere: (Vec3, f32),
     visibility_bounds: Option<(Vec3, Vec3)>,
     cast_shadows: bool,
+    clip_loaded_tiles: bool,
 }
 
 struct DrawPart {
@@ -1541,6 +1570,8 @@ struct Gpu {
     lines: Option<(wgpu::Buffer, u32)>,
     uniform: wgpu::Buffer,
     globals: wgpu::BindGroup,
+    horizon_uniform: wgpu::Buffer,
+    horizon_globals: wgpu::BindGroup,
     uploader: MeshUploader,
     target: Option<Target>,
     mesh: Option<(u64, Mesh)>,
@@ -1822,7 +1853,21 @@ impl MeshUploader {
         if streamed && batch_bytes.get() != 0 {
             self.queue.submit([]);
         }
-        parts.sort_by_key(|p| surface_layer(p.surface));
+        parts.sort_by_key(|p| {
+            let layer = surface_layer(p.surface);
+            if layer == 0 {
+                let surface_order = match p.surface {
+                    Some(WorldSurface::Solid) => 0u8,
+                    Some(WorldSurface::Cutout) => 1,
+                    Some(WorldSurface::Cable) => 2,
+                    _ => 3,
+                };
+                (layer, surface_order, u8::from(p.layered_terrain), p.page, p.material)
+            } else {
+                // Preserve authored overlay/decal/translucent draw order.
+                (layer, 0, 0, 0, 0)
+            }
+        });
         let plain = self.tint(CLAY, None);
         Mesh {
             vertices, ibuf, instance_buffer, parts,
@@ -1834,6 +1879,7 @@ impl MeshUploader {
             sphere: m.sphere,
             visibility_bounds: world.and_then(|world| world.visibility_bounds),
             cast_shadows: world.is_none_or(|world| world.cast_shadows),
+            clip_loaded_tiles: world.is_some_and(|world| world.clip_loaded_tiles),
         }
     }
 
@@ -1981,7 +2027,8 @@ impl Gpu {
             depth_stencil: Some(wgpu::DepthStencilState {
                 format: DEPTH, depth_write_enabled: Some(true),
                 depth_compare: Some(wgpu::CompareFunction::LessEqual),
-                stencil: Default::default(), bias: Default::default(),
+                stencil: Default::default(),
+                bias: wgpu::DepthBiasState { constant: 2, slope_scale: 2.2, clamp: 0.0 },
             }),
             multisample: Default::default(), multiview_mask: None, cache: None,
         });
@@ -2017,7 +2064,8 @@ impl Gpu {
             depth_stencil: Some(wgpu::DepthStencilState {
                 format: DEPTH, depth_write_enabled: Some(true),
                 depth_compare: Some(wgpu::CompareFunction::LessEqual),
-                stencil: Default::default(), bias: Default::default(),
+                stencil: Default::default(),
+                bias: wgpu::DepthBiasState { constant: 2, slope_scale: 2.2, clamp: 0.0 },
             }),
             multisample: Default::default(), multiview_mask: None, cache: None,
         });
@@ -2152,7 +2200,7 @@ impl Gpu {
             primitive: Default::default(),
             depth_stencil: Some(wgpu::DepthStencilState {
                 format: DEPTH, depth_write_enabled: Some(false),
-                depth_compare: Some(wgpu::CompareFunction::Always),
+                depth_compare: Some(wgpu::CompareFunction::Equal),
                 stencil: Default::default(), bias: Default::default(),
             }),
             multisample: wgpu::MultisampleState { count: SAMPLES, ..Default::default() },
@@ -2281,6 +2329,17 @@ impl Gpu {
             layout: &global_layout,
             entries: &[wgpu::BindGroupEntry { binding: 0, resource: uniform.as_entire_binding() }],
         });
+        let horizon_uniform = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("horizon uniforms"),
+            size: std::mem::size_of::<Uniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let horizon_globals = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &global_layout,
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: horizon_uniform.as_entire_binding() }],
+        });
         let sun_uniforms: [wgpu::Buffer; 3] = std::array::from_fn(|_| {
             device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("sun cascade uniforms"),
@@ -2325,7 +2384,7 @@ impl Gpu {
             overlay_pipeline, ground_decal_pipeline, translucent_pipeline, coverage_pipeline, line_pipeline, sky_pipeline, water_pipeline,
             bloom_extract_pipeline, bloom_blur_pipeline, post_pipeline, post_layout, post_sampler,
             sun_pipeline, sun_cutout_pipeline, sun_depth_layers, sun_map, sun_uniforms, sun_globals, sun_cached_clip: [None; 3], lines: None,
-            uniform, globals, uploader, target: None, mesh: None, tiles: Default::default(),
+            uniform, globals, horizon_uniform, horizon_globals, uploader, target: None, mesh: None, tiles: Default::default(),
         })
     }
 
@@ -2446,6 +2505,7 @@ impl Gpu {
         pass.set_index_buffer(mesh.ibuf.slice(..), wgpu::IndexFormat::Uint32);
         pass.set_vertex_buffer(1, mesh.instance_buffer.slice(..));
         let mut current_surface = (None, false);
+        let mut current_look: *const wgpu::BindGroup = std::ptr::null();
         pass.set_pipeline(&self.pipeline);
         for part in &mesh.parts[start..end] {
             if let (Some(eye), Some((point, reach))) = (eye, part.visibility)
@@ -2482,9 +2542,13 @@ impl Gpu {
                 (Shading::Textured, None) if part.material >= WORLD_BUILDING_MATERIAL => &part.tint,
                 (Shading::Textured | Shading::Clay, _) => &mesh.plain,
             };
-            pass.set_bind_group(1, look, &[]);
+            let look_ptr: *const wgpu::BindGroup = look;
+            if look_ptr != current_look {
+                current_look = look_ptr;
+                pass.set_bind_group(1, look, &[]);
+            }
             pass.draw_indexed(part.start..part.start + part.count, -(mesh.vertices[page].0 as i32), part.instances.clone());
-    }
+        }
     }
 
     fn draw_sun_depth_cascade(&self, enc: &mut wgpu::CommandEncoder, cascade: usize, clip: Mat4, main: Option<&Mesh>) {
@@ -2499,6 +2563,7 @@ impl Gpu {
             ..Default::default()
         });
         let mut cutout_mode = false;
+        let mut current_cutout_bg: *const wgpu::BindGroup = std::ptr::null();
         pass.set_pipeline(&self.sun_pipeline);
         pass.set_bind_group(0, &self.sun_globals[cascade], &[]);
         let planes = frustum(clip);
@@ -2516,13 +2581,19 @@ impl Gpu {
             pass.set_vertex_buffer(1, mesh.instance_buffer.slice(..));
             let mut page = usize::MAX;
             for part in mesh.parts.iter().take_while(|part| surface_layer(part.surface) == 0) {
+                // Skip distance-culled ground grass scatter from shadow maps.
+                if part.visibility.is_some() {
+                    continue;
+                }
                 let is_cutout = match part.surface {
                     Some(WorldSurface::Solid) => false,
                     Some(WorldSurface::Cutout) if render_cutouts => true,
-                    _ => continue,
+                    // Layer 0 is sorted Solid -> Cutout -> Cable, so once past Solid/Cutout we can stop.
+                    _ => break,
                 };
                 if is_cutout != cutout_mode {
                     cutout_mode = is_cutout;
+                    current_cutout_bg = std::ptr::null();
                     pass.set_pipeline(if cutout_mode { &self.sun_cutout_pipeline } else { &self.sun_pipeline });
                 }
                 if cutout_mode {
@@ -2530,7 +2601,11 @@ impl Gpu {
                         .map(|(bg, _)| bg)
                         .or(part.textured.as_ref())
                         .unwrap_or(&mesh.plain);
-                    pass.set_bind_group(1, bg, &[]);
+                    let bg_ptr: *const wgpu::BindGroup = bg;
+                    if bg_ptr != current_cutout_bg {
+                        current_cutout_bg = bg_ptr;
+                        pass.set_bind_group(1, bg, &[]);
+                    }
                 }
                 if page != part.page {
                     page = part.page;
@@ -2573,20 +2648,21 @@ impl Gpu {
         let fog = if daylight { fog_rgb } else { color };
         let bg = color.map(f64::from);
         let position = Vec3::from(v.fly_eye.unwrap_or_default());
-        let sun_clip: [Mat4; 3] = if daylight {
+        let desired_sun_clip: [Mat4; 3] = if daylight {
             [0usize, 1, 2].map(|cascade| {
                 let range = SUN_RANGES[cascade];
                 let lead = (range * 0.65).min(85.);
                 let center = position - eye_dir.truncate().extend(0.) * lead;
                 let depth_half = (range * 2.).max(140.);
                 let view = glam::camera::rh::view::look_at_mat4(light * depth_half, Vec3::ZERO, Vec3::Z);
-                let snap_texels = match cascade { 0 => 1., 1 => 4., _ => 8. };
+                let snap_texels = match cascade { 0 => 4., 1 => 8., _ => 16. };
                 let texel = (2. * range / SUN_MAP_SIZE as f32) * snap_texels;
                 let projected = view.transform_vector3(center);
+                let z_snap = (texel * 2.).max(0.5);
                 let snapped = Vec3::new(
                     (projected.x / texel).round() * texel,
                     (projected.y / texel).round() * texel,
-                    projected.z,
+                    (projected.z / z_snap).round() * z_snap,
                 );
                 let offset = view.inverse().transform_vector3(snapped);
                 glam::camera::rh::proj::directx::orthographic(-range, range, -range, range, 0., depth_half * 2.)
@@ -2595,6 +2671,31 @@ impl Gpu {
         } else {
             [Mat4::IDENTITY; 3]
         };
+        // Amortize moving shadow-cascade updates: always fill uninitialized cascades immediately,
+        // but refresh at most one already-cached cascade per frame so flight stays smooth.
+        let mut active_sun_clip = desired_sun_clip;
+        let mut cascades_to_render = [false; 3];
+        if daylight {
+            let mut updated_cached = false;
+            for cascade in 0..3 {
+                match self.sun_cached_clip[cascade] {
+                    None => {
+                        cascades_to_render[cascade] = true;
+                    }
+                    Some(prev) if prev != desired_sun_clip[cascade] => {
+                        if !updated_cached {
+                            cascades_to_render[cascade] = true;
+                            updated_cached = true;
+                        } else {
+                            active_sun_clip[cascade] = prev;
+                        }
+                    }
+                    Some(prev) => {
+                        active_sun_clip[cascade] = prev;
+                    }
+                }
+            }
+        }
         let fog_far = if v.far_horizon { 11_000.0 } else { 378.0 };
         let tile_cull = if v.far_horizon { 14_000.0 } else { 378.0 };
         let u = Uniforms {
@@ -2606,13 +2707,17 @@ impl Gpu {
             camera_position: position.extend(h as f32).to_array(),
             sun_color: Vec3::from(sun_rgb).extend(fog_far).to_array(),
             sky_zenith: Vec3::from(zenith_rgb).extend(exposure).to_array(),
-            sun_clip: sun_clip.map(|m| m.to_cols_array_2d()),
+            sun_clip: active_sun_clip.map(|m| m.to_cols_array_2d()),
             sun_params: [0., w as f32, v.time_of_day as f32, 1. / SUN_MAP_SIZE as f32],
             env_params: [v.weather as f32, 0.0, f32::from(v.water), 0.0],
             local_lights: v.local_lights,
             local_light_colors: v.local_light_colors,
+            horizon_clip: [0, 0, 128, 0],
         };
         self.queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&u));
+        let mut hu = u;
+        hu.horizon_clip = v.horizon_tile_mask;
+        self.queue.write_buffer(&self.horizon_uniform, 0, bytemuck::bytes_of(&hu));
         let mut enc = self.device.create_command_encoder(&Default::default());
         // Reject tiles outside the view or entirely behind the distance fog.
         let planes = frustum(cam);
@@ -2625,8 +2730,9 @@ impl Gpu {
             box_in_frustum(&planes, lo, hi)
         }).collect();
         if daylight {
-            for (cascade, &clip) in sun_clip.iter().enumerate() {
-                if self.sun_cached_clip[cascade] != Some(clip) {
+            for cascade in 0..3 {
+                if cascades_to_render[cascade] {
+                    let clip = active_sun_clip[cascade];
                     let mut cu = u;
                     cu.mvp = clip.to_cols_array_2d();
                     self.queue.write_buffer(&self.sun_uniforms[cascade], 0, bytemuck::bytes_of(&cu));
@@ -2654,18 +2760,35 @@ impl Gpu {
                 }),
                 ..Default::default()
             });
-            if daylight {
-                pass.set_pipeline(&self.sky_pipeline);
-                pass.set_bind_group(0, &self.globals, &[]);
-                pass.draw(0..3, 0..1);
-            }
             pass.set_pipeline(&self.pipeline);
             pass.set_bind_group(0, &self.globals, &[]);
             pass.set_bind_group(2, &self.sun_map, &[]);
+            let mut using_horizon_globals = false;
             for layer in 0..=2 {
                 for mesh in main.into_iter().chain(visible.iter().copied()) {
+                    if mesh.clip_loaded_tiles != using_horizon_globals {
+                        using_horizon_globals = mesh.clip_loaded_tiles;
+                        pass.set_bind_group(
+                            0,
+                            if using_horizon_globals { &self.horizon_globals } else { &self.globals },
+                            &[],
+                        );
+                    }
                     self.draw_mesh(&mut pass, mesh, v, layer);
                 }
+                // Draw volumetric sky after opaque layer 0 with depth Equal (0.0) so hardware
+                // Early-Z skips every pixel occluded by buildings, roads, and terrain.
+                if layer == 0 && daylight {
+                    pass.set_pipeline(&self.sky_pipeline);
+                    pass.set_bind_group(0, &self.globals, &[]);
+                    pass.draw(0..3, 0..1);
+                    using_horizon_globals = false;
+                    pass.set_pipeline(&self.pipeline);
+                    pass.set_bind_group(2, &self.sun_map, &[]);
+                }
+            }
+            if using_horizon_globals {
+                pass.set_bind_group(0, &self.globals, &[]);
             }
             if daylight && v.water {
                 pass.set_pipeline(&self.water_pipeline);
@@ -3118,6 +3241,7 @@ mod tests {
                 bounds: (Vec3::ZERO, 2.),
                 visibility_bounds: None,
                 cast_shadows: true,
+                clip_loaded_tiles: false,
             },
         });
         viewer.view(View {
@@ -3176,6 +3300,7 @@ mod tests {
                     bounds: (Vec3::ZERO, 2.),
                     visibility_bounds: None,
                     cast_shadows: true,
+                clip_loaded_tiles: false,
                 },
             });
             viewer.view(View {
@@ -3238,6 +3363,7 @@ mod tests {
                 bounds: (Vec3::ZERO, 2.),
                 visibility_bounds: None,
                 cast_shadows: true,
+                clip_loaded_tiles: false,
             },
         });
         let mut frames = Vec::new();
@@ -3301,6 +3427,7 @@ mod tests {
                 bounds: (Vec3::ZERO, 4.),
                 visibility_bounds: None,
                 cast_shadows: true,
+                clip_loaded_tiles: false,
             },
         });
         let capture = |viewer: &mut Viewer, view: View| -> Option<Vec<u8>> {
