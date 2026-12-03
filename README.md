@@ -12,41 +12,38 @@
 
 # Chomp — RPF9 archive and asset viewer
 
-Chomp is an open-source Windows desktop tool for browsing local RPF9 archives, previewing 3D models and game assets, and exporting supported content as GLB (glTF), DDS, PNG, WAV, or Ogg Opus. It is written in Rust with a [GPUI](https://www.gpui.rs/) interface.
+Chomp is an open-source Windows desktop tool for browsing local RPF9 archives, previewing 3D models and game assets, and exporting supported content as GLB (glTF), DDS, PNG, WAV, Ogg Opus, or MP4. It is written in Rust with a [wgpui](https://github.com/ks-kelleher/wgpui) interface.
 
 > Chomp is an independent project and is not affiliated with or endorsed by Rockstar Games or Take-Two.
 
-# Interface
+## Interface
 
-World map
-
-<table>
-  <tr>
-    <td width="56%" align="center"><img src="docs/world-map-3d.png" alt="Chomp mockup of 3D exploration over a fictional waterfront, with a minimap and coordinates"><br><sub>3D exploration</sub></td>
-    <td width="44%" align="center"><img src="docs/world-map.png" alt="Chomp mockup of the same waterfront in the tilted cartographic view"><br><sub>Interactive map</sub></td>
-  </tr>
-</table>
-
-
-File Explorer 
+### World Map
 
 <p align="center">
-  <img src="docs/screenshot.png" alt="Interface mockup: Chomp asset browser with archive tree, a grid of texture thumbnails and the texture viewer">
+  <img src="docs/world-map.gif" alt="Chomp mockup showing 3D flight, map options, placement inspection, and fast travel from the interactive 2D map">
 </p>
 
-Animations
+### File Explorer
+
+<p align="center">
+  <img src="docs/file-explorer.gif" alt="Chomp mockup showing asset search, type and format filters, and playback in the video and audio players">
+</p>
+
+### Animations
 
 <p align="center">
   <img src="docs/animation-preview.gif" alt="Interface mockup: selecting clips, playback controls and turning the 3D view">
 </p>
 
-Preview 3D Models
+### 3D Model Export
+
 <p align="center">
   <img src="docs/model-export.gif" alt="Interface mockup: rotating a sample rover, choosing GLB model from the Export menu, and saving the file">
 </p>
 
 <p align="center">
-  <sub>Interface mockups with original sample content.</sub>
+  <sub>Interface mockups with fictional sample content. City models by <a href="https://greanapple.itch.io/downtown-city-kit">Greanapple Games</a>, terrain texture from <a href="https://polyhaven.com/a/leafy_grass">Poly Haven</a>, and <a href="https://tevy.dev/models/casual-walker">Casual Walker</a> by tevy.</sub>
 </p>
 
 ## Features
@@ -57,10 +54,12 @@ Preview 3D Models
 - **Texture viewer and export:** inspect RGBA, RGB, or individual channels, preview two-channel normal maps with reconstructed blue, and browse array layers and cubemap faces. Export the current view as PNG or save supported textures as DDS with their mipmaps and layers. Export entire dictionaries as PNG or DDS. Volume textures are currently unsupported.
 - **Audio player and export:** browse and play supported sounds in AWC banks, including multitrack playback. Export individual sounds or whole banks as WAV or Ogg Opus where supported, or save all tracks of a multitrack sound as channels in one WAV.
 - **Video player:** watch Bink 2 videos with optional subtitles in the languages available for the clip. MP4 export requires FFmpeg on the system PATH.
-- **World map (experimental):** explore supported regions in a streamed 3D viewer or use the interactive map to find destinations and travel. The minimap and close-up map redraw nearby cartographic meshes for sharper detail.
+- **World map (experimental):** explore supported regions and interiors as terrain and objects stream in. Select an object to see its coordinates and placement source. Open the 2D map with **M**, pan and zoom, then right-click a destination to travel. The minimap shows coordinates and heading.
+- **Map graphics:** choose Native, 720p, 1080p, 1440p, or 4K render resolution and switch between TAA, 4× MSAA, and no anti-aliasing. The map panel also controls time of day, sky presets, water, shadows, ambient occlusion, clouds, and VSync.
 - **Other previews:** inspect heightmaps, PSO metadata, text, and hexadecimal data.
 - **Animation preview (experimental):** inspect animation dictionaries and play compatible human animations with a reference skeleton and model assembled from the game installation. Playback starts automatically; transport controls and manual resource selection are available. Compatibility varies by animation and game build.
 - **Thumbnails:** on-demand video and texture thumbnails for visible results, with adjustable sizes.
+- **Floating previews:** move the asset viewer to a floating panel or open a model texture alongside the 3D preview.
 - **File relations:** inspect references to and from assets using hashes found in metadata.
 - **Texture mod workflow (experimental):** preview texture replacements on supported models and build replacement patches and a specification file. Loading these patches in-game requires a compatible external workflow.
 - **Usability:** background indexing with cancellation, editable search with selection, copy and paste, resizable media lists, keyboard shortcuts, and English and Portuguese interface text.
@@ -88,13 +87,13 @@ Chomp releases include the tool. Supply your own authorized game files separatel
 
 ## Building
 
-Install a current stable Rust toolchain on Windows. To build the compact distribution executable:
+Install a current stable Rust toolchain on Windows. To build the optimized distribution executable:
 
 ```powershell
 cargo build --locked -p chomp-gui --profile dist
 ```
 
-The executable is `target\dist\chomp.exe`. The `dist` profile strips symbols and optimizes for size. Run the tests with:
+The executable is `target\dist\chomp.exe`. The `dist` profile strips symbols and enables release optimizations. Run the tests with:
 
 ```powershell
 cargo test --workspace --locked
