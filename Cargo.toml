@@ -11,7 +11,7 @@ license = "MIT OR Apache-2.0"
 repository = "https://github.com/dhannyell/chomp"
 
 [workspace.dependencies]
-gpui = "0.2.2"
+gpui = { package = "wgpui", git = "https://github.com/ks-kelleher/wgpui", rev = "f7247d31a675be5faf0a988c19ee04dbf006cf75" }
 
 [profile.release]
 debug = "line-tables-only"
@@ -31,6 +31,6 @@ opt-level = 2
 inherits = "release"
 debug = false
 strip = "symbols"
-opt-level = "z"
+opt-level = 3
 lto = "thin"
 codegen-units = 1

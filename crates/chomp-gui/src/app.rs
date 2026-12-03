@@ -290,6 +290,7 @@ pub struct Chomp {
     map_shadows: u8,
     map_gtao: bool,
     map_clouds: bool,
+    map_vsync: bool,
     map_show_interiors: bool,
     model_fidelity: settings::Fidelity,
     world: Option<world_ui::WorldView>,
@@ -340,8 +341,9 @@ pub struct Chomp {
 
 impl Chomp {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        crate::win_chrome::install_frameless(window);
         let list_focus = cx.focus_handle();
-        window.focus(&list_focus);
+        window.focus(&list_focus, cx);
         // The folder the user chose last time (CHOMP_GAME overrides it, for development).
         let start = std::env::var_os("CHOMP_GAME").map(std::path::PathBuf::from).or_else(settings::game_dir);
         let mut me = Self {
@@ -410,6 +412,7 @@ impl Chomp {
             map_shadows: settings::u8_opt("map_shadows", 2, 2),
             map_gtao: settings::bool_opt("map_gtao", true),
             map_clouds: settings::bool_opt("map_clouds", true),
+            map_vsync: settings::bool_opt("map_vsync", false),
             map_show_interiors: false,
             model_fidelity: settings::fidelity("model_fidelity"),
             world_catalog: None,
@@ -1831,6 +1834,7 @@ impl Render for Chomp {
         let t = cx.theme().clone();
         let l = self.layout(window);
         self.ensure_preview(cx);
+        self.prepare_world_surface(window, cx);
         for img in self.stale.drain(..) {
             let _ = window.drop_image(img);
         }
@@ -1929,9 +1933,9 @@ impl Render for Chomp {
             .on_action(cx.listener(|this, _: &PageDown, _, cx| this.move_by(15, cx)))
             .on_action(cx.listener(|this, _: &FocusSearch, window, cx| {
                 if !this.assets_ready() { return; }
-                if this.screen != Screen::World || !this.focus_world_search(window) {
+                if this.screen != Screen::World || !this.focus_world_search(window, cx) {
                     this.screen = Screen::Browser;
-                    window.focus(&this.search_focus);
+                    window.focus(&this.search_focus, cx);
                 }
                 cx.notify();
             }))
@@ -1950,7 +1954,7 @@ impl Render for Chomp {
                     return;
                 } else if this.search_focus.is_focused(window) {
                     if this.query.is_empty() {
-                        window.focus(&this.list_focus);
+                        window.focus(&this.list_focus, cx);
                     } else {
                         this.query.clear();
                         this.refilter();
@@ -1966,7 +1970,7 @@ impl Render for Chomp {
                 } else if this.screen == Screen::Home {
                     if this.assets_ready() { this.screen = Screen::Browser; }
                 } else if this.search_focus.is_focused(window) {
-                    window.focus(&this.list_focus);
+                    window.focus(&this.list_focus, cx);
                 } else if let Some(a) = this.current() {
                     let s = trf("Open {}: the viewer comes with the archive reader.", &[&a.name]);
                     this.say(s, cx);
@@ -1996,6 +2000,13 @@ impl Render for Chomp {
 impl Chomp {
     fn titlebar(&self, t: &Theme, l: Layout, window: &Window, cx: &mut Context<Self>) -> Div {
         let focused = self.search_focus.is_focused(window);
+        let drag_mouse_down = |ev: &gpui::MouseDownEvent, window: &mut Window, _cx: &mut App| {
+            if ev.click_count >= 2 {
+                window.zoom_window();
+            } else {
+                crate::win_chrome::start_drag(window);
+            }
+        };
         let win_btn = |id: &'static str, path: &'static str, area: WindowControlArea, hover: gpui::Hsla| {
             div()
                 .id(id)
@@ -2030,11 +2041,18 @@ impl Chomp {
                             .pl(px(14.))
                             .pr(px(16.))
                             .window_control_area(WindowControlArea::Drag)
+                            .on_mouse_down(gpui::MouseButton::Left, drag_mouse_down)
                             .child(img(self.icon.clone()).size(px(24.)))
                             .child(ui::display(t, "Chomp", 20.)),
                     )
                     .children((l.w >= 960. && (self.lib.is_some() || self.indexing.is_none())).then(|| ui::chip(t, &self.lib.as_ref().map_or(tr("No installation").into(), |l| l.install.build.label()), None, None)))
-                    .child(ui::spacer().id("drag-left").h_full().window_control_area(WindowControlArea::Drag)),
+                    .child(
+                        ui::spacer()
+                            .id("drag-left")
+                            .h_full()
+                            .window_control_area(WindowControlArea::Drag)
+                            .on_mouse_down(gpui::MouseButton::Left, drag_mouse_down),
+                    ),
             )
             .children((self.screen == Screen::Browser && self.assets_ready()).then(||
                 div()
@@ -2045,7 +2063,7 @@ impl Chomp {
                     .on_mouse_down(gpui::MouseButton::Left, cx.listener(Self::search_mouse_down))
                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                         this.screen = Screen::Browser;
-                        window.focus(&this.search_focus);
+                        window.focus(&this.search_focus, cx);
                         cx.notify();
                     }))
                     .flex_none()
@@ -2101,10 +2119,29 @@ impl Chomp {
             )
             .child(
                 div().flex().flex_1().min_w_0().h_full().items_center()
-                    .child(ui::spacer().id("drag-right").min_w(px(24.)).h_full().window_control_area(WindowControlArea::Drag))
-                    .child(win_btn("min", "icons/win-min.svg", WindowControlArea::Min, t.bg_raised))
-                    .child(win_btn("max", "icons/win-max.svg", WindowControlArea::Max, t.bg_raised))
-                    .child(win_btn("close", "icons/win-close.svg", WindowControlArea::Close, gpui::rgb(0xc42b1c).into())),
+                    .child(
+                        ui::spacer()
+                            .id("drag-right")
+                            .min_w(px(24.))
+                            .h_full()
+                            .window_control_area(WindowControlArea::Drag)
+                            .on_mouse_down(gpui::MouseButton::Left, drag_mouse_down),
+                    )
+                    .child(
+                        win_btn("min", "icons/win-min.svg", WindowControlArea::Min, t.bg_raised)
+                            .on_click(|_, window, _| window.minimize_window()),
+                    )
+                    .child(
+                        win_btn("max", "icons/win-max.svg", WindowControlArea::Max, t.bg_raised)
+                            .on_click(|_, window, _| window.zoom_window()),
+                    )
+                    .child(
+                        win_btn("close", "icons/win-close.svg", WindowControlArea::Close, gpui::rgb(0xc42b1c).into())
+                            .on_click(|_, window, cx| {
+                                window.remove_window();
+                                cx.quit();
+                            }),
+                    ),
             )
     }
 
@@ -2125,7 +2162,7 @@ impl Chomp {
                 .when(enabled, |d| d.cursor_pointer().hover(|s| s.bg(t.bg_raised)).on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                     if screen == Screen::World {
                         this.open_world(None, cx);
-                        if let Some(w) = &this.world { window.focus(&w.focus); }
+                        if let Some(w) = &this.world { window.focus(&w.focus, cx); }
                         return;
                     }
                     this.screen = screen;
@@ -2485,7 +2522,7 @@ impl Chomp {
                         range.filter_map(|i| rows.get(i).copied()).map(|n| this.tree_row(&t, n, cx)).collect::<Vec<_>>()
                     }),
                 )
-                .track_scroll(self.tree_scroll.clone())
+                .track_scroll(&self.tree_scroll)
                 .flex_1()
                 .px(px(6.)),
             )
@@ -2749,7 +2786,7 @@ impl Chomp {
                                     .collect::<Vec<_>>()
                             }),
                         )
-                        .track_scroll(self.list.clone())
+                        .track_scroll(&self.list)
                         .flex_1()
                         .px(px(12.))
                     } else {
@@ -2765,7 +2802,7 @@ impl Chomp {
                                 range.map(|ix| this.result_row(&t, l, ix, cx)).collect::<Vec<_>>()
                             }),
                         )
-                        .track_scroll(self.list.clone())
+                        .track_scroll(&self.list)
                         .flex_1()
                         .px(px(8.))
                     })
@@ -2932,7 +2969,7 @@ impl Chomp {
             .when(!sel, |d| d.bg(t.bg_surface).hover(|s| s.bg(t.bg_raised)))
             .cursor_pointer()
             .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                window.focus(&this.list_focus);
+                window.focus(&this.list_focus, cx);
                 this.select(ix, cx);
             }))
             .child(div().flex_1().min_h_0().flex().items_center().justify_center().child(
@@ -2997,7 +3034,7 @@ impl Chomp {
             .when(sel, |d| d.bg(t.text))
             .when(!sel, |d| d.hover(|s| s.bg(t.bg_raised)))
             .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                window.focus(&this.list_focus);
+                window.focus(&this.list_focus, cx);
                 this.select(ix, cx);
             }))
             .child(div().w(px(THUMB_SIZES[self.thumb_size(self.list_size)].1)).h(px(THUMB_SIZES[self.thumb_size(self.list_size)].2 - 10.)).flex_none().flex().items_center().justify_center().child(
@@ -3039,7 +3076,7 @@ impl Chomp {
             .border_color(t.border)
             // The player's keys work once the panel is clicked, not the search box's.
             .on_mouse_down(gpui::MouseButton::Left, cx.listener(|this, _: &gpui::MouseDownEvent, window, cx| {
-                window.focus(&this.list_focus);
+                window.focus(&this.list_focus, cx);
                 cx.notify();
             }));
         let Some(a) = self.current() else {
@@ -3628,7 +3665,7 @@ impl Chomp {
                     .collect::<Vec<_>>()
             }),
         )
-        .track_scroll(self.textures_scroll.clone())
+        .track_scroll(&self.textures_scroll)
         .size_full()
         .p(px(4.))
         .pr(px(12.));
@@ -3678,7 +3715,7 @@ impl Chomp {
                                 .collect::<Vec<_>>()
                         })
                         .with_horizontal_sizing_behavior(gpui::ListHorizontalSizingBehavior::Unconstrained)
-                        .track_scroll(self.viewer_scroll.clone())
+                        .track_scroll(&self.viewer_scroll)
                         .size_full()
                         .p(px(8.)),
                     )
@@ -3750,7 +3787,7 @@ impl Chomp {
                     .collect::<Vec<_>>()
             }),
         )
-        .track_scroll(self.viewer_scroll.clone())
+        .track_scroll(&self.viewer_scroll)
         .size_full()
         .p(px(8.));
         let inspector = div()
@@ -5418,7 +5455,7 @@ impl Chomp {
         if window.is_fullscreen() != self.fullscreen {
             window.toggle_fullscreen();
         }
-        window.focus(&self.list_focus);
+        window.focus(&self.list_focus, cx);
         cx.notify();
     }
 
@@ -5713,7 +5750,7 @@ impl Chomp {
                     .collect::<Vec<_>>()
             }),
         )
-        .track_scroll(self.tracks_scroll.clone())
+        .track_scroll(&self.tracks_scroll)
         .size_full()
         .p(px(4.))
         .pr(px(12.));

@@ -153,7 +153,7 @@ impl Chomp {
     /// A press in the box: places the caret, or selects a word or everything.
     pub(super) fn search_mouse_down(&mut self, e: &gpui::MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let was_focused = self.search_focus.is_focused(window);
-        window.focus(&self.search_focus);
+        window.focus(&self.search_focus, cx);
         if let Some(at) = self.search_offset(e.position) {
             match e.click_count {
                 1 => {

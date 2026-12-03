@@ -76,7 +76,7 @@ impl Chomp {
         self.viewer_full = false;
         self.detail_tab = 0;
         self.floating_preview = Some(PreviewBounds::initial(window.viewport_size()));
-        window.focus(&self.list_focus);
+        window.focus(&self.list_focus, cx);
         cx.notify();
     }
 
@@ -193,7 +193,7 @@ impl Chomp {
                         ui::button(t, "close-floating-texture", tr("Close"), Variant::Secondary)
                             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                                 this.close_texture_inspection();
-                                window.focus(&this.list_focus);
+                                window.focus(&this.list_focus, cx);
                                 cx.notify();
                             })),
                     ),
@@ -302,8 +302,8 @@ impl Chomp {
                 .border_color(t.border)
                 .on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(|this, _: &MouseDownEvent, window, _| {
-                        window.focus(&this.list_focus);
+                    cx.listener(|this, _: &MouseDownEvent, window, cx| {
+                        window.focus(&this.list_focus, cx);
                     }),
                 )
                 .on_mouse_move(

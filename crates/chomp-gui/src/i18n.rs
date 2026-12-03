@@ -441,6 +441,7 @@ static PT: &[(&str, &str)] = &[
     ("Shadows", "Sombras"),
     ("Ambient occlusion", "Oclusão de ambiente"),
     ("Clouds", "Nuvens"),
+    ("VSync", "VSync"),
     ("Interiors", "Interiores"),
     ("Interior", "Interior"),
     ("Inside", "Dentro"),
@@ -713,6 +714,7 @@ static PT: &[(&str, &str)] = &[
     ("no packets", "sem pacotes"),
     ("{} is not decoded yet", "{} ainda não é decodificado"),
     ("audio format {} not supported", "formato de áudio {} não suportado"),
+    ("{} FPS · {} ms", "{} FPS · {} ms"),
 ];
 
 #[cfg(test)]

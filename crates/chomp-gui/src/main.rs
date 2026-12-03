@@ -16,10 +16,22 @@ mod sound;
 mod theme;
 #[allow(dead_code)]
 mod ui;
+mod win_chrome;
 
 use gpui::{App, Application, Bounds, TitlebarOptions, WindowBounds, WindowOptions, prelude::*, px, size};
 
 fn main() {
+    // Configure wgpui's swapchain present mode from persisted Graphics settings before any threads start
+    // (default: VSync off -> unlocked FPS unless user explicitly overrides via env vars).
+    if std::env::var_os("WGPUI_PRESENT_MODE").is_none()
+        && std::env::var_os("WGPUI_DISABLE_VSYNC").is_none()
+    {
+        let vsync = settings::bool_opt("map_vsync", false);
+        // SAFETY: Called once on the main thread before Application/worker threads are created.
+        unsafe {
+            std::env::set_var("WGPUI_PRESENT_MODE", if vsync { "fifo" } else { "immediate" });
+        }
+    }
     Application::new().with_assets(assets::Assets).run(|cx: &mut App| {
         i18n::set_lang(settings::lang().unwrap_or_else(i18n::Lang::system));
         cx.set_global(theme::Theme::dark());

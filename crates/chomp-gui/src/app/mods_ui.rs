@@ -355,7 +355,7 @@ impl Chomp {
                     .collect::<Vec<_>>()
             }),
         )
-        .track_scroll(self.model_textures_scroll.clone())
+        .track_scroll(&self.model_textures_scroll)
         .size_full()
         .p(px(4.))
         .pr(px(12.));
