@@ -14,12 +14,14 @@
 //! - entities (by id, the joaat of names such as `lucia`): peds, props,
 //!   cameras, audio… Models are hash64 of their entry names.
 //! - sections (by id), each a list of events; an event may group more
-//!   events. An event names the entity it acts on, when it starts (seconds)
-//!   and the clips it plays: a clip is the joaat of its dictionary's name
-//!   and the joaat of the clip's name in it (`cin@air_cater_ext_p1a1_t05` /
-//!   `rs_camera_8`). How long an event lasts is not known yet: the clip's
-//!   own length, most likely. Cameras are entities named like their clip.
-//! - playback lists: the order the sections play in.
+//!   events. An event names the entity it acts on, when it starts and ends
+//!   (seconds into its section; a grouped event's times count from its
+//!   group's start) and the clips it plays from which point: a clip is the
+//!   joaat of its dictionary's name and the joaat of the clip's name in it
+//!   (`cin@air_cater_ext_p1a1_t05` / `rs_camera_8`). Cameras are entities
+//!   named like their clip. A section may instead list other sections,
+//!   which then play together.
+//! - playback lists: the sections that play one after the other.
 //! - the scene's origin (a 4×4 matrix) and, for a scene made of scenes, the
 //!   joaat of the animscenes it plays.
 
@@ -46,7 +48,13 @@ const PLAYBACK_LISTS: u32 = 0xa60b_9780;
 const GROUP: u32 = 0x8809_5688;
 /// An entity reference: a structure whose one field is the entity's id.
 const ENTITY_ID: u32 = 0xc3c9_224b;
-const START: u32 = 0x2b30_c60b;
+/// When an event starts and ends; a missing start is 0.
+const START: u32 = 0x929d_b78d;
+const END: u32 = 0x2b30_c60b;
+/// Where in its clips an event starts playing, in seconds.
+const CLIP_OFFSET: u32 = 0x6b2e_466b;
+/// A section's sections, which play together.
+const CHILDREN: u32 = 0x379a_4935;
 /// A clip: its dictionary's and its own joaat.
 const CLIP_DICTIONARY: u32 = 0x25de_16df;
 const CLIP_NAME: u32 = 0x24fc_8f24;
@@ -85,6 +93,8 @@ pub struct Section {
     pub id: u32,
     pub kind: u32,
     pub events: Vec<Event>,
+    /// The ids of the sections it plays together, for a section made of them.
+    pub children: Vec<u32>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -93,8 +103,11 @@ pub struct Event {
     pub kind: u32,
     /// The id of the entity it acts on.
     pub entity: Option<u32>,
-    /// Seconds.
+    /// Seconds into the section.
     pub start: f32,
+    pub end: f32,
+    /// Seconds into the clips where it starts playing them.
+    pub clip_offset: f32,
     /// The clips it plays, in field order.
     pub clips: Vec<Clip>,
     /// The events it groups.
@@ -116,6 +129,30 @@ pub struct PlaybackList {
     pub sections: Vec<u32>,
 }
 
+/// A clip an entity plays over a stretch of the scene.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Cue {
+    pub entity: u32,
+    /// Scene seconds.
+    pub start: f32,
+    pub end: f32,
+    pub clip: Clip,
+    /// Seconds into the clip at `start`.
+    pub offset: f32,
+}
+
+impl Cue {
+    /// Seconds into the clip at scene time `t`, while the cue plays.
+    pub fn clip_time(&self, t: f32) -> Option<f32> {
+        (self.start <= t && t < self.end).then(|| self.offset + t - self.start)
+    }
+}
+
+/// Entity kinds (class name hashes).
+pub const PED: u32 = 0x64d9_7283;
+pub const CAMERA: u32 = 0x5287_c842;
+pub const PROP: u32 = 0x44de_e094;
+
 /// Reads a decoded animscene; `None` when it is not one.
 pub fn parse(data: &[u8]) -> Option<Scene> {
     let doc = Document::resident_all(data)?;
@@ -132,7 +169,14 @@ pub fn parse(data: &[u8]) -> Option<Scene> {
             .get(SECTIONS)
             .map_or(&[][..], Value::map)
             .iter()
-            .filter_map(|(k, v)| Some(Section { id: k.int()? as u32, kind: v.type_name()?, events: events(v, 0) }))
+            .filter_map(|(k, v)| {
+                Some(Section {
+                    id: k.int()? as u32,
+                    kind: v.type_name()?,
+                    events: events(v, 0., 0),
+                    children: v.get(CHILDREN).map_or(&[][..], Value::list).iter().filter_map(|c| c.int().map(|c| c as u32)).collect(),
+                })
+            })
             .collect(),
         playback_lists: root
             .get(PLAYBACK_LISTS)
@@ -153,17 +197,19 @@ fn entity(id: u32, v: &Value) -> Option<Entity> {
     })
 }
 
-/// The events of a section or group: a structure holding a list of them.
-fn events(holder: &Value, depth: usize) -> Vec<Event> {
+/// The events of a section or group (a structure holding a list of them),
+/// their times counted from `base`.
+fn events(holder: &Value, base: f32, depth: usize) -> Vec<Event> {
     if depth > 16 {
         return Vec::new();
     }
     let list = holder.get(EVENTS).map(|e| e.get(EVENTS).unwrap_or(e));
-    list.map_or(&[][..], Value::list).iter().filter_map(|e| event(e, depth)).collect()
+    list.map_or(&[][..], Value::list).iter().filter_map(|e| event(e, base, depth)).collect()
 }
 
-fn event(v: &Value, depth: usize) -> Option<Event> {
+fn event(v: &Value, base: f32, depth: usize) -> Option<Event> {
     let Value::Struct(kind, fields) = v else { return None };
+    let start = base + v.get(START).and_then(Value::f32).unwrap_or(0.);
     let mut clips = Vec::new();
     for (_, f) in fields {
         collect_clips(f, &mut clips, 0);
@@ -171,9 +217,11 @@ fn event(v: &Value, depth: usize) -> Option<Event> {
     Some(Event {
         kind: *kind,
         entity: v.get(ENTITY).and_then(|e| e.get(ENTITY_ID)).and_then(Value::int).map(|i| i as u32).filter(|&i| i != 0),
-        start: v.get(START).and_then(Value::f32).unwrap_or(0.),
+        start,
+        end: base + v.get(END).and_then(Value::f32).unwrap_or(0.),
+        clip_offset: v.get(CLIP_OFFSET).and_then(Value::f32).unwrap_or(0.),
         clips,
-        children: v.get(GROUP).map(|g| events(g, depth + 1)).unwrap_or_default(),
+        children: v.get(GROUP).map(|g| events(g, start, depth + 1)).unwrap_or_default(),
     })
 }
 
@@ -226,9 +274,70 @@ impl Scene {
         self.all_events().into_iter().flat_map(|(_, e)| e.clips.iter().copied()).filter(|c| seen.insert(*c)).collect()
     }
 
-    /// When the last event starts, in seconds.
-    pub fn last_start(&self) -> f32 {
-        self.all_events().iter().map(|(_, e)| e.start).fold(0., f32::max)
+    /// The section with this id.
+    pub fn section(&self, id: u32) -> Option<&Section> {
+        self.sections.iter().find(|s| s.id == id)
+    }
+
+    /// How long a section plays: until its last event, or its sections' last.
+    pub fn section_length(&self, id: u32) -> f32 {
+        self.played(id).iter().flat_map(|s| s.events.iter()).map(|e| e.end.max(e.start)).fold(0., f32::max)
+    }
+
+    /// The sections that play for a section: itself, and those it lists.
+    pub fn played(&self, id: u32) -> Vec<&Section> {
+        let Some(s) = self.section(id) else { return Vec::new() };
+        std::iter::once(s).chain(s.children.iter().filter_map(|&c| self.section(c)).filter(|c| c.id != id)).collect()
+    }
+
+    /// The sections played one after the other, with when each starts: the
+    /// first playback list, or every section that no other lists.
+    pub fn sequence(&self) -> Vec<(u32, f32)> {
+        let order: Vec<u32> = match self.playback_lists.first() {
+            Some(p) => p.sections.clone(),
+            None => {
+                let listed: std::collections::HashSet<u32> = self.sections.iter().flat_map(|s| s.children.iter().copied()).collect();
+                self.sections.iter().map(|s| s.id).filter(|id| !listed.contains(id)).collect()
+            }
+        };
+        let mut at = 0.;
+        order
+            .into_iter()
+            .map(|id| {
+                let start = at;
+                at += self.section_length(id);
+                (id, start)
+            })
+            .collect()
+    }
+
+    /// Every clip the scene plays, at scene times, in playing order.
+    pub fn cues(&self) -> Vec<Cue> {
+        let mut out = Vec::new();
+        for (id, at) in self.sequence() {
+            for section in self.played(id) {
+                fn push(e: &Event, at: f32, out: &mut Vec<Cue>) {
+                    if let (Some(entity), Some(&clip)) = (e.entity, e.clips.first()) {
+                        if e.end > e.start {
+                            out.push(Cue { entity, start: at + e.start, end: at + e.end, clip, offset: e.clip_offset });
+                        }
+                    }
+                    for c in &e.children {
+                        push(c, at, out);
+                    }
+                }
+                for e in &section.events {
+                    push(e, at, &mut out);
+                }
+            }
+        }
+        out.sort_by(|a, b| a.start.total_cmp(&b.start));
+        out
+    }
+
+    /// How long the scene plays, in seconds.
+    pub fn length(&self) -> f32 {
+        self.sequence().last().map_or(0., |&(id, start)| start + self.section_length(id))
     }
 }
 
@@ -255,6 +364,6 @@ mod tests {
         let b = std::fs::read(std::env::var("CHOMP_ANIMSCENE").expect("CHOMP_ANIMSCENE")).unwrap();
         let s = parse(&b).expect("animscene");
         assert!(!s.entities.is_empty() && !s.sections.is_empty());
-        println!("{} entities, {} sections, {} events, {} clips, {:.1} s", s.entities.len(), s.sections.len(), s.all_events().len(), s.clips().len(), s.last_start());
+        println!("{} entities, {} sections, {} events, {} clips, {:.1} s", s.entities.len(), s.sections.len(), s.all_events().len(), s.clips().len(), s.length());
     }
 }

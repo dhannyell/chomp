@@ -24,7 +24,7 @@ fn main() {
         let raw = chomp_vfs::read_stored(&ix.root.join(&ix.files[i.file as usize]), i.offset, i.stored).unwrap();
         let d = chomp_vfs::decode(&raw, i.size).unwrap();
         let Some(s) = chomp_vfs::animscene::parse(&d) else { println!("== {}: not read", i.name); continue };
-        println!("== {} · {} entities · {} sections · {} events · {} clips · last start {:.1} s", i.name, s.entities.len(), s.sections.len(), s.all_events().len(), s.clips().len(), s.last_start());
+        println!("== {} · {} entities · {} sections · {} events · {} clips · {:.1} s", i.name, s.entities.len(), s.sections.len(), s.all_events().len(), s.clips().len(), s.length());
         if !s.scenes.is_empty() {
             println!("  plays scenes: {}", s.scenes.iter().map(|&h| name(h as u64)).collect::<Vec<_>>().join(", "));
         }
@@ -38,8 +38,9 @@ fn main() {
         events.sort_by(|a, b| a.1.start.total_cmp(&b.1.start));
         for (sec, e) in events.iter().filter(|(_, e)| !e.clips.is_empty()).take(25) {
             println!(
-                "  {:7.2}s  section {sec:08x}  {:<20} kind {:08x}  {}",
+                "  {:7.2}–{:<7.2} section {sec:08x}  {:<20} kind {:08x}  {}",
                 e.start,
+                e.end,
                 e.entity.map(|x| name(x as u64)).unwrap_or_default(),
                 e.kind,
                 e.clips.iter().map(|c| format!("{}/{:08x}", name(c.dictionary as u64), c.name)).collect::<Vec<_>>().join(", ")

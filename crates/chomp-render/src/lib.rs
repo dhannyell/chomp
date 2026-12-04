@@ -239,6 +239,12 @@ pub struct View {
     pub local_light_colors: [[f32; 4]; 4],
     /// World-space eye for free flight. None uses the orbit camera.
     pub fly_eye: Option<[f32; 3]>,
+    /// Vertical field of view in radians; 0 is the usual 40°.
+    pub fov: f32,
+    /// A model seen from this place, facing along -(yaw, pitch) like free
+    /// flight but with the model views' depth: a cutscene's camera. Ignored
+    /// in free flight.
+    pub look_from: Option<[f32; 3]>,
     /// 5x5 occupancy mask of loaded world tiles `[center_tx, center_ty, tile_side, mask_bits]`
     /// used to discard overlapping low-detail horizon fragments.
     pub horizon_tile_mask: [i32; 4],
@@ -269,6 +275,8 @@ impl Default for View {
             local_lights: [[0.; 4]; 4],
             local_light_colors: [[0.; 4]; 4],
             fly_eye: None,
+            fov: 0.,
+            look_from: None,
             horizon_tile_mask: [0, 0, 128, 0],
         }
     }
@@ -3931,7 +3939,7 @@ impl Gpu {
         let u = Uniforms {
             mvp: render_cam.to_cols_array_2d(),
             inv_mvp: render_cam.inverse().to_cols_array_2d(),
-            light: light.extend((CAMERA_FOV * 0.5).tan()).to_array(),
+            light: light.extend((field_of_view(&v) * 0.5).tan()).to_array(),
             eye: eye_dir.extend(f32::from(daylight)).to_array(),
             fog_color: Vec3::from(fog).extend(f32::from(main.is_none())).to_array(),
             camera_position: position.extend(h as f32).to_array(),
@@ -4499,8 +4507,12 @@ fn halton(mut index: u32, base: u32) -> f32 {
 
 const CAMERA_FOV: f32 = 40f32.to_radians();
 
+fn field_of_view(v: &View) -> f32 {
+    if v.fov > 0. { v.fov.clamp(1f32.to_radians(), 170f32.to_radians()) } else { CAMERA_FOV }
+}
+
 fn camera((center, radius): (Vec3, f32), v: &View) -> (Mat4, Vec3, Vec3) {
-    let fov = CAMERA_FOV;
+    let fov = field_of_view(v);
     let dist = radius / (fov / 2.).sin() * v.zoom.max(0.01);
     let dir = Vec3::new(v.pitch.cos() * v.yaw.cos(), v.pitch.cos() * v.yaw.sin(), v.pitch.sin());
     let right = Vec3::Z.cross(dir).try_normalize().unwrap_or(Vec3::X);
@@ -4510,6 +4522,9 @@ fn camera((center, radius): (Vec3, f32), v: &View) -> (Mat4, Vec3, Vec3) {
         let eye = Vec3::from(eye);
         let far_cap = if v.far_horizon { 16_000. } else { 500. };
         (eye, eye - dir, 0.15, (eye.distance(center) + radius * 2.).max(far_cap))
+    } else if let Some(eye) = v.look_from {
+        let eye = Vec3::from(eye);
+        (eye, eye - dir, 0.05, (eye.distance(center) + radius * 2.).max(200.))
     } else {
         (target + dir * dist, target, (dist - radius * 1.5).max(radius * 0.002), dist + radius * 1.5)
     };

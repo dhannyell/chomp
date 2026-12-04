@@ -129,6 +129,54 @@ pub struct Segment {
     pub rate: f32,
 }
 
+impl Clip {
+    /// The animation and the seconds into it that the clip plays at `t`
+    /// seconds; past the end, the last segment's last moment.
+    pub fn at(&self, t: f32) -> Option<(u32, f32)> {
+        let mut left = t.max(0.);
+        for (i, s) in self.segments.iter().enumerate() {
+            let rate = if s.rate > 0. { s.rate } else { 1. };
+            let length = (s.end - s.start).max(0.) / rate;
+            if left < length || i + 1 == self.segments.len() {
+                return Some((s.animation, (s.start + left.min(length) * rate).min(s.end)));
+            }
+            left -= length;
+        }
+        None
+    }
+}
+
+/// Tracks on the root (bone hash 0) that place a ped or a camera in the scene.
+pub mod root {
+    /// A ped's mover: where it stands and which way it faces.
+    pub const MOVER_TRANSLATION: u32 = 0x7e58_c0a0;
+    pub const MOVER_ROTATION: u32 = 0xbd8d_191d;
+    /// A camera's place, rotation and vertical field of view in degrees.
+    pub const CAMERA_TRANSLATION: u32 = 0x6dde_f121;
+    pub const CAMERA_ROTATION: u32 = 0xd9ad_1a74;
+    pub const CAMERA_FOV: u32 = 0x4a5a_04f4;
+
+    /// The value of a root track in a decoded frame.
+    pub fn value(tracks: &[super::Track], frame: &super::decode::Frame, kind: u32) -> Option<[f32; 4]> {
+        let (_, v) = tracks.iter().zip(&frame.values).find(|(t, _)| t.bone == 0 && t.kind == kind)?;
+        let mut out = [0.; 4];
+        for (o, x) in out.iter_mut().zip(v) {
+            *o = (*x)?;
+        }
+        Some(out)
+    }
+    /// Like [`value`], for three components.
+    pub fn vec3(tracks: &[super::Track], frame: &super::decode::Frame, kind: u32) -> Option<[f32; 3]> {
+        let (_, v) = tracks.iter().zip(&frame.values).find(|(t, _)| t.bone == 0 && t.kind == kind)?;
+        Some([v[0]?, v[1]?, v[2]?])
+    }
+    /// Like [`value`], for one component.
+    pub fn scalar(tracks: &[super::Track], frame: &super::decode::Frame, kind: u32) -> Option<f32> {
+        let (_, v) = tracks.iter().zip(&frame.values).find(|(t, _)| t.bone == 0 && t.kind == kind)?;
+        v[0]
+    }
+}
+
 /// Parse a complete decoded clip resource: its resident animations, its
 /// clips and the parts it is split into.
 pub fn dictionary(bytes: &[u8]) -> Result<Dictionary, String> {

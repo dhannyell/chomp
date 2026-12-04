@@ -1300,7 +1300,7 @@ impl Chomp {
             self.start_model(id, lib, cx);
             return;
         }
-        if is_clip(&lib.assets[id as usize]) {
+        if is_clip(&lib.assets[id as usize]) || is_scene(&lib.assets[id as usize]) {
             // After a pause, so that arrowing past clips loads none of them.
             self.start_animation(Duration::from_millis(150), cx);
         } else if is_model(&lib.assets[id as usize]) || (bvh_ui::is_bvh(&lib.assets[id as usize]) && lib.bvh.contains_key(&id)) {
@@ -4167,6 +4167,11 @@ fn is_clip(a: &Asset) -> bool {
     a.format.contains("clip dictionary")
 }
 
+/// An animscene, played as a cutscene.
+fn is_scene(a: &Asset) -> bool {
+    a.format.contains("animscene")
+}
+
 /// An asset's decoded resource.
 fn decoded_resource(lib: &Library, a: &Asset) -> Result<Vec<u8>, String> {
     let raw = chomp_vfs::read_stored(&lib.file_path(a), a.offset, a.stored).map_err(|e| e.to_string())?;
@@ -5196,7 +5201,10 @@ impl Chomp {
                 this.model.as_ref().is_some_and(|m| Rc::ptr_eq(&m.area, &area)).then(|| this.anim_rig.clone())
             }) else { return };
             let source = lib.clone();
-            let loaded = cx.background_executor().spawn(async move { crate::animation_playback::load(&source, id, chosen, cached) }).await;
+            let scene = is_scene(&lib.assets[id as usize]);
+            let loaded = cx.background_executor().spawn(async move {
+                if scene { crate::animation_playback::cutscene::load(source, id, cached) } else { crate::animation_playback::load(&source, id, chosen, cached) }
+            }).await;
             let ok = this.update(cx, |this, cx| {
                 // Kept even if the selection moved on, unless the folder changed.
                 if let Ok((rig, ..)) = &loaded
@@ -5292,6 +5300,14 @@ impl Chomp {
             if let Some(pose) = state.pose.take() {
                 r.pose(m.shown, pose);
                 changed = true;
+            }
+            // A cutscene looks through its own camera.
+            if let Some(shot) = state.camera {
+                let back = -glam::Vec3::from(shot.forward).normalize_or(glam::Vec3::Y);
+                m.view.look_from = Some(shot.eye);
+                m.view.yaw = back.y.atan2(back.x);
+                m.view.pitch = back.z.clamp(-1., 1.).asin();
+                m.view.fov = shot.fov.to_radians();
             }
             if state.error != m.playback_error {
                 m.playback_error = state.error.clone();
