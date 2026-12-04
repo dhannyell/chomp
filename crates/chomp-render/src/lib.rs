@@ -21,6 +21,8 @@ use glam::{Mat4, Vec3, Vec4};
 /// What to draw: triangles over positions, with a normal and a texture
 /// coordinate per position.
 pub struct Model {
+    /// Optional per-vertex sRGB palette colour; missing entries use white.
+    pub tints: Vec<[u8; 4]>,
     pub positions: Vec<[f32; 3]>,
     pub normals: Vec<[f32; 3]>,
     /// Origin at the texture's top left; may be empty.
@@ -610,7 +612,7 @@ fn run(rx: Receiver<Cmd>, shared: Arc<Mutex<Shared>>, target: Option<Box<dyn Sur
                 if let Some(upload) = upload {
                     let uploader = g.uploader.clone();
                     let job = std::thread::spawn(move || uploader.make_mesh(UploadMesh {
-                        positions: &upload.geometry.positions, normals: &upload.normals, uvs: &upload.uvs,
+                        tints: &upload.instances.tints, positions: &upload.geometry.positions, normals: &upload.normals, uvs: &upload.uvs,
                         indices: &upload.geometry.indices, parts: &upload.parts,
                         textures: TextureSource::World(&upload.textures),
                         sphere: upload.instances.bounds,
@@ -631,7 +633,7 @@ fn run(rx: Receiver<Cmd>, shared: Arc<Mutex<Shared>>, target: Option<Box<dyn Sur
         } else if g.mesh.as_ref().is_none_or(|(mid, _)| mid != id) {
             match scene {
                 Scene::Model(m) => g.upload(*id, UploadMesh {
-                    positions: &m.positions, normals: &m.normals, uvs: &m.uvs,
+                    tints: &m.tints, positions: &m.positions, normals: &m.normals, uvs: &m.uvs,
                     indices: &m.indices, parts: &m.parts, textures: TextureSource::Images(&m.textures),
                     sphere: m.sphere(),
                     normal_maps: TextureSource::Images(&m.normal_maps),
@@ -644,7 +646,7 @@ fn run(rx: Receiver<Cmd>, shared: Arc<Mutex<Shared>>, target: Option<Box<dyn Sur
                 Scene::World(pending) => {
                     let Some(w) = pending.take() else { continue };
                     g.upload(*id, UploadMesh {
-                        positions: &w.geometry.positions, normals: &w.normals, uvs: &w.uvs,
+                        tints: &w.instances.tints, positions: &w.geometry.positions, normals: &w.normals, uvs: &w.uvs,
                         indices: &w.geometry.indices, parts: &w.parts, textures: TextureSource::World(&w.textures),
                         sphere: w.instances.bounds,
                         normal_maps: TextureSource::World(&w.normal_maps),
@@ -2055,6 +2057,7 @@ enum TextureSource<'a> {
 }
 
 struct UploadMesh<'a> {
+    tints: &'a [[u8; 4]],
     positions: &'a [[f32; 3]],
     normals: &'a [[f32; 3]],
     uvs: &'a [[f32; 2]],
@@ -2339,7 +2342,7 @@ impl MeshUploader {
                 pos: m.positions[i],
                 normal: m.normals.get(i).copied().unwrap_or([0., 0., 1.]),
                 uv: m.uvs.get(i).copied().unwrap_or_default(),
-                tint: [255; 4],
+                tint: m.tints.get(i).copied().unwrap_or([255; 4]),
             }).collect();
             let vbuf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("vertices"),
@@ -2526,7 +2529,7 @@ impl MeshUploader {
                                 pos: wp.to_array(),
                                 normal: (q * (n * inv_scale)).to_array(),
                                 uv: m.uvs.get(orig_v as usize).copied().unwrap_or_default(),
-                                tint: world.tints.get(orig_v as usize).copied().unwrap_or([255; 4]),
+                                tint: m.tints.get(orig_v as usize).copied().unwrap_or([255; 4]),
                             });
                             if has_terrain {
                                 baked_terrain.push(m.terrain_vertices.get(orig_v as usize).copied().unwrap_or_default());
@@ -2543,7 +2546,7 @@ impl MeshUploader {
                                     pos: wp.to_array(),
                                     normal: (q * (n * inv_scale)).to_array(),
                                     uv: m.uvs.get(orig_v as usize).copied().unwrap_or_default(),
-                                    tint: world.tints.get(orig_v as usize).copied().unwrap_or([255; 4]),
+                                    tint: m.tints.get(orig_v as usize).copied().unwrap_or([255; 4]),
                                 });
                                 if has_terrain {
                                     baked_terrain.push(m.terrain_vertices.get(orig_v as usize).copied().unwrap_or_default());
@@ -2629,7 +2632,7 @@ impl MeshUploader {
                             pos,
                             normal: m.normals.get(orig_v as usize).copied().unwrap_or([0., 0., 1.]),
                             uv: m.uvs.get(orig_v as usize).copied().unwrap_or_default(),
-                            tint: world.tints.get(orig_v as usize).copied().unwrap_or([255; 4]),
+                            tint: m.tints.get(orig_v as usize).copied().unwrap_or([255; 4]),
                         });
                         if has_terrain {
                             uterrain.push(m.terrain_vertices.get(orig_v as usize).copied().unwrap_or_default());
@@ -3493,7 +3496,7 @@ impl Gpu {
             pos: *p,
             normal: pose.normals[i],
             uv: model.uvs.get(i).copied().unwrap_or_default(),
-            tint: [255; 4],
+            tint: model.tints.get(i).copied().unwrap_or([255; 4]),
         }).collect();
         self.queue.write_buffer(&mesh.vertices[0].1, 0, bytemuck::cast_slice(&vertices));
     }
@@ -4861,6 +4864,7 @@ mod tests {
         let mut viewer = Viewer::new();
         let mut render = |normal_maps| {
             let id = viewer.show(Arc::new(Model {
+                tints: Vec::new(),
                 positions: vec![[-1., 0., -1.], [1., 0., -1.], [0., 0., 1.]],
                 normals: vec![[0., -1., 0.]; 3],
                 uvs: vec![[0., 1.], [1., 1.], [0.5, 0.]],
@@ -4898,6 +4902,7 @@ mod tests {
     fn draws_offscreen() {
         let mut v = Viewer::new();
         let id = v.show(Arc::new(Model {
+            tints: Vec::new(),
             positions: vec![[-1., 0., -1.], [1., 0., -1.], [0., 0., 1.]],
             normals: vec![[0., -1., 0.]; 3],
             uvs: Vec::new(),
@@ -4984,6 +4989,7 @@ mod tests {
             clip_loaded_tiles: false,
         };
         let mesh = gpu.uploader.make_mesh(UploadMesh {
+            tints: &instances.tints,
             positions: &[[-1., 0., -1.], [1., 0., -1.], [0., 0., 1.], [-1., 0., -1.], [1., 0., -1.], [0., 0., 1.]],
             normals: &[[0., -1., 0.]; 6],
             uvs: &[[0., 1.], [1., 1.], [0.5, 0.], [0., 1.], [1., 1.], [0.5, 0.]],

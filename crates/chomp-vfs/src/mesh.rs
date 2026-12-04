@@ -289,6 +289,7 @@ impl Mesh {
         }
         keep(&mut self.positions, &used);
         keep(&mut self.normals, &used);
+        keep(&mut self.world_tints, &used);
         keep(&mut self.uvs, &used);
         for s in &mut self.uv_sets {
             keep(s, &used);
@@ -550,7 +551,7 @@ fn drawable_at(r: &Res, at: usize) -> Result<Mesh, String> {
 
 fn drawable_lod(r: &Res, at: usize, lod: usize, map_materials: bool) -> Result<Mesh, String> {
     let models = r.virt(at + lod).and_then(|l| r.list(l)).ok_or("drawable without models")?;
-    let mut mesh = Mesh { materials: materials(r, at, map_materials), ..Default::default() };
+    let mut mesh = Mesh { materials: materials(r, at), ..Default::default() };
     let mut last_err: Option<String> = None;
     for m in models {
         let Some(geoms) = r.list(m + 8) else {
@@ -571,8 +572,42 @@ fn drawable_lod(r: &Res, at: usize, lod: usize, map_materials: bool) -> Result<M
     Ok(mesh)
 }
 
+/// A sampler may point to a reference-only texture header. Its resident header
+/// in the shader group's texture pointer table has the same 64-bit name hash.
+fn palette_row<'a>(r: &Res<'a>, header: usize) -> Option<&'a [u8]> {
+    let width = r.u16(header + 0x38)? as usize;
+    if width == 0 || width > 8208 || r.u16(header + 0x3a)? != 1
+        || !matches!(r.b.get(header + 0x3f), Some(28 | 29))
+    {
+        return None;
+    }
+    let bytes = r.phys(header + 0x18).or_else(|| r.virt(header + 0x18))?;
+    let power = 1usize << width.ilog2();
+    let row = 256usize.checked_shr((width - power) as u32)
+        .filter(|&n| n > 0).unwrap_or(width).min(width);
+    r.b.get(bytes..bytes + 4 * row)
+}
+
+fn material_palette<'a>(r: &Res<'a>, group: usize, header: usize) -> Option<&'a [u8]> {
+    if let Some(row) = palette_row(r, header) {
+        return Some(row);
+    }
+    let name_hash = |h| r.virt(h + 0x30).and_then(|name| r.u64(name + 8));
+    let hash = name_hash(header).filter(|&hash| hash != 0)?;
+    let table = r.virt(group + 0x30)?;
+    for slot in (table..r.virt_end.saturating_sub(7)).step_by(8) {
+        let candidate = r.virt(slot)?;
+        if name_hash(candidate) == Some(hash)
+            && let Some(row) = palette_row(r, candidate)
+        {
+            return Some(row);
+        }
+    }
+    None
+}
+
 /// The shaders' texture hashes; empty when the drawable has none.
-fn materials(r: &Res, at: usize, map_materials: bool) -> Vec<Material> {
+fn materials(r: &Res, at: usize) -> Vec<Material> {
     let Some(group) = r.virt(at + 0x10) else { return Vec::new() };
     let Some(shaders) = r.list(group + 0x10) else { return Vec::new() };
     shaders
@@ -610,30 +645,13 @@ fn materials(r: &Res, at: usize, map_materials: bool) -> Vec<Material> {
                 base
             }).unwrap_or_default();
             let render_bucket = r.b.get(s + 0x3c).copied().unwrap_or(1);
-            let map_palette = if map_materials {
-                r.virt(s + 0x20).and_then(|params| {
-                    let k = (0..n).find_map(|i| {
-                        let record = params + 8 + i * 8;
-                        let slot = r.u32(record + 4)?;
-                        (r.u32(record)? == 0x2c8d_7182 && slot % 4 == 0 && slot / 4 < n as u32).then_some(slot / 4)
-                    })? as usize;
-                    let header = r.virt(slots? + 8 * k)?;
-                    let width = r.u16(header + 0x38)? as usize;
-                    if width == 0 || width > 8208 || r.u16(header + 0x3a)? != 1
-                        || !matches!(r.b.get(header + 0x3f), Some(28 | 29))
-                    {
-                        return None;
-                    }
-                    let bytes = r.phys(header + 0x18).or_else(|| r.virt(header + 0x18))?;
-                    let power = 1usize << width.ilog2();
-                    let row = 256usize.checked_shr((width - power) as u32).filter(|&n| n > 0).unwrap_or(width).min(width);
-                    Some(r.b.get(bytes..bytes + 4 * row)?.chunks_exact(4)
-                        .map(|p| if p[0..3] == [255, 187, 255] { [255; 4] } else { [p[0], p[1], p[2], 255] })
-                        .collect())
-                }).unwrap_or_default()
-            } else {
-                Vec::new()
-            };
+            let map_palette = texture_parameters.iter().position(|&name| name == 0x2c8d_7182)
+                .and_then(|slot| r.virt(slots? + 8 * slot))
+                .and_then(|header| material_palette(r, group, header))
+                .map(|row| row.chunks_exact(4).map(|p| {
+                    if p[..3] == [255, 187, 255] { [255; 4] } else { [p[0], p[1], p[2], 255] }
+                }).collect())
+                .unwrap_or_default();
             Material { textures, base_color_slots, render_bucket, shader_hash: r.u32(s).unwrap_or(0), texture_parameters, map_palette, tint: None }
         })
         .collect()
@@ -747,14 +765,15 @@ fn geometry(r: &Res, at: usize, shader: u16, mesh: &mut Mesh, map_materials: boo
         }
     }
 
-    if map_materials {
-        let material = mesh.materials.get(shader as usize);
-        let palette = material.map(|m| m.map_palette.as_slice()).unwrap_or_default();
+    let material = mesh.materials.get(shader as usize);
+    let palette = material.map(|m| m.map_palette.as_slice()).unwrap_or_default();
+    if map_materials || !palette.is_empty() || !mesh.world_tints.is_empty() {
+        mesh.world_tints.resize(base as usize, [255; 4]);
         let layered_terrain = material.is_some_and(|m| {
             m.terrain_layer_textures().is_some()
                 || matches!(m.shader_hash, 0x360e_396b | 0x61e0_9df7)
         });
-        if layered_terrain
+        if map_materials && layered_terrain
             && let Some((at, 0x26)) = slot(12)
             && need(at, 4).is_ok()
         {
@@ -766,7 +785,7 @@ fn geometry(r: &Res, at: usize, shader: u16, mesh: &mut Mesh, map_materials: boo
         let colors = slot(1).filter(|&(at, fmt)| fmt == 0x26 && need(at, 4).is_ok());
         // Channel R of slot 1 carries baked natural (sky) ambient occlusion on standard
         // world shaders; ignore all-zero streams so unbaked/special meshes never turn black.
-        let use_natural_ao = !layered_terrain
+        let use_natural_ao = map_materials && !layered_terrain
             && colors.is_some_and(|(at, _)| (0..nverts).any(|i| r.b[at + 4 * i] > 0));
         mesh.world_tints.extend((0..nverts).map(|i| {
             let mut rgba = colors

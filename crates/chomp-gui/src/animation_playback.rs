@@ -187,6 +187,10 @@ fn merge_models(base: &mut Rig, extra: Rig) -> Result<(), String> {
     let index_offset = u32::try_from(dst.indices.len()).map_err(|_| "Model is too large")?;
     let vertex_offset = u32::try_from(vertices).map_err(|_| "Model is too large")?;
     let material_offset = u16::try_from(dst.textures.len()).map_err(|_| "Too many materials")?;
+    if !src.tints.is_empty() {
+        dst.tints.resize(dst.positions.len(), [255; 4]);
+        dst.tints.extend(src.tints);
+    }
     dst.positions.extend(src.positions);
     dst.normals.extend(src.normals);
     dst.uvs.extend(src.uvs);
@@ -293,6 +297,7 @@ where
     let rest = skin::world_transforms(&local(&animation::bind_pose(&bones)), &parents)?;
     let textures = textures_for(&m.materials);
     let model = Arc::new(Model {
+        tints: m.world_tints,
         normal_maps: Vec::new(),
         positions: m.positions,
         normals: m.normals,

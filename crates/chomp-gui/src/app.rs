@@ -4646,6 +4646,10 @@ fn append(m: &mut chomp_vfs::mesh::Mesh, other: chomp_vfs::mesh::Mesh) {
     let base = m.positions.len() as u32;
     let start = m.indices.len() as u32;
     let shader = m.materials.len() as u16;
+    if !other.world_tints.is_empty() {
+        m.world_tints.resize(m.positions.len(), [255; 4]);
+        m.world_tints.extend(other.world_tints);
+    }
     m.positions.extend(other.positions);
     m.normals.extend(other.normals);
     m.uvs.extend(other.uvs);
@@ -4788,6 +4792,50 @@ fn billboard_view_yaw(model: &chomp_render::Model) -> Option<f32> {
     }).max_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, yaw)| yaw)
 }
 #[test]
+#[ignore = "requires local North Beach assets and a GPU"]
+fn resident_sign_palette_in_world_and_preview() {
+    let root = std::env::var_os("CHOMP_GAME_ROOT").expect("CHOMP_GAME_ROOT");
+    let install = chomp_vfs::open_install(root).unwrap();
+    let captures = chomp_vfs::Captures::load(&chomp_vfs::Captures::default_dirs());
+    let index = chomp_vfs::index_with_saved_names(&install, &captures);
+    let lib = Library::build(install, index);
+    let sign = lib.assets.iter().find(|a| a.name.as_ref() == "prefab_am_sign_ramp2_e1_00d" && is_model(a)).unwrap();
+    let (model, _) = load_model(&lib, sign).unwrap();
+    let data = decoded_resource(&lib, sign).unwrap();
+    let world = chomp_vfs::mesh::world_drawable(&data, sign.size as usize, false, None).unwrap();
+    assert_eq!(model.tints.len(), model.positions.len());
+    assert_eq!(model.tints.len(), world.world_tints.len());
+    assert!(model.tints.iter().zip(&world.world_tints).all(|(a, b)| a[..3] == b[..3]));
+    let green = [0, 101, 71];
+    let green_triangles = model.indices.chunks_exact(3)
+        .filter(|tri| tri.iter().all(|&i| model.tints[i as usize][..3] == green))
+        .count();
+    assert_eq!(green_triangles, 36);
+    let mut viewer = chomp_render::Viewer::new();
+    let id = viewer.show(Arc::new(model));
+    // Inspect both sides since the backing is a separate surface.
+    for yaw in [-std::f32::consts::FRAC_PI_2, std::f32::consts::FRAC_PI_2] {
+        viewer.view(chomp_render::View { width: 640, height: 480, yaw, pitch: 0., ..Default::default() });
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let frame = loop {
+            if let Some(f) = viewer.take_frame().filter(|f| f.model == id && f.view.yaw == yaw) { break f; }
+            assert!(Instant::now() < deadline && viewer.error().is_none(), "{:?}", viewer.error());
+            std::thread::sleep(Duration::from_millis(8));
+        };
+        let greens = frame.bgra.chunks_exact(4).filter(|p| p[1] > 30 && p[1] > p[0].saturating_add(8) && p[1] > p[2].saturating_add(20)).count();
+        if greens > 500 {
+            if let Some(path) = std::env::var_os("CHOMP_SIGN_CAPTURE") {
+                let mut rgba = frame.bgra;
+                rgba.chunks_exact_mut(4).for_each(|p| p.swap(0, 2));
+                image::save_buffer(path, &rgba, frame.width, frame.height, image::ColorType::Rgba8).unwrap();
+            }
+            return;
+        }
+    }
+    panic!("No green sign face in either rendered view");
+}
+
+#[test]
 #[ignore = "requires a local installation containing the billboard and a GPU"]
 fn billboard_art_in_model_preview() {
     let root = std::env::var_os("CHOMP_GAME_ROOT").expect("CHOMP_GAME_ROOT");
@@ -4877,7 +4925,7 @@ fn render_model(lib: &Library, mut m: chomp_vfs::mesh::Mesh, asset_name: Option<
     } else {
         Vec::new()
     };
-    let model = chomp_render::Model { normal_maps, positions: m.positions, normals: m.normals, uvs: m.uvs, indices: m.indices, parts: m.parts.iter().map(|p| (p.start, p.count, p.shader)).collect(), textures };
+    let model = chomp_render::Model { normal_maps, tints: m.world_tints, positions: m.positions, normals: m.normals, uvs: m.uvs, indices: m.indices, parts: m.parts.iter().map(|p| (p.start, p.count, p.shader)).collect(), textures };
     (model, used)
 }
 
