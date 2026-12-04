@@ -8320,6 +8320,161 @@ fn watkins_rendering_baseline() {
     println!("{summary}");
 }
 
+/// Fixed-camera frame benchmark. All tiles and the horizon are resident
+/// before timing, so no decoding competes with the frames being measured.
+///
+/// CHOMP_BENCH_SCENE: north_beach (default) or nm2; or CHOMP_CAPTURE_EYE=x,y,z
+/// with CHOMP_CAPTURE_HEADING (degrees clockwise from north).
+/// CHOMP_BENCH_PITCH (radians, default 0.035), CHOMP_BENCH_FRAMES (default 240),
+/// CHOMP_BENCH_OUTPUT (folder for frame-times.tsv and frame.png).
+/// Set CHOMP_GPU_TIMER=1 for GPU timestamps; otherwise only thread time is reported.
+#[test]
+#[ignore = "requires local RPF9 files and a GPU"]
+fn map_frame_benchmark() {
+    let env_f32 = |name: &str| std::env::var(name).ok().and_then(|s| s.trim().parse::<f32>().ok());
+    let scene_name = std::env::var("CHOMP_BENCH_SCENE").unwrap_or_else(|_| "north_beach".into());
+    let (eye, heading) = if let Ok(position) = std::env::var("CHOMP_CAPTURE_EYE") {
+        let c: Vec<f32> = position.split(',').map(|s| s.trim().parse().unwrap()).collect();
+        (Vec3::from_array(c.try_into().expect("three coordinates")), env_f32("CHOMP_CAPTURE_HEADING").unwrap_or(0.))
+    } else {
+        match scene_name.as_str() {
+            "north_beach" => (Vec3::new(1502., 1538., 9.), 253.),
+            "nm2" => (Vec3::new(-237., 1034., 5.), 172.),
+            other => panic!("unknown CHOMP_BENCH_SCENE {other}"),
+        }
+    };
+    let pitch = env_f32("CHOMP_BENCH_PITCH").unwrap_or(0.035);
+    let frames = std::env::var("CHOMP_BENCH_FRAMES").ok().and_then(|s| s.parse().ok()).unwrap_or(240usize);
+    let output = std::env::var_os("CHOMP_BENCH_OUTPUT").map(std::path::PathBuf::from);
+
+    let install = chomp_vfs::open_install(std::env::var_os("CHOMP_GAME_ROOT").unwrap()).unwrap();
+    let index = chomp_vfs::index_with_saved_names(
+        &install,
+        &chomp_vfs::Captures::load(&chomp_vfs::Captures::default_dirs()),
+    );
+    let lib = Library::build(install, index);
+    let catalog = WorldCatalog::load(&lib);
+
+    let center = TileKey::at(eye.truncate());
+    let near = opening_tiles(eye.truncate());
+    let mut near_mask = 0u32;
+    for key in &near {
+        let (dx, dy) = (key.0 - center.0, key.1 - center.1);
+        if (-2..=2).contains(&dx) && (-2..=2).contains(&dy) {
+            near_mask |= 1u32 << ((dy + 2) * 5 + (dx + 2));
+        }
+    }
+    let yaw = (270.0f32 - heading).to_radians();
+    let view = View {
+        width: 1920,
+        height: 1080,
+        yaw,
+        pitch,
+        background: [0.153, 0.157, 0.204],
+        daylight: true,
+        far_horizon: true,
+        water: true,
+        shadows: 2,
+        gtao: true,
+        clouds: true,
+        msaa: true,
+        fly_eye: Some(eye.to_array()),
+        horizon_tile_mask: [center.0, center.1, TILE_SIDE as i32, near_mask as i32],
+        ..View::default()
+    };
+
+    let mut viewer = Viewer::new();
+    let scene = viewer.show_world_tiles();
+    viewer.view(view);
+    let wait_upload = |id: u64| {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while viewer.take_uploaded_tile() != Some((scene, id)) {
+            assert!(Instant::now() < deadline && viewer.error().is_none(), "{:?}", viewer.error());
+            std::thread::sleep(Duration::from_millis(3));
+        }
+    };
+    let mut loaded = 0;
+    for key in &near {
+        if let Ok((_, upload)) = read_tile(&lib, &catalog, *key, eye.z, &AtomicU8::new(0)) {
+            viewer.world_tile(scene, key.id(), Some(upload));
+            wait_upload(key.id());
+            loaded += 1;
+        }
+    }
+    let ring = distant_tiles(eye.truncate(), Vec2::new(heading.to_radians().sin(), heading.to_radians().cos()), &near);
+    let mut distant = 0;
+    for key in &ring {
+        if let Ok((_, upload)) = read_tile_detail(
+            &lib, &catalog, *key, eye.z, TileDetail::Far, &AtomicU8::new(0),
+        ) {
+            viewer.world_tile(scene, key.id(), Some(upload));
+            wait_upload(key.id());
+            distant += 1;
+        }
+    }
+    let horizon = read_horizon(&lib, &catalog, eye.truncate(), settings::fidelity("map_fidelity"));
+    let has_horizon = horizon.is_ok();
+    if let Ok(upload) = horizon {
+        viewer.world_tile(scene, HORIZON_TILE_ID, Some(upload));
+        wait_upload(HORIZON_TILE_ID);
+    }
+
+    let frame = |revision: f32| {
+        // Pan is ignored by the fly camera; it only forces a fresh draw.
+        let request = View { pan: [revision, 0.], ..view };
+        viewer.view(request);
+        let start = Instant::now();
+        loop {
+            assert!(start.elapsed() < Duration::from_secs(25) && viewer.error().is_none(), "{:?}", viewer.error());
+            if let Some(f) = viewer.take_frame().filter(|f| f.model == scene && f.view == request) {
+                return f;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    let first = frame(1.);
+    if let Some(dir) = &output {
+        std::fs::create_dir_all(dir).unwrap();
+        let mut rgba = first.bgra.clone();
+        for pixel in rgba.chunks_exact_mut(4) {
+            pixel.swap(0, 2);
+        }
+        image::RgbaImage::from_raw(first.width, first.height, rgba).unwrap().save(dir.join("frame.png")).unwrap();
+    }
+    for i in 0..30 {
+        frame(2. + i as f32);
+    }
+    let mut thread_ms = Vec::with_capacity(frames);
+    let mut gpu_ms = Vec::with_capacity(frames);
+    for i in 0..frames {
+        let f = frame(100. + i as f32);
+        thread_ms.push(f.ms);
+        if let Some(ms) = f.gpu_ms {
+            gpu_ms.push(ms);
+        }
+    }
+    if let Some(dir) = &output {
+        let mut tsv = String::from("frame\tthread_ms\tgpu_ms\n");
+        for (i, ms) in thread_ms.iter().enumerate() {
+            let gpu = gpu_ms.get(i).map(|v| format!("{v:.4}")).unwrap_or_default();
+            tsv.push_str(&format!("{i}\t{ms:.4}\t{gpu}\n"));
+        }
+        std::fs::write(dir.join("frame-times.tsv"), tsv).unwrap();
+    }
+    let stats = |values: &mut Vec<f32>| {
+        values.sort_unstable_by(f32::total_cmp);
+        let at = |q: usize| values[(values.len() * q / 100).min(values.len() - 1)];
+        format!("median {:.2}ms p95 {:.2}ms p99 {:.2}ms", at(50), at(95), at(99))
+    };
+    let gpu = if gpu_ms.is_empty() { "unavailable".to_owned() } else { stats(&mut gpu_ms) };
+    println!(
+        "BENCH {scene_name} eye={eye:?} heading={heading} pitch={pitch} near={loaded} far={distant} horizon={has_horizon} frames={frames} ground_cull={}",
+        std::env::var_os("CHOMP_EXPERIMENTAL_GROUND_BACKFACE_CULL").is_some(),
+    );
+    println!("BENCH gpu {gpu}");
+    println!("BENCH thread {}", stats(&mut thread_ms));
+}
+
 #[cfg(test)]
 fn watkins_material_samples(
     lib: &Library,

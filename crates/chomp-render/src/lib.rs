@@ -292,6 +292,9 @@ pub struct Frame {
     pub view: View,
     /// Time spent on the GPU thread for it.
     pub ms: f32,
+    /// GPU execution time of the frame's commands, from timestamp queries.
+    /// None when the adapter cannot time command encoders.
+    pub gpu_ms: Option<f32>,
 }
 
 /// Zero-copy GPU surface target (for example, `wgpui::WgpuSurfaceHandle`).
@@ -706,7 +709,7 @@ fn run(rx: Receiver<Cmd>, shared: Arc<Mutex<Shared>>, target: Option<Box<dyn Sur
             });
         } else {
             let start = std::time::Instant::now();
-            let (fw, fh, bgra) = g.draw(&v);
+            let (fw, fh, bgra, gpu_ms) = g.draw(&v);
             drawn = Some((*id, v));
             shared.lock().unwrap().frame = Some(Frame {
                 width: fw,
@@ -715,6 +718,7 @@ fn run(rx: Receiver<Cmd>, shared: Arc<Mutex<Shared>>, target: Option<Box<dyn Sur
                 model: *id,
                 view: v,
                 ms: start.elapsed().as_secs_f32() * 1000.,
+                gpu_ms,
             });
         }
     }
@@ -2100,10 +2104,48 @@ struct SampledPipelines {
     post_layout: wgpu::BindGroupLayout,
 }
 
+/// Timestamp queries around an offscreen frame.
+struct GpuTimer {
+    queries: wgpu::QuerySet,
+    resolve: wgpu::Buffer,
+    read: wgpu::Buffer,
+    period_ns: f32,
+}
+
+/// Frame timing is opt-in (CHOMP_GPU_TIMER=1) so normal sessions keep the
+/// device features and command streams they had before.
+fn gpu_timer_requested() -> bool {
+    std::env::var_os("CHOMP_GPU_TIMER").is_some_and(|v| v != "0")
+}
+
+impl GpuTimer {
+    fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Option<Self> {
+        if !gpu_timer_requested() {
+            return None;
+        }
+        let needed = wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS;
+        if !device.features().contains(needed) {
+            return None;
+        }
+        let buffer = |label, usage| device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(label), size: 16, usage, mapped_at_creation: false,
+        });
+        Some(Self {
+            queries: device.create_query_set(&wgpu::QuerySetDescriptor {
+                label: Some("frame timer"), ty: wgpu::QueryType::Timestamp, count: 2,
+            }),
+            resolve: buffer("frame timer resolve", wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC),
+            read: buffer("frame timer read", wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST),
+            period_ns: queue.get_timestamp_period(),
+        })
+    }
+}
+
 struct Gpu {
     device: wgpu::Device,
     queue: wgpu::Queue,
     owns_device: bool,
+    timer: Option<GpuTimer>,
     msaa_4x: SampledPipelines,
     msaa_1x: SampledPipelines,
     post_sampler: wgpu::Sampler,
@@ -2823,9 +2865,15 @@ impl Gpu {
         .map_err(|e| format!("no GPU adapter: {e}"))?;
         let bc_features = adapter.features() & wgpu::Features::TEXTURE_COMPRESSION_BC;
         let bc_supported = bc_features.contains(wgpu::Features::TEXTURE_COMPRESSION_BC);
+        let timer_features = if gpu_timer_requested() {
+            adapter.features()
+                & (wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS)
+        } else {
+            wgpu::Features::empty()
+        };
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("chomp-render"),
-            required_features: bc_features,
+            required_features: bc_features | timer_features,
             required_limits: adapter.limits(),
             ..Default::default()
         }))
@@ -2840,6 +2888,11 @@ impl Gpu {
         output_format: wgpu::TextureFormat,
         owns_device: bool,
     ) -> Result<Self, String> {
+        // Building every pipeline compiles dozens of shaders. Several renderers
+        // doing it at once on D3D12 can exhaust the shader compiler's memory
+        // (E_OUTOFMEMORY) or stall it, so setups take turns.
+        static SETUP: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _setup = SETUP.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("mesh"), source: wgpu::ShaderSource::Wgsl(SHADER.into()) });
         let uniform_layout = |vis| {
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -3435,8 +3488,9 @@ impl Gpu {
             bc_supported,
             cache: Arc::new(Mutex::new(std::collections::HashMap::new())),
         };
+        let timer = GpuTimer::new(&device, &queue);
         Ok(Self {
-            device, queue, owns_device, msaa_4x, msaa_1x, post_sampler,
+            device, queue, owns_device, timer, msaa_4x, msaa_1x, post_sampler,
             taa_resolve_layout, taa_present_layout, taa_resolve_pipeline, taa_present_pipeline,
             sun_pipeline, sun_cutout_pipeline, sun_depth_layers, sun_map, sun_uniforms, sun_globals,
             sun_cached_clip: [None; 3], sun_cached_shadows: 2, lines: None,
@@ -4205,9 +4259,9 @@ impl Gpu {
         }
     }
 
-    fn draw(&mut self, v: &View) -> (u32, u32, Vec<u8>) {
+    fn draw(&mut self, v: &View) -> (u32, u32, Vec<u8>, Option<f32>) {
         if v.width == 0 || v.height == 0 {
-            return (0, 0, Vec::new());
+            return (0, 0, Vec::new(), None);
         }
         let (w, h) = self.clamp_dimensions(v.width, v.height);
         let samples = if v.msaa && !v.taa { SAMPLES } else { 1 };
@@ -4223,7 +4277,15 @@ impl Gpu {
         };
         let clamped_view = View { width: w, height: h, ..*v };
         let mut enc = self.device.create_command_encoder(&Default::default());
+        if let Some(t) = &self.timer {
+            enc.write_timestamp(&t.queries, 0);
+        }
         self.encode_frame(&clamped_view, &resolve_view, (w, h), &mut enc);
+        if let Some(t) = &self.timer {
+            enc.write_timestamp(&t.queries, 1);
+            enc.resolve_query_set(&t.queries, 0..2, &t.resolve, 0);
+            enc.copy_buffer_to_buffer(&t.resolve, 0, &t.read, 0, 16);
+        }
         enc.copy_texture_to_buffer(
             resolve.as_image_copy(),
             wgpu::TexelCopyBufferInfo {
@@ -4235,9 +4297,20 @@ impl Gpu {
         let frame_submission = self.queue.submit([enc.finish()]);
         let slice = readback.slice(..);
         slice.map_async(wgpu::MapMode::Read, |_| ());
+        if let Some(t) = &self.timer {
+            t.read.slice(..).map_async(wgpu::MapMode::Read, |_| ());
+        }
         let _ = self.device.poll(wgpu::PollType::Wait {
             submission_index: Some(frame_submission),
             timeout: None,
+        });
+        let gpu_ms = self.timer.as_ref().and_then(|t| {
+            let ticks = t.read.slice(..).get_mapped_range().ok().map(|data| {
+                let at = |i: usize| u64::from_le_bytes(data[i * 8..i * 8 + 8].try_into().unwrap());
+                at(1).saturating_sub(at(0))
+            });
+            t.read.unmap();
+            ticks.map(|ticks| ticks as f32 * t.period_ns / 1e6)
         });
         let row_bytes = (w * 4) as usize;
         let mut out = Vec::with_capacity(row_bytes * h as usize);
@@ -4252,7 +4325,7 @@ impl Gpu {
         }
         readback.unmap();
         out.resize(row_bytes * h as usize, 0);
-        (w, h, out)
+        (w, h, out, gpu_ms)
     }
 }
 
