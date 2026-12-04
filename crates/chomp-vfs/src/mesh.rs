@@ -523,26 +523,60 @@ pub fn world_drawable_budgeted(
     max_vertices: usize,
     max_indices: usize,
 ) -> Result<Mesh, String> {
+    let mut lods = world_drawable_lods(b, virtual_size, fragment, member)?;
+    let sizes = lods.iter().map(|m| (m.positions.len(), m.indices.len()));
+    let pick = pick_world_lod(sizes, preferred_vertices, max_vertices, max_indices)
+        .ok_or("drawable without supported models")?;
+    Ok(lods.swap_remove(pick))
+}
+
+/// Every readable detail level of a map drawable, highest detail first.
+/// Pair with [`pick_world_lod`] to choose one under a budget, so callers can
+/// cache the decoded levels independently of the budget they were read for.
+pub fn world_drawable_lods(
+    b: &[u8],
+    virtual_size: usize,
+    fragment: bool,
+    member: Option<usize>,
+) -> Result<Vec<Mesh>, String> {
     let r = Res { b, virt_end: virtual_size.min(b.len()), phys: virtual_size & !0xf };
     let d = match (member, fragment) {
         (Some(d), _) => d,
         (None, true) => r.virt(0x18).ok_or("fragment without a drawable")?,
         (None, false) => 0,
     };
-    let mut fallback = None;
-    for o in (0x50..=0x68).step_by(8) {
-        let Ok(mesh) = drawable_lod(&r, d, o, true) else { continue };
-        if mesh.indices.is_empty() || mesh.indices.len() > max_indices || mesh.positions.len() > max_vertices {
+    let lods: Vec<Mesh> = (0x50..=0x68)
+        .step_by(8)
+        .filter_map(|o| drawable_lod(&r, d, o, true).ok())
+        .filter(|mesh| !mesh.indices.is_empty())
+        .collect();
+    if lods.is_empty() {
+        return Err("drawable without supported models".into());
+    }
+    Ok(lods)
+}
+
+/// Given each level's (vertices, indices), highest detail first: the first
+/// level within `preferred_vertices`, else the smallest that fits the limits.
+pub fn pick_world_lod(
+    sizes: impl IntoIterator<Item = (usize, usize)>,
+    preferred_vertices: usize,
+    max_vertices: usize,
+    max_indices: usize,
+) -> Option<usize> {
+    let mut fallback: Option<(usize, usize)> = None;
+    for (i, (vertices, indices)) in sizes.into_iter().enumerate() {
+        if indices > max_indices || vertices > max_vertices {
             continue;
         }
-        if mesh.positions.len() <= preferred_vertices {
-            return Ok(mesh);
+        if vertices <= preferred_vertices {
+            return Some(i);
         }
-        if fallback.as_ref().is_none_or(|previous: &Mesh| mesh.positions.len() < previous.positions.len()) {
-            fallback = Some(mesh);
+        if fallback.is_none_or(|(_, smallest)| vertices < smallest) {
+            fallback = Some((i, vertices));
         }
     }
-    fallback.ok_or_else(|| "drawable without supported models".into())
+    fallback.map(|(i, _)| i)
 }
 
 fn drawable_at(r: &Res, at: usize) -> Result<Mesh, String> {

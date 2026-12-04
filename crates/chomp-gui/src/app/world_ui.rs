@@ -1,5 +1,8 @@
 use super::world_cartography::{CartographyDetail, DetailView};
-use super::world_catalog::{CatalogInterior, WorldCatalog, navigable, terrain_path};
+use super::world_catalog::{
+    CatalogInterior, DecodedLods, MeshLods, MeshReading, WorldCatalog, navigable, terrain_path,
+};
+use std::collections::BTreeMap;
 use super::*;
 
 #[path = "world_selection.rs"]
@@ -794,6 +797,32 @@ fn ground_model(asset: &Asset) -> bool {
     terrain_path(&asset.dir) || asset.name.contains("road") || asset.name.contains("_rd_")
 }
 
+/// Reads a map drawable's detail levels for the shared mesh cache.
+fn decode_lods(
+    data: &[u8],
+    item: &Asset,
+    member: Option<usize>,
+    reading: MeshReading,
+) -> Option<MeshLods> {
+    let fragment = item.format.contains("fragment");
+    let size = item.size as usize;
+    let meshes = match reading {
+        MeshReading::Whole => vec![chomp_vfs::mesh::world_drawable(data, size, fragment, member).ok()?],
+        _ => chomp_vfs::mesh::world_drawable_lods(data, size, fragment, member).ok()?,
+    };
+    let sizes = meshes.iter().map(|m| (m.positions.len(), m.indices.len())).collect();
+    let meshes = meshes
+        .into_iter()
+        .map(|mut mesh| {
+            if reading == MeshReading::FarGroundLods && mesh.positions.len() > 1800 {
+                simplify_distant_ground(&mut mesh);
+            }
+            Arc::new(mesh)
+        })
+        .collect();
+    Some(Arc::new(DecodedLods { sizes, meshes }))
+}
+
 fn simplify_distant_ground(mesh: &mut chomp_vfs::mesh::Mesh) {
     use meshopt::{SimplifyOptions, VertexDataAdapter};
 
@@ -1471,19 +1500,52 @@ fn read_world_area(
     let model_count = models.len().max(1);
     // Pre-decode all uncached models in parallel, grouping dictionary members by entry so
     // each `.#dd` archive file is decompressed once across all worker threads.
+    let base_preferred = if complete {
+        if far { 0 } else { usize::MAX }
+    } else if far {
+        280
+    } else {
+        (max_vertices * 4 / model_count).max(2200)
+    };
+    // The cache keeps every detail level, so the level chosen for this tile's
+    // budget never depends on which tile decoded the drawable first.
+    let reading = |item: &Asset| {
+        if tile.is_none() {
+            MeshReading::Whole
+        } else if far && ground_model(item) {
+            MeshReading::FarGroundLods
+        } else {
+            MeshReading::Lods
+        }
+    };
+    let pick = |item: &Asset, lods: &DecodedLods| {
+        if tile.is_none() {
+            return lods.meshes.first().cloned();
+        }
+        let ground = far && ground_model(item);
+        let (v_lim, i_lim) = if ground && !complete {
+            (80_000usize, 300_000usize)
+        } else {
+            (max_vertices, max_indices)
+        };
+        let scale = if ground { 2 } else { 1 };
+        lods.pick(base_preferred, v_lim.saturating_mul(scale), i_lim.saturating_mul(scale))
+    };
     let mut predecoded: HashMap<ModelRef, Arc<chomp_vfs::mesh::Mesh>> =
         HashMap::with_capacity(models.len());
-    let mut to_decode_by_entry: HashMap<u32, Vec<Option<usize>>> = HashMap::new();
+    let mut to_decode_by_entry: BTreeMap<u32, Vec<Option<usize>>> = BTreeMap::new();
     {
         let mut cache_guard = stream.map(|(catalog, _)| catalog.mesh_cache.lock().unwrap());
         for (id, _) in &models {
+            let item = &lib.assets[id.entry as usize];
             if let Some(cache) = cache_guard.as_mut()
-                && let Some(hit) = cache.get((id.entry, id.member, far))
+                && let Some(hit) = cache.get((id.entry, id.member, reading(item)))
             {
-                predecoded.insert(*id, hit);
+                if let Some(mesh) = pick(item, &hit) {
+                    predecoded.insert(*id, mesh);
+                }
                 continue;
             }
-            let item = &lib.assets[id.entry as usize];
             if !complete && (item.stored > 64 << 20 || item.size > 64 << 20) {
                 continue;
             }
@@ -1493,56 +1555,25 @@ fn read_world_area(
                 .push(id.member);
         }
     }
-    let decode_jobs: Vec<(u32, Vec<Option<usize>>)> = to_decode_by_entry.into_iter().collect();
-    let base_preferred = if complete {
-        if far { 0 } else { usize::MAX }
-    } else if far {
-        280
-    } else {
-        (max_vertices * 4 / model_count).max(2200)
-    };
+    let decode_jobs: Vec<(u32, Vec<Option<usize>>)> = to_decode_by_entry
+        .into_iter()
+        .map(|(entry, mut members)| {
+            members.sort_unstable();
+            (entry, members)
+        })
+        .collect();
     let decode_done = std::sync::atomic::AtomicUsize::new(0);
     let decode_total = decode_jobs.len().max(1);
-    let decoded_models: Vec<(ModelRef, Arc<chomp_vfs::mesh::Mesh>)> = streaming_pool().install(|| {
+    let decoded_models: Vec<(ModelRef, MeshLods)> = streaming_pool().install(|| {
         decode_jobs
             .into_par_iter()
             .flat_map_iter(|(entry, members)| {
                 let item = &lib.assets[entry as usize];
-                let ground = far && ground_model(item);
-                let (v_lim, i_lim) = if ground && !complete {
-                    (80_000usize, 300_000usize)
-                } else {
-                    (max_vertices, max_indices)
-                };
-                let fragment = item.format.contains("fragment");
                 let mut out = Vec::new();
                 if let Ok(data) = decoded_resource(lib, item) {
                     for member in members {
-                        let decoded = if tile.is_none() {
-                            chomp_vfs::mesh::world_drawable(
-                                &data,
-                                item.size as usize,
-                                fragment,
-                                member,
-                            )
-                            .ok()
-                        } else {
-                            chomp_vfs::mesh::world_drawable_budgeted(
-                                &data,
-                                item.size as usize,
-                                fragment,
-                                member,
-                                base_preferred,
-                                if ground { v_lim.saturating_mul(2) } else { v_lim },
-                                if ground { i_lim.saturating_mul(2) } else { i_lim },
-                            )
-                            .ok()
-                        };
-                        if let Some(mut decoded) = decoded {
-                            if ground && decoded.positions.len() > 1800 {
-                                simplify_distant_ground(&mut decoded);
-                            }
-                            out.push((ModelRef { entry, member }, Arc::new(decoded)));
+                        if let Some(lods) = decode_lods(&data, item, member, reading(item)) {
+                            out.push((ModelRef { entry, member }, lods));
                         }
                     }
                 }
@@ -1556,11 +1587,14 @@ fn read_world_area(
     });
     if let Some((catalog, _)) = stream {
         let mut cache = catalog.mesh_cache.lock().unwrap();
-        for (id, arc) in &decoded_models {
-            cache.insert((id.entry, id.member, far), arc.clone());
+        for (id, lods) in &decoded_models {
+            let item = &lib.assets[id.entry as usize];
+            cache.insert((id.entry, id.member, reading(item)), lods.clone());
         }
     }
-    predecoded.extend(decoded_models);
+    predecoded.extend(decoded_models.into_iter().filter_map(|(id, lods)| {
+        Some((id, pick(&lib.assets[id.entry as usize], &lods)?))
+    }));
     if !far && !predecoded.is_empty() {
         // Pre-decode unique BC/RGBA textures for this tile in parallel across CPU cores so
         // Near tile streaming is not bottlenecked by single-threaded mip detiling.
@@ -2820,9 +2854,9 @@ pub(super) fn read_interior(
         if available < 3 || available_indices < 3 {
             break;
         }
-        let cache_key = (id.entry, id.member, false);
-        let cached_part = catalog.mesh_cache.lock().unwrap().get(cache_key);
-        let part: Arc<chomp_vfs::mesh::Mesh> = if let Some(hit) = cached_part {
+        let cache_key = (id.entry, id.member, MeshReading::Lods);
+        let cached = catalog.mesh_cache.lock().unwrap().get(cache_key);
+        let lods = if let Some(hit) = cached {
             hit
         } else {
             if !complete && (item.stored > 64 << 20 || item.size > 64 << 20) {
@@ -2831,21 +2865,15 @@ pub(super) fn read_interior(
             let Ok(data) = decoded_resource(lib, item) else {
                 continue;
             };
-            let fragment = item.format.contains("fragment");
-            let Ok(decoded) = chomp_vfs::mesh::world_drawable_budgeted(
-                &data,
-                item.size as usize,
-                fragment,
-                id.member,
-                if complete { usize::MAX } else { 12_000 },
-                available,
-                available_indices,
-            ) else {
+            let Some(lods) = decode_lods(&data, item, id.member, MeshReading::Lods) else {
                 continue;
             };
-            let arc = Arc::new(decoded);
-            catalog.mesh_cache.lock().unwrap().insert(cache_key, arc.clone());
-            arc
+            catalog.mesh_cache.lock().unwrap().insert(cache_key, lods.clone());
+            lods
+        };
+        let preferred = if complete { usize::MAX } else { 12_000 };
+        let Some(part) = lods.pick(preferred, available, available_indices) else {
+            continue;
         };
         if mesh.positions.len() + part.positions.len() > max_vertices
             || mesh.indices.len() + part.indices.len() > max_indices
@@ -3186,7 +3214,9 @@ pub(super) fn read_horizon(
         .into_iter()
         .map(|(id, (tier, min_d2, copies))| (tier, min_d2, id, copies))
         .collect();
-    ordered.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+    ordered.sort_by(|a, b| {
+        a.0.cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)).then_with(|| a.2.cmp(&b.2))
+    });
 
     const HORIZON_MAX_VERTICES: usize = 1_200_000;
     const HORIZON_MAX_INDICES: usize = 4_200_000;
@@ -3267,9 +3297,9 @@ pub(super) fn read_horizon(
         if available < 3 || available_indices < 3 {
             continue;
         }
-        let cache_key = (id.entry, id.member, true);
+        let cache_key = (id.entry, id.member, MeshReading::Lods);
         let cached = catalog.mesh_cache.lock().unwrap().get(cache_key);
-        let part: Arc<chomp_vfs::mesh::Mesh> = if let Some(hit) = cached {
+        let lods = if let Some(hit) = cached {
             hit
         } else {
             if item.stored > 64 << 20 || item.size > 64 << 20 {
@@ -3304,21 +3334,14 @@ pub(super) fn read_horizon(
                 };
                 Arc::new(raw)
             };
-            let fragment = item.format.contains("fragment");
-            let Ok(decoded) = chomp_vfs::mesh::world_drawable_budgeted(
-                &data,
-                item.size as usize,
-                fragment,
-                id.member,
-                0,
-                available,
-                available_indices,
-            ) else {
+            let Some(lods) = decode_lods(&data, item, id.member, MeshReading::Lods) else {
                 continue;
             };
-            let arc = Arc::new(decoded);
-            catalog.mesh_cache.lock().unwrap().insert(cache_key, arc.clone());
-            arc
+            catalog.mesh_cache.lock().unwrap().insert(cache_key, lods.clone());
+            lods
+        };
+        let Some(part) = lods.pick(0, available, available_indices) else {
+            continue;
         };
         if mesh.positions.len() + part.positions.len() > HORIZON_MAX_VERTICES
             || mesh.indices.len() + part.indices.len() > HORIZON_MAX_INDICES

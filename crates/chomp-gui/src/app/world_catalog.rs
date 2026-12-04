@@ -50,9 +50,38 @@ impl CatalogInterior {
     }
 }
 
+/// How a cached drawable was read. Every reading keeps all of its detail
+/// levels, so a hit returns the same mesh a fresh decode would for any budget.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub(super) enum MeshReading {
+    /// All levels, as read by tiles, interiors and the horizon.
+    Lods,
+    /// All levels, simplified for distant terrain and roads.
+    FarGroundLods,
+    /// The unbudgeted whole drawable.
+    Whole,
+}
+
+pub(super) type MeshKey = (u32, Option<usize>, MeshReading);
+/// Decoded detail levels, highest first. sizes holds each level's vertex and
+/// index counts as read, which choose the level; meshes may be simplified.
+pub(super) struct DecodedLods {
+    pub sizes: Vec<(usize, usize)>,
+    pub meshes: Vec<Arc<chomp_vfs::mesh::Mesh>>,
+}
+
+impl DecodedLods {
+    pub fn pick(&self, preferred: usize, vertices: usize, indices: usize) -> Option<Arc<chomp_vfs::mesh::Mesh>> {
+        chomp_vfs::mesh::pick_world_lod(self.sizes.iter().copied(), preferred, vertices, indices)
+            .map(|i| self.meshes[i].clone())
+    }
+}
+
+pub(super) type MeshLods = Arc<DecodedLods>;
+
 pub(super) struct DecodedMeshCache {
-    map: HashMap<(u32, Option<usize>, bool), Arc<chomp_vfs::mesh::Mesh>>,
-    order: std::collections::VecDeque<(u32, Option<usize>, bool)>,
+    map: HashMap<MeshKey, MeshLods>,
+    order: std::collections::VecDeque<MeshKey>,
     bytes: usize,
 }
 
@@ -68,15 +97,15 @@ impl DecodedMeshCache {
         }
     }
 
-    pub fn get(&self, key: (u32, Option<usize>, bool)) -> Option<Arc<chomp_vfs::mesh::Mesh>> {
+    pub fn get(&self, key: MeshKey) -> Option<MeshLods> {
         self.map.get(&key).cloned()
     }
 
-    pub fn insert(&mut self, key: (u32, Option<usize>, bool), mesh: Arc<chomp_vfs::mesh::Mesh>) {
+    pub fn insert(&mut self, key: MeshKey, mesh: MeshLods) {
         if self.map.contains_key(&key) {
             return;
         }
-        let size = mesh_approx_bytes(&mesh);
+        let size = lods_approx_bytes(&mesh);
         if size > Self::MAX_BYTES / 4 {
             return;
         }
@@ -84,13 +113,17 @@ impl DecodedMeshCache {
             && let Some(old_key) = self.order.pop_front()
         {
             if let Some(old) = self.map.remove(&old_key) {
-                self.bytes = self.bytes.saturating_sub(mesh_approx_bytes(&old));
+                self.bytes = self.bytes.saturating_sub(lods_approx_bytes(&old));
             }
         }
         self.bytes += size;
         self.order.push_back(key);
         self.map.insert(key, mesh);
     }
+}
+
+fn lods_approx_bytes(lods: &DecodedLods) -> usize {
+    lods.meshes.iter().map(|mesh| mesh_approx_bytes(mesh)).sum()
 }
 
 fn mesh_approx_bytes(mesh: &chomp_vfs::mesh::Mesh) -> usize {
