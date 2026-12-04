@@ -143,6 +143,9 @@ pub(super) struct WorldCatalog {
     pub textures: Arc<chomp_vfs::ttdb::Database>,
     pub aliases: HashMap<u64, u64>,
     pub archetype_aliases: HashMap<u32, u32>,
+    /// Each archetype's own `lodDist`: how far its entities are drawn when the
+    /// entity does not override it.
+    pub archetype_lod_dists: HashMap<u32, f32>,
     pub dictionary_members: HashMap<u32, Vec<(u32, usize)>>,
     pub interiors: Vec<CatalogInterior>,
     pub mesh_cache: std::sync::Mutex<DecodedMeshCache>,
@@ -378,12 +381,14 @@ impl WorldCatalog {
         }
         let (interiors, archetype_aliases) = load_mlo_catalog(lib, &cells, &navigation);
         let dictionary_members = load_dictionary_members(lib);
+        let archetype_lod_dists = load_archetype_lod_dists(lib);
         Self {
             cells,
             slod_cells,
             destinations,
             aliases,
             archetype_aliases,
+            archetype_lod_dists,
             dictionary_members,
             interiors,
             mesh_cache: std::sync::Mutex::new(DecodedMeshCache::new()),
@@ -972,6 +977,66 @@ fn load_dictionary_members(lib: &Library) -> HashMap<u32, Vec<(u32, usize)>> {
     map
 }
 
+fn load_archetype_lod_dists(lib: &Library) -> HashMap<u32, f32> {
+    let candidates: Vec<_> = lib.assets.iter().enumerate().filter(|(_, a)| is_type_asset(a)).collect();
+    if candidates.is_empty() {
+        return HashMap::new();
+    }
+    let cached = cache_path_named(lib, &candidates, "lods-v1");
+    if let Some(bytes) = cached.as_deref().and_then(|path| std::fs::read(path).ok())
+        && let Some(body) = bytes.strip_prefix(b"LD01")
+        && body.len().is_multiple_of(8)
+    {
+        return body
+            .chunks_exact(8)
+            .map(|row| {
+                let name = u32::from_le_bytes(row[..4].try_into().unwrap());
+                (name, f32::from_le_bytes(row[4..].try_into().unwrap()))
+            })
+            .collect();
+    }
+    let scan = || {
+        candidates
+            .par_iter()
+            .flat_map_iter(|&(_, asset)| {
+                decoded_resource(lib, asset)
+                    .map(|data| chomp_vfs::world_map::archetype_lod_dists(&data, asset.size as usize))
+                    .unwrap_or_default()
+            })
+            .collect::<Vec<_>>()
+    };
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(8));
+    let rows = match rayon::ThreadPoolBuilder::new().num_threads(workers).build() {
+        Ok(pool) => pool.install(scan),
+        Err(_) => scan(),
+    };
+    let mut map = HashMap::with_capacity(rows.len());
+    for (name, distance) in rows {
+        // Type files can repeat an archetype; keep the longest reach.
+        map.entry(name).and_modify(|d: &mut f32| *d = d.max(distance)).or_insert(distance);
+    }
+    if let Some(path) = &cached
+        && !map.is_empty()
+    {
+        let mut bytes = b"LD01".to_vec();
+        for (name, distance) in &map {
+            bytes.extend_from_slice(&name.to_le_bytes());
+            bytes.extend_from_slice(&distance.to_le_bytes());
+        }
+        let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+        if std::fs::create_dir_all(path.parent().unwrap()).is_ok()
+            && std::fs::write(&tmp, bytes).is_ok()
+            && std::fs::rename(&tmp, path).is_err()
+        {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        if let Some(dir) = path.parent() {
+            prune_stale_cache(dir, "lods-", "lods-v1-");
+        }
+    }
+    map
+}
+
 fn read_dict_cache(path: &Path, lib: &Library) -> Option<HashMap<u32, Vec<(u32, usize)>>> {
     if path.metadata().ok()?.len() > 64 << 20 {
         return None;
@@ -1203,6 +1268,7 @@ fn travel_resolves_inside_and_nearby_cells_and_rejects_unknown_points() {
         textures: Arc::new(chomp_vfs::ttdb::Database::new(Path::new(""))),
         aliases: HashMap::new(),
         archetype_aliases: HashMap::new(),
+        archetype_lod_dists: HashMap::new(),
         dictionary_members: HashMap::new(),
         interiors: Vec::new(),
         mesh_cache: std::sync::Mutex::new(DecodedMeshCache::new()),

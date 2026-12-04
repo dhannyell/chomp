@@ -626,6 +626,10 @@ const TILE_PROP_TEXTURE_RESERVE: usize = 12 << 20;
 const BASE_TEXTURE_SIDE: u32 = 128;
 const FAR_GROUND_TEXTURE_SIDE: u32 = 64;
 const FAR_GROUND_TEXTURE_BYTES: usize = 512 << 10;
+/// LOD models share large texture atlases, one covering many buildings: at the
+/// 32 px of other distant textures an atlas blurs into one flat grey.
+const FAR_LOD_TEXTURE_SIDE: u32 = 256;
+const FAR_LOD_TEXTURE_BYTES: usize = 4 << 20;
 const LARGE_TEXTURE_SIDE: u32 = 512;
 const BASE_EXTRA_BYTES: usize = 48 << 20;
 pub(super) const NEAR_TEXTURE_SIDE: u32 = 1024;
@@ -782,6 +786,143 @@ fn common_path(a: &str, b: &str) -> usize {
 
 fn detailed(p: &chomp_vfs::world_map::Placement) -> bool {
     matches!(p.lod, 0 | 5)
+}
+
+/// A map entity at the first level below full detail (RAGE `LODTYPES_DEPTH_LOD`).
+fn lod_level_entity(p: &chomp_vfs::world_map::Placement) -> bool {
+    p.lod == 1 && p.kind == chomp_vfs::world_map::PlacementKind::Entity && p.entity_index != u32::MAX
+}
+
+/// Tests can restore the name-based admission order of nearby tiles.
+fn legacy_map_order() -> bool {
+    #[cfg(test)]
+    return std::env::var_os("CHOMP_TEST_LEGACY_MAP_ORDER").is_some();
+    #[cfg(not(test))]
+    false
+}
+
+/// Multiplier on every LOD distance (`CHOMP_LOD_SCALE`, default 1).
+fn lod_scale() -> f32 {
+    static SCALE: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *SCALE.get_or_init(|| {
+        std::env::var("CHOMP_LOD_SCALE")
+            .ok()
+            .and_then(|s| s.trim().parse::<f32>().ok())
+            .filter(|s| (0.1..=10.).contains(s))
+            .unwrap_or(1.)
+    })
+}
+
+/// Tiles are read again once the camera moves this far from where they were read.
+const LOD_REFRESH_NEAR: f32 = 32.;
+const LOD_REFRESH_FAR: f32 = 128.;
+
+/// Parents and children of the RAGE LOD hierarchy among the entities read for
+/// a tile. A child's `parentIndex` points into a map the data does not name
+/// for most maps, so a child is linked to the LOD entity of that index nearest
+/// to it, within [`LOD_LINK_REACH`].
+#[derive(Default)]
+struct LodLinks {
+    /// LOD entities by 32 m cell: (entity index, position, childLodDist).
+    parents: HashMap<(i32, i32), Vec<(u32, Vec3, f32)>>,
+    children: Vec<(u32, Vec3)>,
+}
+
+/// Children lie a median 0.06 m and nine in ten within 16 m of their parent.
+const LOD_LINK_REACH: f32 = 32.;
+
+fn lod_cell(position: Vec3) -> (i32, i32) {
+    ((position.x / LOD_LINK_REACH).floor() as i32, (position.y / LOD_LINK_REACH).floor() as i32)
+}
+
+impl LodLinks {
+    fn add(&mut self, entries: &[chomp_vfs::world_map::Placement]) {
+        for p in entries {
+            let position = Vec3::from(p.position);
+            if lod_level_entity(p) && p.child_lod_dist > 0. {
+                self.parents.entry(lod_cell(position)).or_default().push((p.entity_index, position, p.child_lod_dist));
+            } else if p.lod == 0 && p.parent_index >= 0 && p.kind == chomp_vfs::world_map::PlacementKind::Entity {
+                self.children.push((p.parent_index as u32, position));
+            }
+        }
+    }
+
+    fn parent(&self, index: u32, position: Vec3) -> Option<(Vec3, f32)> {
+        let (x, y) = lod_cell(position);
+        (-1..=1)
+            .flat_map(|dx| (-1..=1).map(move |dy| (x + dx, y + dy)))
+            .filter_map(|cell| self.parents.get(&cell))
+            .flatten()
+            .filter(|(i, p, _)| *i == index && p.truncate().distance(position.truncate()) <= LOD_LINK_REACH)
+            .min_by(|a, b| {
+                a.1.distance_squared(position).total_cmp(&b.1.distance_squared(position))
+            })
+            .map(|&(_, p, d)| (p, d))
+    }
+
+    fn link(self) -> LinkedLods {
+        let with_children = self
+            .children
+            .iter()
+            .filter_map(|&(index, position)| self.parent(index, position))
+            .map(|(p, _)| p.to_array().map(f32::to_bits))
+            .collect();
+        LinkedLods { links: self, with_children }
+    }
+}
+
+struct LinkedLods {
+    links: LodLinks,
+    /// Positions of LOD entities with at least one child linked to them.
+    with_children: HashSet<[u32; 3]>,
+}
+
+/// Whether a tile read from `eye` keeps a placement, as the game decides:
+/// Without `lods` (nearby tiles), full detail is kept and LOD entities are not.
+/// - full detail linked to a parent: while the parent is within its
+///   `childLodDist`, after which the parent stands in;
+/// - a LOD entity with linked children: once the camera is beyond its
+///   `childLodDist`, when its children are not drawn;
+/// - an orphan (no parent by design): within its `lodDist` (the entity's, else
+///   its archetype's), plus the refresh distance so it is in place on arrival;
+/// - anything else (instanced batches, entities whose parent was not read): kept.
+fn lod_rule_keeps(
+    p: &chomp_vfs::world_map::Placement,
+    eye: Vec3,
+    lods: Option<&LinkedLods>,
+    archetype_lod_dist: Option<f32>,
+) -> Result<(), &'static str> {
+    use chomp_vfs::world_map::PlacementKind;
+    let scale = lod_scale();
+    let position = Vec3::from(p.position);
+    let distance = eye.distance(position);
+    if lod_level_entity(p) {
+        let has_children = lods.is_some_and(|lods| lods.with_children.contains(&p.position.map(f32::to_bits)));
+        return if has_children && distance >= p.child_lod_dist * scale {
+            Ok(())
+        } else {
+            Err("placement_lod_filter")
+        };
+    }
+    if p.lod == 0
+        && p.parent_index >= 0
+        && let Some((parent, child_lod_dist)) = lods.and_then(|lods| lods.links.parent(p.parent_index as u32, position))
+    {
+        return if eye.distance(parent) < child_lod_dist * scale {
+            Ok(())
+        } else {
+            Err("lod_parent_shown")
+        };
+    }
+    if p.lod == 5 && p.kind == PlacementKind::Entity {
+        let reach = if p.lod_dist > 0. { Some(p.lod_dist) } else { archetype_lod_dist };
+        if let Some(reach) = reach
+            && distance > reach * scale + LOD_REFRESH_NEAR
+        {
+            return Err("beyond_lod_distance");
+        }
+    }
+    Ok(())
 }
 
 fn xy_distance_squared(center: Vec3, position: [f32; 3]) -> f32 {
@@ -1014,14 +1155,24 @@ fn read_world_area(
         },
     );
     let read_near = |a: &Asset| {
+        let data = decoded_resource(lib, a).ok()?;
         chomp_vfs::world_map::placements_near_filtered(
-            &decoded_resource(lib, a).ok()?,
+            &data,
             a.size as usize,
             center.to_array(),
             radius,
             !far || complete,
         )
     };
+    // Tiles follow the game's own LOD rules from the camera they were read for:
+    // see `lod_rule_keeps`.
+    let lod_rule = stream
+        .zip(eye)
+        .filter(|_| tile.is_some() && !complete && !legacy_map_order())
+        .map(|((catalog, _), eye)| (catalog, eye));
+    // Every LOD entity and every full-detail entity naming a parent in the maps
+    // read, wherever they are, so a child here finds a parent in another tile.
+    let mut lod_links = LodLinks::default();
     let mut poses = Vec::new();
     let mut seen = std::collections::HashSet::new();
     let mut cells = 0;
@@ -1029,6 +1180,9 @@ fn read_world_area(
     let mut add_cell = |cell, entries: Vec<chomp_vfs::world_map::Placement>, is_seed: bool| {
         let has_detail = entries.iter().any(detailed);
         let before = poses.len();
+        if lod_rule.is_some() {
+            lod_links.add(&entries);
+        }
         for p in entries {
             if far && p.kind == chomp_vfs::world_map::PlacementKind::Grass {
                 continue;
@@ -1036,7 +1190,7 @@ fn read_world_area(
             let distance = xy_distance_squared(center, p.position);
             if tile.is_some_and(|(tile, _)| tile != TileKey::at(Vec3::from(p.position).truncate()))
                 || distance > radius * radius
-                || (!detailed(&p) && (!is_seed || has_detail))
+                || (!detailed(&p) && (!is_seed || has_detail) && !(lod_rule.is_some() && lod_level_entity(&p)))
             {
                 continue;
             }
@@ -1148,6 +1302,20 @@ fn read_world_area(
         if let Some(entries) = read_near(cell.1) {
             add_cell(cell, entries, false);
         }
+    }
+    if let Some((catalog, eye)) = lod_rule {
+        let linked = lod_links.link();
+        poses.retain(|(_, _, p)| {
+            lod_rule_keeps(
+                p,
+                eye,
+                // LOD models still render without their textures' detail
+                // up close, so nearby tiles keep full detail.
+                far.then_some(&linked),
+                catalog.archetype_lod_dists.get(&p.name).copied(),
+            )
+            .is_ok()
+        });
     }
     // MLO interior instances are streamed on demand via WorldCatalog::interiors.
     poses.retain(|(_, _, p)| p.kind != chomp_vfs::world_map::PlacementKind::Interior);
@@ -1274,7 +1442,7 @@ fn read_world_area(
         byte_limit: if complete {
             usize::MAX
         } else if far {
-            2 << 20
+            (2 << 20) + FAR_LOD_TEXTURE_BYTES
         } else if tile.is_some() {
             tile_texture_bytes
         } else {
@@ -1301,7 +1469,7 @@ fn read_world_area(
         detail_limit: if complete {
             usize::MAX
         } else if far {
-            FAR_GROUND_TEXTURE_BYTES
+            FAR_GROUND_TEXTURE_BYTES + FAR_LOD_TEXTURE_BYTES
         } else if tile.is_some() {
             if high { 24 << 20 } else { 12 << 20 }
         } else {
@@ -1888,7 +2056,13 @@ fn read_world_area(
             eprintln!("Grass {}: {grass_accepted} instances, local z range {min:?}..{max:?}, heights {lo:.3}..{hi:.3} mean {:.3} m", item.name, total / grass_accepted as f32);
         }
         let detail_side = if far {
-            (ground && !low).then_some(FAR_GROUND_TEXTURE_SIDE)
+            if ground && !low {
+                Some(FAR_GROUND_TEXTURE_SIDE)
+            } else if copies.iter().any(|copy| matches!(copy.lod, 1..=4)) {
+                Some(FAR_LOD_TEXTURE_SIDE)
+            } else {
+                None
+            }
         } else {
             (!low && half_size.length_squared() >= 16.).then_some(LARGE_TEXTURE_SIDE)
         };
@@ -2722,6 +2896,9 @@ pub(super) struct TiledWorld {
     pub(super) horizon_center: Option<Vec2>,
     pub(super) horizon_loading: bool,
     pub(super) horizon_ready: bool,
+    /// Camera position each resident tile was read for; tiles follow the LOD
+    /// rules from there (see `lod_rule_keeps`).
+    pub(super) read_from: HashMap<TileKey, Vec3>,
 }
 
 /// Loads a single MLO interior (`0xc0` base entities + active `entitySets`) on demand
@@ -3322,11 +3499,21 @@ pub(super) fn read_horizon(
 
     let mut materials = WorldMaterials {
         aliases: Some(&catalog.aliases),
-        base_side: 64,
+        // Distant LOD models share texture atlases that each cover many
+        // buildings; below about 256 px an atlas averages out to flat grey.
+        base_side: match fidelity {
+            settings::Fidelity::Complete => 512,
+            settings::Fidelity::High => 256,
+            _ => 128,
+        },
         terrain_side: 64,
         normal_side: 0,
         pbr_side: 0,
-        byte_limit: 24 << 20,
+        byte_limit: match fidelity {
+            settings::Fidelity::Complete => 192 << 20,
+            settings::Fidelity::High => 64 << 20,
+            _ => 32 << 20,
+        },
         normal_byte_limit: 0,
         pbr_byte_limit: 0,
         material_limit: 1536,
@@ -3923,6 +4110,7 @@ impl Chomp {
                                     horizon_center: None,
                                     horizon_loading: false,
                                     horizon_ready: false,
+                                    read_from: HashMap::new(),
                                 });
                                 this.world_catalog = Some(catalog);
                                 this.world_catalog_loading = false;
@@ -4358,12 +4546,30 @@ impl Chomp {
             .filter(|(level, _)| *level == TileDetail::Near)
             .count()
             >= RESIDENT_TILES;
+        // Tiles read for a camera that has since moved away pick their LOD again.
+        let lod_rule = self.map_fidelity != settings::Fidelity::Complete;
+        let moved_from = |detail: TileDetail, reach: f32| {
+            tiled.regions
+                .iter()
+                .filter(|(key, (level, _))| {
+                    lod_rule
+                        && *level == detail
+                        && !in_flight(key)
+                        && tiled.read_from.get(key).is_some_and(|from| from.distance(eye) > reach)
+                })
+                .map(|(&key, _)| key)
+                .min_by(|a, b| {
+                    a.center().distance_squared(eye_xy).total_cmp(&b.center().distance_squared(eye_xy))
+                })
+        };
         // Always prioritize upgrading nearby tiles directly to HD (`Near`) before streaming distant `Far` tiles.
         let task = opening_task
             .or_else(|| near_task.map(|key| (key, TileDetail::Near)))
             .or(coverage_task)
+            .or_else(|| moved_from(TileDetail::Near, LOD_REFRESH_NEAR).map(|key| (key, TileDetail::Near)))
             .or_else(|| far_task.map(|key| (key, TileDetail::Far)))
-            .or_else(|| dirty_far.map(|key| (key, TileDetail::Far)));
+            .or_else(|| dirty_far.map(|key| (key, TileDetail::Far)))
+            .or_else(|| moved_from(TileDetail::Far, LOD_REFRESH_FAR).map(|key| (key, TileDetail::Far)));
         let Some((key, detail)) = task else { return };
         let needs_room = !tiled.regions.contains_key(&key)
             && tiled.regions.len() >= RESIDENT_TILES + DISTANT_TILES;
@@ -4418,6 +4624,7 @@ impl Chomp {
             viewer.world_tile(w.shown, old.id(), None);
         }
         tiled.loading.insert(key);
+        tiled.read_from.insert(key, eye);
         let catalog = tiled.catalog.clone();
         let area = w.area.clone();
         cx.spawn(async move |this, cx| {
@@ -7478,6 +7685,35 @@ fn surface_render_size_scales_and_preserves_aspect_ratio() {
     assert_eq!(viewport_size(1920.0, 1080.0, false, 2), (1920, 1080));
     assert_eq!(viewport_size(1920.0, 1080.0, false, 3), (2560, 1440));
     assert_eq!(viewport_size(1920.0, 1080.0, false, 4), (3840, 2160));
+}
+
+#[cfg(test)]
+#[test]
+fn lod_rule_follows_parent_and_orphan_distances() {
+    use chomp_vfs::world_map::{Placement, PlacementKind};
+    let place = |position: [f32; 3], lod: u8, parent_index: i16, entity_index: u32, child_lod_dist: f32| Placement {
+        model: 0, name: 1, position, rotation: [0., 0., 0., 1.], scale: [1.; 3], lod,
+        lod_dist: 0., child_lod_dist, parent_index, entity_index, kind: PlacementKind::Entity, tint: [255; 4],
+    };
+    let parent = place([100., 0., 0.], 1, -1, 7, 60.);
+    let child = place([102., 0., 0.], 0, 7, 0, 0.);
+    let mut links = LodLinks::default();
+    links.add(&[place([100., 0., 0.], 1, -1, 7, 60.), place([102., 0., 0.], 0, 7, 0, 0.)]);
+    let linked = links.link();
+    let near = Vec3::new(60., 0., 0.);
+    let far = Vec3::new(-100., 0., 0.);
+    assert!(lod_rule_keeps(&child, near, Some(&linked), None).is_ok());
+    assert!(lod_rule_keeps(&parent, near, Some(&linked), None).is_err());
+    assert!(lod_rule_keeps(&child, far, Some(&linked), None).is_err());
+    assert!(lod_rule_keeps(&parent, far, Some(&linked), None).is_ok());
+    // Nearby tiles keep full detail and leave LOD entities out.
+    assert!(lod_rule_keeps(&child, far, None, None).is_ok());
+    assert!(lod_rule_keeps(&parent, far, None, None).is_err());
+    // An orphan is drawn within its archetype's distance (plus the refresh margin).
+    let orphan = place([0., 0., 0.], 5, -1, 0, 0.);
+    assert!(lod_rule_keeps(&orphan, Vec3::new(100., 0., 0.), None, Some(80.)).is_ok());
+    assert!(lod_rule_keeps(&orphan, Vec3::new(130., 0., 0.), None, Some(80.)).is_err());
+    assert!(lod_rule_keeps(&orphan, Vec3::new(130., 0., 0.), None, None).is_ok());
 }
 
 #[cfg(test)]
