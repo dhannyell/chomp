@@ -793,8 +793,39 @@ fn structure_model(asset: &Asset) -> bool {
         || asset.name.contains("_building_")
 }
 
+/// Silhouette share (see [`projected_coverage`]) from which a Near candidate
+/// is admitted ahead of the rest of its tile.
+const NEAR_PROMINENT_COVERAGE: f32 = 0.005;
+/// Lower silhouette share that also admits a Near candidate early when all its
+/// copies together stay within [`NEAR_CHEAP_VERTICES`].
+const NEAR_CHEAP_COVERAGE: f32 = 0.001;
+const NEAR_CHEAP_VERTICES: usize = 4096;
+
 fn ground_model(asset: &Asset) -> bool {
-    terrain_path(&asset.dir) || asset.name.contains("road") || asset.name.contains("_rd_")
+    // Road meshes are named for their road; road cones and road debris are props.
+    let scatter = ["prop_", "rock_", "veg_", "prefab_"].iter().any(|p| asset.name.starts_with(p));
+    terrain_path(&asset.dir)
+        || !scatter && (asset.name.contains("road") || asset.name.contains("_rd_"))
+}
+
+/// Share of the view a placed model's bounding box covers from `eye`: its
+/// silhouette area over the squared distance, at most 1.
+fn projected_coverage(eye: Vec3, bounds: (Vec3, Vec3), transform: WorldTransform) -> f32 {
+    let (min, max) = bounds;
+    let scale = Vec3::from(transform.scale);
+    let rotation = Quat::from_array(transform.rotation);
+    let center = rotation * ((min + max) * 0.5 * scale) + Vec3::from(transform.translation);
+    let offset = eye - center;
+    let size = (max - min) * scale.abs();
+    let face_areas = Vec3::new(size.y * size.z, size.x * size.z, size.x * size.y);
+    let direction = rotation.conjugate() * offset.normalize_or_zero();
+    let area = if offset == Vec3::ZERO {
+        face_areas.max_element()
+    } else {
+        face_areas.dot(direction.abs())
+    };
+    // The distance floor keeps a small prop beside the camera from taking over the tile.
+    (area / offset.length_squared().max(16.0f32.powi(2))).min(1.)
 }
 
 /// Reads a map drawable's detail levels for the shared mesh cache.
@@ -900,7 +931,7 @@ pub(super) fn read_region(
     stream: Option<(&WorldCatalog, Vec3)>,
     progress: &AtomicU8,
 ) -> Result<(Region, WorldUpload), String> {
-    read_world_area(lib, requested, stream, None, progress)
+    read_world_area(lib, requested, stream, None, None, progress)
 }
 
 fn read_world_area(
@@ -908,6 +939,7 @@ fn read_world_area(
     requested: Option<u32>,
     stream: Option<(&WorldCatalog, Vec3)>,
     tile: Option<(TileKey, TileDetail)>,
+    eye: Option<Vec3>,
     progress: &AtomicU8,
 ) -> Result<(Region, WorldUpload), String> {
     let far = tile.is_some_and(|(_, detail)| detail == TileDetail::Far);
@@ -1595,6 +1627,57 @@ fn read_world_area(
     predecoded.extend(decoded_models.into_iter().filter_map(|(id, lods)| {
         Some((id, pick(&lib.assets[id.entry as usize], &lods)?))
     }));
+    // Near tiles admit what covers a real part of the view right after the
+    // ground, largest first, so a building is not crowded out by the props
+    // around it whatever its name says. The rest keep their order.
+    if let Some(eye) = eye.filter(|_| !far && !complete && !legacy_order) {
+        let eye = eye - center;
+        let prominence = |id: &ModelRef, copies: &[MapCopy]| {
+            let asset = &lib.assets[id.entry as usize];
+            let mesh = predecoded.get(id)?;
+            let cables = mesh.parts.iter().all(|part| {
+                mesh.materials.get(part.shader as usize).is_some_and(|material| material.is_cable())
+            });
+            if ground_model(asset) || cables {
+                return None;
+            }
+            let (min, max) = mesh.bounds()?;
+            let coverage = copies
+                .iter()
+                .map(|copy| projected_coverage(eye, (Vec3::from(min), Vec3::from(max)), copy.transform))
+                .fold(0., f32::max);
+            // Small but visible detail (sign faces, railings) costs little, so it
+            // joins the prominent models rather than wait behind the scatter.
+            let cheap = mesh.positions.len() * copies.len() <= NEAR_CHEAP_VERTICES;
+            (coverage >= NEAR_PROMINENT_COVERAGE || cheap && coverage >= NEAR_CHEAP_COVERAGE).then(|| {
+                let debris = copies.iter().all(|copy| copy.grass) && !asset.name.starts_with("veg_grass_");
+                (debris, signage_lod(&asset.name), coverage)
+            })
+        };
+        let mut ranked: Vec<_> = std::mem::take(&mut models)
+            .into_iter()
+            .map(|(id, copies)| {
+                let tier = if ground_model(&lib.assets[id.entry as usize]) {
+                    0
+                } else if prominence(&id, &copies).is_some() {
+                    1
+                } else {
+                    2
+                };
+                (tier, prominence(&id, &copies), id, copies)
+            })
+            .collect();
+        // Stable, so ground and the remaining candidates keep the order above.
+        ranked.sort_by(|a, b| {
+            a.0.cmp(&b.0).then_with(|| match (a.1, b.1) {
+                (Some((da, sa, ca)), Some((db, sb, cb))) => {
+                    (da, sa).cmp(&(db, sb)).then_with(|| cb.total_cmp(&ca)).then_with(|| a.2.cmp(&b.2))
+                }
+                _ => std::cmp::Ordering::Equal,
+            })
+        });
+        models = ranked.into_iter().map(|(_, _, id, copies)| (id, copies)).collect();
+    }
     if !far && !predecoded.is_empty() {
         // Pre-decode unique BC/RGBA textures for this tile in parallel across CPU cores so
         // Near tile streaming is not bottlenecked by single-threaded mip detiling.
@@ -3462,10 +3545,10 @@ pub(super) fn read_tile(
     lib: &Library,
     catalog: &WorldCatalog,
     tile: TileKey,
-    height: f32,
+    eye: Vec3,
     progress: &AtomicU8,
 ) -> Result<(Region, WorldUpload), String> {
-    read_tile_detail(lib, catalog, tile, height, TileDetail::Near, progress)
+    read_tile_detail(lib, catalog, tile, eye.z, eye, TileDetail::Near, progress)
 }
 
 pub(super) fn read_tile_detail(
@@ -3473,6 +3556,7 @@ pub(super) fn read_tile_detail(
     catalog: &WorldCatalog,
     tile: TileKey,
     height: f32,
+    eye: Vec3,
     detail: TileDetail,
     progress: &AtomicU8,
 ) -> Result<(Region, WorldUpload), String> {
@@ -3485,6 +3569,7 @@ pub(super) fn read_tile_detail(
         Some(seed),
         Some((catalog, center)),
         Some((tile, detail)),
+        Some(eye),
         progress,
     )?;
     // Each tile keeps local CPU geometry. The renderer shares world coordinates across tiles.
@@ -3797,7 +3882,7 @@ impl Chomp {
                                 .to_string()
                         })?;
                     let tile = TileKey::at(point.truncate());
-                    read_tile(&lib, &catalog, tile, point.z, &progress)
+                    read_tile(&lib, &catalog, tile, point, &progress)
                         .map(|(region, upload)| (region, upload, Some((catalog, tile, point))))
                 })
                 .await;
@@ -4339,7 +4424,7 @@ impl Chomp {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    read_tile_detail(&lib, &catalog, key, height, detail, &AtomicU8::new(0))
+                    read_tile_detail(&lib, &catalog, key, height, eye, detail, &AtomicU8::new(0))
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
@@ -7336,6 +7421,23 @@ fn map_pan_and_overscanned_minimap_detail_layout_work() {
 
 #[cfg(test)]
 #[test]
+fn projected_coverage_favors_large_geometry_and_accounts_for_placement() {
+    let eye = Vec3::ZERO;
+    let small = (Vec3::splat(-0.5), Vec3::splat(0.5));
+    let facade = (Vec3::new(-36., -21., -16.), Vec3::new(36., 21., 17.));
+    let distant = WorldTransform {
+        translation: [203., 0., 0.],
+        ..WorldTransform::IDENTITY
+    };
+    let farther = WorldTransform { translation: [406., 0., 0.], ..distant };
+    let scaled = WorldTransform { scale: [2.; 3], ..distant };
+    let coverage = projected_coverage(eye, facade, distant);
+    assert!(coverage > projected_coverage(eye, small, WorldTransform::IDENTITY));
+    assert!(coverage > projected_coverage(eye, facade, farther));
+    assert!(coverage < projected_coverage(eye, facade, scaled));
+}
+
+#[test]
 fn surface_render_size_scales_and_preserves_aspect_ratio() {
     // Zero dimensions stay zero.
     assert_eq!(surface_render_size(0, 1080, 0), (0, 0));
@@ -7776,7 +7878,7 @@ fn map_streams_between_regions() {
             std::thread::sleep(Duration::from_millis(5));
         }
     };
-    let read = |point: Vec3, tile| read_tile(&lib, &catalog, tile, point.z, &AtomicU8::new(0));
+    let read = |point: Vec3, tile| read_tile(&lib, &catalog, tile, point, &AtomicU8::new(0));
     assert!(catalog.aliases.contains_key(&0x4cd1_92fb_6311_0661));
     println!("{} shared texture references", catalog.aliases.len());
     let wait_upload = |viewer: &Viewer, scene, tile: TileKey| {
@@ -7831,6 +7933,7 @@ fn map_streams_between_regions() {
             &catalog,
             tile,
             first_point.z,
+            first_point,
             TileDetail::Far,
             &AtomicU8::new(0),
         ) {
@@ -7865,7 +7968,7 @@ fn map_streams_between_regions() {
         let (index, source) = (catalog.clone(), lib.clone());
         let start = Instant::now();
         let task = std::thread::spawn(move || {
-            read_tile(&source, &index, tile, first_point.z, &AtomicU8::new(0))
+            read_tile(&source, &index, tile, first_point, &AtomicU8::new(0))
         });
         while !task.is_finished() {
             let time = start.elapsed().as_secs_f32();
@@ -7938,6 +8041,7 @@ fn map_streams_between_regions() {
             &catalog,
             tile,
             first_point.z,
+            first_point,
             TileDetail::Far,
             &AtomicU8::new(0),
         ) else {
@@ -8159,7 +8263,7 @@ fn watkins_rendering_baseline() {
     let mut build_times = Vec::new();
     for key in opening_tiles(eye.truncate()) {
         let start = Instant::now();
-        let (region, upload) = read_tile(&lib, &catalog, key, eye.z, &AtomicU8::new(0))
+        let (region, upload) = read_tile(&lib, &catalog, key, eye, &AtomicU8::new(0))
             .unwrap_or_else(|error| panic!("tile {key:?}: {error}"));
         build_times.push(start.elapsed().as_millis());
         let mut count = 0;
@@ -8294,7 +8398,7 @@ fn watkins_rendering_baseline() {
     let refined_ms = capture(2., "watkins-near.png");
     if std::env::var_os("CHOMP_TERRAIN_CAPTURE_LOD").is_some() {
         let (_, far_upload) = read_tile_detail(
-            &lib, &catalog, center, eye.z, TileDetail::Far, &AtomicU8::new(0),
+            &lib, &catalog, center, eye.z, eye, TileDetail::Far, &AtomicU8::new(0),
         ).expect("the reference tile has distant geometry");
         if settings::fidelity("map_fidelity").daylight() {
             eprintln!("Distant terrain has {} layered materials", far_upload.terrain_layers.len());
@@ -8395,7 +8499,7 @@ fn map_frame_benchmark() {
     };
     let mut loaded = 0;
     for key in &near {
-        if let Ok((_, upload)) = read_tile(&lib, &catalog, *key, eye.z, &AtomicU8::new(0)) {
+        if let Ok((_, upload)) = read_tile(&lib, &catalog, *key, eye, &AtomicU8::new(0)) {
             viewer.world_tile(scene, key.id(), Some(upload));
             wait_upload(key.id());
             loaded += 1;
@@ -8405,7 +8509,7 @@ fn map_frame_benchmark() {
     let mut distant = 0;
     for key in &ring {
         if let Ok((_, upload)) = read_tile_detail(
-            &lib, &catalog, *key, eye.z, TileDetail::Far, &AtomicU8::new(0),
+            &lib, &catalog, *key, eye.z, eye, TileDetail::Far, &AtomicU8::new(0),
         ) {
             viewer.world_tile(scene, key.id(), Some(upload));
             wait_upload(key.id());
