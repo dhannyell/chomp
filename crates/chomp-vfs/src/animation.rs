@@ -77,6 +77,8 @@ pub struct Track {
 }
 #[derive(Clone, Debug)]
 pub struct Animation {
+    /// The key the dictionary files it under, which clips name it by.
+    pub key: u32,
     pub name: String,
     pub frames: u16,
     pub duration: f32,
@@ -87,95 +89,195 @@ pub struct Animation {
 #[derive(Clone, Debug)]
 pub struct Dictionary {
     pub name: String,
+    /// The animations held here; a split dictionary keeps the rest in its
+    /// [`Self::parts`].
     pub animations: Vec<Animation>,
+    /// The clips, by name: each plays stretches of animations.
+    pub clips: Vec<Clip>,
+    /// The animation sets the clips draw on, in order. Cinematic
+    /// dictionaries hold the first and leave the others to resources named
+    /// `<dictionary>-<index>` (read them with [`part`]).
+    pub parts: Vec<Part>,
 }
 
-/// Parse the animation dictionaries of a complete decoded clip resource.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Part {
+    /// joaat of the part's name, `<dictionary>-<index>`.
+    pub name: u32,
+    /// Held in this resource, not in one of its own.
+    pub resident: bool,
+}
+
+/// A clip: stretches of animations played one after the other.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Clip {
+    /// joaat of the name without `pack:/` and `.clip`, the key it is filed under.
+    pub key: u32,
+    pub name: String,
+    /// Seconds.
+    pub duration: f32,
+    pub segments: Vec<Segment>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Segment {
+    /// The [`Animation::key`] it plays, in this dictionary or one of its parts.
+    pub animation: u32,
+    /// Seconds into the animation.
+    pub start: f32,
+    pub end: f32,
+    pub rate: f32,
+}
+
+/// Parse a complete decoded clip resource: its resident animations, its
+/// clips and the parts it is split into.
 pub fn dictionary(bytes: &[u8]) -> Result<Dictionary, String> {
     let r = Reader(bytes);
     let name = r.string(r.required(0x38)?)?;
     let (dicts, n) = r.array(0x70, 16)?;
-    if n > 64 {
-        return Err("too many animation dictionaries".into());
-    }
     let mut animations = Vec::new();
+    let mut parts = Vec::with_capacity(n);
     for d in 0..n {
-        let dict = r.required(dicts + d * 16)?;
-        let buckets = r.u32(dict + 0x50)? as usize;
-        let expected = r.u32(dict + 0x58)? as usize;
-        if buckets > MAX_ITEMS || expected > MAX_ITEMS {
-            return Err("animation map too large".into());
-        }
-        if expected == 0 {
-            continue;
-        }
-        let table = r.required(dict + 0x48)?;
-        r.bytes(table, buckets.checked_mul(8).ok_or("bucket overflow")?)?;
-        let mut seen = HashSet::new();
-        for i in 0..buckets {
-            let mut node = r.ptr(table + i * 8)?;
-            while let Some(at) = node {
-                if !seen.insert(at) || seen.len() > expected {
-                    return Err("cyclic animation map".into());
-                }
-                let a = r.required(at + 8)?;
-                let frames = r.u16(a + 0x24)?;
-                let duration = r.f32(a + 0x28)?;
-                if frames == 0 || !duration.is_finite() || duration < 0.0 {
-                    return Err("invalid animation timing".into());
-                }
-                let name = r.string(r.required(a + 0x30)?)?;
-                let (track_table, track_count) = r.array(a + 0x60, 12)?;
-                let mut tracks = Vec::with_capacity(track_count);
-                for t in 0..track_count {
-                    let p = track_table + t * 12;
-                    tracks.push(Track {
-                        bone: r.u32(p)?,
-                        kind: r.u32(p + 4)?,
-                        flags: r.u32(p + 8)?,
-                    });
-                }
-                let (seqs, seq_count) = r.array(a + 0x50, 8)?;
-                let mut sequence_frames = Vec::with_capacity(seq_count);
-                let mut sequence_offsets = Vec::with_capacity(seq_count);
-                for s in 0..seq_count {
-                    let seq = r.required(seqs + 8 * s)?;
-                    r.bytes(seq, 32)?;
-                    let count = r.u16(seq + 0x16)?;
-                    if count == 0 {
-                        return Err("empty sequence".into());
-                    }
-                    sequence_frames.push(count);
-                    sequence_offsets.push(seq);
-                }
-                if seq_count > 0 {
-                    let total = sequence_frames
-                        .iter()
-                        .map(|&v| v as usize)
-                        .sum::<usize>()
-                        .checked_sub(seq_count - 1)
-                        .ok_or("invalid sequence count")?;
-                    if total != frames as usize {
-                        return Err("sequence frame count mismatch".into());
-                    }
-                }
-                animations.push(Animation {
-                    name,
-                    frames,
-                    duration,
-                    tracks,
-                    sequence_frames,
-                    sequence_offsets,
-                });
-                node = r.ptr(at + 16)?;
-            }
-        }
-        if seen.len() != expected {
-            return Err("incomplete animation map".into());
+        let resident = r.ptr(dicts + d * 16)?;
+        parts.push(Part { name: r.u32(dicts + d * 16 + 8)?, resident: resident.is_some() });
+        if let Some(dict) = resident {
+            animations.extend(animations_at(&r, dict)?);
         }
     }
     animations.sort_by(|a, b| a.name.cmp(&b.name));
-    Ok(Dictionary { name, animations })
+    let clips = clips(&r).unwrap_or_default();
+    Ok(Dictionary { name, animations, clips, parts })
+}
+
+/// Parse one part of a split dictionary (`<dictionary>-<index>`, resource
+/// type 0x4e): an animation set on its own, which clips of the dictionary
+/// it belongs to play.
+pub fn part(bytes: &[u8]) -> Result<Dictionary, String> {
+    let r = Reader(bytes);
+    let name = r.string(r.required(0x38)?)?;
+    let mut animations = animations_at(&r, 0)?;
+    animations.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(Dictionary { name, animations, clips: Vec::new(), parts: Vec::new() })
+}
+
+/// The clips: a map like the animations' (table at 0x48, buckets at 0x50,
+/// count at 0x58). A clip has its name at 0x28, its length at 0x78 and its
+/// segments at 0x68 (count at 0x70), 24 bytes each: a pointer to the
+/// stretch (animation key at 8, start, end and rate at 0x28) and its
+/// length. Clips laid out otherwise are left out.
+fn clips(r: &Reader) -> Result<Vec<Clip>, String> {
+    let mut out = Vec::new();
+    for (key, at) in map_nodes(r, 0)? {
+        let Ok(clip) = clip(r, key, at) else { continue };
+        out.push(clip);
+    }
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(out)
+}
+
+fn clip(r: &Reader, key: u32, at: usize) -> Result<Clip, String> {
+    let name = r.string(r.required(at + 0x28)?)?;
+    let name = name.strip_prefix("pack:/").unwrap_or(&name);
+    let name = name.strip_suffix(".clip").unwrap_or(name).to_owned();
+    let duration = r.f32(at + 0x78)?;
+    let (list, n) = r.array(at + 0x68, 24)?;
+    let mut segments = Vec::with_capacity(n);
+    for k in 0..n {
+        let s = r.required(list + k * 24)?;
+        segments.push(Segment { animation: r.u32(s + 0x08)?, start: r.f32(s + 0x28)?, end: r.f32(s + 0x2c)?, rate: r.f32(s + 0x30)? });
+    }
+    if segments.is_empty() || !duration.is_finite() {
+        return Err("not a clip of animations".into());
+    }
+    Ok(Clip { key, name, duration, segments })
+}
+
+/// The (key, value) of a map at `map` + 0x48: a bucket table, each bucket a
+/// chain of 24-byte nodes (u32 key, value pointer at 8, next at 16).
+fn map_nodes(r: &Reader, map: usize) -> Result<Vec<(u32, usize)>, String> {
+    let buckets = r.u32(map + 0x50)? as usize;
+    let expected = r.u32(map + 0x58)? as usize;
+    if buckets > MAX_ITEMS || expected > MAX_ITEMS {
+        return Err("map too large".into());
+    }
+    if expected == 0 {
+        return Ok(Vec::new());
+    }
+    let table = r.required(map + 0x48)?;
+    r.bytes(table, buckets.checked_mul(8).ok_or("bucket overflow")?)?;
+    let mut seen = HashSet::new();
+    let mut out = Vec::with_capacity(expected);
+    for i in 0..buckets {
+        let mut node = r.ptr(table + i * 8)?;
+        while let Some(at) = node {
+            if !seen.insert(at) || seen.len() > expected {
+                return Err("cyclic map".into());
+            }
+            out.push((r.u32(at)?, r.required(at + 8)?));
+            node = r.ptr(at + 16)?;
+        }
+    }
+    if out.len() != expected {
+        return Err("incomplete map".into());
+    }
+    Ok(out)
+}
+
+/// The animations of the set at `dict`: a map of animations by key.
+fn animations_at(r: &Reader, dict: usize) -> Result<Vec<Animation>, String> {
+    let mut animations = Vec::new();
+    for (key, a) in map_nodes(r, dict)? {
+        let frames = r.u16(a + 0x24)?;
+        let duration = r.f32(a + 0x28)?;
+        if frames == 0 || !duration.is_finite() || duration < 0.0 {
+            return Err("invalid animation timing".into());
+        }
+        let name = r.string(r.required(a + 0x30)?)?;
+        let (track_table, track_count) = r.array(a + 0x60, 12)?;
+        let mut tracks = Vec::with_capacity(track_count);
+        for t in 0..track_count {
+            let p = track_table + t * 12;
+            tracks.push(Track {
+                bone: r.u32(p)?,
+                kind: r.u32(p + 4)?,
+                flags: r.u32(p + 8)?,
+            });
+        }
+        let (seqs, seq_count) = r.array(a + 0x50, 8)?;
+        let mut sequence_frames = Vec::with_capacity(seq_count);
+        let mut sequence_offsets = Vec::with_capacity(seq_count);
+        for s in 0..seq_count {
+            let seq = r.required(seqs + 8 * s)?;
+            r.bytes(seq, 32)?;
+            let count = r.u16(seq + 0x16)?;
+            if count == 0 {
+                return Err("empty sequence".into());
+            }
+            sequence_frames.push(count);
+            sequence_offsets.push(seq);
+        }
+        if seq_count > 0 {
+            let total = sequence_frames
+                .iter()
+                .map(|&v| v as usize)
+                .sum::<usize>()
+                .checked_sub(seq_count - 1)
+                .ok_or("invalid sequence count")?;
+            if total != frames as usize {
+                return Err("sequence frame count mismatch".into());
+            }
+        }
+        animations.push(Animation {
+            key,
+            name,
+            frames,
+            duration,
+            tracks,
+            sequence_frames,
+            sequence_offsets,
+        });
+    }
+    Ok(animations)
 }
 
 #[derive(Clone, Debug)]
@@ -426,6 +528,35 @@ mod tests {
         assert_eq!(d.animations[0].tracks[0].bone, 0x1234);
         ptr(&mut b, 0x1c0, 0x1b0);
         assert!(dictionary(&b).is_err());
+    }
+    #[test]
+    fn reads_parts_and_clip_segments() {
+        let mut b = sample();
+        b.resize(0x600, 0);
+        // A second set left to its own resource.
+        put16(&mut b, 0x78, 2);
+        put32(&mut b, 0x118, 0xabcd);
+        // One clip, filed under 0x77, playing 0.25..1 s of animation 0x5678.
+        ptr(&mut b, 0x48, 0x440);
+        put32(&mut b, 0x50, 1);
+        put32(&mut b, 0x58, 1);
+        ptr(&mut b, 0x440, 0x448);
+        put32(&mut b, 0x448, 0x77);
+        ptr(&mut b, 0x450, 0x480);
+        ptr(&mut b, 0x480 + 0x28, 0x5a0);
+        b[0x5a0..0x5ad].copy_from_slice(b"pack:/c.clip ");
+        ptr(&mut b, 0x480 + 0x68, 0x540);
+        put16(&mut b, 0x480 + 0x70, 1);
+        put32(&mut b, 0x480 + 0x78, 0.75f32.to_bits());
+        ptr(&mut b, 0x540, 0x560);
+        put32(&mut b, 0x568, 0x5678);
+        for (at, v) in [(0x588, 0.25f32), (0x58c, 1.), (0x590, 1.)] {
+            put32(&mut b, at, v.to_bits());
+        }
+        let d = dictionary(&b).unwrap();
+        assert_eq!(d.parts, [Part { name: 0, resident: true }, Part { name: 0xabcd, resident: false }]);
+        assert_eq!(d.animations.len(), 1);
+        assert_eq!(d.clips, [Clip { key: 0x77, name: "c".into(), duration: 0.75, segments: vec![Segment { animation: 0x5678, start: 0.25, end: 1., rate: 1. }] }]);
     }
     #[test]
     fn rejects_inconsistent_or_truncated_animation() {
