@@ -97,6 +97,12 @@ pub enum Value {
     Map(Vec<(Value, Value)>),
     /// A bit set (type 0x65), its bytes, lowest bits first.
     Bytes(Vec<u8>),
+    /// A string (type 0x44: pointer, u16 length, u16 capacity).
+    Str(String),
+    /// A vector (type 0x33): x, y, z and padding.
+    Vector([f32; 4]),
+    /// A matrix (type 0x36): four rows of four f32.
+    Matrix([f32; 16]),
     /// A type this reader does not know, with its type byte.
     Unknown(u8),
 }
@@ -119,6 +125,21 @@ impl Value {
         match self {
             Value::List(v) => v,
             _ => &[],
+        }
+    }
+    pub fn str(&self) -> Option<&str> {
+        match self {
+            Value::Str(s) => Some(s),
+            _ => None,
+        }
+    }
+    /// The value's 32 bits as a float: resident layouts mark floats with
+    /// either type, so both integers and floats read through here.
+    pub fn f32(&self) -> Option<f32> {
+        match self {
+            Value::Float(x) => Some(*x),
+            Value::Int(v) => u32::try_from(*v).ok().map(f32::from_bits),
+            _ => None,
         }
     }
     pub fn map(&self) -> &[(Value, Value)] {
@@ -158,12 +179,14 @@ fn u64_at(b: &[u8], at: usize) -> Option<u64> {
 fn scalar_size(kind: u8) -> Option<usize> {
     Some(match kind {
         0x01 | 0x11 => 1,
-        0x14 => 2,
+        0x14 | 0x60 => 2,
         0x15 | 0x21 | 0x4a | 0x4d | 0x62 => 4,
         0x07 | 0x16 | 0x4f => 8,
         0x13 => 4,
         0x17 | 0x34 => 16,
-        0x52 | 0x5c | 0x75 => 16,
+        0x44 | 0x52 | 0x5c | 0x75 => 16,
+        0x36 => 64,
+        0x33 => 16,
         0x71 => 0x18,
         _ => return None,
     })
@@ -231,6 +254,21 @@ impl<'a> Document<'a> {
         Self::resident_tables(data, u32_at(data, 0x20)? as usize, None)
     }
 
+    /// [`Self::resident`] with every structure of the layout. The u16 at
+    /// 0x48 counts them all, the u32 at 0x20 only some (an animscene lists
+    /// 108 and says 22); the full count is taken when the directory then
+    /// ends where one of the other tables (pointers at 0x30, 0x38, 0x40)
+    /// starts. Kept apart from `resident`: the readers built on it make up
+    /// for missing structures themselves and pick their root by them.
+    pub fn resident_all(data: &'a [u8]) -> Option<Self> {
+        let (some, all) = (u32_at(data, 0x20)? as usize, u16_at(data, 0x48)? as usize);
+        let directory = u64_at(data, 0x28)? & 0x0fff_ffff;
+        let ends = directory + all as u64 * 32;
+        let adjoins = [0x30, 0x38, 0x40].iter().any(|&o| u64_at(data, o).is_some_and(|p| p & 0x0fff_ffff == ends));
+        let count = if all > some && adjoins { all } else { some };
+        Self::resident_tables(data, count, None)
+    }
+
     /// Headerless RBM maps store their class count separately from the root ID.
     pub(crate) fn resident_map(data: &'a [u8], virtual_size: usize) -> Option<Self> {
         Self::resident_tables(data, u16_at(data, 0x48)? as usize, Some(virtual_size))
@@ -265,7 +303,8 @@ impl<'a> Document<'a> {
         for k in 0..count {
             let o = directory + k * 32;
             let (name, size, n) = (u32_at(data, o)?, u32_at(data, o + 0x18)?, u16_at(data, o + 0x1e)? as usize);
-            let f0 = if n == 0 && physical.is_some() { 0 } else { at(u64_at(data, o + 0x10)?)? };
+            // Structures without fields leave their pointer null.
+            let f0 = if n == 0 { 0 } else { at(u64_at(data, o + 0x10)?)? };
             let mut fields = Vec::with_capacity(n);
             for i in 0..n {
                 let f = f0 + i * 16;
@@ -286,6 +325,104 @@ impl<'a> Document<'a> {
             .rev()
             .find(|b| b.0 > 0xfff && !referred.contains(&b.0) && self.structures.get(&b.0).is_some_and(|s| s.size as usize == b.1))?;
         Some(self.structure(name, at, 0))
+    }
+
+    /// The root of a document whose objects reach each other through
+    /// pointers (type 0x07), as animscenes do: of the blocks holding a single
+    /// structure that no pointer aims at, the one with the most fields.
+    /// Pointers are read from the structure blocks by their layouts and from
+    /// pointer arrays (blocks of type 0x07); some small objects stay
+    /// unaimed through paths this does not follow, hence the choice.
+    pub fn pointer_root(&self) -> Option<Value> {
+        let (name, at) = self.unaimed().into_iter().max_by_key(|(n, _)| self.structures.get(n).map(|s| (s.fields.len(), s.size)))?;
+        Some(self.structure(name, at, 0))
+    }
+
+    /// The (type, start) of the blocks holding one structure that no
+    /// pointer aims at.
+    pub fn unaimed(&self) -> Vec<(u32, usize)> {
+        let mut aimed = std::collections::HashSet::new();
+        for &(kind, size, start) in &self.blocks {
+            if kind == 0x07 {
+                for k in 0..size / 8 {
+                    if let Some(at) = u64_at(self.data, start + k * 8).and_then(|p| self.pointer(p)) {
+                        aimed.insert(at);
+                    }
+                }
+            } else if let Some(s) = self.structures.get(&kind).filter(|s| s.size > 0) {
+                for k in 0..size / s.size as usize {
+                    self.pointers_in(kind, start + k * s.size as usize, 0, &mut aimed);
+                }
+            }
+        }
+        self.blocks.iter().filter(|b| b.0 > 0xfff && !aimed.contains(&b.2) && self.structures.get(&b.0).is_some_and(|s| s.size as usize == b.1)).map(|b| (b.0, b.2)).collect()
+    }
+
+    /// Where the pointers of the structure `name` at `at` aim, its embedded
+    /// structures and fixed arrays included.
+    fn pointers_in(&self, name: u32, at: usize, depth: usize, out: &mut std::collections::HashSet<usize>) {
+        let Some(s) = self.structures.get(&name) else { return };
+        if depth > DEPTH {
+            return;
+        }
+        for (i, f) in s.fields.iter().enumerate() {
+            if f.name == ELEMENT {
+                continue;
+            }
+            let here = at + f.offset as usize;
+            match f.kind {
+                0x07 => {
+                    if let Some(p) = u64_at(self.data, here).and_then(|p| self.pointer(p)) {
+                        out.insert(p);
+                    }
+                }
+                0x05 => self.pointers_in(f.reference, here, depth + 1, out),
+                // Lists and maps aim at their storage.
+                0x52 | 0x5c | 0x71 | 0x75 => {
+                    let slot = if f.kind == 0x52 { here } else { here + 8 };
+                    if let Some(p) = u64_at(self.data, slot).and_then(|p| self.pointer(p)) {
+                        out.insert(p);
+                    }
+                }
+                0x50 => {
+                    let Some(e) = s.fields.get(f.aux as usize) else { continue };
+                    let size = self.size(e).max(1);
+                    for k in 0..f.reference as usize {
+                        match e.kind {
+                            0x07 => {
+                                if let Some(p) = u64_at(self.data, here + k * size).and_then(|p| self.pointer(p)) {
+                                    out.insert(p);
+                                }
+                            }
+                            0x05 => self.pointers_in(e.reference, here + k * size, depth + 1, out),
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+            let _ = i;
+        }
+    }
+
+    /// The structure `name` read at byte `at`, for documents whose root the
+    /// heuristic above does not find.
+    pub fn structure_at(&self, name: u32, at: usize) -> Value {
+        self.structure(name, at, 0)
+    }
+
+    /// A 16-byte string: a pointer, u16 length and u16 capacity, or for
+    /// short ones the text itself, NUL-padded.
+    fn string(&self, at: usize) -> Option<String> {
+        let d = self.data;
+        let raw = d.get(at..at + 16)?;
+        let (len, cap) = (u16_at(d, at + 8)? as usize, u16_at(d, at + 10)? as usize);
+        let pointed = (cap > len).then(|| self.pointer(u64_at(d, at)?)).flatten().and_then(|s| std::str::from_utf8(d.get(s..s + len)?).ok());
+        if let Some(text) = pointed.filter(|t| !t.contains(' ')) {
+            return Some(text.to_owned());
+        }
+        let end = raw.iter().position(|&b| b == 0).unwrap_or(16);
+        Some(String::from_utf8_lossy(&raw[..end]).into_owned())
     }
 
     fn pointer(&self, p: u64) -> Option<usize> {
@@ -352,7 +489,22 @@ impl<'a> Document<'a> {
         let d = self.data;
         Some(match f.kind {
             0x01 | 0x11 => Value::Int(*d.get(at)? as u64),
-            0x14 => Value::Int(u16_at(d, at)? as u64),
+            0x14 | 0x60 => Value::Int(u16_at(d, at)? as u64),
+            0x44 => Value::Str(self.string(at)?),
+            0x33 => {
+                let mut v = [0f32; 4];
+                for (k, x) in v.iter_mut().enumerate() {
+                    *x = f32::from_bits(u32_at(d, at + k * 4)?);
+                }
+                Value::Vector(v)
+            }
+            0x36 => {
+                let mut m = [0f32; 16];
+                for (k, v) in m.iter_mut().enumerate() {
+                    *v = f32::from_bits(u32_at(d, at + k * 4)?);
+                }
+                Value::Matrix(m)
+            }
             0x21 | 0x4a | 0x4d | 0x62 => Value::Int(u32_at(d, at)? as u64),
             0x16 | 0x4f => Value::Int(u64_at(d, at)?),
             0x15 => Value::Float(f32::from_bits(u32_at(d, at)?)),
