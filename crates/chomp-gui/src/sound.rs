@@ -2,7 +2,7 @@
 
 use crate::i18n::{tr, tr_error, trf};
 use std::sync::atomic::AtomicBool;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicU32, AtomicU64};
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::Arc;
 
@@ -193,6 +193,16 @@ pub fn export(b: &[u8], s: &awc::Sound, format: Format) -> Result<Vec<u8>, Strin
     }
 }
 
+/// The part of `clip` from `from` to `to` (fractions of its length) as a WAV file.
+pub fn export_part(clip: &Clip, from: f32, to: f32) -> Result<Vec<u8>, String> {
+    let frames = clip.frames();
+    let (a, b) = (((from.clamp(0., 1.) as f64) * frames as f64) as usize, ((to.clamp(0., 1.) as f64) * frames as f64) as usize);
+    if b <= a {
+        return Err(tr("the segment is empty").into());
+    }
+    wav(&Clip { rate: clip.rate, channels: clip.channels, pcm: clip.pcm[a * clip.channels..b * clip.channels].to_vec() })
+}
+
 /// All the tracks' channels in one WAV file.
 pub fn export_channels(b: &[u8], sounds: &[awc::Sound]) -> Result<Vec<u8>, String> {
     wav(&decode_channels(b, sounds)?)
@@ -231,6 +241,11 @@ pub struct Voice {
     /// Source frame being played, in 1/65536ths.
     at: Arc<AtomicU64>,
     pub paused: Arc<AtomicBool>,
+    /// Volume (a gain, 1 = as recorded), speed (1 = as recorded; the pitch
+    /// follows) and whether the sound starts over at its end; as f32 bits.
+    gain: Arc<AtomicU32>,
+    speed: Arc<AtomicU32>,
+    looping: Arc<AtomicBool>,
     _stream: cpal::Stream,
 }
 
@@ -240,29 +255,39 @@ impl Voice {
         let cfg = device.default_output_config().map_err(|e| e.to_string())?;
         let at = Arc::new(AtomicU64::new(0));
         let paused = Arc::new(AtomicBool::new(false));
+        let (gain, speed, looping) = (Arc::new(AtomicU32::new(1f32.to_bits())), Arc::new(AtomicU32::new(1f32.to_bits())), Arc::new(AtomicBool::new(false)));
         let out_ch = cfg.channels().max(1) as usize;
         let step = ((clip.rate as f64 / cfg.sample_rate().0 as f64) * 65536.) as u64;
         let fill = {
             let (clip, at, paused) = (clip.clone(), at.clone(), paused.clone());
+            let (gain, speed, looping) = (gain.clone(), speed.clone(), looping.clone());
             move |out: &mut [f32]| {
                 out.fill(0.);
                 if paused.load(Relaxed) {
                     return;
                 }
                 let (sc, frames) = (clip.channels, clip.frames());
+                let gain = f32::from_bits(gain.load(Relaxed));
+                let step = (step as f64 * f64::from(f32::from_bits(speed.load(Relaxed)))) as u64;
+                let looping = looping.load(Relaxed);
                 let mut pos = at.load(Relaxed);
                 for frame in out.chunks_exact_mut(out_ch) {
-                    let i = (pos >> 16) as usize;
+                    let mut i = (pos >> 16) as usize;
                     if i + 1 >= frames {
-                        paused.store(true, Relaxed);
-                        pos = (frames as u64) << 16;
-                        break;
+                        if looping && frames > 1 {
+                            pos = 0;
+                            i = 0;
+                        } else {
+                            paused.store(true, Relaxed);
+                            pos = (frames as u64) << 16;
+                            break;
+                        }
                     }
                     let t = (pos & 0xffff) as f32 / 65536.;
                     for (c, o) in frame.iter_mut().enumerate() {
                         let c = c.min(sc - 1);
                         let (a, b) = (clip.pcm[i * sc + c], clip.pcm[(i + 1) * sc + c]);
-                        *o = (a + (b - a) * t).clamp(-1., 1.);
+                        *o = ((a + (b - a) * t) * gain).clamp(-1., 1.);
                     }
                     pos += step;
                 }
@@ -292,7 +317,7 @@ impl Voice {
         }
         .map_err(|e| e.to_string())?;
         stream.play().map_err(|e| e.to_string())?;
-        Ok(Self { clip, at, paused, _stream: stream })
+        Ok(Self { clip, at, paused, gain, speed, looping, _stream: stream })
     }
 
     pub fn secs(&self) -> f64 {
@@ -310,6 +335,21 @@ impl Voice {
         } else {
             self.paused.fetch_xor(true, Relaxed);
         }
+    }
+
+    /// The volume: 0 is silent, 1 as recorded.
+    pub fn set_gain(&self, gain: f32) {
+        self.gain.store(gain.clamp(0., 2.).to_bits(), Relaxed);
+    }
+
+    /// How fast it plays, 1 as recorded; it speeds the pitch with it.
+    pub fn set_speed(&self, speed: f32) {
+        self.speed.store(speed.clamp(0.25, 4.).to_bits(), Relaxed);
+    }
+
+    /// Whether it starts over when it ends.
+    pub fn set_loop(&self, on: bool) {
+        self.looping.store(on, Relaxed);
     }
 
     /// Moves to `frac` of the clip.
@@ -336,6 +376,16 @@ mod tests {
         let stereo = super::Clip { rate: 32000, channels: 2, pcm: [0.4, 0.5].repeat(6) };
         let mixed = super::join(vec![stereo, mono(0.1)]).unwrap();
         assert_eq!((mixed.channels, mixed.frames(), &mixed.pcm[..4]), (3, 4, &[0.4, 0.5, 0.1, 0.4][..]));
+    }
+
+    #[test]
+    fn exports_a_part() {
+        let clip = super::Clip { rate: 8000, channels: 2, pcm: (0..40).map(|v| v as f32 / 100.).collect() };
+        let wav = super::export_part(&clip, 0.25, 0.75).unwrap();
+        // 10 of the 20 frames, two channels, 16 bits each.
+        assert_eq!(wav.len(), 44 + 10 * 2 * 2);
+        assert_eq!(i16::from_le_bytes([wav[44], wav[45]]), (0.1f32 * 32767.).round() as i16);
+        assert!(super::export_part(&clip, 0.5, 0.5).is_err());
     }
 
     #[test]

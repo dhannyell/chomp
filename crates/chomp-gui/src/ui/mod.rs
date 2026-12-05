@@ -231,6 +231,38 @@ pub fn prop(t: &Theme, label: &str, value: impl IntoElement) -> Div {
         .child(div().flex_1().min_w_0().flex().text_size(px(13.)).child(value))
 }
 
+/// The frame of a small segmented control (see [`seg_item`]), readable over
+/// a picture.
+pub fn seg(t: &Theme) -> Div {
+    div().flex().flex_none().h(px(24.)).rounded(px(2.)).overflow_hidden().border_1().border_color(t.border).bg(t.bg_app.opacity(0.92))
+}
+
+/// One option of a small segmented control: the active one is white with
+/// dark text; an unavailable one is dim and does nothing.
+pub fn seg_item(t: &Theme, id: impl Into<ElementId>, label: impl AsRef<str>, on: bool, enabled: bool) -> Stateful<Div> {
+    let hover = t.bg_overlay;
+    let color = if on { t.text_on_light } else if enabled { t.text_muted } else { t.text_faint.opacity(0.55) };
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .px(px(9.))
+        .bg(if on { t.text } else { gpui::transparent_black() })
+        .text_color(color)
+        .when(enabled && !on, |d| d.cursor_pointer().hover(move |s| s.bg(hover)))
+        .child(display(t, label, 12.))
+}
+
+/// A small label or readout over a picture, on a translucent plate.
+pub fn stage_plate(t: &Theme) -> Div {
+    div().rounded(px(2.)).bg(t.bg_app.opacity(0.88)).px(px(6.)).py(px(2.))
+}
+
+/// A label for a group of controls: small, condensed, muted.
+pub fn field_label(t: &Theme, text: impl AsRef<str>) -> Div {
+    display(t, text, 11.).font_weight(FontWeight::SEMIBOLD).text_color(t.text_faint)
+}
+
 /// Floating plate over the 3D viewport (minimap material).
 pub fn plate(t: &Theme) -> Div {
     div().bg(t.plate).rounded(px(10.)).border_1().border_color(t.plate_edge)

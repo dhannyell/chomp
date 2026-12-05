@@ -92,7 +92,7 @@ impl Chomp {
     pub(super) fn subtitle_controls(&self, t: &Theme, v: &Video, cx: &mut Context<Self>) -> Option<Div> {
         let (current, _) = pick(&v.subtitles, self.subtitle_lang.as_ref())?;
         let on = self.subtitles_on;
-        let toggle = ui::button(t, "subtitles", if on { tr("Hide subtitles") } else { tr("Show subtitles") }, Variant::Ghost).on_click(cx.listener(
+        let toggle = ui::button(t, "subtitles", if on { tr("Hide subtitles") } else { tr("Show subtitles") }, Variant::Neutral).h(px(26.)).px(px(8.)).on_click(cx.listener(
             |this, _: &ClickEvent, _, cx| {
                 this.subtitles_on = !this.subtitles_on;
                 this.subtitle_menu_open = false;

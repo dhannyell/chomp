@@ -593,6 +593,21 @@ pub fn fragment(b: &[u8], virtual_size: usize) -> Result<Mesh, String> {
     drawable_at(&r, d)
 }
 
+/// The detail levels a drawable (a fragment's main one when `fragment`) has
+/// models for: 0 is the highest, up to 3.
+pub fn drawable_levels(b: &[u8], virtual_size: usize, fragment: bool) -> Vec<usize> {
+    let r = Res { b, virt_end: virtual_size.min(b.len()), phys: virtual_size & !0xf };
+    let Some(at) = (if fragment { r.virt(0x18) } else { Some(0) }) else { return Vec::new() };
+    (0..4).filter(|&level| r.virt(at + 0x50 + 8 * level).and_then(|l| r.list(l)).is_some_and(|models| !models.is_empty())).collect()
+}
+
+/// One detail level of a drawable, as [`drawable`] reads level 0.
+pub fn drawable_level(b: &[u8], virtual_size: usize, fragment: bool, level: usize) -> Result<Mesh, String> {
+    let r = Res { b, virt_end: virtual_size.min(b.len()), phys: virtual_size & !0xf };
+    let at = if fragment { r.virt(0x18).ok_or("fragment without a drawable")? } else { 0 };
+    drawable_lod(&r, at, 0x50 + 8 * level.min(3), false)
+}
+
 /// Where a geometry's data sits in the decoded resource.
 #[derive(Debug, Clone)]
 pub struct Layout {

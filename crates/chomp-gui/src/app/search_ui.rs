@@ -16,7 +16,7 @@ pub(super) struct Line<'a> {
 pub(super) struct Done {
     /// The key was the box's, whether or not anything moved.
     pub(super) used: bool,
-    changed: bool,
+    pub(super) changed: bool,
     /// Text for the clipboard.
     pub(super) copy: Option<String>,
 }

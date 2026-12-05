@@ -116,6 +116,16 @@ fn is_groom(format: &str) -> bool {
 /// For every model with grooms, its grooms, both as indexes into
 /// `ix.items`.
 pub fn links(ix: &Index) -> HashMap<u32, Vec<u32>> {
+    links_with(ix, &crate::Count::default())
+}
+
+/// Whether [`links`] reads this entry.
+pub fn reads(i: &crate::Item) -> bool {
+    i.format.contains("resource 0x6e ")
+}
+
+/// [`links`], adding the stored bytes of each entry it reads to `count`.
+pub fn links_with(ix: &Index, count: &crate::Count) -> HashMap<u32, Vec<u32>> {
     let mut by_hash: HashMap<u64, u32> = HashMap::new();
     let mut models: HashMap<u64, u32> = HashMap::new();
     for (k, i) in ix.items.iter().enumerate() {
@@ -127,9 +137,11 @@ pub fn links(ix: &Index) -> HashMap<u32, Vec<u32>> {
         }
     }
     let mut out: HashMap<u32, Vec<u32>> = HashMap::new();
-    for i in ix.items.iter().filter(|i| i.format.contains("resource 0x6e ")) {
+    for i in ix.items.iter().filter(|i| reads(i)) {
         let file = ix.root.join(&ix.files[i.file as usize]);
-        let Some(b) = crate::read_stored(&file, i.offset, i.stored).ok().and_then(|raw| crate::decode(&raw, i.size).ok()) else { continue };
+        let read = crate::read_stored(&file, i.offset, i.stored);
+        count.add(i.stored);
+        let Some(b) = read.ok().and_then(|raw| crate::decode(&raw, i.size).ok()) else { continue };
         let mut records: Vec<(u32, usize)> = Vec::new();
         for at in (0..b.len().saturating_sub(32)).step_by(8) {
             let (Some(h), Some(0), Some(0), Some(p)) = (u64_at(&b, at), u64_at(&b, at + 8), u64_at(&b, at + 16), u64_at(&b, at + 24)) else { continue };

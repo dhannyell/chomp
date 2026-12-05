@@ -295,6 +295,87 @@ pub enum Shading {
     Materials,
     /// One color.
     Clay,
+    /// Triangle edges over a dark, hidden-line fill.
+    Wireframe,
+    /// The surface normal as RGB (X, Y, Z in world space).
+    Normals,
+    /// The raw vertex colour, without textures or lighting.
+    VertexColor,
+    /// Texture coordinates as red and green over a checker.
+    Uv,
+}
+
+impl Shading {
+    /// The mode the mesh shader draws instead of lighting: 0 for none.
+    fn debug_code(self) -> f32 {
+        match self {
+            Shading::Textured | Shading::Materials | Shading::Clay => 0.,
+            Shading::Normals => 1.,
+            Shading::VertexColor => 2.,
+            Shading::Uv => 3.,
+            Shading::Wireframe => 4.,
+        }
+    }
+}
+
+/// Each triangle edge once, as pairs of points, for drawing a wireframe.
+pub fn wire_edges(positions: &[[f32; 3]], indices: &[u32]) -> Vec<[f32; 3]> {
+    let mut seen = std::collections::HashSet::with_capacity(indices.len());
+    let mut out = Vec::with_capacity(indices.len() * 2);
+    for tri in indices.chunks_exact(3) {
+        for k in 0..3 {
+            let (a, b) = (tri[k], tri[(k + 1) % 3]);
+            let (Some(pa), Some(pb)) = (positions.get(a as usize), positions.get(b as usize)) else { continue };
+            if a != b && seen.insert((a.min(b), a.max(b))) {
+                out.push(*pa);
+                out.push(*pb);
+            }
+        }
+    }
+    out
+}
+
+/// A grid on the floor under these points (Z up), as line segments of
+/// `[x, y, z, alpha]`: lines 1, 2 or 5 times a power of ten apart, about
+/// ten cells to the edge, fading out towards it.
+pub fn floor_grid(positions: &[[f32; 3]]) -> Vec<[f32; 4]> {
+    if positions.is_empty() {
+        return Vec::new();
+    }
+    let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
+    for p in positions {
+        let p = Vec3::from(*p);
+        lo = lo.min(p);
+        hi = hi.max(p);
+    }
+    let center = (lo + hi) / 2.;
+    let reach = ((hi - lo).length() * 0.9).max(1e-3);
+    let raw = reach / 10.;
+    let pow = 10f32.powf(raw.log10().floor());
+    let step = [1., 2., 5., 10.].into_iter().map(|k| k * pow).find(|s| *s >= raw * 0.999).unwrap_or(raw);
+    let n = (reach / step).ceil() as i32;
+    let (cx, cy) = ((center.x / step).round() * step, (center.y / step).round() * step);
+    let fade = |x: f32, y: f32| {
+        let d = ((x - center.x).powi(2) + (y - center.y).powi(2)).sqrt() / reach;
+        (1. - d).clamp(0., 1.).powf(1.6)
+    };
+    const SEGMENTS: i32 = 24;
+    let mut out = Vec::with_capacity(((2 * n + 1) * 2 * SEGMENTS * 2) as usize);
+    for i in -n..=n {
+        let along = i as f32 * step;
+        let weight = if i == 0 { 1.8 } else { 1. };
+        for axis in 0..2 {
+            for s in 0..SEGMENTS {
+                let t0 = -reach + 2. * reach * s as f32 / SEGMENTS as f32;
+                let t1 = -reach + 2. * reach * (s + 1) as f32 / SEGMENTS as f32;
+                for t in [t0, t1] {
+                    let (x, y) = if axis == 0 { (cx + along, cy + t) } else { (cx + t, cy + along) };
+                    out.push([x, y, lo.z, weight * fade(x, y)]);
+                }
+            }
+        }
+    }
+    out
 }
 
 impl Model {
@@ -372,7 +453,21 @@ pub struct View {
     pub lighting: Option<Lighting>,
     /// The sea where the camera is.
     pub water_optics: WaterOptics,
+    /// Draws only what lies inside this box, as `(min, max)` in world space:
+    /// a local view of one thing, the rest of the scene left out.
+    pub isolate: Option<([f32; 3], [f32; 3])>,
+    /// Streamed scenes to leave out, as [`HIDE_INTERIORS`] and [`HIDE_HORIZON`] bits.
+    pub hidden_scenes: u8,
+    /// A grid on the floor under a model, fading towards its edge.
+    pub floor_grid: bool,
 }
+
+/// The id of the distant-horizon scene among the streamed ones.
+pub const HORIZON_SCENE: u64 = u64::MAX;
+/// Set on the ids of interior scenes.
+pub const INTERIOR_SCENE_BIT: u64 = 1 << 63;
+pub const HIDE_INTERIORS: u8 = 1;
+pub const HIDE_HORIZON: u8 = 2;
 
 /// How sea water dims and colours what is seen through it, per metre.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -542,6 +637,9 @@ impl Default for View {
             horizon_tile_mask: [0, 0, 128, 0],
             lighting: None,
             water_optics: WaterOptics::default(),
+            isolate: None,
+            hidden_scenes: 0,
+            floor_grid: false,
         }
     }
 }
@@ -739,6 +837,8 @@ fn run(rx: Receiver<Cmd>, shared: Arc<Mutex<Shared>>, target: Option<Box<dyn Sur
     let mut drawn_surface_size: Option<(u32, u32)> = None;
     let mut lines: Arc<Vec<[f32; 3]>> = Default::default();
     let mut new_lines = false;
+    // The model whose edges the GPU holds, and whether they follow a pose.
+    let mut wired: Option<u64> = None;
     let mut surface_retry = false;
     loop {
         if target.as_ref().is_some_and(|t| t.is_closed()) {
@@ -779,6 +879,11 @@ fn run(rx: Receiver<Cmd>, shared: Arc<Mutex<Shared>>, target: Option<Box<dyn Sur
                     pending_textures.clear();
                     lines = Default::default();
                     new_lines = true;
+                    wired = None;
+                    if let Some(g) = gpu.as_mut() {
+                        g.wire = None;
+                        g.floor = None;
+                    }
                 }
                 Cmd::Lines(id, points) => {
                     if model.as_ref().is_some_and(|(shown, _)| *shown == id) {
@@ -907,16 +1012,19 @@ fn run(rx: Receiver<Cmd>, shared: Arc<Mutex<Shared>>, target: Option<Box<dyn Sur
             }
         } else if g.mesh.as_ref().is_none_or(|(mid, _)| mid != id) {
             match scene {
-                Scene::Model(m) => g.upload(*id, UploadMesh {
-                    tints: &m.tints, positions: &m.positions, normals: &m.normals, uvs: &m.uvs,
-                    indices: &m.indices, parts: &m.parts, textures: TextureSource::Images(&m.textures),
-                    sphere: m.sphere(),
-                    normal_maps: TextureSource::Images(&m.normal_maps),
-                    pbr_maps: TextureSource::Images(&m.pbr_maps), details: &m.details,
-                    terrain_layers: None,
-                    terrain_normals: None,
-                    terrain_vertices: &[],
-                }, None),
+                Scene::Model(m) => {
+                    g.set_floor(&floor_grid(&m.positions));
+                    g.upload(*id, UploadMesh {
+                        tints: &m.tints, positions: &m.positions, normals: &m.normals, uvs: &m.uvs,
+                        indices: &m.indices, parts: &m.parts, textures: TextureSource::Images(&m.textures),
+                        sphere: m.sphere(),
+                        normal_maps: TextureSource::Images(&m.normal_maps),
+                        pbr_maps: TextureSource::Images(&m.pbr_maps), details: &m.details,
+                        terrain_layers: None,
+                        terrain_normals: None,
+                        terrain_vertices: &[],
+                    }, None)
+                }
                 Scene::Tiles => unreachable!(),
                 Scene::World(pending) => {
                     let Some(w) = pending.take() else { continue };
@@ -937,8 +1045,22 @@ fn run(rx: Receiver<Cmd>, shared: Arc<Mutex<Shared>>, target: Option<Box<dyn Sur
         if std::mem::take(&mut new_lines) {
             g.set_lines(&lines);
         }
-        if let (Scene::Model(m), Some(pose)) = (scene, pending_pose.take()) {
+        if let (Scene::Model(m), Some(pose)) = (&*scene, pending_pose.take()) {
             g.update_pose(m, &pose);
+            if wired == Some(*id) {
+                g.set_wire(&wire_edges(&pose.positions, &m.indices));
+            }
+        }
+        match (&*scene, v.shading == Shading::Wireframe) {
+            (Scene::Model(m), true) if wired != Some(*id) => {
+                g.set_wire(&wire_edges(&m.positions, &m.indices));
+                wired = Some(*id);
+            }
+            (_, false) if wired.is_some() => {
+                g.wire = None;
+                wired = None;
+            }
+            _ => {}
         }
         for ((tile, material), image) in std::mem::take(&mut pending_textures) {
             g.world_texture(tile, material, image.as_deref());
@@ -1040,6 +1162,11 @@ struct Uniforms {
     /// Reflection colour multiplier, surface fog opacity multiplier and
     /// offset, and 1 when the timecycle gives them.
     water_surface: [f32; 4],
+    /// The debug view code (see [`Shading`]) in X.
+    debug: [f32; 4],
+    /// Lower corner of the isolated box, and 1 in W when there is one.
+    isolate_min: [f32; 4],
+    isolate_max: [f32; 4],
 }
 
 #[repr(C)]
@@ -1082,6 +1209,9 @@ struct U {
     filmic_b: vec4<f32>,
     water_phase: vec4<f32>,
     water_surface: vec4<f32>,
+    debug: vec4<f32>,
+    isolate_min: vec4<f32>,
+    isolate_max: vec4<f32>,
 };
 @group(0) @binding(0) var<uniform> u: U;
 @group(1) @binding(0) var<uniform> tint: vec4<f32>;
@@ -1420,9 +1550,27 @@ fn distance_haze(world: vec3<f32>) -> f32 {
 }
 
 fn shaded(i: VOut, front: bool, cutout_cutoff: f32) -> vec4<f32> {
+    if (u.isolate_min.w > 0.5 && (any(i.world < u.isolate_min.xyz) || any(i.world > u.isolate_max.xyz))) { discard; }
     let geom_n = normalize(i.n);
     // Geometry seen from behind (single-sided planes) is lit as its front.
     let face_n = select(-geom_n, geom_n, front);
+    if (u.debug.x > 0.5) {
+        // A debug view: the value itself, as the picture should show it.
+        var shown = vec3<f32>(0.0);
+        if (u.debug.x < 1.5) {
+            shown = face_n * 0.5 + 0.5;
+        } else if (u.debug.x < 2.5) {
+            return vec4<f32>(i.tint, 1.0);
+        } else if (u.debug.x < 3.5) {
+            let cell = vec2<i32>(floor(i.uv * 8.0));
+            let shade = select(0.62, 1.0, ((cell.x + cell.y) & 1) == 0);
+            shown = vec3<f32>(fract(i.uv), 0.30) * shade;
+        } else {
+            // The fill that hides the edges behind it.
+            shown = vec3<f32>(0.075, 0.082, 0.10) + 0.05 * max(dot(face_n, normalize(vec3<f32>(0.3, 0.5, 0.8))), 0.0);
+        }
+        return vec4<f32>(srgb_to_linear(shown), 1.0);
+    }
     var n = face_n;
     let px = dpdx(i.world);
     let py = dpdy(i.world);
@@ -1653,6 +1801,7 @@ fn shaded(i: VOut, front: bool, cutout_cutoff: f32) -> vec4<f32> {
     return vec4<f32>(c.rgb, c.a * clamp(i.ao, 0.0, 1.0));
 }
 @fragment fn translucent(i: VOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+    if (u.isolate_min.w > 0.5 && (any(i.world < u.isolate_min.xyz) || any(i.world > u.isolate_max.xyz))) { discard; }
     var n = normalize(i.n);
     if (!front) { n = -n; }
     let px = dpdx(i.world);
@@ -2361,6 +2510,21 @@ struct U { mvp: mat4x4<f32>, light: vec4<f32>, eye: vec4<f32> };
 @group(0) @binding(0) var<uniform> u: U;
 @vertex fn vs(@location(0) p: vec3<f32>) -> @builtin(position) vec4<f32> { return u.mvp * vec4<f32>(p, 1.0); }
 @fragment fn fs() -> @location(0) vec4<f32> { return vec4<f32>(0.99, 0.53, 0.05, 1.0); }
+// Edges lie on the surface they outline: pulled toward the eye.
+@vertex fn vs_wire(@location(0) p: vec3<f32>) -> @builtin(position) vec4<f32> {
+    let c = u.mvp * vec4<f32>(p, 1.0);
+    return vec4<f32>(c.xy, c.z - 0.0006 * c.w, c.w);
+}
+@fragment fn fs_wire() -> @location(0) vec4<f32> { return vec4<f32>(0.18, 0.62, 0.55, 1.0); }
+// The floor grid: a faint line whose opacity rides in the vertex's w.
+struct GridOut { @builtin(position) pos: vec4<f32>, @location(0) alpha: f32 };
+@vertex fn vs_grid(@location(0) p: vec4<f32>) -> GridOut {
+    var o: GridOut;
+    o.pos = u.mvp * vec4<f32>(p.xyz, 1.0);
+    o.alpha = p.w;
+    return o;
+}
+@fragment fn fs_grid(i: GridOut) -> @location(0) vec4<f32> { return vec4<f32>(0.33, 0.35, 0.47, 0.17 * i.alpha); }
 "#;
 
 const COLOR: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8UnormSrgb;
@@ -2519,6 +2683,8 @@ struct SampledPipelines {
     translucent_pipeline: wgpu::RenderPipeline,
     coverage_pipeline: wgpu::RenderPipeline,
     line_pipeline: wgpu::RenderPipeline,
+    wire_pipeline: wgpu::RenderPipeline,
+    grid_pipeline: wgpu::RenderPipeline,
     sky_pipeline: wgpu::RenderPipeline,
     bloom_extract_pipeline: wgpu::RenderPipeline,
     bloom_blur_pipeline: wgpu::RenderPipeline,
@@ -2584,6 +2750,10 @@ struct Gpu {
     sun_cached_clip: [Option<Mat4>; 3],
     sun_cached_shadows: u8,
     lines: Option<(wgpu::Buffer, u32)>,
+    /// The shown model's edges, in wireframe.
+    wire: Option<(wgpu::Buffer, u32)>,
+    /// The floor grid under the shown model, `[x, y, z, alpha]` per point.
+    floor: Option<(wgpu::Buffer, u32)>,
     uniform: wgpu::Buffer,
     globals: wgpu::BindGroup,
     horizon_uniform: wgpu::Buffer,
@@ -3703,16 +3873,45 @@ impl Gpu {
             let ground_decal_pipeline = make_pipeline(Some(WorldSurface::GroundDecal), false, false);
             let translucent_pipeline = make_pipeline(Some(WorldSurface::Translucent), false, false);
             let coverage_pipeline = make_pipeline(Some(WorldSurface::Coverage), false, false);
-            let line_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            let make_lines = |vertex: &str, fragment: &str| device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("lines"),
                 layout: Some(&line_layout),
                 vertex: wgpu::VertexState {
                     module: &line_shader,
-                    entry_point: Some("vs"),
+                    entry_point: Some(vertex),
                     compilation_options: Default::default(),
                     buffers: &[Some(wgpu::VertexBufferLayout { array_stride: 12, step_mode: wgpu::VertexStepMode::Vertex, attributes: &wgpu::vertex_attr_array![0 => Float32x3] })],
                 },
-                fragment: Some(wgpu::FragmentState { module: &line_shader, entry_point: Some("fs"), compilation_options: Default::default(), targets: &[Some(HDR_COLOR.into())] }),
+                fragment: Some(wgpu::FragmentState { module: &line_shader, entry_point: Some(fragment), compilation_options: Default::default(), targets: &[Some(HDR_COLOR.into())] }),
+                primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::LineList, ..Default::default() },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: DEPTH,
+                    depth_write_enabled: Some(false),
+                    depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
+                multisample: wgpu::MultisampleState { count: samples, ..Default::default() },
+                multiview_mask: None,
+                cache: None,
+            });
+            let line_pipeline = make_lines("vs", "fs");
+            let wire_pipeline = make_lines("vs_wire", "fs_wire");
+            let grid_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("floor grid"),
+                layout: Some(&line_layout),
+                vertex: wgpu::VertexState {
+                    module: &line_shader,
+                    entry_point: Some("vs_grid"),
+                    compilation_options: Default::default(),
+                    buffers: &[Some(wgpu::VertexBufferLayout { array_stride: 16, step_mode: wgpu::VertexStepMode::Vertex, attributes: &wgpu::vertex_attr_array![0 => Float32x4] })],
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &line_shader,
+                    entry_point: Some("fs_grid"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState { format: HDR_COLOR, blend: Some(wgpu::BlendState::ALPHA_BLENDING), write_mask: wgpu::ColorWrites::ALL })],
+                }),
                 primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::LineList, ..Default::default() },
                 depth_stencil: Some(wgpu::DepthStencilState {
                     format: DEPTH,
@@ -3822,7 +4021,7 @@ impl Gpu {
             SampledPipelines {
                 pipeline, solid_pipeline, horizon_solid_pipeline, terrain_pipeline, cutout_pipeline, cable_pipeline,
                 overlay_pipeline, ground_decal_pipeline, translucent_pipeline, coverage_pipeline,
-                line_pipeline, sky_pipeline,
+                line_pipeline, wire_pipeline, grid_pipeline, sky_pipeline,
                 bloom_extract_pipeline, bloom_blur_pipeline, post_pipeline, post_layout,
             }
         };
@@ -4005,7 +4204,7 @@ impl Gpu {
             device, queue, owns_device, timer, msaa_4x, msaa_1x, post_sampler,
             taa_resolve_layout, taa_present_layout, taa_resolve_pipeline, taa_present_pipeline,
             sun_pipeline, sun_cutout_pipeline, sun_depth_layers, sun_map, sun_uniforms, sun_globals,
-            sun_cached_clip: [None; 3], sun_cached_shadows: 2, lines: None,
+            sun_cached_clip: [None; 3], sun_cached_shadows: 2, lines: None, wire: None, floor: None,
             uniform, globals, horizon_uniform, horizon_globals, uploader,
             target_gen: 0, target: None, taa: None,
             taa_prev_vp: None, taa_prev_eye: None, taa_prev_key: None,
@@ -4046,13 +4245,30 @@ impl Gpu {
         }
     }
 
-    fn set_lines(&mut self, points: &[[f32; 3]]) {
+    fn line_buffer(&self, points: &[[f32; 3]]) -> Option<(wgpu::Buffer, u32)> {
         use wgpu::util::DeviceExt;
         // As many as one buffer holds, in whole segments.
         let most = (self.device.limits().max_buffer_size / 12).min(u32::MAX as u64) as usize;
         let n = points.len().min(most) & !1;
-        self.lines = (n > 0).then(|| {
+        (n > 0).then(|| {
             let buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("lines"), contents: bytemuck::cast_slice(&points[..n]), usage: wgpu::BufferUsages::VERTEX });
+            (buf, n as u32)
+        })
+    }
+
+    fn set_lines(&mut self, points: &[[f32; 3]]) {
+        self.lines = self.line_buffer(points);
+    }
+
+    fn set_wire(&mut self, points: &[[f32; 3]]) {
+        self.wire = self.line_buffer(points);
+    }
+
+    fn set_floor(&mut self, points: &[[f32; 4]]) {
+        use wgpu::util::DeviceExt;
+        let n = points.len() & !1;
+        self.floor = (n > 0).then(|| {
+            let buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("floor grid"), contents: bytemuck::cast_slice(&points[..n]), usage: wgpu::BufferUsages::VERTEX });
             (buf, n as u32)
         });
     }
@@ -4281,7 +4497,7 @@ impl Gpu {
                 (Shading::Textured, Some(t)) => t,
                 (Shading::Materials, _) => &part.tint,
                 (Shading::Textured, None) if part.material >= WORLD_BUILDING_MATERIAL => &part.tint,
-                (Shading::Textured | Shading::Clay, _) => &mesh.plain,
+                (_, _) => &mesh.plain,
             };
             let look_ptr: *const wgpu::BindGroup = look;
             if look_ptr != current_look {
@@ -4542,6 +4758,9 @@ impl Gpu {
             water_surface: lighting.map_or([0.5, 1., 0., 0.], |l| {
                 [l.water.reflection, l.water.fog_opacity[0], l.water.fog_opacity[1], 1.]
             }),
+            debug: [v.shading.debug_code(), 0., 0., 0.],
+            isolate_min: v.isolate.map_or([0.; 4], |(lo, _)| [lo[0], lo[1], lo[2], 1.]),
+            isolate_max: v.isolate.map_or([0.; 4], |(_, hi)| [hi[0], hi[1], hi[2], 0.]),
         };
         self.queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&u));
         let mut hu = u;
@@ -4553,7 +4772,14 @@ impl Gpu {
         // front-to-back (with the 12 km horizon last) so hardware Early-Z rejects occluded geometry.
         let planes = frustum(cam);
         let camera_xy = Vec3::from(v.fly_eye.unwrap_or_default()).truncate();
-        let mut visible: Vec<_> = self.tiles.values().filter(|mesh| {
+        let hidden = |id: u64| {
+            if id == HORIZON_SCENE {
+                v.hidden_scenes & HIDE_HORIZON != 0
+            } else {
+                id & INTERIOR_SCENE_BIT != 0 && v.hidden_scenes & HIDE_INTERIORS != 0
+            }
+        };
+        let mut visible: Vec<_> = self.tiles.iter().filter(|(id, _)| !hidden(**id)).map(|(_, mesh)| mesh).filter(|mesh| {
             let Some((lo, hi)) = mesh.visibility_bounds else { return true };
             if camera_xy.distance_squared(camera_xy.clamp(lo.truncate(), hi.truncate())) > tile_cull * tile_cull {
                 return false;
@@ -4638,6 +4864,18 @@ impl Gpu {
             }
             if using_horizon_globals {
                 pass.set_bind_group(0, &self.globals, &[]);
+            }
+            if let Some((points, n)) = self.wire.as_ref().filter(|_| v.shading == Shading::Wireframe) {
+                pass.set_pipeline(&p.wire_pipeline);
+                pass.set_bind_group(0, &self.globals, &[]);
+                pass.set_vertex_buffer(0, points.slice(..));
+                pass.draw(0..*n, 0..1);
+            }
+            if let Some((points, n)) = self.floor.as_ref().filter(|_| v.floor_grid && !daylight && v.fly_eye.is_none() && v.look_from.is_none()) {
+                pass.set_pipeline(&p.grid_pipeline);
+                pass.set_bind_group(0, &self.globals, &[]);
+                pass.set_vertex_buffer(0, points.slice(..));
+                pass.draw(0..*n, 0..1);
             }
             if let Some((points, n)) = self.lines.as_ref() {
                 pass.set_pipeline(&p.line_pipeline);
@@ -5212,6 +5450,16 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn wire_edges_keep_each_shared_edge_once() {
+        let positions = [[0., 0., 0.], [1., 0., 0.], [1., 1., 0.], [0., 1., 0.]];
+        // Two triangles sharing the edge 0-2: five edges, ten points.
+        let edges = wire_edges(&positions, &[0, 1, 2, 0, 2, 3]);
+        assert_eq!(edges.len(), 10);
+        // An index past the vertices is skipped, not drawn.
+        assert_eq!(wire_edges(&positions, &[0, 1, 9]).len(), 2);
+    }
 
     #[test]
     fn camera_frames_the_model() {

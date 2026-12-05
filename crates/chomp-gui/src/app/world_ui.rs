@@ -7,6 +7,8 @@ use super::*;
 
 #[path = "world_selection.rs"]
 mod selection;
+#[path = "world_panels.rs"]
+pub(super) mod panels;
 use chomp_render::{
     BcFormat, Shading, View, Viewer, WorldDraw, WorldGeometry, WorldInstances, WorldSurface,
     WorldTexture, WorldTextureData, WorldTransform, WorldUpload,
@@ -105,14 +107,6 @@ impl TileKey {
 
 pub(super) fn is_map(a: &Asset) -> bool {
     a.format.starts_with("resource 0x49 ") || a.name.ends_with(".#map")
-}
-
-struct SelectedInstance {
-    asset: u32,
-    placement_asset: u32,
-    position: Vec3,
-    lod: u8,
-    anchor: Vec2,
 }
 
 pub(super) struct Instance {
@@ -888,15 +882,35 @@ fn legacy_map_order() -> bool {
 }
 
 /// Multiplier on every LOD distance (`CHOMP_LOD_SCALE`, default 1).
-fn lod_scale() -> f32 {
-    static SCALE: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
-    *SCALE.get_or_init(|| {
-        std::env::var("CHOMP_LOD_SCALE")
-            .ok()
-            .and_then(|s| s.trim().parse::<f32>().ok())
-            .filter(|s| (0.1..=10.).contains(s))
-            .unwrap_or(1.)
-    })
+/// The LOD distance scale the Visual panel sets; `0` until first read.
+static LOD_SCALE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// How far the game's LOD distances reach: `CHOMP_LOD_SCALE`, else the
+/// Visual panel's choice (kept between runs).
+pub(super) fn lod_scale() -> f32 {
+    let bits = LOD_SCALE.load(std::sync::atomic::Ordering::Relaxed);
+    if bits != 0 {
+        return f32::from_bits(bits);
+    }
+    let scale = std::env::var("CHOMP_LOD_SCALE")
+        .ok()
+        .and_then(|s| s.trim().parse::<f32>().ok())
+        .filter(|s| (0.1..=10.).contains(s))
+        .unwrap_or_else(|| lod_scale_of_step(settings::u8_opt("map_lod_scale", LOD_SCALE_DEFAULT_STEP, LOD_SCALE_STEPS)));
+    set_lod_scale(scale);
+    scale
+}
+
+pub(super) fn set_lod_scale(scale: f32) {
+    LOD_SCALE.store(scale.to_bits(), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The LOD slider: 0.5x to 2x in steps of 0.05.
+pub(super) const LOD_SCALE_STEPS: u8 = 30;
+pub(super) const LOD_SCALE_DEFAULT_STEP: u8 = 10;
+
+pub(super) fn lod_scale_of_step(step: u8) -> f32 {
+    0.5 + f32::from(step.min(LOD_SCALE_STEPS)) * 0.05
 }
 
 /// Tiles are read again once the camera moves this far from where they were read.
@@ -1172,6 +1186,12 @@ fn read_world_area(
     let far = tile.is_some_and(|(_, detail)| detail == TileDetail::Far);
     let fidelity = settings::fidelity("map_fidelity");
     let complete = fidelity == settings::Fidelity::Complete;
+    // What the layers and the scene tree leave out of the tiles.
+    let hide = stream
+        .filter(|_| tile.is_some())
+        .map(|(catalog, _)| catalog.filter.read().map(|f| f.clone()).unwrap_or_default())
+        .unwrap_or_default();
+    let hide_any = hide != Default::default();
     let (max_vertices, max_indices, max_instances) = if complete && !far {
         (usize::MAX, usize::MAX, usize::MAX)
     } else if far {
@@ -1726,6 +1746,12 @@ fn read_world_area(
             unresolved += 1;
             continue;
         };
+        if hide_any
+            && (hide.files.contains(&placement_asset)
+                || if ground_model(&lib.assets[id.entry as usize]) { hide.terrain } else { hide.objects })
+        {
+            continue;
+        }
         if placement.kind != chomp_vfs::world_map::PlacementKind::Entity
             && lib.assets[id.entry as usize].name.contains("_batchlod")
         {
@@ -2517,16 +2543,17 @@ fn read_world_area(
     let bounds = (Vec3::ZERO, radius);
     let terrain_start = mesh.positions.len() as u32;
     progress.store(90, Ordering::Relaxed);
-    let terrain = append_heightmaps(
-        lib,
-        seed,
-        center,
-        radius,
-        &mut mesh,
-        tile.map(|_| spatial_cells.as_slice()),
-        max_vertices,
-    );
-    if instances.is_empty() && !terrain {
+    let terrain = !hide.terrain
+        && append_heightmaps(
+            lib,
+            seed,
+            center,
+            radius,
+            &mut mesh,
+            tile.map(|_| spatial_cells.as_slice()),
+            max_vertices,
+        );
+    if instances.is_empty() && !terrain && !hide_any {
         return Err(tr("No supported map region with matching models was found.").into());
     }
     if terrain {
@@ -3018,6 +3045,11 @@ pub(super) struct TiledWorld {
     /// Camera position each resident tile was read for; tiles follow the LOD
     /// rules from there (see `lod_rule_keeps`).
     pub(super) read_from: HashMap<TileKey, Vec3>,
+    /// Resident tiles read before the layers or the scene tree last changed:
+    /// they are read again, nearest first, and replace the old ones.
+    pub(super) stale: HashSet<TileKey>,
+    /// Counts those changes, so a tile read for an earlier one is known.
+    pub(super) epoch: u32,
 }
 
 /// Loads a single MLO interior (`0xc0` base entities + active `entitySets`) on demand
@@ -4010,17 +4042,26 @@ pub(super) struct WorldView {
     last_motion: Instant,
     focus_listeners: Vec<gpui::Subscription>,
     pub(super) focus: FocusHandle,
-    selected: Option<SelectedInstance>,
+    selected: Option<selection::SelectedInstance>,
     detail_busy: bool,
     detail_last: Option<(Instant, Vec3, f32, f32)>,
     detail_active: HashMap<Option<TileKey>, HashSet<u16>>,
     detail_unavailable: HashMap<Option<TileKey>, HashSet<u16>>,
     detail_uploads: VecDeque<(Option<TileKey>, TextureChange)>,
     last_upload: Option<Instant>,
-    hud_options_open: bool,
 }
 
 impl Chomp {
+    /// Opens the world with the camera at `at`, a placement's position.
+    pub(super) fn open_world_at(&mut self, at: [f32; 3], cx: &mut Context<Self>) {
+        self.screen = Screen::World;
+        if !self.assets_ready() {
+            cx.notify();
+            return;
+        }
+        self.start_world(None, Some(WorldTravel { center: Vec3::from(at), camera: None }), cx);
+    }
+
     pub(super) fn open_world(&mut self, asset: Option<u32>, cx: &mut Context<Self>) {
         self.screen = Screen::World;
         if !self.assets_ready() {
@@ -4074,11 +4115,11 @@ impl Chomp {
                 w.search_anchor,
                 w.search_focus,
                 w.focus,
-                w.hud_options_open,
             )
         });
-        let (search, search_caret, search_anchor, search_focus, focus, hud_options_open) = previous
-            .unwrap_or_else(|| (String::new(), 0, None, cx.focus_handle(), cx.focus_handle(), false));
+        let (search, search_caret, search_anchor, search_focus, focus) = previous
+            .unwrap_or_else(|| (String::new(), 0, None, cx.focus_handle(), cx.focus_handle()));
+        self.world_ui.isolated = false;
         let area = Rc::new(Cell::new((Bounds::default(), 1., [0.1; 3])));
         self.world = Some(WorldView {
             cartographic: false,
@@ -4136,7 +4177,6 @@ impl Chomp {
             detail_unavailable: HashMap::new(),
             detail_uploads: VecDeque::new(),
             last_upload: None,
-            hud_options_open,
         });
         cx.notify();
         let progress = Arc::new(AtomicU8::new(0));
@@ -4238,6 +4278,8 @@ impl Chomp {
                                     horizon_loading: false,
                                     horizon_ready: false,
                                     read_from: HashMap::new(),
+                                    stale: HashSet::new(),
+                                    epoch: 0,
                                 });
                                 this.world_catalog = Some(catalog);
                                 this.world_catalog_loading = false;
@@ -4313,6 +4355,7 @@ impl Chomp {
         if from_timer {
             self.update_cartography_detail(area, cx);
         }
+        self.flush_world_filter();
         let Some(w) = self.world.as_mut().filter(|w| Rc::ptr_eq(&w.area, area)) else {
             return false;
         };
@@ -4396,13 +4439,15 @@ impl Chomp {
             }
         }
         let game_weather = w.tiled.as_ref().and_then(|t| super::lighting::weather(&t.catalog.weathers, &self.map_weather_name));
+        // The sky (a cloudscape) sets the cloud cover; the weather keeps the light.
+        let game_sky = w.tiled.as_ref().and_then(|t| super::lighting::weather(&t.catalog.weathers, &self.map_sky_name)).or(game_weather);
         let mut v = View {
             width,
             height,
             background: bg,
             daylight: self.map_fidelity.daylight(),
             time_of_day: self.map_time_of_day,
-            weather: game_weather.map_or(self.map_weather, |g| g.cloud_preset(self.map_hour)),
+            weather: game_sky.map_or(self.map_weather, |g| g.cloud_preset(self.map_hour)),
             water: self.map_water,
             shadows: self.map_shadows,
             gtao: self.map_gtao,
@@ -4422,6 +4467,18 @@ impl Chomp {
                 .unwrap_or_default(),
             ..w.view
         };
+        v.hidden_scenes = self.world_ui.hidden_scenes();
+        if self.world_ui.isolated
+            && let Some(selection) = w.selected.as_ref()
+        {
+            v.isolate = Some(selection.isolation_box());
+            v.daylight = false;
+            v.lighting = None;
+            v.shadows = 0;
+            v.water = false;
+            v.clouds = false;
+            v.far_horizon = false;
+        }
         let surface_resized = w.viewer_uses_surface && w.sent_surface_size != surface_size;
         let base_changed = w
             .sent
@@ -4686,10 +4743,11 @@ impl Chomp {
             tiled.regions
                 .iter()
                 .filter(|(key, (level, _))| {
-                    lod_rule
-                        && *level == detail
+                    *level == detail
                         && !in_flight(key)
-                        && tiled.read_from.get(key).is_some_and(|from| from.distance(eye) > reach)
+                        && (tiled.stale.contains(key)
+                            || lod_rule
+                                && tiled.read_from.get(key).is_some_and(|from| from.distance(eye) > reach))
                 })
                 .map(|(&key, _)| key)
                 .min_by(|a, b| {
@@ -4759,6 +4817,8 @@ impl Chomp {
         }
         tiled.loading.insert(key);
         tiled.read_from.insert(key, eye);
+        tiled.stale.remove(&key);
+        let epoch = tiled.epoch;
         let catalog = tiled.catalog.clone();
         let area = w.area.clone();
         cx.spawn(async move |this, cx| {
@@ -4776,6 +4836,10 @@ impl Chomp {
                     return;
                 };
                 tiled.loading.remove(&key);
+                if tiled.epoch != epoch {
+                    // Read before the layers changed: read again once it is in.
+                    tiled.stale.insert(key);
+                }
                 match result {
                     Ok((region, upload)) => {
                         let region = Arc::new(region);
@@ -5008,7 +5072,7 @@ impl Chomp {
         }
     }
 
-    fn set_map_fidelity(&mut self, value: settings::Fidelity, cx: &mut Context<Self>) {
+    pub(in crate::app) fn set_map_fidelity(&mut self, value: settings::Fidelity, cx: &mut Context<Self>) {
         if self.map_fidelity == value {
             return;
         }
@@ -5223,7 +5287,10 @@ impl Chomp {
         .detach();
     }
 
-    pub(super) fn focus_world_search(&self, window: &mut Window, cx: &mut App) -> bool {
+    pub(super) fn focus_world_search(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.open_world_districts(window, cx) {
+            return true;
+        }
         let Some(w) = self
             .world
             .as_ref()
@@ -5966,19 +6033,16 @@ impl Chomp {
             )
             .size_full()
         });
-        div()
+        ui::plate(t)
             .absolute()
-            .bottom(px(14.))
-            .left(px(14.))
+            .bottom(px(12.))
+            .left(px(12.))
             .w(px(MINIMAP_WIDTH))
-            .rounded(px(6.))
-            .border_1()
-            .border_color(t.border_strong)
-            .bg(t.bg_surface)
             .overflow_hidden()
             .child(
                 div()
                     .id("world-hud-map")
+                    .relative()
                     .occlude()
                     .h(px(MINIMAP_HEIGHT))
                     .overflow_hidden()
@@ -6002,11 +6066,16 @@ impl Chomp {
                             .absolute()
                             .top(px(6.))
                             .right(px(6.))
-                            .px(px(5.))
-                            .rounded(px(3.))
-                            .bg(t.bg_surface)
-                            .text_size(px(11.))
-                            .child(tr("Map 2D")),
+                            .flex()
+                            .items_center()
+                            .gap(px(5.))
+                            .px(px(6.))
+                            .h(px(18.))
+                            .rounded(px(9.))
+                            .bg(t.plate)
+                            .text_size(px(10.))
+                            .child(tr("Map 2D"))
+                            .child(ui::mono(t, "M").text_size(px(10.)).text_color(t.text_faint)),
                     ),
             )
             .child(
@@ -6045,1060 +6114,12 @@ impl Chomp {
                     ),
             )
     }
-    fn world_hud_options(&self, w: &WorldView, t: &Theme, cx: &mut Context<Self>) -> Stateful<Div> {
-        let nearby = w.tiled.as_ref().and_then(|tiled| {
-            let idx = tiled.nearby_interior?;
-            let entry = tiled.catalog.interiors.get(idx)?;
-            let active = tiled.interiors.get(&idx);
-            let dist = w
-                .view
-                .fly_eye
-                .map(|eye| entry.distance_to(Vec3::from(eye)))
-                .unwrap_or(0.);
-            Some((idx, entry, active, dist))
-        });
-        let interior_label = |entry: &CatalogInterior| -> String {
-            interior_label(self.lib.as_deref(), entry)
-        };
-
-        if !w.hud_options_open {
-            return div()
-                .id("world-hud-options-toggle")
-                .occlude()
-                .absolute()
-                .top(px(14.))
-                .right(px(14.))
-                .flex()
-                .items_center()
-                .gap(px(6.))
-                .px(px(10.))
-                .py(px(6.))
-                .rounded(px(6.))
-                .border_1()
-                .border_color(t.border_strong)
-                .bg(t.bg_surface.opacity(0.9))
-                .cursor_pointer()
-                .hover(|el| el.bg(t.bg_raised))
-                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
-                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                    if let Some(w) = this.world.as_mut() {
-                        w.hud_options_open = true;
-                        cx.notify();
-                    }
-                }))
-                .child(ui::icon("icons/layers.svg", 14., t.text_muted))
-                .child(
-                    div()
-                        .text_size(px(12.))
-                        .text_color(t.text)
-                        .child(self.map_fidelity.label()),
-                )
-                .children(nearby.as_ref().map(|(_, _, _, _)| {
-                    div()
-                        .w(px(6.))
-                        .h(px(6.))
-                        .rounded(px(3.))
-                        .bg(t.accent)
-                }))
-                .child(ui::icon("icons/chevron-down.svg", 12., t.text_muted));
-        }
-
-        let fidelity_row = div()
-            .flex()
-            .flex_col()
-            .gap(px(6.))
-            .child(
-                div()
-                    .text_size(px(11.))
-                    .text_color(t.text_muted)
-                    .child(tr("Detail level")),
-            )
-            .child(
-                div()
-                    .flex()
-                    .gap(px(2.))
-                    .p(px(2.))
-                    .rounded(px(4.))
-                    .bg(t.bg_app)
-                    .children(settings::Fidelity::MAP.into_iter().enumerate().map(|(i, level)| {
-                        let active = level == self.map_fidelity;
-                        div()
-                            .id(("hud-fidelity", i))
-                            .flex_1()
-                            .py(px(4.))
-                            .px(px(6.))
-                            .rounded(px(3.))
-                            .cursor_pointer()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_size(px(11.))
-                            .bg(if active { t.accent } else { gpui::transparent_black() })
-                            .text_color(if active { t.text_on_light } else { t.text_muted })
-                            .hover(|el| if active { el } else { el.bg(t.bg_raised).text_color(t.text) })
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                this.set_map_fidelity(level, cx);
-                            }))
-                            .child(level.label())
-                    })),
-            );
-
-        let time_presets = [
-            (0u8, tr("Noon")),
-            (1u8, tr("Morning")),
-            (2u8, tr("Golden")),
-            (3u8, tr("Dusk")),
-        ];
-        let preset_time_row = div()
-            .flex()
-            .flex_col()
-            .gap(px(6.))
-            .pt(px(8.))
-            .border_t_1()
-            .border_color(t.border)
-            .child(
-                div()
-                    .text_size(px(11.))
-                    .text_color(t.text_muted)
-                    .child(tr("Time of day")),
-            )
-            .child(
-                div()
-                    .flex()
-                    .gap(px(2.))
-                    .p(px(2.))
-                    .rounded(px(4.))
-                    .bg(t.bg_app)
-                    .children(time_presets.into_iter().map(|(tod, label)| {
-                        let active = tod == self.map_time_of_day;
-                        div()
-                            .id(("hud-tod", tod as usize))
-                            .flex_1()
-                            .py(px(4.))
-                            .px(px(4.))
-                            .rounded(px(3.))
-                            .cursor_pointer()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_size(px(11.))
-                            .bg(if active { t.accent } else { gpui::transparent_black() })
-                            .text_color(if active { t.text_on_light } else { t.text_muted })
-                            .hover(|el| if active { el } else { el.bg(t.bg_raised).text_color(t.text) })
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                if this.map_time_of_day != tod {
-                                    this.map_time_of_day = tod;
-                                    if let Some(w) = this.world.as_mut() {
-                                        w.view.time_of_day = tod;
-                                    }
-                                    cx.notify();
-                                }
-                            }))
-                            .child(label)
-                    })),
-            );
-
-        let weather_presets = [
-            (0u8, tr("Clear sky")),
-            (1u8, tr("Cloudy")),
-            (2u8, tr("Overcast")),
-        ];
-        let preset_weather_row = div()
-            .flex()
-            .flex_col()
-            .gap(px(6.))
-            .pt(px(8.))
-            .border_t_1()
-            .border_color(t.border)
-            .child(
-                div()
-                    .text_size(px(11.))
-                    .text_color(t.text_muted)
-                    .child(tr("Weather")),
-            )
-            .child(
-                div()
-                    .flex()
-                    .gap(px(2.))
-                    .p(px(2.))
-                    .rounded(px(4.))
-                    .bg(t.bg_app)
-                    .children(weather_presets.into_iter().map(|(weather, label)| {
-                        let active = weather == self.map_weather;
-                        div()
-                            .id(("hud-weather", weather as usize))
-                            .flex_1()
-                            .py(px(4.))
-                            .px(px(4.))
-                            .rounded(px(3.))
-                            .cursor_pointer()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_size(px(11.))
-                            .bg(if active { t.accent } else { gpui::transparent_black() })
-                            .text_color(if active { t.text_on_light } else { t.text_muted })
-                            .hover(|el| if active { el } else { el.bg(t.bg_raised).text_color(t.text) })
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                if this.map_weather != weather {
-                                    this.map_weather = weather;
-                                    if let Some(w) = this.world.as_mut() {
-                                        w.view.weather = weather;
-                                    }
-                                    cx.notify();
-                                }
-                            }))
-                            .child(label)
-                    })),
-            );
-
-        // With the game's timecycles: any clock hour, and every weather the
-        // game defines.
-        let game_catalog = self
-            .world
-            .as_ref()
-            .and_then(|w| w.tiled.as_ref())
-            .map(|t| t.catalog.clone())
-            .filter(|c| !c.weathers.is_empty());
-        let section = |title: SharedString| {
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(6.))
-                .pt(px(8.))
-                .border_t_1()
-                .border_color(t.border)
-                .child(div().text_size(px(11.)).text_color(t.text_muted).child(title))
-        };
-        let chip = |id: (&'static str, usize), active: bool, label: SharedString| {
-            div()
-                .id(id)
-                .py(px(4.))
-                .px(px(6.))
-                .rounded(px(3.))
-                .cursor_pointer()
-                .text_size(px(11.))
-                .bg(if active { t.accent } else { gpui::transparent_black() })
-                .text_color(if active { t.text_on_light } else { t.text_muted })
-                .hover(move |el| if active { el } else { el.bg(t.bg_raised).text_color(t.text) })
-                .child(label)
-        };
-        let (time_row, weather_row) = match &game_catalog {
-            None => (preset_time_row, preset_weather_row),
-            Some(catalog) => {
-                let hour = self.map_hour;
-                let clock: SharedString = format!("{:02}:{:02}", hour as u32, ((hour.fract() * 60.).round() as u32).min(59)).into();
-                let bar = self.map_hour_bar.clone();
-                let hour_at = std::rc::Rc::new(move |x: Pixels| {
-                    let b = bar.get();
-                    let w = f32::from(b.size.width);
-                    (w > 0.).then(|| (f32::from(x - b.origin.x) / w).clamp(0., 1.) * 24.)
-                });
-                let hour_at_drag = hour_at.clone();
-                let slider = div()
-                    .id("hud-hour")
-                    .relative()
-                    .flex_1()
-                    .h(px(8.))
-                    .rounded(px(4.))
-                    .bg(t.bg_raised)
-                    .cursor_pointer()
-                    .child(div().absolute().left_0().top_0().h_full().rounded(px(4.)).bg(t.accent).w(relative(hour / 24.)))
-                    .child({
-                        let bar = self.map_hour_bar.clone();
-                        canvas(move |b, _, _| bar.set(b), |_, _, _, _| ()).absolute().size_full()
-                    })
-                    .on_mouse_down(gpui::MouseButton::Left, cx.listener(move |this, e: &gpui::MouseDownEvent, _, cx| {
-                        if let Some(h) = hour_at(e.position.x) {
-                            this.set_map_hour(h, cx);
-                        }
-                    }))
-                    .on_mouse_move(cx.listener(move |this, e: &gpui::MouseMoveEvent, _, cx| {
-                        if e.pressed_button == Some(gpui::MouseButton::Left)
-                            && let Some(h) = hour_at_drag(e.position.x)
-                        {
-                            this.set_map_hour(h, cx);
-                        }
-                    }));
-                let presets = [(tr("Morning"), 9.), (tr("Noon"), 13.), (tr("Golden"), 19.), (tr("Dusk"), 20.), (tr("Night"), 0.)];
-                let time = section(tr("Time of day").into())
-                    .child(div().flex().items_center().gap(px(10.)).child(slider).child(ui::mono(t, clock).text_size(px(11.)).text_color(t.text)))
-                    .child(div().flex().flex_wrap().gap(px(2.)).children(presets.into_iter().enumerate().map(|(i, (label, at))| {
-                        chip(("hud-hour-preset", i), hour == at, label.into())
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.set_map_hour(at, cx)))
-                    })));
-                let weather = section(tr("Weather").into()).child(div().flex().flex_wrap().gap(px(2.)).children(
-                    catalog.weathers.iter().enumerate().map(|(i, w)| {
-                        let name = w.name.clone();
-                        chip(("hud-game-weather", i), w.name.eq_ignore_ascii_case(&self.map_weather_name), w.label().into())
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                this.map_weather_name = name.clone();
-                                cx.notify();
-                            }))
-                    }),
-                ));
-                (time, weather)
-            }
-        };
-
-        let water_row = div()
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(8.))
-            .pt(px(8.))
-            .border_t_1()
-            .border_color(t.border)
-            .child(
-                div()
-                    .text_size(px(11.))
-                    .text_color(t.text_muted)
-                    .child(tr("Water")),
-            )
-            .child(
-                div()
-                    .flex()
-                    .gap(px(2.))
-                    .p(px(2.))
-                    .rounded(px(4.))
-                    .bg(t.bg_app)
-                    .children([(true, tr("On")), (false, tr("Off"))].into_iter().enumerate().map(|(i, (enabled, label))| {
-                        let active = enabled == self.map_water;
-                        div()
-                            .id(("hud-water", i))
-                            .py(px(3.))
-                            .px(px(10.))
-                            .rounded(px(3.))
-                            .cursor_pointer()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_size(px(11.))
-                            .bg(if active { t.accent } else { gpui::transparent_black() })
-                            .text_color(if active { t.text_on_light } else { t.text_muted })
-                            .hover(|el| if active { el } else { el.bg(t.bg_raised).text_color(t.text) })
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                if this.map_water != enabled {
-                                    this.map_water = enabled;
-                                    let _ = settings::set_bool_opt("map_water", enabled);
-                                    if let Some(w) = this.world.as_mut() {
-                                        w.view.water = enabled;
-                                    }
-                                    cx.notify();
-                                }
-                            }))
-                            .child(label)
-                    })),
-            );
-
-        let active_res = w
-            .sent
-            .as_ref()
-            .or(w.surface_view.as_ref())
-            .filter(|v| v.width > 0 && v.height > 0)
-            .map(|v| format!("{}×{}", v.width, v.height));
-
-        let graphics_section = div()
-            .flex()
-            .flex_col()
-            .gap(px(6.))
-            .pt(px(8.))
-            .border_t_1()
-            .border_color(t.border)
-            .child(
-                div()
-                    .text_size(px(11.))
-                    .text_color(t.text)
-                    .child(tr("Graphics")),
-            )
-            // Resolution scaling mode
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(8.))
-                            .child(
-                                div()
-                                    .text_size(px(11.))
-                                    .text_color(t.text_muted)
-                                    .child(tr("Resolution")),
-                            )
-                            .children(active_res.map(|res| {
-                                ui::mono(t, res)
-                                    .text_size(px(11.))
-                                    .text_color(t.text_muted)
-                            })),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .gap(px(2.))
-                            .p(px(2.))
-                            .rounded(px(4.))
-                            .bg(t.bg_app)
-                            .children(
-                                [
-                                    (0u8, tr("Native")),
-                                    (1u8, tr("720p")),
-                                    (2u8, tr("1080p")),
-                                    (3u8, tr("1440p")),
-                                    (4u8, tr("4K")),
-                                ]
-                                .into_iter()
-                                .map(|(mode, label)| {
-                                    let active = mode == self.map_resolution;
-                                    div()
-                                        .id(("hud-res", mode as usize))
-                                        .flex_1()
-                                        .py(px(3.))
-                                        .px(px(6.))
-                                        .rounded(px(3.))
-                                        .cursor_pointer()
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .text_size(px(11.))
-                                        .bg(if active { t.accent } else { gpui::transparent_black() })
-                                        .text_color(if active { t.text_on_light } else { t.text_muted })
-                                        .hover(|el| if active { el } else { el.bg(t.bg_raised).text_color(t.text) })
-                                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                            if this.map_resolution != mode {
-                                                this.map_resolution = mode;
-                                                let _ = settings::set_u8_opt("map_resolution", mode);
-                                                cx.notify();
-                                            }
-                                        }))
-                                        .child(label)
-                                }),
-                            ),
-                    ),
-            )
-            // Anti-aliasing mode
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.))
-                    .child(
-                        div()
-                            .text_size(px(11.))
-                            .text_color(t.text_muted)
-                            .child(tr("Anti-aliasing")),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .gap(px(2.))
-                            .p(px(2.))
-                            .rounded(px(4.))
-                            .bg(t.bg_app)
-                            .children(
-                                [(0u8, tr("Off")), (1u8, tr("TAA")), (2u8, tr("MSAA 4x"))]
-                                    .into_iter()
-                                    .map(|(mode, label)| {
-                                        let active = mode == self.map_aa;
-                                        div()
-                                            .id(("hud-aa", mode as usize))
-                                            .py(px(3.))
-                                            .px(px(8.))
-                                            .rounded(px(3.))
-                                            .cursor_pointer()
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .text_size(px(11.))
-                                            .bg(if active { t.accent } else { gpui::transparent_black() })
-                                            .text_color(if active { t.text_on_light } else { t.text_muted })
-                                            .hover(|el| if active { el } else { el.bg(t.bg_raised).text_color(t.text) })
-                                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                                if this.map_aa != mode {
-                                                    this.map_aa = mode;
-                                                    let _ = settings::set_u8_opt("map_aa", mode);
-                                                    if let Some(w) = this.world.as_mut() {
-                                                        w.view.msaa = mode == 2;
-                                                        w.view.taa = mode == 1;
-                                                        w.taa_settle = if mode == 1 && w.viewer_uses_surface { 8 } else { 0 };
-                                                    }
-                                                    cx.notify();
-                                                }
-                                            }))
-                                            .child(label)
-                                    }),
-                            ),
-                    ),
-            )
-            // Shadow quality
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.))
-                    .child(
-                        div()
-                            .text_size(px(11.))
-                            .text_color(t.text_muted)
-                            .child(tr("Shadows")),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .gap(px(2.))
-                            .p(px(2.))
-                            .rounded(px(4.))
-                            .bg(t.bg_app)
-                            .children(
-                                [
-                                    (0u8, tr("Off")),
-                                    (1u8, tr("Medium")),
-                                    (2u8, tr("High")),
-                                ]
-                                .into_iter()
-                                .map(|(level, label)| {
-                                    let active = level == self.map_shadows;
-                                    div()
-                                        .id(("hud-shadows", level as usize))
-                                        .py(px(3.))
-                                        .px(px(7.))
-                                        .rounded(px(3.))
-                                        .cursor_pointer()
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .text_size(px(11.))
-                                        .bg(if active { t.accent } else { gpui::transparent_black() })
-                                        .text_color(if active { t.text_on_light } else { t.text_muted })
-                                        .hover(|el| if active { el } else { el.bg(t.bg_raised).text_color(t.text) })
-                                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                            if this.map_shadows != level {
-                                                this.map_shadows = level;
-                                                let _ = settings::set_u8_opt("map_shadows", level);
-                                                if let Some(w) = this.world.as_mut() {
-                                                    w.view.shadows = level;
-                                                }
-                                                cx.notify();
-                                            }
-                                        }))
-                                        .child(label)
-                                }),
-                            ),
-                    ),
-            )
-            // Ambient occlusion (GTAO)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.))
-                    .child(
-                        div()
-                            .text_size(px(11.))
-                            .text_color(t.text_muted)
-                            .child(tr("Ambient occlusion")),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .gap(px(2.))
-                            .p(px(2.))
-                            .rounded(px(4.))
-                            .bg(t.bg_app)
-                            .children(
-                                [(true, tr("On")), (false, tr("Off"))]
-                                    .into_iter()
-                                    .enumerate()
-                                    .map(|(i, (enabled, label))| {
-                                        let active = enabled == self.map_gtao;
-                                        div()
-                                            .id(("hud-gtao", i))
-                                            .py(px(3.))
-                                            .px(px(9.))
-                                            .rounded(px(3.))
-                                            .cursor_pointer()
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .text_size(px(11.))
-                                            .bg(if active { t.accent } else { gpui::transparent_black() })
-                                            .text_color(if active { t.text_on_light } else { t.text_muted })
-                                            .hover(|el| if active { el } else { el.bg(t.bg_raised).text_color(t.text) })
-                                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                                if this.map_gtao != enabled {
-                                                    this.map_gtao = enabled;
-                                                    let _ = settings::set_bool_opt("map_gtao", enabled);
-                                                    if let Some(w) = this.world.as_mut() {
-                                                        w.view.gtao = enabled;
-                                                    }
-                                                    cx.notify();
-                                                }
-                                            }))
-                                            .child(label)
-                                    }),
-                            ),
-                    ),
-            )
-            // Volumetric clouds
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.))
-                    .child(
-                        div()
-                            .text_size(px(11.))
-                            .text_color(t.text_muted)
-                            .child(tr("Clouds")),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .gap(px(2.))
-                            .p(px(2.))
-                            .rounded(px(4.))
-                            .bg(t.bg_app)
-                            .children(
-                                [(true, tr("On")), (false, tr("Off"))]
-                                    .into_iter()
-                                    .enumerate()
-                                    .map(|(i, (enabled, label))| {
-                                        let active = enabled == self.map_clouds;
-                                        div()
-                                            .id(("hud-clouds", i))
-                                            .py(px(3.))
-                                            .px(px(9.))
-                                            .rounded(px(3.))
-                                            .cursor_pointer()
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .text_size(px(11.))
-                                            .bg(if active { t.accent } else { gpui::transparent_black() })
-                                            .text_color(if active { t.text_on_light } else { t.text_muted })
-                                            .hover(|el| if active { el } else { el.bg(t.bg_raised).text_color(t.text) })
-                                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                                if this.map_clouds != enabled {
-                                                    this.map_clouds = enabled;
-                                                    let _ = settings::set_bool_opt("map_clouds", enabled);
-                                                    if let Some(w) = this.world.as_mut() {
-                                                        w.view.clouds = enabled;
-                                                    }
-                                                    cx.notify();
-                                                }
-                                            }))
-                                            .child(label)
-                                    }),
-                            ),
-                    ),
-            )
-            // VSync (applied immediately in native window; next restart in main wgpui window)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.))
-                    .child(
-                        div()
-                            .text_size(px(11.))
-                            .text_color(t.text_muted)
-                            .child(tr("VSync")),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .gap(px(2.))
-                            .p(px(2.))
-                            .rounded(px(4.))
-                            .bg(t.bg_app)
-                            .children(
-                                [(true, tr("On")), (false, tr("Off"))]
-                                    .into_iter()
-                                    .enumerate()
-                                    .map(|(i, (enabled, label))| {
-                                        let active = enabled == self.map_vsync;
-                                        div()
-                                            .id(("hud-vsync", i))
-                                            .py(px(3.))
-                                            .px(px(9.))
-                                            .rounded(px(3.))
-                                            .cursor_pointer()
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .text_size(px(11.))
-                                            .bg(if active { t.accent } else { gpui::transparent_black() })
-                                            .text_color(if active { t.text_on_light } else { t.text_muted })
-                                            .hover(|el| if active { el } else { el.bg(t.bg_raised).text_color(t.text) })
-                                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                                if this.map_vsync != enabled {
-                                                    this.map_vsync = enabled;
-                                                    let _ = settings::set_bool_opt("map_vsync", enabled);
-                                                    cx.notify();
-                                                }
-                                            }))
-                                            .child(label)
-                                    }),
-                            ),
-                    ),
-            );
-
-        let interior_section = if let Some((idx, entry, active, dist)) = nearby {
-            let status_badge = if dist <= 0.5 {
-                tr("Inside").to_string()
-            } else {
-                format!("{dist:.0} m")
-            };
-            let active_sets = active.map(|a| &a.active_sets);
-            let defaults: Vec<u32> = entry.instance.default_entity_sets.clone();
-            let all_sets: Vec<u32> = entry.entity_sets.iter().map(|s| s.name).collect();
-            let loading_this = w
-                .tiled
-                .as_ref()
-                .is_some_and(|tiled| tiled.interior_loading == Some(idx));
-
-            let mut sec = div()
-                .flex()
-                .flex_col()
-                .gap(px(6.))
-                .pt(px(8.))
-                .border_t_1()
-                .border_color(t.border)
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(6.))
-                        .child(
-                            div()
-                                .text_size(px(11.))
-                                .text_color(t.text_muted)
-                                .child(tr("Interior")),
-                        )
-                        .child(
-                            ui::mono(
-                                t,
-                                if loading_this {
-                                    tr("Loading…").to_string()
-                                } else {
-                                    status_badge
-                                },
-                            )
-                            .text_size(px(11.))
-                            .text_color(t.accent),
-                        ),
-                )
-                .child(
-                    div()
-                        .text_size(px(12.))
-                        .text_color(t.text)
-                        .truncate()
-                        .child(interior_label(entry)),
-                )
-                .child(
-                    div()
-                        .text_size(px(11.))
-                        .text_color(t.text_faint)
-                        .child(trf("{} base entities", &[&entry.base_entity_count])),
-                );
-
-            if entry.entity_sets.is_empty() {
-                sec = sec.child(
-                    div()
-                        .text_size(px(11.))
-                        .text_color(t.text_muted)
-                        .child(tr("No optional entity sets in this interior.")),
-                );
-            } else {
-                let quick_btn = |id: &'static str, label: &'static str| {
-                    div()
-                        .id(id)
-                        .px(px(6.))
-                        .py(px(2.))
-                        .rounded(px(3.))
-                        .bg(t.bg_raised)
-                        .hover(|el| el.bg(t.icon_disc))
-                        .cursor_pointer()
-                        .text_size(px(11.))
-                        .text_color(t.text_muted)
-                        .child(label)
-                };
-                sec = sec
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(6.))
-                            .mt(px(2.))
-                            .child(
-                                div()
-                                    .text_size(px(11.))
-                                    .text_color(t.text_muted)
-                                    .child(tr("Entity sets")),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .gap(px(4.))
-                                    .child(quick_btn("hud-es-defaults", tr("Defaults")).on_click(
-                                        cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                            if let Some(tiled) = this.world.as_mut().and_then(|w| w.tiled.as_mut()) {
-                                                let slot = tiled.interiors.entry(idx).or_insert_with(|| ActiveInterior::new(HashSet::new()));
-                                                slot.active_sets = defaults.iter().copied().collect();
-                                                slot.dirty = true;
-                                                tiled.interior_empty.remove(&idx);
-                                                cx.notify();
-                                            }
-                                        }),
-                                    ))
-                                    .child(quick_btn("hud-es-all", tr("All")).on_click(
-                                        cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                            if let Some(tiled) = this.world.as_mut().and_then(|w| w.tiled.as_mut()) {
-                                                let slot = tiled.interiors.entry(idx).or_insert_with(|| ActiveInterior::new(HashSet::new()));
-                                                slot.active_sets = all_sets.iter().copied().collect();
-                                                slot.dirty = true;
-                                                tiled.interior_empty.remove(&idx);
-                                                cx.notify();
-                                            }
-                                        }),
-                                    ))
-                                    .child(quick_btn("hud-es-none", tr("Clear")).on_click(
-                                        cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                            if let Some(tiled) = this.world.as_mut().and_then(|w| w.tiled.as_mut()) {
-                                                let slot = tiled.interiors.entry(idx).or_insert_with(|| ActiveInterior::new(HashSet::new()));
-                                                slot.active_sets.clear();
-                                                slot.dirty = true;
-                                                tiled.interior_empty.remove(&idx);
-                                                cx.notify();
-                                            }
-                                        }),
-                                    )),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .id("world-hud-entity-sets")
-                            .max_h(px(210.))
-                            .overflow_y_scroll()
-                            .flex()
-                            .flex_col()
-                            .gap(px(3.))
-                            .children(entry.entity_sets.iter().enumerate().map(|(si, set)| {
-                                let set_hash = set.name;
-                                let enabled = active_sets.is_some_and(|s| s.contains(&set_hash));
-                                let is_default = entry.instance.default_entity_sets.contains(&set_hash);
-                                let name_str = if is_default {
-                                    format!("0x{set_hash:08x} · {}", tr("default"))
-                                } else {
-                                    format!("0x{set_hash:08x}")
-                                };
-                                div()
-                                    .id(("hud-es-row", si))
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(7.))
-                                    .px(px(6.))
-                                    .py(px(4.))
-                                    .rounded(px(4.))
-                                    .cursor_pointer()
-                                    .bg(if enabled { t.bg_raised } else { gpui::transparent_black() })
-                                    .hover(|el| el.bg(t.bg_raised))
-                                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                        if let Some(tiled) = this.world.as_mut().and_then(|w| w.tiled.as_mut()) {
-                                            let slot = tiled.interiors.entry(idx).or_insert_with(|| {
-                                                ActiveInterior::new(
-                                                    tiled.catalog.interiors[idx]
-                                                        .instance
-                                                        .default_entity_sets
-                                                        .iter()
-                                                        .copied()
-                                                        .collect(),
-                                                )
-                                            });
-                                            if !slot.active_sets.remove(&set_hash) {
-                                                slot.active_sets.insert(set_hash);
-                                            }
-                                            slot.dirty = true;
-                                            tiled.interior_empty.remove(&idx);
-                                            cx.notify();
-                                        }
-                                    }))
-                                    .child(
-                                        div()
-                                            .w(px(14.))
-                                            .h(px(14.))
-                                            .rounded(px(3.))
-                                            .border_1()
-                                            .border_color(if enabled { t.accent } else { t.border_strong })
-                                            .bg(if enabled { t.accent } else { gpui::transparent_black() })
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .children(enabled.then(|| ui::icon("icons/check.svg", 10., t.text_on_light))),
-                                    )
-                                    .child(
-                                        ui::mono(t, name_str)
-                                            .flex_1()
-                                            .min_w_0()
-                                            .truncate()
-                                            .text_size(px(11.))
-                                            .text_color(if enabled { t.text } else { t.text_muted }),
-                                    )
-                                    .child(
-                                        ui::mono(t, format!("{}", set.entity_count))
-                                            .text_size(px(11.))
-                                            .text_color(t.text_faint),
-                                    )
-                            })),
-                    );
-            }
-            sec
-        } else {
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(4.))
-                .pt(px(8.))
-                .border_t_1()
-                .border_color(t.border)
-                .child(
-                    div()
-                        .text_size(px(11.))
-                        .text_color(t.text_muted)
-                        .child(tr("Entity sets")),
-                )
-                .child(
-                    div()
-                        .text_size(px(11.))
-                        .text_color(t.text_faint)
-                        .child(tr("Approach or enter an interior to inspect entity sets.")),
-                )
-        };
-
-        div()
-            .id("world-hud-options-panel")
-            .occlude()
-            .absolute()
-            .top(px(14.))
-            .right(px(14.))
-            .w(px(284.))
-            .rounded(px(6.))
-            .border_1()
-            .border_color(t.border_strong)
-            .bg(t.bg_surface.opacity(0.95))
-            .p(px(10.))
-            .flex()
-            .flex_col()
-            .gap(px(10.))
-            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .child(ui::icon("icons/layers.svg", 14., t.accent))
-                            .child(
-                                div()
-                                    .text_size(px(12.))
-                                    .text_color(t.text)
-                                    .child(tr("Map options")),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .id("world-hud-options-close")
-                            .p(px(3.))
-                            .rounded(px(3.))
-                            .cursor_pointer()
-                            .hover(|el| el.bg(t.bg_raised))
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                if let Some(w) = this.world.as_mut() {
-                                    w.hud_options_open = false;
-                                    cx.notify();
-                                }
-                            }))
-                            .child(ui::icon("icons/win-close.svg", 11., t.text_muted)),
-                    ),
-            )
-            .child(fidelity_row)
-            .child(time_row)
-            .child(weather_row)
-            .child(water_row)
-            .child(graphics_section)
-            .child(interior_section)
-    }
-
     pub(super) fn dismiss_world_selection(&mut self, cx: &mut Context<Self>) -> bool {
-        let Some(world) = self.world.as_mut() else { return false };
-        if world.selected.take().is_none() {
+        if !self.world.as_ref().is_some_and(|w| w.selected.is_some()) {
             return false;
         }
-        if let Some(viewer) = &world.viewer {
-            viewer.lines(world.shown, Arc::new(Vec::new()));
-        }
-        cx.notify();
+        self.clear_world_selection(cx);
         true
-    }
-
-    fn world_selection_panel(&self, world: &WorldView, t: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let selection = world.selected.as_ref()?;
-        let id = selection.asset;
-        let asset = self.assets().get(id as usize)?;
-        let [x, y, z] = selection.position.to_array();
-        let bounds = world.area.get().0;
-        let [left, top, width, height] = selection::panel_rect(selection.anchor, bounds.size);
-        Some(div().id("world-selection-panel").occlude().absolute()
-            .left(px(left)).top(px(top)).w(px(width)).max_h(px(height))
-            .overflow_y_scroll().flex().flex_col().gap(px(8.)).p(px(12.))
-            .border_1().border_color(t.border_strong).rounded(px(3.))
-            .bg(t.bg_surface.opacity(0.96))
-            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
-            .child(div().flex().items_center().gap(px(8.))
-                .child(ui::display(t, asset.name.clone(), 15.).flex_1().min_w_0().truncate())
-                .child(ui::button(t, "close-world-selection", tr("Close"), Variant::Ghost)
-                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                        this.dismiss_world_selection(cx);
-                        if let Some(world) = &this.world { window.focus(&world.focus, cx); }
-                    }))))
-            .child(div().flex().items_center().gap(px(8.))
-                .child(ui::kind_tag(t, asset.kind))
-                .child(div().text_size(px(11.)).text_color(t.text_muted)
-                    .child(trf("Placement LOD {}", &[&selection.lod]))))
-            .child(ui::mono(t, trf("Model archive: {}", &[&asset.dir])).text_size(px(11.)).text_color(t.text_muted).truncate())
-            .children(self.assets().get(selection.placement_asset as usize).map(|source| {
-                div().flex().flex_col().gap(px(2.))
-                    .child(div().text_size(px(11.)).text_color(t.text_muted).child(tr("Placement source")))
-                    .child(ui::mono(t, source.name.clone()).text_size(px(12.)).truncate())
-                    .child(ui::mono(t, source.dir.clone()).text_size(px(11.)).text_color(t.text_muted).truncate())
-            }))
-            .child(ui::mono(t, format!("X {x:.1}  Y {y:.1}  Z {z:.1}")).text_size(px(12.)))
-            .child(ui::button(t, "world-selection-open", tr("Open in search"), Variant::Secondary)
-                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                    this.screen = Screen::Browser;
-                    this.reveal(id, cx);
-                    window.focus(&this.list_focus, cx);
-                })))
-            .into_any_element())
     }
 
     pub(super) fn world_screen(
@@ -7200,37 +6221,19 @@ impl Chomp {
                 .or_else(|| w.travel_frame.clone());
             world_picture(frame, Some(w.area.clone()), [bg.r, bg.g, bg.b]).into_any_element()
         };
-        div().flex().flex_1().size_full().min_h_0().flex_col().gap(px(10.)).when(!self.world_fullscreen, |d| d.p(px(16.)))
-            .children((!self.world_fullscreen).then(|| div().flex().items_center().gap(px(12.))
-                .child(ui::display(t, tr("World map"), 23.))
-                .child(ui::mono(t, region.name.clone()).text_color(t.text_muted))
-                .child(div().text_size(px(12.)).child(trf("{} of {} placements · {} map files", &[&region.instances.len(), &region.total, &region.cells])))
-                .child(div().text_size(px(12.)).text_color(t.text_muted).child(trf("{} terrain models · {} unique assets", &[&region.ground_count, &region.distinct])))
-                .children(region.terrain.then(|| div().text_size(px(12.)).text_color(t.text_muted).child(tr("Approximate terrain"))))
-                .children((w.viewer_uses_surface && presented).then(|| {
-                    let fps = w.fps_ema.round().max(0.) as u32;
-                    let ms = w.ms_ema;
-                    div()
-                        .px(px(6.))
-                        .py(px(2.))
-                        .rounded(px(4.))
-                        .border_1()
-                        .border_color(t.border)
-                        .bg(t.bg_app)
-                        .child(
-                            ui::mono(t, trf("{} FPS · {} ms", &[&fps, &format!("{ms:.1}")]))
-                                .text_size(px(11.))
-                                .text_color(t.accent),
-                        )
-                }))))
-            .children((!self.world_fullscreen).then(|| self.world_search(w, t, window, cx)))
-            .children((!self.world_fullscreen).then_some(w.error.clone()).flatten()
-                .map(|e| div().text_color(t.danger).child(e)))
-            .child(div().id("world-viewport").track_focus(&w.focus).flex_1().min_h_0().relative().overflow_hidden().bg(t.bg_raised).child(viewport_content)
-                .children((!opening && presented).then(|| self.world_hud(w, region, t, cx)))
-                .children((!opening && presented && !w.hud_options_open)
-                    .then(|| self.world_selection_panel(w, t, cx)).flatten())
-                .children((!opening && presented).then(|| self.world_hud_options(w, t, cx)))
+        let tree = (!self.world_fullscreen && self.world_ui.tree_open).then(|| self.world_scene_tree(t, window, cx));
+        let inspector = if self.world_fullscreen { None } else { self.world_inspector(w, t, cx) };
+        div().flex().flex_1().size_full().min_h_0().flex_row()
+            .children(tree)
+            .child(div().id("world-viewport").track_focus(&w.focus).flex_1().min_w_0().min_h_0().relative().overflow_hidden().bg(t.bg_raised).child(viewport_content)
+                .children((!opening && presented && !self.world_fullscreen).then(|| self.world_hud(w, region, t, cx)))
+                .children((!opening && presented).then(|| self.world_left_plates(w, region, t, window, cx)))
+                .children((!opening && presented).then(|| self.world_right_plate(w, t, cx)))
+                .children((!opening && presented).then(|| self.world_loading_chip(w, t)).flatten())
+                .children((!opening && presented).then(|| self.world_selection_label(w, t)).flatten())
+                .children((!opening && presented && !self.world_fullscreen && self.world_ui.help).then(|| self.world_help_plate(t, cx)))
+                .children((!opening && presented && !self.world_fullscreen && !self.world_ui.stats_hidden).then(|| self.world_stats(w, region, t)))
+                .children(w.error.clone().filter(|_| !self.world_fullscreen).map(|e| div().absolute().bottom(px(60.)).left(px(MINIMAP_WIDTH + 28.)).px(px(10.)).py(px(6.)).rounded(px(6.)).bg(t.bg_surface).text_color(t.danger).child(e)))
                 .children(((opening || !presented) && w.error.is_none()).then(|| {
                     if w.travel_frame.is_some() {
                         travel_transition(t)
@@ -7274,23 +6277,19 @@ impl Chomp {
                     let Some((_, distance)) = w.drag.take() else { return };
                     if distance < 5. {
                         let picked = pick(w, e.position);
-                        let anchor = selection::viewport_anchor(w.area.get().0, e.position);
-                        let selected = picked.as_ref().map(|(instance, region, _)| SelectedInstance {
-                            asset: instance.id,
-                            placement_asset: instance.placement_asset,
-                            position: region.origin + Vec3::from(instance.transform.translation),
-                            lod: instance.lod,
-                            anchor,
+                        let selected = picked.map(|(instance, region, offset)| {
+                            let tiled = w.tiled.is_some();
+                            let eye = w.world_position().unwrap_or(region.origin)
+                                - if tiled { Vec3::ZERO } else { region.origin };
+                            let tile = tiled.then(|| TileKey::at((region.origin + Vec3::from(instance.transform.translation)).truncate()));
+                            let tile = tile.filter(|key| w.tiled.as_ref().is_some_and(|t| t.regions.get(key).is_some_and(|(_, r)| std::ptr::eq(r.as_ref(), region))))
+                                .or_else(|| w.tiled.as_ref().and_then(|t| t.regions.iter().find(|(_, (_, r))| std::ptr::eq(r.as_ref(), region)).map(|(key, _)| *key)));
+                            let index = (instance as *const Instance as usize - region.instances.as_ptr() as usize) / std::mem::size_of::<Instance>();
+                            selection::SelectedInstance::new(tile, index, instance, region, offset, eye, panels::loaded_count(w, instance.id))
                         });
-                        if let Some(viewer) = &w.viewer {
-                            let lines = picked.map_or_else(Vec::new, |(instance, region, offset)| {
-                                let eye = w.world_position().unwrap_or(region.origin)
-                                    - if w.tiled.is_some() { Vec3::ZERO } else { region.origin };
-                                selection_edges(instance, region, offset, eye)
-                            });
-                            viewer.lines(w.shown, Arc::new(lines));
-                        }
                         w.selected = selected;
+                        this.world_ui.isolated = false;
+                        this.sync_world_lines();
                         cx.notify();
                     }
                 }))
@@ -7306,6 +6305,11 @@ impl Chomp {
                     }
                 }))
                 .on_key_down(cx.listener(|this, e: &KeyDownEvent, _, cx| {
+                    if e.keystroke.key == "?" || (e.keystroke.key == "/" && e.keystroke.modifiers.shift) {
+                        this.toggle_world_help(cx);
+                        cx.stop_propagation();
+                        return;
+                    }
                     if let Some(w) = this.world.as_mut() && let Some(bit) = movement_key(&e.keystroke.key) {
                         if !e.keystroke.modifiers.control && !e.keystroke.modifiers.alt && !e.keystroke.modifiers.platform {
                             w.keys |= bit;
@@ -7326,23 +6330,7 @@ impl Chomp {
                 .on_modifiers_changed(cx.listener(|this, e: &gpui::ModifiersChangedEvent, _, _| {
                     if let Some(w) = this.world.as_mut() { w.fast = e.modifiers.shift; }
                 })))
-            .children((!self.world_fullscreen).then(|| div().flex().items_center().gap(px(12.))
-                .child(div().flex_1().text_size(px(12.)).text_color(t.text_muted)
-                    .child(tr("Drag to look · WASD to fly · Q/E for altitude · Shift to speed up · click a model to select")))
-                .child(ui::button(t, "world-reset", tr("Reset view"), Variant::Secondary)
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                        if let Some(w) = this.world.as_mut()
-                            && let Some(region) = &w.region
-                        {
-                            w.view = if w.tiled.is_some() {
-                                tile_camera(region.origin, None)
-                            } else {
-                                overview(region)
-                            };
-                            w.stop_moving();
-                            cx.notify();
-                        }
-                    })))))
+            .children(inspector)
             .into_any_element()
     }
 }

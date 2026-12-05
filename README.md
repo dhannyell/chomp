@@ -21,29 +21,29 @@ Chomp is an open-source Windows desktop tool for browsing local RPF9 archives, p
 ### World Map
 
 <p align="center">
-  <img src="docs/world-map.gif" alt="Chomp mockup showing 3D flight, map options, placement inspection, and fast travel from the interactive 2D map">
+  <img src="docs/world-map.gif" alt="Chomp mockup: flying over a sample street block, changing the time of day in the Visual menu, and selecting a prop to inspect it">
 </p>
 
 ### File Explorer
 
 <p align="center">
-  <img src="docs/file-explorer.gif" alt="Chomp mockup showing asset search, type and format filters, and playback in the video and audio players">
+  <img src="docs/file-explorer.gif" alt="Chomp mockup: searching assets, viewing a texture and one of its channels, filtering by type, and playing a sound bank and a video">
 </p>
 
 ### Animations
 
 <p align="center">
-  <img src="docs/animation-preview.gif" alt="Interface mockup: selecting clips, playback controls and turning the 3D view">
+  <img src="docs/animation-preview.gif" alt="Chomp mockup: switching animation clips, showing the skeleton, pausing and stepping frames, and turning the 3D view">
 </p>
 
 ### 3D Model Export
 
 <p align="center">
-  <img src="docs/model-export.gif" alt="Interface mockup: rotating a sample rover, choosing GLB model from the Export menu, and saving the file">
+  <img src="docs/model-export.gif" alt="Chomp mockup: picking a model, turning it, switching between Shaded, Wireframe and UV views, and exporting it as GLB">
 </p>
 
 <p align="center">
-  <sub>Interface mockups with fictional sample content. City models by <a href="https://greanapple.itch.io/downtown-city-kit">Greanapple Games</a>, terrain texture from <a href="https://polyhaven.com/a/leafy_grass">Poly Haven</a>, and <a href="https://tevy.dev/models/casual-walker">Casual Walker</a> by tevy.</sub>
+  <sub>Interface mockups with fictional sample archives. Models, textures and HDRIs from <a href="https://polyhaven.com">Poly Haven</a> (CC0). Character and motion capture from <a href="https://github.com/microsoft/Microsoft-Rocketbox">Microsoft Rocketbox</a> (MIT, © 2020 Microsoft).</sub>
 </p>
 
 ## Features

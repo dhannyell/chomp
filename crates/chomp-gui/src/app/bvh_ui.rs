@@ -20,6 +20,12 @@ impl Overlay {
     fn new(entry: u32) -> Self {
         Self { entry, on: false, level: FIRST_LEVEL, fit: None, loading: false }
     }
+
+    /// Forgets the fit, for geometry that changed.
+    pub(super) fn reset(&mut self) {
+        self.fit = None;
+        self.loading = false;
+    }
 }
 
 pub(super) fn is_bvh(a: &Asset) -> bool {
@@ -97,42 +103,68 @@ impl Chomp {
         cx.notify();
     }
 
-    /// The overlay's rows under the 3D view.
-    pub(super) fn bvh_controls(&self, t: &Theme, m: &ModelView, triangles: usize, cx: &mut Context<Self>) -> Option<Div> {
+    /// The overlay's controls for the model viewer: its toggle and level
+    /// beside the other options, the reference row and a note below.
+    pub(super) fn bvh_parts(&self, t: &Theme, m: &ModelView, triangles: usize, cx: &mut Context<Self>) -> Option<Parts> {
         let o = m.bvh.as_ref()?;
         let lib = self.lib.as_ref()?;
         let text = |s: SharedString, color| div().text_size(px(11.)).text_color(color).child(s);
         let step = |id: &'static str, label: &'static str, down: bool, cx: &mut Context<Self>| {
-            ui::button(t, id, label, Variant::Ghost).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                this.change_bvh(
-                    |o| {
-                        if let Some(Ok(f)) = &o.fit {
-                            o.level = if down { o.level.saturating_sub(1) } else { (o.level + 1).min(f.depth) };
-                        }
-                    },
-                    cx,
-                )
-            }))
+            div()
+                .id(id)
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(px(24.))
+                .rounded(px(2.))
+                .cursor_pointer()
+                .text_color(t.text_muted)
+                .hover({
+                    let (bg, fg) = (t.bg_raised, t.text);
+                    move |s| s.bg(bg).text_color(fg)
+                })
+                .child(label)
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.change_bvh(
+                        |o| {
+                            if let Some(Ok(f)) = &o.fit {
+                                o.level = if down { o.level.saturating_sub(1) } else { (o.level + 1).min(f.depth) };
+                            }
+                        },
+                        cx,
+                    )
+                }))
         };
-        let mut row = div().flex().items_center().gap(px(10.)).child(
-            ui::button(t, "bvh-toggle", if o.on { tr("Hide BVH") } else { tr("Show BVH") }, Variant::Secondary)
-                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.change_bvh(|o| o.on = !o.on, cx))),
-        );
+        // Yellow while the boxes are drawn.
+        let toggle = div()
+            .id("bvh-toggle")
+            .flex()
+            .items_center()
+            .h(px(24.))
+            .px(px(8.))
+            .rounded(px(2.))
+            .border_1()
+            .cursor_pointer()
+            .border_color(if o.on { t.gold } else { t.border_strong })
+            .bg(if o.on { t.gold } else { gpui::transparent_black() })
+            .text_color(if o.on { t.text_on_light } else { t.text_muted })
+            .child(ui::display(t, tr("BVH collision"), 12.))
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.change_bvh(|o| o.on = !o.on, cx)));
+        let mut inline = vec![ui::any(div().w(px(1.)).h(px(16.)).bg(t.border)), ui::any(toggle)];
         let mut note = None;
         if o.on {
             match &o.fit {
-                None => row = row.child(text(tr("Reading BVH…").into(), t.text_faint)),
+                None => inline.push(ui::any(text(tr("Reading BVH…").into(), t.text_faint))),
                 Some(Err(e)) => note = Some(text(e.clone(), t.danger)),
                 Some(Ok(f)) => {
-                    row = row
-                        .child(step("bvh-up", "‹", true, cx))
-                        .child(text(trf("Level {} of {}", &[&o.level, &f.depth]).into(), t.text_muted))
-                        .child(step("bvh-down", "›", false, cx))
-                        .child(
-                            ui::mono(t, trf("{} leaves · {} of {} triangles covered", &[&group(f.leaves), &group(f.triangles), &group(triangles)]))
-                                .text_size(px(11.))
-                                .text_color(t.text_faint),
-                        );
+                    inline.push(ui::any(step("bvh-up", "‹", true, cx)));
+                    inline.push(ui::any(text(trf("Level {} of {}", &[&o.level, &f.depth]).into(), t.text_muted)));
+                    inline.push(ui::any(step("bvh-down", "›", false, cx)));
+                    inline.push(ui::any(
+                        ui::mono(t, trf("{} leaves · {} of {} triangles covered", &[&group(f.leaves), &group(f.triangles), &group(triangles)]))
+                            .text_size(px(11.))
+                            .text_color(t.text_faint),
+                    ));
                     if !f.root_matches {
                         note = Some(text(tr("The outer box differs from the one stored in the BVH.").into(), t.text_faint));
                     }
@@ -153,6 +185,13 @@ impl Chomp {
                     this.reveal(model, cx)
                 })))
         });
-        Some(div().flex().flex_col().gap(px(6.)).children(reference).child(row).children(note))
+        Some(Parts { reference, inline, note })
     }
+}
+
+/// What [`Chomp::bvh_parts`] gives the model viewer to place.
+pub(super) struct Parts {
+    pub(super) reference: Option<Div>,
+    pub(super) inline: Vec<AnyElement>,
+    pub(super) note: Option<Div>,
 }

@@ -11,9 +11,8 @@
 //! (bonnets, spoilers, exhausts) and shared pieces (rims, tyres), which are
 //! chosen elsewhere.
 
-use crate::pso::{Document, Value};
+use crate::pso::Value;
 use crate::{Index, Kind};
-use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
 
 const NAME: u32 = 0xe6e1_7f14;
@@ -53,30 +52,50 @@ fn records(root: &Value) -> (Vec<(u64, Vec<u64>)>, HashMap<u64, Vec<u32>>) {
     (models, wheeled)
 }
 
+/// Whether [`find`] looks at this entry.
+pub(crate) fn reads(i: &crate::Item) -> bool {
+    matches!(i.kind, Kind::Data) && i.format.contains("PSO") && i.size <= LIMIT
+}
+
 /// Reads every category of the installation.
 pub fn find(ix: &Index) -> Vec<Vehicle> {
-    let models: HashMap<u64, u32> = ix.items.iter().enumerate().filter(|(_, i)| i.format.contains("fragment") || i.format.contains("drawable")).filter_map(|(k, i)| Some((i.hash64?, k as u32))).collect();
-    let mut out: Vec<Vehicle> = ix
-        .items
-        .par_iter()
-        .enumerate()
-        .filter(|(_, i)| matches!(i.kind, Kind::Data) && i.format.contains("PSO") && i.size <= LIMIT)
-        .flat_map_iter(|(k, i)| {
-            let file = ix.root.join(&ix.files[i.file as usize]);
-            let data = crate::read_stored(&file, i.offset, i.stored).ok().and_then(|raw| crate::decode(&raw, i.size).ok());
-            let (list, wheeled) = data.as_deref().and_then(Document::parse).and_then(|d| d.root()).map(|r| records(&r)).unwrap_or_default();
-            let mut found = Vec::new();
-            for (name, lods) in list {
-                let Some(wheels) = wheeled.get(&name) else { continue };
-                let lods: Vec<u32> = lods.iter().filter_map(|h| models.get(h).copied()).collect();
-                // Named after its plainest level of detail ("dominator", not "dominator_hi").
-                let Some(&base) = models.get(&name).or(lods.last()) else { continue };
-                found.push(Vehicle { name: ix.items[base as usize].name.clone(), lods, wheels: wheels.clone(), catalog: k as u32 });
+    let scan = Scan::new(ix);
+    let found = crate::catalogs::each(ix, &crate::Count::default(), |k, root| scan.file(ix, k, root));
+    finish(found.into_iter().flatten().collect())
+}
+
+/// What finding vehicles needs while the catalogs are read.
+pub(crate) struct Scan {
+    models: HashMap<u64, u32>,
+}
+
+impl Scan {
+    pub(crate) fn new(ix: &Index) -> Self {
+        Self { models: ix.items.iter().enumerate().filter(|(_, i)| i.format.contains("fragment") || i.format.contains("drawable")).filter_map(|(k, i)| Some((i.hash64?, k as u32))).collect() }
+    }
+
+    /// The vehicles catalog `k`, whose root is `root`, lists.
+    pub(crate) fn file(&self, ix: &Index, k: u32, root: &Value) -> Vec<Vehicle> {
+        if !reads(&ix.items[k as usize]) {
+            return Vec::new();
+        }
+        let (list, wheeled) = records(root);
+        let mut found = Vec::new();
+        for (name, lods) in list {
+            let Some(wheels) = wheeled.get(&name) else { continue };
+            let lods: Vec<u32> = lods.iter().filter_map(|h| self.models.get(h).copied()).collect();
+            // Named after its plainest level of detail ("dominator", not "dominator_hi").
+            let Some(&base) = self.models.get(&name).or(lods.last()) else { continue };
+            if !lods.is_empty() {
+                found.push(Vehicle { name: ix.items[base as usize].name.clone(), lods, wheels: wheels.clone(), catalog: k });
             }
-            found
-        })
-        .filter(|v| !v.lods.is_empty())
-        .collect();
+        }
+        found
+    }
+}
+
+/// The vehicles of every catalog, in catalog order: one per body, by name.
+pub(crate) fn finish(mut out: Vec<Vehicle>) -> Vec<Vehicle> {
     let mut seen = HashSet::new();
     out.retain(|v| seen.insert(v.lods[0]));
     out.sort_by(|a, b| a.name.cmp(&b.name));

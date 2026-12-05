@@ -9,6 +9,7 @@ pub mod animscene;
 pub mod assembly;
 pub mod awc;
 pub mod bvh;
+pub mod catalogs;
 pub mod characters;
 pub mod dds;
 mod payload_cache;
@@ -25,6 +26,7 @@ pub mod pso;
 pub mod recipe_tints;
 pub mod rbf;
 pub mod world_map;
+pub mod worldpos;
 pub mod refs;
 pub mod repack;
 pub mod subtitles;
@@ -41,7 +43,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
 use rayon::prelude::*;
@@ -228,21 +230,30 @@ impl Captures {
     }
 
     pub fn load(dirs: &[PathBuf]) -> Self {
-        let mut by_header = HashMap::new();
+        Self::load_with(dirs, &Count::default())
+    }
+
+    /// [`Captures::load`], counting the files in `count` as it opens them.
+    pub fn load_with(dirs: &[PathBuf], count: &Count) -> Self {
+        let mut files = Vec::new();
         for d in dirs {
             let Ok(rd) = std::fs::read_dir(d) else { continue };
             for e in rd.flatten() {
-                let p = e.path();
                 let name = e.file_name();
                 let name = name.to_string_lossy();
-                if !(name.starts_with("toc_") && name.ends_with(".bin")) {
-                    continue;
-                }
-                let mut h = [0u8; HEADER];
-                if File::open(&p).and_then(|mut f| f.read_exact(&mut h)).is_ok() && rpf9::is_rpf9(&h) {
-                    by_header.entry(h).or_insert(p);
+                if name.starts_with("toc_") && name.ends_with(".bin") {
+                    files.push(e.path());
                 }
             }
+        }
+        count.total.fetch_add(files.len() as u64, Ordering::Relaxed);
+        let mut by_header = HashMap::new();
+        for p in files {
+            let mut h = [0u8; HEADER];
+            if File::open(&p).and_then(|mut f| f.read_exact(&mut h)).is_ok() && rpf9::is_rpf9(&h) {
+                by_header.entry(h).or_insert(p);
+            }
+            count.add(1);
         }
         Self { by_header }
     }
@@ -280,20 +291,37 @@ impl Names {
     }
 
     pub fn load(dirs: &[PathBuf]) -> Self {
-        let mut n = Self::default();
+        Self::load_with(dirs, &Count::default())
+    }
+
+    /// [`Names::load`], counting the bytes of the lists in `count` as it reads them.
+    pub fn load_with(dirs: &[PathBuf], count: &Count) -> Self {
+        let mut files = Vec::new();
         for d in dirs {
             let Ok(rd) = std::fs::read_dir(d) else { continue };
             for e in rd.flatten() {
                 let p = e.path();
                 if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("txt")) {
-                    if let Ok(t) = std::fs::read_to_string(&p) {
-                        t.lines().for_each(|l| {
-                            n.add(l);
-                        });
-                    }
+                    count.total.fetch_add(e.metadata().map_or(0, |m| m.len()), Ordering::Relaxed);
+                    files.push(p);
                 }
             }
         }
+        let mut n = Self::default();
+        for p in files {
+            let Ok(t) = std::fs::read_to_string(&p) else { continue };
+            let mut pending = 0u64;
+            for l in t.split_inclusive('\n') {
+                n.add(l);
+                pending += l.len() as u64;
+                if pending >= 1 << 20 {
+                    count.add(pending);
+                    pending = 0;
+                }
+            }
+            count.add(pending);
+        }
+        count.finish();
         n
     }
 
@@ -426,14 +454,103 @@ pub fn index_with_saved_names(install: &Install, captures: &Captures) -> Index {
 
 /// Returns no catalog if cancellation is requested while reading the archives.
 pub fn index_cancellable(install: &Install, captures: &Captures, cancelled: &AtomicBool) -> Option<Index> {
+    index_with_progress(install, captures, cancelled, &IndexProgress::default())
+}
+
+/// The bytes of the archives whose formats an earlier index kept; those read
+/// far faster. Whether each still holds is only known as it is read.
+pub fn cached_bytes(install: &Install) -> u64 {
+    install
+        .archives
+        .iter()
+        .map(|rel| install.root.join(rel))
+        .filter(|path| payload_cache::file_for(path).is_some_and(|f| f.is_file()))
+        .map(|path| std::fs::metadata(path).map_or(0, |m| m.len()))
+        .sum()
+}
+
+/// How far opening an installation has got; read from another thread.
+#[derive(Default)]
+pub struct IndexProgress {
+    /// The step under way, a [`Stage`] as a number.
+    pub stage: std::sync::atomic::AtomicU8,
+    /// Captured indexes looked at, in files.
+    pub captures: Count,
+    /// Name lists read, in bytes.
+    pub names: Count,
+    /// Bytes read so far: each entry's stored size as it is classified, and
+    /// the rest of an archive (its index, padding) once it is finished.
+    pub bytes_done: std::sync::atomic::AtomicU64,
+    /// Top-level archives that have been fully read.
+    pub archives_done: std::sync::atomic::AtomicUsize,
+    /// Catalog files read while the library is put together, in bytes.
+    pub catalog: Count,
+}
+
+/// The steps of opening an installation, in order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Stage {
+    /// Finding the archives.
+    Opening = 0,
+    /// Loading captured indexes and name lists.
+    Preparing = 1,
+    /// Reading every archive.
+    Archives = 2,
+    /// Building what the archives hold into a library.
+    Catalog = 3,
+}
+
+impl IndexProgress {
+    pub fn stage(&self) -> Stage {
+        match self.stage.load(Ordering::Relaxed) {
+            0 => Stage::Opening,
+            1 => Stage::Preparing,
+            2 => Stage::Archives,
+            _ => Stage::Catalog,
+        }
+    }
+
+    pub fn set_stage(&self, stage: Stage) {
+        self.stage.fetch_max(stage as u8, Ordering::Relaxed);
+    }
+}
+
+/// Work done out of a total, both growing from another thread.
+#[derive(Default)]
+pub struct Count {
+    pub done: AtomicU64,
+    pub total: AtomicU64,
+}
+
+impl Count {
+    pub fn add(&self, n: u64) {
+        self.done.fetch_add(n, Ordering::Relaxed);
+    }
+
+    /// Done over total, or `None` while the total is unknown or nothing.
+    pub fn fraction(&self) -> Option<f32> {
+        let total = self.total.load(Ordering::Relaxed);
+        (total > 0).then(|| (self.done.load(Ordering::Relaxed) as f64 / total as f64).clamp(0., 1.) as f32)
+    }
+
+    /// Done and total as they are, for a count that is complete.
+    pub fn finish(&self) {
+        self.done.store(self.total.load(Ordering::Relaxed), Ordering::Relaxed);
+    }
+}
+
+/// `index_cancellable` that reports its progress as it reads.
+pub fn index_with_progress(install: &Install, captures: &Captures, cancelled: &AtomicBool, progress: &IndexProgress) -> Option<Index> {
     if cancelled.load(Ordering::Relaxed) {
         return None;
     }
     let t = Instant::now();
-    let names = Names::load(&Names::default_dirs());
+    progress.set_stage(Stage::Preparing);
+    let names = Names::load_with(&Names::default_dirs(), &progress.names);
     let (cipher, _) = Cipher::load(install);
     if cancelled.load(Ordering::Relaxed) { return None; }
     let capture_stamp = payload_cache::capture_stamp(captures);
+    progress.set_stage(Stage::Archives);
     let parts: Vec<(Vec<ArchiveNode>, Vec<Item>)> = install
         .archives
         .par_iter()
@@ -442,7 +559,7 @@ pub fn index_cancellable(install: &Install, captures: &Captures, cancelled: &Ato
             if cancelled.load(Ordering::Relaxed) {
                 return (Vec::new(), Vec::new());
             }
-            let mut w = Walker { captures, names: &names, cipher: cipher.as_ref(), cancelled, formats: Default::default(), file: fi as u32, archives: Vec::new(), items: Vec::new() };
+            let mut w = Walker { captures, names: &names, cipher: cipher.as_ref(), cancelled, formats: Default::default(), file: fi as u32, archives: Vec::new(), items: Vec::new(), progress, reported: 0, pending: 0 };
             let name = rel.to_string_lossy().replace('\\', "/");
             let path = install.root.join(rel);
             match File::open(&path) {
@@ -468,6 +585,10 @@ pub fn index_cancellable(install: &Install, captures: &Captures, cancelled: &Ato
                     hash64: None,
                 }),
             }
+            // Whatever the entries didn't account for counts once the archive is done.
+            let whole = w.archives.first().map_or(0, |a| a.bytes);
+            progress.bytes_done.fetch_add(w.pending + whole.saturating_sub(w.reported + w.pending), Ordering::Relaxed);
+            progress.archives_done.fetch_add(1, Ordering::Relaxed);
             (w.archives, w.items)
         })
         .collect();
@@ -509,7 +630,14 @@ struct Walker<'a> {
     file: u32,
     archives: Vec<ArchiveNode>,
     items: Vec<Item>,
+    progress: &'a IndexProgress,
+    /// Entry bytes already added to `progress`, and those still to add.
+    reported: u64,
+    pending: u64,
 }
+
+/// How many entry bytes a walker gathers before adding them to the progress.
+const PROGRESS_STEP: u64 = 64 << 20;
 
 const MAX_DEPTH: u32 = 6;
 
@@ -569,11 +697,19 @@ impl Walker<'_> {
             // Only descend into archives fully contained within their parent.
             let inside = r.offset > 0 && r.offset.checked_add(r.stored).is_some_and(|e| e <= bytes);
             if nested && inside && depth < MAX_DEPTH && !self.cancelled.load(Ordering::Relaxed) {
+                // A nested archive's bytes are counted through its own entries.
                 let child = self.archives.len();
                 self.archive(f, at, r.stored, name.clone(), format!("{path}/{name}"), Some(me), depth + 1);
                 if let Some(node) = self.archives.get_mut(child) {
                     node.hash = r.hash;
                     node.hash64 = r.hash64;
+                }
+            } else {
+                self.pending += r.stored;
+                if self.pending >= PROGRESS_STEP {
+                    self.progress.bytes_done.fetch_add(self.pending, Ordering::Relaxed);
+                    self.reported += self.pending;
+                    self.pending = 0;
                 }
             }
             self.items.push(Item { name, hash: r.hash, hash64: r.hash64, archive: me, file: self.file, offset: at, stored: r.stored, size: r.size, kind, format });
@@ -591,7 +727,7 @@ fn indexes_signed_archive_without_captures() {
     let captures = Captures::default();
     let names = Names::default();
     let cancelled = AtomicBool::new(false);
-    let mut walker = Walker { captures: &captures, names: &names, cipher: cipher.as_ref(), cancelled: &cancelled, formats: Default::default(), file: 0, archives: Vec::new(), items: Vec::new() };
+    let mut walker = Walker { captures: &captures, names: &names, cipher: cipher.as_ref(), cancelled: &cancelled, formats: Default::default(), file: 0, archives: Vec::new(), items: Vec::new(), progress: &IndexProgress::default(), reported: 0, pending: 0 };
     let file = File::open(install.root.join("anim.rpf")).unwrap();
     let len = file.metadata().unwrap().len();
     walker.archive(&file, 0, len, "anim.rpf".into(), "anim.rpf".into(), None, MAX_DEPTH);

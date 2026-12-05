@@ -38,7 +38,6 @@
 
 use crate::pso::{Document, Value};
 use crate::{Index, Kind};
-use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
 
 /// A part of a character: one drawable per level of detail.
@@ -97,7 +96,7 @@ impl Characters {
 const LIMIT: u64 = 4 << 20;
 
 /// A catalog entry: its drawables and tags.
-struct Entry {
+pub(crate) struct Entry {
     key: u64,
     lods: Vec<u32>,
     tags: HashSet<u32>,
@@ -148,38 +147,55 @@ fn unnamed(name: &str) -> bool {
     name.len() == 16 && name.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+/// Whether [`find`] looks at this entry.
+fn reads(i: &crate::Item) -> bool {
+    matches!(i.kind, Kind::Data) && i.format.contains("PSO") && i.size <= LIMIT
+}
+
 /// Reads every catalog of the installation.
 pub fn find(ix: &Index) -> Characters {
-    let drawables: HashMap<u64, u32> = ix.items.iter().enumerate().filter(|(_, i)| is_drawable(&i.format)).filter_map(|(k, i)| Some((i.hash64?, k as u32))).collect();
-    let found: Vec<Entry> = ix
-        .items
-        .par_iter()
-        .filter(|i| matches!(i.kind, Kind::Data) && i.format.contains("PSO") && i.size <= LIMIT)
-        .flat_map_iter(|i| {
-            let mut out = Vec::new();
-            let file = ix.root.join(&ix.files[i.file as usize]);
-            let data = crate::read_stored(&file, i.offset, i.stored).ok().and_then(|raw| crate::decode(&raw, i.size).ok());
-            if let Some(root) = data.as_deref().and_then(Document::parse).and_then(|d| d.root()) {
-                entries(&root, &drawables, &mut out);
-            }
-            out
-        })
-        .collect();
-    let named: Vec<(String, Entry)> = found.into_iter().map(|e| (ix.items[e.lods[0] as usize].name.clone(), e)).collect();
-    let by_key = named.iter().filter(|(_, e)| e.key != 0).map(|(n, e)| (e.key, (n.clone(), e.lods.clone()))).collect();
-    let mut out = group(named);
-    out.by_key = by_key;
-    let by_hash: HashMap<u32, usize> = out.list.iter().enumerate().filter(|(_, c)| !c.pool).map(|(k, c)| (crate::rpf9::joaat(&c.name), k)).collect();
-    for (k, i) in ix.items.iter().enumerate() {
-        if let Some(&c) = i.hash.and_then(|h| by_hash.get(&h)) {
-            if i.format.starts_with("resource ") && !is_drawable(&i.format) {
-                out.list[c].compositions.push(k as u32);
-                // Found by its composition too, not only by its parts.
-                out.by_item.entry(k as u32).or_insert(c as u32);
+    let scan = Scan::new(ix);
+    let found = crate::catalogs::each(ix, &crate::Count::default(), |k, root| scan.file(ix, k, root));
+    scan.finish(ix, found.into_iter().flatten().collect())
+}
+
+/// What finding characters needs while the catalogs are read.
+pub(crate) struct Scan {
+    drawables: HashMap<u64, u32>,
+}
+
+impl Scan {
+    pub(crate) fn new(ix: &Index) -> Self {
+        Self { drawables: ix.items.iter().enumerate().filter(|(_, i)| is_drawable(&i.format)).filter_map(|(k, i)| Some((i.hash64?, k as u32))).collect() }
+    }
+
+    /// The characters' entries in catalog `k`, whose root is `root`.
+    pub(crate) fn file(&self, ix: &Index, k: u32, root: &Value) -> Vec<Entry> {
+        let mut out = Vec::new();
+        if reads(&ix.items[k as usize]) {
+            entries(root, &self.drawables, &mut out);
+        }
+        out
+    }
+
+    /// The characters from the entries of every catalog, in catalog order.
+    pub(crate) fn finish(&self, ix: &Index, found: Vec<Entry>) -> Characters {
+        let named: Vec<(String, Entry)> = found.into_iter().map(|e| (ix.items[e.lods[0] as usize].name.clone(), e)).collect();
+        let by_key = named.iter().filter(|(_, e)| e.key != 0).map(|(n, e)| (e.key, (n.clone(), e.lods.clone()))).collect();
+        let mut out = group(named);
+        out.by_key = by_key;
+        let by_hash: HashMap<u32, usize> = out.list.iter().enumerate().filter(|(_, c)| !c.pool).map(|(k, c)| (crate::rpf9::joaat(&c.name), k)).collect();
+        for (k, i) in ix.items.iter().enumerate() {
+            if let Some(&c) = i.hash.and_then(|h| by_hash.get(&h)) {
+                if i.format.starts_with("resource ") && !is_drawable(&i.format) {
+                    out.list[c].compositions.push(k as u32);
+                    // Found by its composition too, not only by its parts.
+                    out.by_item.entry(k as u32).or_insert(c as u32);
+                }
             }
         }
+        out
     }
-    out
 }
 
 // Layouts the resident PSO uses but does not describe.

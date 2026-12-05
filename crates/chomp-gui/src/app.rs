@@ -33,17 +33,21 @@ mod lighting;
 mod water;
 mod world_cartography;
 mod batch_ui;
+mod browser_ui;
+mod browser_extras;
 mod bvh_ui;
 mod channels_ui;
 mod export_ui;
 mod floating_preview;
 mod mods_ui;
+mod model_viewer_ui;
 mod search_ui;
+mod settings_ui;
 mod subs_ui;
 mod texture_export_ui;
 mod thumbnails;
 
-actions!(chomp, [SelectPrev, SelectNext, PageUp, PageDown, FocusSearch, Escape, Open, Replace, Extract, FindInGame, TogglePlay, ToggleFullscreen, WorldFullscreen, WorldMap, PrevSound, NextSound]);
+actions!(chomp, [SelectPrev, SelectNext, PageUp, PageDown, FocusSearch, Escape, Open, Replace, Extract, FindInGame, HistoryBack, HistoryForward, TogglePlay, ToggleFullscreen, WorldFullscreen, WorldMap, WorldFrame, WorldIsolate, WorldTree, WorldVisual, PrevSound, NextSound, ToggleRail, ToggleTree, WorldStats]);
 
 pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
@@ -58,9 +62,19 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("r", Replace, Some("Results")),
         KeyBinding::new("x", Extract, Some("Results")),
         KeyBinding::new("g", FindInGame, Some("Results")),
+        KeyBinding::new("alt-left", HistoryBack, Some("Chomp")),
+        KeyBinding::new("alt-right", HistoryForward, Some("Chomp")),
         KeyBinding::new("space", TogglePlay, Some("Results")),
-        KeyBinding::new("f", WorldFullscreen, Some("World")),
+        KeyBinding::new("f11", WorldFullscreen, Some("World")),
+        KeyBinding::new("f", WorldFrame, Some("World")),
+        KeyBinding::new("i", WorldIsolate, Some("World")),
+        KeyBinding::new("t", WorldTree, Some("World")),
+        KeyBinding::new("o", WorldVisual, Some("World")),
         KeyBinding::new("m", WorldMap, Some("World")),
+        KeyBinding::new("f3", WorldStats, Some("World")),
+        KeyBinding::new("\\", ToggleRail, Some("World")),
+        KeyBinding::new("\\", ToggleRail, Some("Results")),
+        KeyBinding::new("ctrl-b", ToggleTree, Some("Chomp")),
         KeyBinding::new("f", ToggleFullscreen, Some("Results")),
         KeyBinding::new("left", PrevSound, Some("Results")),
         KeyBinding::new("right", NextSound, Some("Results")),
@@ -111,6 +125,8 @@ enum Drag {
     /// The edge above a viewer's list: the pointer's y and the list's height
     /// when grabbed.
     Pane(Pane, f32, f32),
+    /// A volume slider: the video's (else the sound's).
+    Volume(bool),
 }
 
 /// A list under a viewer, whose height the user can drag.
@@ -120,8 +136,6 @@ enum Pane {
     Tracks,
     /// A dictionary's textures.
     Textures,
-    /// The textures a model in the 3D view uses.
-    ModelTextures,
 }
 
 impl Pane {
@@ -130,7 +144,6 @@ impl Pane {
         match self {
             Pane::Tracks => "tracks",
             Pane::Textures => "textures",
-            Pane::ModelTextures => "model-textures",
         }
     }
 }
@@ -156,13 +169,21 @@ struct Layout {
     list: f32,
     col_size: bool,
     col_format: bool,
+    /// The archive path gets a column of its own; before that it sits under the name.
+    col_archive: bool,
+    /// How many times the entry stands in the world.
+    col_world: bool,
 }
 
 impl Layout {
     /// `tree` and `detail` are the widths the user dragged the panels to.
-    fn of(window: &Window, tree_pref: Option<f32>, detail_pref: Option<f32>) -> Self {
+    /// `rail` is the side menu's width (none when hidden); `tree_hidden`
+    /// drops the archives panel.
+    fn of(window: &Window, tree_pref: Option<f32>, detail_pref: Option<f32>, rail: f32, tree_hidden: bool) -> Self {
         let w = f32::from(window.viewport_size().width);
-        let tree = if w >= 1500. {
+        let tree = if tree_hidden {
+            None
+        } else if w >= 1500. {
             Some(280.)
         } else if w >= 1240. {
             Some(236.)
@@ -181,7 +202,7 @@ impl Layout {
         let mut tree = tree.map(|d| tree_pref.unwrap_or(d).clamp(160., 600.));
         let mut detail = detail_pref.unwrap_or(detail).clamp(300., 1400.);
         // What is left for the results list, past the rail and the handles.
-        let room = |tree: Option<f32>, detail: f32| w - RAIL - tree.unwrap_or(0.) - detail - 2. * SPLIT;
+        let room = |tree: Option<f32>, detail: f32| w - rail - tree.unwrap_or(0.) - detail - 2. * SPLIT;
         let short = MIN_LIST - room(tree, detail);
         if short > 0. {
             detail = (detail - short).max(300.);
@@ -198,6 +219,8 @@ impl Layout {
             list,
             col_size: list >= 470.,
             col_format: list >= 660.,
+            col_archive: list >= 840.,
+            col_world: list >= 560.,
         }
     }
 }
@@ -205,6 +228,17 @@ impl Layout {
 struct Indexing {
     dir: std::path::PathBuf,
     cancelled: Arc<AtomicBool>,
+    progress: Arc<chomp_vfs::IndexProgress>,
+    /// Set by the worker once the install is opened.
+    totals: Arc<std::sync::OnceLock<IndexTotals>>,
+}
+
+struct IndexTotals {
+    build: String,
+    bytes: u64,
+    /// Of `bytes`, those in archives an earlier index kept the formats of.
+    cached: u64,
+    archives: usize,
 }
 
 pub struct Chomp {
@@ -241,10 +275,9 @@ pub struct Chomp {
     sounds: Option<Sounds>,
     tracks_scroll: UniformListScrollHandle,
     textures_scroll: UniformListScrollHandle,
-    model_textures_scroll: UniformListScrollHandle,
     /// The heights the user dragged the viewers' lists to, and where each
     /// list was last painted.
-    pane_h: [Option<f32>; 3],
+    pane_h: [Option<f32>; 2],
     pane_box: [Rc<Cell<Bounds<Pixels>>>; 3],
     /// The selected model's 3D view, and the GPU thread that draws it
     /// (started on the first model, kept for the next ones).
@@ -268,6 +301,9 @@ pub struct Chomp {
     /// Panel widths the user dragged to.
     tree_w: Option<f32>,
     detail_w: Option<f32>,
+    /// The side menu and the archives panel, folded away.
+    rail_hidden: bool,
+    tree_hidden: bool,
     drag: Option<Drag>,
     /// The grid's columns as last drawn.
     cols: usize,
@@ -278,9 +314,19 @@ pub struct Chomp {
     sort_by: SortBy,
     sort_descending: bool,
     thumbnails: thumbnails::Thumbnails,
-    /// The format menu is open.
-    formats_open: bool,
+    /// The filters popover is open.
+    filters_open: bool,
+    thumb_menu_open: bool,
+    format_menu_open: bool,
+    /// The sort menu is open.
     view_options_open: bool,
+    /// Entries ticked for a batch, by id so they outlive refiltering.
+    checked: std::collections::BTreeSet<u32>,
+    /// Where a Shift+click range starts: a row of the results.
+    check_anchor: Option<usize>,
+    batch_menu_open: bool,
+    /// Batch export writes archive/dir/name paths instead of one flat folder.
+    keep_structure: bool,
     /// The entry whose export menu is open.
     export_menu: Option<u32>,
     glb_pieces: Vec<u32>,
@@ -291,8 +337,12 @@ pub struct Chomp {
     map_hour: f32,
     /// The game weather lighting the map, by its weather-file name.
     map_weather_name: String,
+    /// The cloudscape the sky follows; empty: the weather's own.
+    map_sky_name: String,
     /// Where the clock slider was last laid out.
     map_hour_bar: Rc<Cell<Bounds<Pixels>>>,
+    /// The World screen's panels, kept across travels.
+    world_ui: world_ui::panels::WorldUi,
     map_water: bool,
     map_resolution: u8,
     map_aa: u8,
@@ -328,6 +378,21 @@ pub struct Chomp {
     /// With a `text:` search: each result's first matching line.
     text_hits: HashMap<u32, u32>,
     counts: Counts,
+    /// Placements per entry in the world, once counted.
+    world_pos: Option<Arc<chomp_vfs::worldpos::WorldCounts>>,
+    world_pos_busy: bool,
+    /// Favorite entries by `archive path<TAB>name`, and the ones the library holds.
+    favorites: Vec<String>,
+    fav_ids: HashSet<u32>,
+    /// Entries opened, oldest first, and where the user is in them.
+    history: Vec<u32>,
+    history_at: usize,
+    /// The Browser was opened from the World's selection panel.
+    came_from_world: bool,
+    media: browser_extras::Media,
+    volume_bar: [Rc<Cell<Bounds<Pixels>>>; 2],
+    /// A stretch of the sound, in fractions of its length, to export alone.
+    segment: Option<(f32, f32)>,
     /// The text or hex view fills the space of the list and the detail.
     viewer_full: bool,
     floating_preview: Option<floating_preview::PreviewBounds>,
@@ -346,6 +411,7 @@ pub struct Chomp {
     built: Option<(std::path::PathBuf, String)>,
     building: bool,
     cache_status: Option<SharedString>,
+    settings_ui: settings_ui::State,
 }
 
 impl Chomp {
@@ -381,8 +447,7 @@ impl Chomp {
             sounds: None,
             tracks_scroll: UniformListScrollHandle::new(),
             textures_scroll: UniformListScrollHandle::new(),
-            model_textures_scroll: UniformListScrollHandle::new(),
-            pane_h: [Pane::Tracks, Pane::Textures, Pane::ModelTextures].map(|p| settings::height(p.name())),
+            pane_h: [Pane::Tracks, Pane::Textures].map(|p| settings::height(p.name())),
             pane_box: Default::default(),
             model: None,
             renderer: None,
@@ -399,6 +464,8 @@ impl Chomp {
             folder_error: None,
             tree_w: settings::width("tree"),
             detail_w: settings::width("detail"),
+            rail_hidden: settings::bool_opt("rail_hidden", false),
+            tree_hidden: settings::bool_opt("tree_hidden", false),
             drag: None,
             cols: 1,
             grid: false,
@@ -407,8 +474,14 @@ impl Chomp {
             sort_by: SortBy::Archive,
             sort_descending: false,
             thumbnails: Default::default(),
-            formats_open: false,
+            filters_open: false,
+            thumb_menu_open: false,
+            format_menu_open: false,
             view_options_open: false,
+            checked: Default::default(),
+            check_anchor: None,
+            batch_menu_open: false,
+            keep_structure: false,
             export_menu: None,
             glb_pieces: Vec::new(),
             world: None,
@@ -417,7 +490,9 @@ impl Chomp {
             map_weather: 0,
             map_hour: lighting::PRESET_HOURS[0],
             map_weather_name: lighting::PRESET_WEATHERS[0].to_string(),
+            map_sky_name: String::new(),
             map_hour_bar: Default::default(),
+            world_ui: world_ui::panels::WorldUi::new(cx),
             map_water: settings::bool_opt("map_water", true),
             map_resolution: settings::u8_opt("map_resolution", 0, 4),
             map_aa: if settings::has_key("map_aa") {
@@ -450,6 +525,16 @@ impl Chomp {
             text_busy: false,
             text_hits: HashMap::new(),
             counts: Counts::default(),
+            world_pos: None,
+            world_pos_busy: false,
+            favorites: settings::favorites(),
+            fav_ids: HashSet::new(),
+            history: Vec::new(),
+            history_at: 0,
+            came_from_world: false,
+            media: browser_extras::Media::load(),
+            volume_bar: Default::default(),
+            segment: None,
             viewer_full: false,
             floating_preview: None,
             viewer_scroll: UniformListScrollHandle::new(),
@@ -462,6 +547,7 @@ impl Chomp {
             built: None,
             building: false,
             cache_status: None,
+            settings_ui: Default::default(),
         };
         if let Some(dir) = start {
             me.open_folder(dir, false, cx);
@@ -501,25 +587,54 @@ impl Chomp {
     fn open_folder(&mut self, dir: std::path::PathBuf, remember: bool, cx: &mut Context<Self>) {
         self.cancel_indexing(cx);
         let cancelled = Arc::new(AtomicBool::new(false));
-        self.indexing = Some(Indexing { dir: dir.clone(), cancelled: cancelled.clone() });
+        let progress = Arc::new(chomp_vfs::IndexProgress::default());
+        let totals = Arc::new(std::sync::OnceLock::new());
+        self.indexing = Some(Indexing { dir: dir.clone(), cancelled: cancelled.clone(), progress: progress.clone(), totals: totals.clone() });
         self.folder_error = None;
         cx.notify();
+        // Repaints while indexing runs. The window only draws when something
+        // notifies it, so the Home's progress bar and its sweep get a steady
+        // 60 frames a second here; other screens only need the progress text.
+        let watched = cancelled.clone();
+        cx.spawn(async move |this, cx| {
+            let mut wait = Duration::from_millis(16);
+            loop {
+                cx.background_executor().timer(wait).await;
+                let running = this.update(cx, |this, cx| {
+                    let running = this.indexing.as_ref().is_some_and(|job| Arc::ptr_eq(&job.cancelled, &watched));
+                    if running {
+                        wait = Duration::from_millis(if this.screen == Screen::Home { 16 } else { 250 });
+                        cx.notify();
+                    }
+                    running
+                });
+                if !running.unwrap_or(false) {
+                    break;
+                }
+            }
+        })
+        .detach();
         cx.spawn(async move |this, cx| {
             let cancel_worker = cancelled.clone();
             let lib = cx
                 .background_executor()
                 .spawn(async move {
                     let install = chomp_vfs::open_install(&dir)?;
-                    let caps = chomp_vfs::Captures::load(&chomp_vfs::Captures::default_dirs());
-                    let Some(ix) = chomp_vfs::index_cancellable(&install, &caps, &cancel_worker) else {
+                    let cached = chomp_vfs::cached_bytes(&install);
+                    let _ = totals.set(IndexTotals { build: install.build.label().to_string(), bytes: install.bytes, cached, archives: install.archives.len() });
+                    progress.set_stage(chomp_vfs::Stage::Preparing);
+                    let caps = chomp_vfs::Captures::load_with(&chomp_vfs::Captures::default_dirs(), &progress.captures);
+                    let Some(ix) = chomp_vfs::index_with_progress(&install, &caps, &cancel_worker, &progress) else {
                         return Ok::<_, String>(None);
                     };
+                    progress.set_stage(chomp_vfs::Stage::Catalog);
                     let job = chomp_vfs::refs::Job::new(&ix);
+                    let world = chomp_vfs::worldpos::Job::new(&ix);
                     let text = chomp_vfs::textindex::Job::new(&ix, &settings::text_langs());
                     if cancel_worker.load(Ordering::Relaxed) {
                         return Ok(None);
                     }
-                    Ok(Some((Library::build(install, ix), job, text)))
+                    Ok(Some((Library::build_with(install, ix, &progress.catalog), job, text, world)))
                 })
                 .await;
             this.update(cx, |this, cx| {
@@ -528,13 +643,15 @@ impl Chomp {
                 }
                 this.indexing = None;
                 match lib {
-                    Ok(Some((lib, job, text))) => {
+                    Ok(Some((lib, job, text, world))) => {
                         if remember {
                             let _ = settings::set_game_dir(&lib.install.root);
                         }
                         this.clear_thumbnails();
                         let first_installation = this.lib.is_none();
                         this.lib = Some(Arc::new(lib));
+                        this.checked.clear();
+                        this.load_favorites();
                         if first_installation && this.assets_ready()
                             && std::env::var("CHOMP_SCREEN").as_deref() == Ok("browser")
                         {
@@ -555,6 +672,11 @@ impl Chomp {
                         this.sync_mod_pictures();
                         this.refs = None;
                         this.start_refs(job, cx);
+                        this.world_pos = None;
+                        this.start_world_pos(world, cx);
+                        this.history.clear();
+                        this.history_at = 0;
+                        this.segment = None;
                         this.text = None;
                         this.text_hits.clear();
                         this.start_text(text, cx);
@@ -636,6 +758,13 @@ impl Chomp {
 
     /// Shows entry `id` in the results: no filters, no scope.
     fn reveal(&mut self, id: u32, cx: &mut Context<Self>) {
+        let before = self.current_id();
+        self.reveal_only(id, cx);
+        self.record_history(before);
+    }
+
+    /// `reveal`, without noting it in the history.
+    fn reveal_only(&mut self, id: u32, cx: &mut Context<Self>) {
         self.query.clear();
         self.tree_sel = None;
         self.refilter();
@@ -649,20 +778,16 @@ impl Chomp {
         self.lib.as_ref().map_or(&[], |l| &l.assets)
     }
 
-    fn scope_name(&self) -> SharedString {
-        match (self.tree_sel, &self.lib) {
-            (Some(n), Some(l)) => l.tree.nodes[n as usize].name.clone(),
-            _ => tr("All archives").into(),
-        }
-    }
-
     /// Plain substring search plus `tipo:` filters, over every row. The time
     /// is shown in the prompt bar: this is the budget the real index has to beat.
     fn refilter(&mut self) {
         self.anchor = None;
         let t = Instant::now();
-        let mut kind = None;
-        let mut family: Option<Option<u16>> = None;
+        // Several type or format words add up: an entry may be any of them.
+        let mut kinds: Vec<AssetKind> = Vec::new();
+        let mut families: Option<Vec<u16>> = None;
+        let mut names = None;
+        let (mut only_world, mut only_fav) = (false, false);
         let mut words = Vec::new();
         // `text:` takes the rest of the query: words looked for inside the entries.
         let mut text_words: Option<Vec<String>> = None;
@@ -674,9 +799,18 @@ impl Chomp {
                 text_words = Some(if v.is_empty() { Vec::new() } else { vec![v.to_string()] });
             } else if let Some(f) = Word::Format.value(&w) {
                 // An unknown family matches nothing.
-                family = Some(self.family_of(f).map(|i| i as u16));
+                let set = families.get_or_insert_with(Vec::new);
+                set.extend(self.family_of(f).map(|i| i as u16));
             } else if let Some(k) = Word::Type.value(&w) {
-                kind = kind_of_word(k);
+                kinds.extend(kind_of_word(k));
+            } else if let Some(n) = Word::Name.value(&w) {
+                names = name_filter_of(n).or(names);
+            } else if let Some(s) = Word::In.value(&w) {
+                match browser_extras::scope_of_word(s) {
+                    Some(browser_extras::Scope::World) => only_world = true,
+                    Some(browser_extras::Scope::Favorites) => only_fav = true,
+                    None => {}
+                }
             } else {
                 words.push(w);
             }
@@ -704,8 +838,18 @@ impl Chomp {
             if text_on && !self.text_hits.contains_key(&(i as u32)) {
                 continue;
             }
-            let kind_ok = kind.is_none_or(|k| a.kind == k);
-            let family_ok = family.is_none_or(|f| f == Some(a.family));
+            if names.is_some_and(|n| n.excludes(a)) {
+                continue;
+            }
+            // Until the world is counted, `in:world` leaves everything in.
+            if only_world && self.world_pos.as_ref().is_some_and(|w| w.count(i as u32) == 0) {
+                continue;
+            }
+            if only_fav && !self.fav_ids.contains(&(i as u32)) {
+                continue;
+            }
+            let kind_ok = kinds.is_empty() || kinds.contains(&a.kind);
+            let family_ok = families.as_ref().is_none_or(|f| f.contains(&a.family));
             let in_scope = range.contains(&a.archive);
             if in_scope && family_ok {
                 counts.kinds[a.kind as usize] += 1;
@@ -724,7 +868,7 @@ impl Chomp {
                 }
             }
         }
-        if kind.is_some() || family.is_some() || !words.is_empty() || text_on {
+        if !kinds.is_empty() || families.is_some() || names.is_some() || !words.is_empty() || text_on || only_world || only_fav {
             let mut run = Vec::with_capacity(n_nodes + 1);
             run.push(0u32);
             for c in per_node {
@@ -745,20 +889,25 @@ impl Chomp {
         self.lib.as_ref()?.families.iter().position(|x| x.slug == word || slug(&tr_label(&x.name)) == word)
     }
 
-    /// Sets the query's `word` to `value`, or removes it when it already is.
-    fn toggle_query_word(&mut self, word: Word, value: &str) {
-        let tag = format!("{}{value}", word.prefix());
-        let had = self.query.split_whitespace().any(|w| w.to_lowercase() == tag.to_lowercase());
-        let mut words: Vec<String> = self.query.split_whitespace().filter(|w| word.value(&w.to_lowercase()).is_none()).map(String::from).collect();
-        if !had {
-            words.push(tag);
-        }
-        self.query = words.join(" ");
-        self.refilter();
+    fn layout(&self, window: &Window) -> Layout {
+        Layout::of(window, self.tree_w, self.detail_w, self.rail_w(), self.tree_hidden)
     }
 
-    fn layout(&self, window: &Window) -> Layout {
-        Layout::of(window, self.tree_w, self.detail_w)
+    /// The side menu's width: none while it is hidden.
+    fn rail_w(&self) -> f32 {
+        if self.rail_hidden { 0. } else { RAIL }
+    }
+
+    fn toggle_rail(&mut self, cx: &mut Context<Self>) {
+        self.rail_hidden = !self.rail_hidden;
+        let _ = settings::set_bool_opt("rail_hidden", self.rail_hidden);
+        cx.notify();
+    }
+
+    fn toggle_tree(&mut self, cx: &mut Context<Self>) {
+        self.tree_hidden = !self.tree_hidden;
+        let _ = settings::set_bool_opt("tree_hidden", self.tree_hidden);
+        cx.notify();
     }
 
     /// Cards a grid row holds at the list's width.
@@ -806,12 +955,13 @@ impl Chomp {
         let x = f32::from(e.position.x);
         let w = f32::from(window.viewport_size().width);
         match d {
-            Drag::Tree => self.tree_w = Some((x - RAIL - SPLIT / 2.).clamp(160., 600.)),
+            Drag::Tree => self.tree_w = Some((x - self.rail_w() - SPLIT / 2.).clamp(160., 600.)),
             Drag::Detail => self.detail_w = Some((w - x - SPLIT / 2.).clamp(300., 1400.)),
             Drag::Search => self.search_drag(e.position),
             Drag::FloatingPreview { start, bounds, resize } => {
                 self.floating_preview = Some(bounds.dragged(e.position - start, resize, window.viewport_size()));
             }
+            Drag::Volume(video) => self.drag_volume(video, e.position),
             Drag::Pane(pane, grab, start) => self.pane_h[pane as usize] = Some((start + grab - f32::from(e.position.y)).clamp(PANE_MIN, 2000.)),
             Drag::Thumb(bar, grab, start) => {
                 let h = self.bar_handle(bar).0.borrow().base_handle.clone();
@@ -838,6 +988,7 @@ impl Chomp {
             Some(Drag::Pane(pane, ..)) => {
                 let _ = self.pane_h[pane as usize].map(|h| settings::set_height(pane.name(), h));
             }
+            Some(Drag::Volume(_)) => self.media.save(),
             _ => {}
         }
     }
@@ -848,7 +999,6 @@ impl Chomp {
             Bar::Viewer => &self.viewer_scroll,
             Bar::Pane(Pane::Tracks) => &self.tracks_scroll,
             Bar::Pane(Pane::Textures) => &self.textures_scroll,
-            Bar::Pane(Pane::ModelTextures) => &self.model_textures_scroll,
         }
     }
 
@@ -890,7 +1040,6 @@ impl Chomp {
                 Bar::Viewer => "bar-viewer",
                 Bar::Pane(Pane::Tracks) => "bar-tracks",
                 Bar::Pane(Pane::Textures) => "bar-textures",
-                Bar::Pane(Pane::ModelTextures) => "bar-model-textures",
             })
             .absolute()
             .top_0()
@@ -978,7 +1127,7 @@ impl Chomp {
     }
 
     fn current(&self) -> Option<&Asset> {
-        self.selected.and_then(|s| self.hits.get(s)).map(|&i| &self.assets()[i as usize])
+        self.current_id().map(|i| &self.assets()[i as usize])
     }
 
     fn select(&mut self, ix: usize, cx: &mut Context<Self>) {
@@ -1031,6 +1180,10 @@ enum Word {
     Type,
     Format,
     Text,
+    /// "name:known" or "name:hash": entries with a name from the game's lists, or only a hash.
+    Name,
+    /// "in:world" or "in:favorites": only entries in the world, or starred.
+    In,
 }
 
 impl Word {
@@ -1039,6 +1192,8 @@ impl Word {
             Word::Type => ["type:", "tipo:"],
             Word::Format => ["format:", "formato:"],
             Word::Text => ["text:", "texto:"],
+            Word::Name => ["name:", "nome:"],
+            Word::In => ["in:", "no:"],
         }
     }
 
@@ -1078,6 +1233,37 @@ fn kind_of_word(w: &str) -> Option<AssetKind> {
         "assembly" | "conjunto" => AssetKind::Assembly,
         _ => return None,
     })
+}
+
+/// Which entries "name:" keeps.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NameFilter {
+    /// Only entries whose name the game's lists give.
+    Known,
+    /// Only entries that show as their hash.
+    Hash,
+}
+
+impl NameFilter {
+    fn excludes(self, a: &Asset) -> bool {
+        crate::data::is_hash_name(a) != (self == NameFilter::Hash)
+    }
+
+    /// The word the query uses, in the interface's language.
+    fn word(self) -> &'static str {
+        match self {
+            NameFilter::Known => tr("known"),
+            NameFilter::Hash => "hash",
+        }
+    }
+}
+
+fn name_filter_of(w: &str) -> Option<NameFilter> {
+    match w {
+        "known" | "conhecido" | "conhecidos" => Some(NameFilter::Known),
+        "hash" | "hashes" => Some(NameFilter::Hash),
+        _ => None,
+    }
 }
 
 /// How many entries each filter choice would show, as of the last filtering.
@@ -1287,6 +1473,9 @@ fn inspect(b: &[u8], at: usize) -> Vec<(&'static str, String)> {
 
 impl Chomp {
     fn current_id(&self) -> Option<u32> {
+        if let Some(asset) = self.world_selected_asset() {
+            return Some(asset);
+        }
         self.selected.and_then(|s| self.hits.get(s)).copied()
     }
 
@@ -1371,10 +1560,11 @@ impl Chomp {
     fn show_texture(&mut self, index: usize, cx: &mut Context<Self>) {
         let Some(texs) = self.preview.as_ref().and_then(|(_, p)| p.textures.as_ref()) else { return };
         let index = index.min(texs.len().saturating_sub(1));
+        let normal = texs.get(index).and_then(|t| chomp_vfs::texture::Codec::of(t.format)).is_some_and(channels_ui::two_channel);
         self.drop_texture();
         // The list keeps the shown texture in sight.
         self.textures_scroll.scroll_to_item(index, ScrollStrategy::Top);
-        self.decode_texture(index, 0, false, cx);
+        self.decode_texture(index, 0, 0, normal, cx);
     }
 
     fn step_texture(&mut self, by: isize, cx: &mut Context<Self>) {
@@ -1421,7 +1611,7 @@ impl Chomp {
                         return false;
                     }
                     this.video = Some(match source {
-                        Ok(s) => Video { id, player: Some(Player::start(s)), image: None, error: None, bar: Default::default(), seen: Default::default(), subtitles: Vec::new() },
+                        Ok(s) => Video { id, player: Some(this.media.start_player(s)), image: None, error: None, bar: Default::default(), seen: Default::default(), subtitles: Vec::new() },
                         Err(e) => Video { id, player: None, image: None, error: Some(e.into()), bar: Default::default(), seen: Default::default(), subtitles: Vec::new() },
                     });
                     cx.notify();
@@ -1562,6 +1752,7 @@ impl Chomp {
         s.clip = None;
         s.voice = None;
         s.peaks.clear();
+        self.segment = None;
         cx.notify();
         cx.spawn(async move |this, cx| {
             let clip = cx
@@ -1585,6 +1776,7 @@ impl Chomp {
                             Ok(v) => {
                                 // Keeps playing when moving through the bank.
                                 v.paused.store(!playing, std::sync::atomic::Ordering::Relaxed);
+                                this.media.apply_voice(&v);
                                 s.voice = Some(v);
                             }
                             Err(e) => s.error = Some(trf("audio: {}", &[&e]).into()),
@@ -1632,6 +1824,9 @@ impl Chomp {
     /// Writes the selected entry, decoded: where the user picks, or under the
     /// output folder in folders named after the archive path.
     fn extract(&mut self, cx: &mut Context<Self>) {
+        if self.export_default(cx) {
+            return;
+        }
         let (Some(id), Some(lib)) = (self.current_id(), self.lib.clone()) else { return };
         let a = lib.assets[id as usize].clone();
         let ext = chomp_vfs::extension(&a.format);
@@ -1848,6 +2043,7 @@ impl Render for Chomp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = cx.theme().clone();
         let l = self.layout(window);
+        self.refresh_world_panels();
         self.ensure_preview(cx);
         self.prepare_world_surface(window, cx);
         for img in self.stale.drain(..) {
@@ -1873,7 +2069,7 @@ impl Render for Chomp {
                     .p(px(16.))
                     .on_action(cx.listener(|this, _: &TogglePlay, _, cx| this.toggle_play(cx)))
                     .on_action(cx.listener(|this, _: &ToggleFullscreen, window, cx| this.toggle_fullscreen(window, cx)))
-                    .child(self.video_view(&t, v, (h - 120.).max(120.), true, cx))
+                    .child(self.video_view(&t, v, (h - 160.).max(120.), true, cx))
                     .into_any_element();
             }
             // The video went away: back to the window.
@@ -1889,19 +2085,18 @@ impl Render for Chomp {
                 .on_action(cx.listener(|this, _: &Escape, window, cx| {
                     if this.world.as_ref().is_some_and(|w| w.cartographic) {
                         this.close_cartography(window, cx);
-                    } else if !this.dismiss_world_selection(cx) {
+                    } else if !this.world_escape(window, cx) && !this.dismiss_world_selection(cx) {
                         this.toggle_world_fullscreen(window, cx);
                     }
                 }))
                 .on_action(cx.listener(|this, _: &WorldFullscreen, window, cx| this.toggle_world_fullscreen(window, cx)))
                 .on_action(cx.listener(|this, _: &WorldMap, window, cx| this.toggle_world_map(window, cx)))
+                .on_action(cx.listener(|this, _: &WorldFrame, _, cx| this.frame_world_selection(cx)))
+                .on_action(cx.listener(|this, _: &WorldIsolate, _, cx| this.toggle_world_isolate(cx)))
+                .on_action(cx.listener(|this, _: &WorldTree, _, cx| this.toggle_world_tree(cx)))
+                .on_action(cx.listener(|this, _: &WorldStats, _, cx| this.toggle_world_stats(cx)))
+                .on_action(cx.listener(|this, _: &WorldVisual, window, cx| this.toggle_world_popover(world_ui::panels::Popover::Visual, window, cx)))
                 .child(self.world_screen(&t, window, cx))
-                .child(div().absolute().right(px(16.)).bottom(px(16.)).bg(t.bg_surface).child(
-                    ui::button(&t, "world-exit-fullscreen", tr("Exit fullscreen"), Variant::Secondary)
-                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                            this.toggle_world_fullscreen(window, cx);
-                        }))
-                ))
                 .into_any_element();
         }
         let body = match self.screen {
@@ -1910,6 +2105,11 @@ impl Render for Chomp {
             Screen::World => div().key_context("World").flex().flex_1().min_h_0()
                 .on_action(cx.listener(|this, _: &WorldFullscreen, window, cx| this.toggle_world_fullscreen(window, cx)))
                 .on_action(cx.listener(|this, _: &WorldMap, window, cx| this.toggle_world_map(window, cx)))
+                .on_action(cx.listener(|this, _: &WorldFrame, _, cx| this.frame_world_selection(cx)))
+                .on_action(cx.listener(|this, _: &WorldIsolate, _, cx| this.toggle_world_isolate(cx)))
+                .on_action(cx.listener(|this, _: &WorldTree, _, cx| this.toggle_world_tree(cx)))
+                .on_action(cx.listener(|this, _: &WorldStats, _, cx| this.toggle_world_stats(cx)))
+                .on_action(cx.listener(|this, _: &WorldVisual, window, cx| this.toggle_world_popover(world_ui::panels::Popover::Visual, window, cx)))
                 .child(self.world_screen(&t, window, cx)).into_any_element(),
             Screen::Mods => self.mods_screen(&t, cx),
             Screen::Live => empty(&t, "icons/live.svg", tr("Game not connected"), tr("The live bridge comes in a later phase.")).into_any_element(),
@@ -1957,6 +2157,8 @@ impl Render for Chomp {
             .on_action(cx.listener(|this, _: &Escape, window, cx| {
                 if this.viewer_full {
                     this.viewer_full = false;
+                } else if this.screen == Screen::Browser && !this.search_focus.is_focused(window) && !this.checked.is_empty() {
+                    this.checked.clear();
                 } else if this.screen == Screen::Browser && !this.search_focus.is_focused(window)
                     && this.inspected_model().is_some() {
                     this.close_texture_inspection();
@@ -1965,7 +2167,7 @@ impl Render for Chomp {
                     this.dock_floating_preview(cx);
                 } else if this.screen == Screen::World && this.world.as_ref().is_some_and(|w| w.cartographic) {
                     this.close_cartography(window, cx);
-                } else if this.screen == Screen::World && this.dismiss_world_selection(cx) {
+                } else if this.screen == Screen::World && (this.world_escape(window, cx) || this.dismiss_world_selection(cx)) {
                     return;
                 } else if this.search_focus.is_focused(window) {
                     if this.query.is_empty() {
@@ -1980,7 +2182,9 @@ impl Render for Chomp {
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &Open, window, cx| {
-                if this.screen == Screen::Home && this.lib.is_none() {
+                if this.screen == Screen::World {
+                    this.open_world_selection_in_library(window, cx);
+                } else if this.screen == Screen::Home && this.lib.is_none() {
                     this.choose_folder(cx);
                 } else if this.screen == Screen::Home {
                     if this.assets_ready() { this.screen = Screen::Browser; }
@@ -2000,9 +2204,21 @@ impl Render for Chomp {
             .on_action(cx.listener(|this, _: &ToggleFullscreen, window, cx| this.toggle_fullscreen(window, cx)))
             .on_action(cx.listener(|this, _: &PrevSound, _, cx| this.step_side(-1, cx)))
             .on_action(cx.listener(|this, _: &NextSound, _, cx| this.step_side(1, cx)))
-            .on_action(cx.listener(|this, _: &FindInGame, _, cx| this.say(tr("Find in game: needs the live bridge."), cx)))
+            .on_action(cx.listener(|this, _: &FindInGame, _, cx| {
+                if !this.see_in_world(cx) {
+                    this.say(tr("Find in game: needs the live bridge."), cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &HistoryBack, _, cx| this.step_history(-1, cx)))
+            .on_action(cx.listener(|this, _: &HistoryForward, _, cx| this.step_history(1, cx)))
+            .on_action(cx.listener(|this, _: &ToggleRail, _, cx| this.toggle_rail(cx)))
+            .on_action(cx.listener(|this, _: &ToggleTree, _, cx| {
+                if this.screen == Screen::Browser {
+                    this.toggle_tree(cx);
+                }
+            }))
             .child(self.titlebar(&t, l, window, cx))
-            .child(div().flex().flex_1().min_h_0().child(self.rail(&t, cx)).child(div().flex_1().min_w_0().flex().child(body)))
+            .child(div().flex().flex_1().min_h_0().children((!self.rail_hidden).then(|| self.rail(&t, cx))).child(div().flex_1().min_w_0().flex().child(body)))
             .child(self.prompt_bar(&t, l, window))
             .children(floating)
             .children(texture)
@@ -2045,6 +2261,21 @@ impl Chomp {
             .border_color(t.border)
             .child(
                 div().flex().flex_1().min_w_0().h_full().items_center().overflow_hidden()
+                    .child(
+                        div()
+                            .id("rail-toggle")
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .justify_center()
+                            .size(px(28.))
+                            .ml(px(10.))
+                            .rounded(px(2.))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(t.bg_raised))
+                            .child(ui::icon(if self.rail_hidden { "icons/panel-left-open.svg" } else { "icons/panel-left-close.svg" }, 16., t.text_muted))
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_rail(cx))),
+                    )
                     .child(
                         div()
                             .id("brand")
@@ -2181,6 +2412,7 @@ impl Chomp {
                         return;
                     }
                     this.screen = screen;
+                    this.came_from_world = false;
                     cx.notify();
                 })))
                 .child(ui::icon(path, 20., if !enabled { t.text_faint } else if on { t.text } else { t.text_muted }))
@@ -2278,7 +2510,15 @@ impl Chomp {
             Screen::Browser if self.search_focus.is_focused(window) => vec![(tr("Results"), "⏎"), (tr("Clear"), "Esc")],
             Screen::Browser => self.selection_prompts(),
             Screen::World if self.world.as_ref().is_some_and(|w| w.cartographic) => vec![(tr("Map"), "M"), (tr("Back"), "Esc")],
-            Screen::World => vec![(tr("Fullscreen"), "F"), (tr("Map"), "M"), (tr("Back"), "Esc")],
+            Screen::World => vec![
+                (tr("Scene"), "T"),
+                (tr("Frame"), "F"),
+                (tr("Isolate"), "I"),
+                (tr("Visual"), "O"),
+                (tr("Map"), "M"),
+                (tr("Fullscreen"), "F11"),
+                (tr("Back"), "Esc"),
+            ],
             _ => vec![(tr("Back"), "Esc")],
         };
         // Narrow: keys only, the labels come back when there is room.
@@ -2295,106 +2535,377 @@ impl Chomp {
 
 impl Chomp {
     fn home(&self, t: &Theme, l: Layout, cx: &mut Context<Self>) -> Stateful<Div> {
-        let rule = || div().w(px(56.)).h(px(2.)).bg(t.accent).mt(px(12.)).mb(px(22.));
         let roomy = l.w >= 1280.;
-        let (install_title, install_sub, index_line, index_frac): (SharedString, SharedString, SharedString, f32) = match (&self.indexing, &self.lib) {
-            (Some(job), _) => (tr("Indexing game files…").into(), job.dir.display().to_string().into(), "".into(), 0.),
-            (None, Some(lib)) => (
-                lib.install.build.label().into(),
-                format!(
-                    "{} · {} archives · {}",
-                    lib.install.root.display(),
-                    group(lib.install.archives.len()),
-                    human_size(lib.install.bytes)
-                )
-                .into(),
-                trf(
-                    "Index · {} of {} archives readable · {} entries · {} plain indexes",
-                    &[&group(lib.indexed), &group(lib.tree.nodes.len()), &group(lib.assets.len()), &group(lib.captures)],
-                )
-                .into(),
-                lib.indexed as f32 / lib.tree.nodes.len().max(1) as f32,
-            ),
-            (None, None) => (
-                tr("No folder chosen").into(),
-                self.folder_error.clone().unwrap_or_else(|| tr("Choose the folder with common.rpf and levels.rpf").into()),
-                tr("Index · empty").into(),
-                0.,
-            ),
+        let page = |body: Div| {
+            div()
+                .id("home")
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .px(px(if roomy { 56. } else { 28. }))
+                .py(px(if roomy { 40. } else { 28. }))
+                .overflow_y_scroll()
+                .child(body.flex_1().min_w_0().max_w(px(1180.)).flex().flex_col())
         };
-        let has_lib = self.lib.is_some();
+        match self.lib.as_ref().filter(|_| self.assets_ready()) {
+            Some(lib) => page(div().gap(px(18.)).child(self.home_header(t, lib, cx)).child(self.home_body(t, lib, roomy, cx))),
+            None if self.indexing.is_some() => page(div().gap(px(18.)).child(self.home_indexing_header(t, cx)).child(self.home_progress(t)).child(self.home_entries(t, cx, false))),
+            None => page(div().gap(px(18.)).child(self.home_setup(t, cx))),
+        }
+    }
+
+    /// No folder or a folder that failed: what to choose and one way to do it.
+    fn home_setup(&self, t: &Theme, cx: &mut Context<Self>) -> Div {
+        let sub: SharedString = self.folder_error.clone().unwrap_or_else(|| tr("Choose the folder with common.rpf and levels.rpf").into());
         div()
-            .id("home")
-            .flex_1()
-            .min_w_0()
             .flex()
-            .px(px(if roomy { 56. } else { 28. }))
-            .py(px(if roomy { 44. } else { 28. }))
-            .overflow_y_scroll()
+            .items_center()
+            .gap(px(16.))
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
-                    .max_w(px(1100.))
                     .flex()
                     .flex_col()
-                    .child(ui::section(t, tr("Game folder")))
-                    .child(rule())
+                    .gap(px(6.))
+                    .child(ui::display(t, tr("No game folder"), 11.).text_color(t.text_faint))
+                    .child(ui::display(t, tr("Choose the game folder"), 20.))
+                    .child(div().text_size(px(12.)).text_color(t.text_faint).child(sub)),
+            )
+            .child(
+                ui::button(t, "choose", tr("Choose folder…"), Variant::Primary)
+                    .child(ui::key(t, "⏎").bg(t.text_on_light).text_color(t.accent))
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.choose_folder(cx))),
+            )
+    }
+
+    /// Indexing in progress: same header as the ready state, with the way out.
+    fn home_indexing_header(&self, t: &Theme, cx: &mut Context<Self>) -> Div {
+        let job = self.indexing.as_ref();
+        let totals = job.and_then(|j| j.totals.get());
+        let build = totals.map(|x| x.build.clone()).or_else(|| self.lib.as_ref().map(|l| l.install.build.label().to_string()));
+        let title: SharedString = build.map_or_else(|| tr("Indexing game files…").into(), Into::into);
+        let path = job.map(|j| j.dir.display().to_string()).unwrap_or_default();
+        div()
+            .flex()
+            .items_center()
+            .gap(px(16.))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(ui::display(t, tr("Indexing"), 11.).text_color(t.text_faint))
+                    .child(ui::display(t, title, 20.))
+                    .child(ui::mono(t, path).text_color(t.text_faint).overflow_hidden().whitespace_nowrap().text_ellipsis()),
+            )
+            .child(cancel_index_button(t, "home-cancel-indexing", cx))
+            .child(
+                ui::button(t, "change", tr("Change folder"), Variant::Secondary)
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.choose_folder(cx))),
+            )
+    }
+
+    /// Share of the archives read so far, then the catalog being built.
+    fn home_progress(&self, t: &Theme) -> Div {
+        use chomp_vfs::Stage;
+        let card = div().flex().flex_col().gap(px(10.)).p(px(16.)).bg(t.bg_surface).rounded(px(4.)).border_1().border_color(t.border);
+        let Some(job) = &self.indexing else { return card };
+        let p = &job.progress;
+        let stage = p.stage();
+        let Some(totals) = job.totals.get().filter(|_| stage > Stage::Opening) else {
+            return card.child(div().text_size(px(13.)).text_color(t.text_muted).child(tr("Opening the folder…"))).child(loading_track(t, "indexing-progress", None));
+        };
+        let done = p.archives_done.load(Ordering::Relaxed);
+        let bytes = p.bytes_done.load(Ordering::Relaxed);
+        let read = |c: &chomp_vfs::Count| (c.done.load(Ordering::Relaxed), c.total.load(Ordering::Relaxed));
+        let archives = if totals.bytes > 0 { (bytes as f32 / totals.bytes as f32).clamp(0., 1.) } else { done as f32 / totals.archives.max(1) as f32 };
+        let (title, fractions, detail) = match stage {
+            Stage::Opening | Stage::Preparing => {
+                let (tocs, toc_total) = read(&p.captures);
+                let (names, name_total) = read(&p.names);
+                // The name lists are read once the captured indexes are all open.
+                let captured = if name_total > 0 { 1. } else { p.captures.fraction().unwrap_or(0.) };
+                let prepared = (captured + p.names.fraction().unwrap_or(0.)) / 2.;
+                (tr("Preparing"), [prepared, 0., 0.], trf("{} of {} captured indexes · {} of {} of names", &[&group(tocs as usize), &group(toc_total as usize), &human_size(names), &human_size(name_total)]))
+            }
+            Stage::Archives => (tr("Reading the archives"), [1., archives, 0.], trf("{} of {} archives · {} of {} read", &[&group(done), &group(totals.archives), &human_size(bytes), &human_size(totals.bytes)])),
+            Stage::Catalog => {
+                let (got, total) = read(&p.catalog);
+                let detail = if total > 0 { trf("{} of {} of catalogs read", &[&human_size(got), &human_size(total)]) } else { String::new() };
+                (tr("Building the catalog"), [1., 1., p.catalog.fraction().unwrap_or(0.)], detail)
+            }
+        };
+        // One bar for the three steps, each its share of the time they are
+        // expected to take; reading the archives is quick only where an
+        // earlier index kept their formats.
+        let weights = [PREPARE_MS, archive_ms(totals.cached, totals.bytes), CATALOG_MS];
+        let frac = weights.iter().zip(fractions).map(|(w, f)| w * f).sum::<f32>() / weights.iter().sum::<f32>();
+        card.child(
+            div()
+                .flex()
+                .items_baseline()
+                .justify_between()
+                .gap(px(12.))
+                .child(ui::display(t, format!("{:.0}%", (frac * 100.).floor()), 28.))
+                .child(div().text_size(px(13.)).text_color(t.text_muted).child(trf("Step {} of {} · {}", &[&(stage as u8).to_string(), &"3", &title]))),
+        )
+        // Never `Some(0.)`: the track takes that for "unknown" and fills itself.
+        .child(loading_track(t, "indexing-progress", Some(frac.max(0.001))))
+        .child(div().text_size(px(12.)).text_color(t.text_muted).child(detail))
+    }
+
+    /// The installation: a small label, the build, where it is and how big.
+    fn home_header(&self, t: &Theme, lib: &Library, cx: &mut Context<Self>) -> Div {
+        div()
+            .flex()
+            .items_center()
+            .gap(px(16.))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(ui::display(t, tr("Installation detected"), 11.).text_color(t.text_faint))
+                    .child(ui::display(t, lib.install.build.label(), 20.))
+                    .child(
+                        ui::mono(
+                            t,
+                            format!("{} · {} archives · {}", lib.install.root.display(), group(lib.install.archives.len()), human_size(lib.install.bytes)),
+                        )
+                        .text_color(t.text_faint)
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis(),
+                    ),
+            )
+            .child(
+                ui::button(t, "change", tr("Change folder"), Variant::Secondary)
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.choose_folder(cx))),
+            )
+    }
+
+    /// Library and World cards; `ready` false dims them until the index is built.
+    fn home_entries(&self, t: &Theme, cx: &mut Context<Self>, ready: bool) -> Div {
+        let card = || div().flex().flex_col().gap(px(10.)).p(px(16.)).bg(t.bg_surface).rounded(px(4.)).border_1().border_color(t.border);
+        let entry = |icon_path: &'static str, title: &str, text: &str, button: Option<Stateful<Div>>, wait: Div| {
+            card()
+                .flex_1()
+                .min_w_0()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(10.))
+                        .child(div().flex().flex_none().items_center().justify_center().size(px(32.)).rounded(px(16.)).bg(t.icon_disc).child(ui::icon(icon_path, 16., t.text_muted)))
+                        .child(ui::display(t, title, 17.)),
+                )
+                .child(div().flex_1().text_size(px(13.)).text_color(t.text_muted).child(text.to_string()))
+                .child(match button {
+                    Some(button) => div().flex().child(button),
+                    None => wait,
+                })
+        };
+        // Dimmed stand-in for a button while the index is not ready.
+        let waiting = |label: &str| {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(12.))
+                .child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .h(px(34.))
+                        .px(px(16.))
+                        .rounded(px(2.))
+                        .border_1()
+                        .border_color(t.border)
+                        .text_color(t.text_faint)
+                        .child(ui::display(t, label, 15.)),
+                )
+                .child(div().flex_1().min_w_0().text_size(px(12.)).text_color(t.text_faint).child(tr("Available when the index is ready")))
+        };
+        div()
+            .flex()
+            .gap(px(14.))
+            .child(entry(
+                "icons/library.svg",
+                tr("Library"),
+                tr("Search, filter and preview every asset in the archives."),
+                ready.then(|| {
+                    ui::button(t, "open", tr("Open library"), Variant::Primary).child(ui::key(t, "⏎").bg(t.text_on_light).text_color(t.accent)).on_click(cx.listener(
+                        |this, _: &ClickEvent, _, cx| {
+                            this.screen = Screen::Browser;
+                            cx.notify();
+                        },
+                    ))
+                }),
+                waiting(tr("Open library")),
+            ))
+            .child(entry(
+                "icons/map.svg",
+                tr("World"),
+                tr("Walk the game map in 3D with its placed objects."),
+                ready.then(|| {
+                    ui::button(t, "open-world", tr("Open world"), Variant::Secondary).on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.open_world(None, cx);
+                        if let Some(w) = &this.world {
+                            window.focus(&w.focus, cx);
+                        }
+                    }))
+                }),
+                waiting(tr("Open world")),
+            ))
+    }
+
+    /// Entry cards, index status, content by type, reading and known names,
+    /// with the shortcuts beside them when there is room.
+    fn home_body(&self, t: &Theme, lib: &Library, roomy: bool, cx: &mut Context<Self>) -> Div {
+        let card = || div().flex().flex_col().gap(px(10.)).p(px(16.)).bg(t.bg_surface).rounded(px(4.)).border_1().border_color(t.border);
+        let entries = self.home_entries(t, cx, true);
+
+        let status = div()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .child(ui::icon("icons/check.svg", 14., t.green))
+            .child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).child(tr("Index ready")))
+            .child(
+                div().text_size(px(12.)).text_color(t.text_muted).child(trf(
+                    "· {} files · {} of {} archives indexed",
+                    &[&group(lib.first_assembly as usize), &group(lib.indexed), &group(lib.tree.nodes.len())],
+                )),
+            );
+
+        // One card per type present, `per_row` to a row.
+        let per_row = if roomy { 4 } else { 2 };
+        let kinds: Vec<(AssetKind, usize)> = lib.kind_counts.clone();
+        let rows = kinds.chunks(per_row).enumerate().map(|(r, chunk)| {
+            div()
+                .flex()
+                .gap(px(10.))
+                .children(chunk.iter().enumerate().map(|(c, &(kind, n))| {
+                    div()
+                        .id(("home-kind", r * per_row + c))
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(10.))
+                        .h(px(52.))
+                        .px(px(12.))
+                        .bg(t.bg_surface)
+                        .rounded(px(4.))
+                        .border_1()
+                        .border_color(t.border)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(t.bg_raised).border_color(t.border_strong))
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.show_kind(kind, cx)))
+                        .child(div().size(px(10.)).flex_none().rounded(px(2.)).bg(t.kind_color(kind)))
+                        .child(div().flex_1().min_w_0().child(ui::display(t, kind.label(), 13.)))
+                        .child(ui::mono(t, compact(n)).text_color(t.text_muted))
+                }))
+                .children((chunk.len()..per_row).map(|_| div().flex_1().min_w_0()))
+        });
+        let content = div().flex().flex_col().gap(px(10.)).child(ui::section(t, tr("Content"))).child(div().flex().flex_col().gap(px(10.)).children(rows));
+
+        // Reading: what could not be read or told apart.
+        let errors = lib.tree.nodes.iter().filter(|n| n.error.is_some()).count();
+        let unknown = lib.families.iter().find(|f| f.slug == "binary").map_or(0, |f| f.count);
+        let row = || div().flex().items_center().gap(px(12.)).min_h(px(28.));
+        let reading = card()
+            .gap(px(6.))
+            .child(
+                row()
+                    .child(div().flex_1().text_size(px(13.)).child(tr("Archives with errors")))
+                    .children((errors == 0).then(|| ui::icon("icons/check.svg", 14., t.green)))
+                    .child(ui::mono(t, group(errors)).text_color(if errors == 0 { t.green } else { t.danger })),
+            )
+            .children((unknown > 0).then(|| {
+                div()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        row()
+                            .child(div().flex_1().text_size(px(13.)).child(tr("Unidentified format")))
+                            .child(ui::mono(t, group(unknown)).text_color(t.gold)),
+                    )
+                    .child(div().text_size(px(12.)).text_color(t.text_faint).child(tr("These open in the hex viewer.")))
+            }));
+        let reading = div().flex().flex_col().gap(px(10.)).child(ui::section(t, tr("Reading"))).child(reading);
+
+        // Known names: only a share when the index tells named from hash-only.
+        let total = lib.first_assembly as usize;
+        let known = (total > 0).then(|| {
+            let frac = lib.named as f32 / total as f32;
+            let pct = if lib.named < total { (frac * 100.).floor() } else { 100. };
+            div().flex().flex_col().gap(px(10.)).child(ui::section(t, tr("Known names"))).child(
+                card()
+                    .gap(px(8.))
                     .child(
                         div()
                             .flex()
-                            .flex_col()
-                            .gap(px(14.))
-                            .p(px(16.))
-                            .bg(t.bg_surface)
-                            .rounded(px(4.))
-                            .border_1()
-                            .border_color(t.text)
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(12.))
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .child(ui::display(t, install_title, 22.))
-                                            .child(
-                                                ui::mono(t, install_sub)
-                                                    .text_color(t.text_faint)
-                                                    .mt(px(6.))
-                                                    .overflow_hidden()
-                                                    .whitespace_nowrap()
-                                                    .text_ellipsis(),
-                                            ),
-                                    )
-                                    .children(self.indexing.as_ref().map(|_| cancel_index_button(t, "home-cancel-indexing", cx)))
-                                    .children(self.assets_ready().then(|| {
-                                        ui::button(t, "change", tr("Change folder"), Variant::Secondary)
-                                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.choose_folder(cx)))
-                                    }))
-                                    .child(if self.assets_ready() {
-                                        ui::button(t, "open", tr("Open"), Variant::Primary)
-                                            .child(ui::key(t, "⏎").bg(t.text_on_light).text_color(t.accent))
-                                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                                this.screen = Screen::Browser;
-                                                cx.notify();
-                                            }))
-                                    } else {
-                                        let label = if has_lib || self.indexing.is_some() { tr("Change folder") } else { tr("Choose folder…") };
-                                        ui::button(t, "choose", label, Variant::Primary)
-                                            .child(ui::key(t, "⏎").bg(t.text_on_light).text_color(t.accent))
-                                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.choose_folder(cx)))
-                                    }),
-                            )
-                            .when(self.indexing.is_some(), |card| card.child(loading_track(t, "indexing-progress", None)))
-                            .when(self.indexing.is_none(), |card| {
-                                card.child(div().text_size(px(12.)).text_color(t.text_muted).child(index_line))
-                                    .child(ui::meter(t, "icons/search.svg", index_frac, t.accent, &format!("{:.0}%", index_frac * 100.)))
-                            }),
-                    ),
+                            .items_baseline()
+                            .gap(px(10.))
+                            .child(ui::display(t, format!("{pct:.0}%"), 20.))
+                            .child(div().text_size(px(12.)).text_color(t.text_muted).child(trf("{} of {} · the rest shows as hash", &[&group(lib.named), &group(total)]))),
+                    )
+                    .child(div().h(px(6.)).bg(t.text.opacity(0.07)).child(div().h_full().w(gpui::relative(frac.clamp(0., 1.))).bg(t.mint))),
             )
+        });
+
+        // Shortcuts: the search field has its own key.
+        let shortcuts = div().flex().flex_col().gap(px(10.)).child(ui::section(t, tr("Shortcuts"))).child(
+            card().gap(px(4.)).child(
+                div()
+                    .id("home-search")
+                    .flex()
+                    .items_center()
+                    .gap(px(12.))
+                    .min_h(px(32.))
+                    .px(px(8.))
+                    .mx(px(-8.))
+                    .rounded(px(2.))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(t.bg_raised))
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.screen = Screen::Browser;
+                        window.focus(&this.search_focus, cx);
+                        cx.notify();
+                    }))
+                    .child(div().flex_1().min_w_0().text_size(px(13.)).child(tr("Search an asset by name")))
+                    .child(ui::key(t, "Ctrl K")),
+            ),
+        );
+
+        let main = div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap(px(18.))
+            .child(entries)
+            .child(status)
+            .child(content)
+            .child(reading)
+            .children(known);
+        let side = div().flex().flex_col().flex_none().when(roomy, |d| d.w(px(320.))).gap(px(18.)).child(shortcuts);
+        div().flex().gap(px(24.)).when(!roomy, |d| d.flex_col()).child(main).child(side)
+    }
+
+    /// Opens the library showing only `kind`.
+    fn show_kind(&mut self, kind: AssetKind, cx: &mut Context<Self>) {
+        self.tree_sel = None;
+        self.query = format!("{}{}", Word::Type.prefix(), kind_word(kind));
+        self.refilter();
+        self.screen = Screen::Browser;
+        cx.notify();
     }
 
     fn browser(&self, t: &Theme, l: Layout, cx: &mut Context<Self>) -> Div {
@@ -2496,9 +3007,24 @@ impl Chomp {
                     .items_center()
                     .px(px(14.))
                     .py(px(12.))
+                    .gap(px(8.))
                     .child(ui::section(t, "Archives"))
                     .child(ui::spacer())
-                    .child(ui::mono(t, group(total)).text_color(t.text_faint)),
+                    .child(ui::mono(t, group(total)).text_color(t.text_faint))
+                    .child(
+                        div()
+                            .id("tree-hide")
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .justify_center()
+                            .size(px(24.))
+                            .rounded(px(2.))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(t.bg_raised))
+                            .child(ui::icon("icons/panel-left-close.svg", 14., t.text_muted))
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_tree(cx))),
+                    ),
             )
             .child(
                 div()
@@ -2511,22 +3037,27 @@ impl Chomp {
                     .px(px(6.))
                     .rounded(px(2.))
                     .cursor_pointer()
-                    .when(self.tree_sel.is_none(), |d| d.bg(t.text).text_color(t.text_on_light))
-                    .when(self.tree_sel.is_some(), |d| d.hover(|s| s.bg(t.bg_raised)))
+                    .when(self.tree_sel.is_none() && !self.scope_on(browser_extras::Scope::Favorites), |d| d.bg(t.text).text_color(t.text_on_light))
+                    .when(self.tree_sel.is_some() || self.scope_on(browser_extras::Scope::Favorites), |d| d.hover(|s| s.bg(t.bg_raised)))
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.tree_sel = None;
-                        this.refilter();
+                        if this.scope_on(browser_extras::Scope::Favorites) {
+                            this.toggle_scope(browser_extras::Scope::Favorites);
+                        } else {
+                            this.refilter();
+                        }
                         cx.notify();
                     }))
-                    .child(ui::icon("icons/library.svg", 16., if self.tree_sel.is_none() { t.text_on_light } else { t.text_muted }))
+                    .child(ui::icon("icons/library.svg", 16., if self.tree_sel.is_none() && !self.scope_on(browser_extras::Scope::Favorites) { t.text_on_light } else { t.text_muted }))
                     .child(div().flex_1().child(tr("All archives")))
                     .children(self.counts.tree.as_ref().map(|r| {
                         ui::mono(t, group(*r.last().unwrap() as usize))
                             .text_size(px(11.))
                             .mr(px(4.))
-                            .text_color(if self.tree_sel.is_none() { t.text_on_light } else { t.text_faint })
+                            .text_color(if self.tree_sel.is_none() && !self.scope_on(browser_extras::Scope::Favorites) { t.text_on_light } else { t.text_faint })
                     })),
             )
+            .child(self.favorites_node(t, cx))
             .child(
                 uniform_list(
                     "tree-rows",
@@ -2541,188 +3072,6 @@ impl Chomp {
                 .flex_1()
                 .px(px(6.)),
             )
-    }
-
-    fn active_word(&self, word: Word) -> Option<String> {
-        self.query.split_whitespace().find_map(|w| word.value(&w.to_lowercase()).map(str::to_string))
-    }
-
-    fn active_kind(&self) -> Option<AssetKind> {
-        self.active_word(Word::Type).and_then(|w| kind_of_word(&w))
-    }
-
-    /// Types and formats over the results, each with how many it would show.
-    fn filter_bar(&self, t: &Theme, cx: &mut Context<Self>) -> Div {
-        let active_kind = self.active_kind();
-        let any = self.active_word(Word::Type).is_some() || self.active_word(Word::Format).is_some();
-        div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(px(6.))
-            .px(px(16.))
-            .pb(px(10.))
-            .children(KINDS.into_iter().map(|k| {
-                let on = active_kind == Some(k);
-                let n = self.counts.kinds[k as usize];
-                ui::kind_tag(t, k)
-                    .when(on, |d| d.bg(t.text).text_color(t.text_on_light))
-                    .when(!on && n == 0, |d| d.opacity(0.45))
-                    .when(!on, |d| d.hover(|s| s.text_color(t.text)))
-                    .child(ui::mono(t, short_count(n as usize)).text_size(px(10.)).text_color(if on { t.text_on_light } else { t.text_faint }))
-                    .id(("kind", k as usize))
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        // One type at a time; a format of another type would show nothing.
-                        this.toggle_query_word(Word::Type, kind_word(k));
-                        if let Some(f) = this.active_word(Word::Format) {
-                            let typed = this.active_word(Word::Type).is_some();
-                            let fits = this.family_of(&f).is_some_and(|i| !typed || this.lib.as_ref().is_some_and(|l| l.families[i].kind == k));
-                            if !fits {
-                                this.toggle_query_word(Word::Format, &f);
-                            }
-                        }
-                        cx.notify();
-                    }))
-            }))
-            .child(div().w(px(1.)).h(px(16.)).mx(px(4.)).bg(t.border))
-            .child(self.format_menu(t, cx))
-            .when(any, |d| {
-                d.child(
-                    div()
-                        .id("filters-clear")
-                        .px(px(6.))
-                        .h(px(20.))
-                        .flex()
-                        .items_center()
-                        .cursor_pointer()
-                        .text_size(px(11.))
-                        .text_color(t.accent)
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                            this.query = this
-                                .query
-                                .split_whitespace()
-                                .filter(|w| {
-                                    let w = w.to_lowercase();
-                                    Word::Type.value(&w).is_none() && Word::Format.value(&w).is_none()
-                                })
-                                .collect::<Vec<_>>()
-                                .join(" ");
-                            this.refilter();
-                            cx.notify();
-                        }))
-                        .child(tr("Clear filters")),
-                )
-            })
-    }
-
-    /// "Format ▾": a menu of the format families of the chosen type,
-    /// most entries first.
-    fn format_menu(&self, t: &Theme, cx: &mut Context<Self>) -> Stateful<Div> {
-        let active = self.active_word(Word::Format).and_then(|f| self.family_of(&f));
-        let lib = self.lib.as_ref();
-        let active_name = active.and_then(|i| lib?.families.get(i)).map(|f| SharedString::from(tr_label(&f.name)));
-        let on = active_name.is_some();
-        let mut button = div()
-            .id("formats")
-            .relative()
-            .on_mouse_down_out(cx.listener(|this, e: &gpui::MouseDownEvent, _, cx| {
-                if this.formats_open && !this.menu_area.get().contains(&e.position) {
-                    this.formats_open = false;
-                    cx.notify();
-                }
-            }))
-            .child(
-                div()
-                    .id("formats-button")
-                    .flex()
-                    .items_center()
-                    .gap(px(5.))
-                    .h(px(20.))
-                    .pl(px(7.))
-                    .pr(px(4.))
-                    .rounded(px(2.))
-                    .cursor_pointer()
-                    .text_size(px(11.))
-                    .bg(if on { t.text } else { t.bg_overlay })
-                    .text_color(if on { t.text_on_light } else { t.text_muted })
-                    .when(!on, |d| d.hover(|s| s.text_color(t.text)))
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                        this.formats_open = !this.formats_open;
-                        cx.notify();
-                    }))
-                    .child(active_name.clone().unwrap_or_else(|| tr("Format").into()))
-                    .child(ui::icon("icons/chevron-down.svg", 12., if on { t.text_on_light } else { t.text_faint })),
-            );
-        if self.formats_open {
-            let kind = self.active_kind();
-            let mut fams: Vec<(usize, &crate::data::Family, u32)> = lib
-                .map(|l| {
-                    l.families
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, f)| kind.is_none_or(|k| f.kind == k))
-                        .map(|(i, f)| (i, f, self.counts.families.get(i).copied().unwrap_or(0)))
-                        .collect()
-                })
-                .unwrap_or_default();
-            fams.sort_by(|a, b| b.2.cmp(&a.2).then(b.1.count.cmp(&a.1.count)));
-            let row = |id: (&'static str, usize), label: SharedString, n: Option<u32>, chosen: bool| {
-                div()
-                    .id(id)
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .h(px(26.))
-                    .px(px(10.))
-                    .rounded(px(2.))
-                    .cursor_pointer()
-                    .text_size(px(12.))
-                    .when(chosen, |d| d.bg(t.text).text_color(t.text_on_light))
-                    .when(!chosen, |d| d.text_color(if n == Some(0) { t.text_faint } else { t.text }).hover(|s| s.bg(t.bg_raised)))
-                    .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(label))
-                    .children(n.map(|n| ui::mono(t, group(n as usize)).text_size(px(11.)).text_color(if chosen { t.text_on_light } else { t.text_faint })))
-            };
-            let menu = div()
-                .id("format-menu")
-                .occlude()
-                .absolute()
-                .top(px(24.))
-                .left_0()
-                .w(px(300.))
-                .rounded(px(3.))
-                .border_1()
-                .border_color(t.border)
-                .bg(t.bg_surface)
-                .shadow_lg()
-                .child(self.menu_probe());
-            let list = div()
-                .id("format-list")
-                .max_h(px(420.))
-                .overflow_y_scroll()
-                .p(px(4.))
-                .child(row(("fmt-all", 0), tr("All formats").into(), None, !on).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                    if let Some(f) = this.active_word(Word::Format) {
-                        this.toggle_query_word(Word::Format, &f);
-                    }
-                    this.formats_open = false;
-                    cx.notify();
-                })))
-                .children(fams.into_iter().map(|(i, f, n)| {
-                    let name = tr_label(&f.name);
-                    let word = slug(&name);
-                    let chosen = active == Some(i);
-                    row(("fmt", i), name.into(), Some(n), chosen).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        if this.active_word(Word::Format).and_then(|f| this.family_of(&f)) != Some(i) {
-                            this.toggle_query_word(Word::Format, &word);
-                        }
-                        this.formats_open = false;
-                        cx.notify();
-                    }))
-                }));
-            button = button.child(gpui::deferred(menu.child(list)).with_priority(1));
-        }
-        button
     }
 
     fn results(&self, t: &Theme, l: Layout, cx: &mut Context<Self>) -> Stateful<Div> {
@@ -2740,9 +3089,26 @@ impl Chomp {
                     .flex()
                     .items_center()
                     .gap(px(10.))
+                    .h(px(48.))
                     .px(px(16.))
-                    .py(px(12.))
-                    .child(ui::display(t, self.scope_name(), 18.).flex_none())
+                    .border_b_1()
+                    .border_color(t.border)
+                    .children(self.tree_hidden.then(|| {
+                        div()
+                            .id("tree-show")
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .justify_center()
+                            .size(px(28.))
+                            .rounded(px(2.))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(t.bg_raised))
+                            .child(ui::icon("icons/panel-left-open.svg", 16., t.text_muted))
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_tree(cx)))
+                    }))
+                    .child(self.history_buttons(t, cx))
+                    .child(self.breadcrumb(t, cx))
                     .child(
                         div()
                             .min_w_0()
@@ -2753,10 +3119,11 @@ impl Chomp {
                             .child(trf("· {} results", &[&group(self.hits.len())])),
                     )
                     .child(ui::spacer())
-                    .children(self.result_options(t, l, cx))
-                    .child(self.view_switch(t, cx)),
+                    .children(self.back_to_world_chip(t, cx))
+                    .child(self.view_controls(t, l, cx)),
             )
-            .child(self.filter_bar(t, cx))
+            .child(self.filter_bar(t, l, cx))
+            .children(self.filter_tokens(t, cx))
             .when(!self.grid, |d| {
                 d.child(
                     div()
@@ -2768,11 +3135,12 @@ impl Chomp {
                         .h(px(30.))
                         .border_b_1()
                         .border_color(t.border)
-                        .child(div().w(px(THUMB_SIZES[self.thumb_size(self.list_size)].1)).flex_none())
+                        .child(self.tick_all_box(t, THUMB_SIZES[self.thumb_size(self.list_size)].1, cx))
                         .child(self.sort_header(t, SortBy::Name, "Name", cx).flex_1())
-                        .child(header(tr("Type")).w(px(96.)).flex_none())
-                        .children(l.col_size.then(|| self.sort_header(t, SortBy::Size, "Size", cx).w(px(82.)).flex_none()))
-                        .children(l.col_format.then(|| header(tr("Format")).w(px(150.)).flex_none())),
+                        .children(l.col_format.then(|| header(tr("Format")).w(px(150.)).flex_none()))
+                        .children(l.col_archive.then(|| header(tr("Archive")).w(px(170.)).flex_none()))
+                        .children(l.col_world.then(|| header(tr("World")).w(px(56.)).flex_none().flex().justify_end()))
+                        .children(l.col_size.then(|| self.sort_header(t, SortBy::Size, "Size", cx).w(px(70.)).flex_none().justify_end())),
                 )
             })
             .child(
@@ -2823,6 +3191,7 @@ impl Chomp {
                     })
                     .child(self.scrollbar(t, Bar::Results, cx)),
             )
+            .children(self.batch_bar(t, cx))
     }
 
     fn sort_header(&self, t: &Theme, order: SortBy, label: &'static str, cx: &mut Context<Self>) -> Stateful<Div> {
@@ -2846,9 +3215,12 @@ impl Chomp {
 
     /// Whether the filters leave a view with pictures: textures or videos.
     fn has_thumbnails(&self) -> bool {
-        let family = self.active_word(Word::Format).and_then(|f| self.family_of(&f));
-        let kind = self.active_kind().or_else(|| Some(self.lib.as_ref()?.families.get(family?)?.kind));
-        matches!(kind, Some(AssetKind::Texture | AssetKind::Video))
+        let mut kinds = self.active_kinds();
+        if kinds.is_empty() {
+            let lib = self.lib.as_ref();
+            kinds = self.active_families().into_iter().filter_map(|i| Some(lib?.families.get(i)?.kind)).collect();
+        }
+        !kinds.is_empty() && kinds.iter().all(|k| matches!(k, AssetKind::Texture | AssetKind::Video))
     }
 
     /// The chosen thumbnail size, or the usual one where there are none.
@@ -2856,120 +3228,17 @@ impl Chomp {
         if self.has_thumbnails() { chosen } else { DEFAULT_THUMB_SIZE }
     }
 
-    /// Thumbnail size and sorting; None where neither has anything to offer.
-    fn result_options(&self, t: &Theme, l: Layout, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
-        let thumbs = self.has_thumbnails();
-        // The list's headers sort too; only the menu restores the archive order.
-        if !thumbs && !self.grid && l.col_size && self.sort_by == SortBy::Archive {
-            return None;
-        }
-        let selected_size = if self.grid { self.grid_size } else { self.list_size };
-        let row = |id: (&'static str, usize), label: String, selected: bool| {
-            div().id(id).flex().items_center().h(px(27.)).px(px(8.)).rounded(px(2.))
-                .cursor_pointer().text_size(px(12.))
-                .bg(if selected { t.bg_raised } else { gpui::transparent_black() })
-                .text_color(if selected { t.accent } else { t.text })
-                .hover(|d| d.bg(t.bg_overlay))
-                .child(label)
-        };
-        let mut dropdown = div().id("view-options").relative().flex_none()
-            .on_mouse_down_out(cx.listener(|this, e: &gpui::MouseDownEvent, _, cx| {
-                if this.view_options_open && !this.menu_area.get().contains(&e.position) {
-                    this.view_options_open = false;
-                    cx.notify();
-                }
-            }))
-            .child(
-                div().id("view-options-trigger").h(px(26.)).px(px(8.)).rounded(px(2.))
-                    .bg(t.bg_overlay).text_color(t.text_muted)
-                    .flex().items_center().gap(px(5.)).cursor_pointer()
-                    .hover(|d| d.text_color(t.text))
-                    .child(if thumbs { tr("Thumbnail size") } else { tr("Sort") })
-                    .child(ui::icon("icons/chevron-down.svg", 12., t.text_muted))
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                        this.view_options_open = !this.view_options_open;
-                        cx.notify();
-                    })),
-            );
-
-        if self.view_options_open {
-            let menu = div().id("view-options-menu").occlude().absolute().top(px(30.)).right_0()
-                .w(px(176.)).p(px(4.)).rounded(px(3.)).border_1().border_color(t.border)
-                .bg(t.bg_surface).shadow_lg()
-                .child(self.menu_probe())
-                .children(THUMB_SIZES.iter().enumerate().take(if thumbs { THUMB_SIZES.len() } else { 0 }).map(|(index, &(label, ..))| {
-                    row(("thumbnail-size", index), tr(label).to_owned(), index == selected_size)
-                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                            if this.grid {
-                                this.grid_size = index;
-                                this.cols = this.grid_cols(this.layout(window));
-                            } else {
-                                this.list_size = index;
-                            }
-                            this.view_options_open = false;
-                            let row = this.selected.unwrap_or(0) / if this.grid { this.cols.max(1) } else { 1 };
-                            this.list.scroll_to_item(row, ScrollStrategy::Top);
-                            cx.notify();
-                        }))
-                }))
-                .children(thumbs.then(|| div().border_t_1().border_color(t.border).my(px(4.))))
-                .children([(SortBy::Archive, "Archive order"), (SortBy::Name, "Name"), (SortBy::Size, "Size")]
-                    .into_iter().enumerate()
-                    .filter(|(_, (order, _))| match order {
-                        SortBy::Archive => true,
-                        SortBy::Name => self.grid,
-                        SortBy::Size => self.grid || !l.col_size,
-                    })
-                    .map(|(index, (order, label))| {
-                        let active = self.sort_by == order;
-                        let label = if active && order != SortBy::Archive {
-                            format!("{} {}", tr(label), if self.sort_descending { "↓" } else { "↑" })
-                        } else { tr(label).to_owned() };
-                        row(("sort-results", index), label, active)
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                this.view_options_open = false;
-                                this.apply_sort(order, cx);
-                            }))
-                    }));
-            dropdown = dropdown.child(gpui::deferred(menu).with_priority(1));
-        }
-        Some(dropdown)
-    }
-
-    /// Lista / Grade.
-    fn view_switch(&self, t: &Theme, cx: &mut Context<Self>) -> Div {
-        div().flex().flex_none().h(px(26.)).rounded(px(2.)).overflow_hidden().bg(t.bg_app).children([tr("List"), tr("Grid")].into_iter().enumerate().map(|(i, label)| {
-            let on = (i == 1) == self.grid;
-            div()
-                .id(label)
-                .flex()
-                .items_center()
-                .px(px(12.))
-                .cursor_pointer()
-                .bg(if on { t.text } else { gpui::transparent_black() })
-                .text_color(if on { t.text_on_light } else { t.text_muted })
-                .when(!on, |d| d.hover(|s| s.text_color(t.text)))
-                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    if this.grid != (i == 1) {
-                        this.grid = i == 1;
-                        if let Some(ix) = this.selected {
-                            let row = if this.grid { ix / this.cols.max(1) } else { ix };
-                            this.list.scroll_to_item(row, ScrollStrategy::Top);
-                        }
-                        cx.notify();
-                    }
-                }))
-                .child(ui::display(t, label, 13.))
-        }))
-    }
-
     fn result_card(&self, t: &Theme, ix: usize, cx: &mut Context<Self>) -> Stateful<Div> {
         let a = &self.assets()[self.hits[ix] as usize];
         let sel = self.selected == Some(ix);
+        let ticked = self.checked.contains(&self.hits[ix]);
+        let group = SharedString::from(format!("card-{ix}"));
         let faint = if sel { gpui::rgb(0x4a4d66).into() } else { t.text_faint };
         let family_name = self.lib.as_ref().and_then(|l| l.families.get(a.family as usize)).map(|f| SharedString::from(tr_label(&f.name))).unwrap_or_default();
         div()
             .id(("card", ix))
+            .group(group.clone())
+            .relative()
             .w(px(THUMB_SIZES[self.thumb_size(self.grid_size)].3 - 8.))
             .h_full()
             .flex()
@@ -2978,15 +3247,13 @@ impl Chomp {
             .p(px(10.))
             .rounded(px(2.))
             .border_1()
-            .border_color(if sel { t.text } else { t.border })
+            .border_color(if sel { t.text } else if ticked { t.accent } else { t.border })
             .text_color(if sel { t.text_on_light } else { t.text })
             .when(sel, |d| d.bg(t.text))
             .when(!sel, |d| d.bg(t.bg_surface).hover(|s| s.bg(t.bg_raised)))
             .cursor_pointer()
-            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                window.focus(&this.list_focus, cx);
-                this.select(ix, cx);
-            }))
+            .on_click(cx.listener(move |this, e: &ClickEvent, window, cx| this.click_result(ix, e, window, cx)))
+            .child(self.tick_box(t, ix, group, cx).top(px(6.)).left(px(6.)))
             .child(div().flex_1().min_h_0().flex().items_center().justify_center().child(
                 self.thumbnails.image(self.hits[ix]).map_or_else(
                     || ui::icon(a.kind.icon(), 40., if sel { t.text_on_light } else { t.kind_color(a.kind) }).into_any_element(),
@@ -3035,9 +3302,13 @@ impl Chomp {
     fn result_row(&self, t: &Theme, l: Layout, ix: usize, cx: &mut Context<Self>) -> Stateful<Div> {
         let a = &self.assets()[self.hits[ix] as usize];
         let sel = self.selected == Some(ix);
+        let ticked = self.checked.contains(&self.hits[ix]);
+        let group = SharedString::from(format!("row-{ix}"));
         let (fg, faint) = if sel { (t.text_on_light, gpui::rgb(0x4a4d66).into()) } else { (t.text, t.text_faint) };
+        let found = self.found_line(self.hits[ix]);
         div()
             .id(("row", ix))
+            .group(group.clone())
             .w_full()
             .flex()
             .items_center()
@@ -3047,36 +3318,49 @@ impl Chomp {
             .rounded(px(2.))
             .text_color(fg)
             .when(sel, |d| d.bg(t.text))
+            .when(!sel && ticked, |d| d.bg(t.bg_raised))
             .when(!sel, |d| d.hover(|s| s.bg(t.bg_raised)))
-            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                window.focus(&this.list_focus, cx);
-                this.select(ix, cx);
-            }))
-            .child(div().w(px(THUMB_SIZES[self.thumb_size(self.list_size)].1)).h(px(THUMB_SIZES[self.thumb_size(self.list_size)].2 - 10.)).flex_none().flex().items_center().justify_center().child(
+            .on_click(cx.listener(move |this, e: &ClickEvent, window, cx| this.click_result(ix, e, window, cx)))
+            .child(div().relative().w(px(THUMB_SIZES[self.thumb_size(self.list_size)].1)).h(px(THUMB_SIZES[self.thumb_size(self.list_size)].2 - 10.)).flex_none().flex().items_center().justify_center().child(
                 self.thumbnails.image(self.hits[ix]).map_or_else(
                     || ui::icon(a.kind.icon(), 16., if sel { t.text_on_light } else { t.kind_color(a.kind) }).into_any_element(),
                     |picture| img(picture).w_full().h_full().object_fit(gpui::ObjectFit::Contain).into_any_element(),
                 ),
-            ))
+            ).child(self.tick_box(t, ix, group, cx)))
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
                     .overflow_hidden()
-                    .child(div().whitespace_nowrap().text_ellipsis().child(a.name.clone()))
-                    .child(ui::mono(t, self.found_line(self.hits[ix]).unwrap_or_else(|| a.dir.clone())).text_size(px(11.)).text_color(faint).whitespace_nowrap().text_ellipsis()),
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(a.name.clone()))
+                            .children(a.modified.then(|| ui::tag(t, tr("Modified"), if sel { t.text_on_light } else { t.accent }))),
+                    )
+                    // The archive path has its own column when there is room.
+                    .children((found.is_some() || !l.col_archive).then(|| {
+                        ui::mono(t, found.unwrap_or_else(|| a.dir.clone())).text_size(px(11.)).text_color(faint).whitespace_nowrap().text_ellipsis()
+                    })),
             )
-            .child(div().w(px(96.)).flex_none().flex().child(if a.modified {
-                ui::tag(t, tr("Modified"), if sel { t.text_on_light } else { t.accent })
-            } else if sel {
-                ui::kind_tag(t, a.kind).bg(t.text_on_light.opacity(0.1)).text_color(t.text_on_light)
-            } else {
-                ui::kind_tag(t, a.kind)
-            }))
-            .children(l.col_size.then(|| ui::mono(t, human_size(a.size)).w(px(82.)).flex_none().text_color(if sel { fg } else { t.text_muted })))
             .children(l.col_format.then(|| {
-                ui::mono(t, tr_label(&a.format)).w(px(150.)).flex_none().overflow_hidden().whitespace_nowrap().text_ellipsis().text_color(faint)
+                let family = self.lib.as_ref().and_then(|lib| lib.families.get(a.family as usize)).map(|f| SharedString::from(tr_label(&f.name))).unwrap_or_default();
+                div()
+                    .w(px(150.))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .text_size(px(12.))
+                    .text_color(if sel { t.text_on_light } else { t.text_muted })
+                    .child(div().size(px(8.)).flex_none().rounded(px(1.)).bg(t.kind_color(a.kind)))
+                    .child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(family))
             }))
+            .children(l.col_archive.then(|| ui::mono(t, a.dir.clone()).w(px(170.)).flex_none().text_size(px(11.)).text_color(faint).overflow_hidden().whitespace_nowrap().text_ellipsis()))
+            .children(l.col_world.then(|| self.world_cell(t, self.hits[ix], sel)))
+            .children(l.col_size.then(|| ui::mono(t, human_size(a.size)).w(px(70.)).flex_none().flex().justify_end().text_size(px(11.)).text_color(if sel { fg } else { t.text_muted })))
     }
 
     fn detail(&self, t: &Theme, l: Layout, cx: &mut Context<Self>) -> Div {
@@ -3099,6 +3383,28 @@ impl Chomp {
         };
         let wide = l.detail >= 460.;
         let replaceable = self.replace_target().is_some();
+        // Hash, path and offset, one click each to the clipboard.
+        let copy_chip = |id: &'static str, label: String, copy: String, cx: &mut Context<Self>| {
+            let what = label.clone();
+            div()
+                .id(id)
+                .flex()
+                .items_center()
+                .h(px(24.))
+                .px(px(7.))
+                .rounded(px(2.))
+                .border_1()
+                .border_color(t.border)
+                .bg(t.bg_app)
+                .cursor_pointer()
+                .hover(|s| s.border_color(t.border_strong).text_color(t.text))
+                .text_color(t.text_muted)
+                .child(ui::mono(t, label).text_size(px(11.)))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(copy.clone()));
+                    this.say(trf("Copied {}", &[&what]), cx);
+                }))
+        };
         let replace = |cx: &mut Context<Self>| {
             ui::button(t, "replace", tr("Replace texture…"), Variant::Primary)
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.replace_selected(cx)))
@@ -3112,23 +3418,39 @@ impl Chomp {
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(10.))
-                            .child(ui::display(t, a.name.clone(), 19.).flex_1().min_w_0().overflow_hidden())
+                            .gap(px(8.))
+                            .child(ui::mono(t, a.name.clone()).text_size(px(18.)).font_weight(FontWeight::SEMIBOLD).flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis())
                             .children(a.modified.then(|| ui::tag(t, tr("Modified"), t.accent)))
-                            .children(self.floating_preview.is_none().then(|| {
-                                ui::button(t, "float-preview", tr("Float preview"), Variant::Ghost)
-                                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                        this.open_floating_preview(window, cx);
-                                    }))
-                            })),
+                            .children(self.current_id().map(|id| self.star_button(t, id, cx)))
+                            .child(ui::kind_tag(t, a.kind)),
                     )
                     .child(
                         ui::mono(t, format!("{} · {}", a.dir, tr_label(&a.format)))
-                            .text_color(t.text_faint)
+                            .text_size(px(11.))
+                            .text_color(t.text_muted)
                             .mt(px(4.))
                             .overflow_hidden()
                             .whitespace_nowrap()
                             .text_ellipsis(),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .mt(px(8.))
+                            .children(a.hash.map(|h| copy_chip("copy-hash", format!("{h:#010x}"), format!("{h:#010x}"), cx)))
+                            .child(copy_chip("copy-path", tr("Path").to_string(), format!("{}/{}", a.dir, a.name), cx))
+                            .child(copy_chip("copy-offset", format!("{:#x}", a.offset), format!("{:#x}", a.offset), cx))
+                            .child(ui::spacer())
+                            .children(self.floating_preview.is_none().then(|| {
+                                ui::button(t, "float-preview", tr("Float preview"), Variant::Ghost)
+                                    .h(px(24.))
+                                    .px(px(8.))
+                                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                        this.open_floating_preview(window, cx);
+                                    }))
+                            })),
                     ),
             )
             .children(self.current_id().filter(|_| world_ui::is_map(a)).map(|id| {
@@ -3146,32 +3468,42 @@ impl Chomp {
                     self.viewer(t, l.detail - 32., false, self.detail_tab, cx)
                 },
             ))
-            .child(
-                div()
-                    .px(px(16.))
-                    .pb(px(8.))
-                    .child(
-                        ui::mono(t, trf("{} · {} in archive · offset {}", &[&human_size(a.size), &human_size(a.stored), &format!("{:#x}", a.offset)]))
-                            .text_size(px(11.))
-                            .text_color(t.text_faint)
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_ellipsis(),
-                    ),
-            )
+            .children(self.world_card(t, cx))
+            .children((!wide).then(|| {
+                div().px(px(16.)).pb(px(8.)).child(
+                    ui::mono(t, trf("{} · {} in archive · offset {}", &[&human_size(a.size), &human_size(a.stored), &format!("{:#x}", a.offset)]))
+                        .text_size(px(11.))
+                        .text_color(t.text_faint)
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis(),
+                )
+            }))
             .child(if wide {
+                // The sizes sit on the left of the actions, the main one on the right.
                 div()
                     .flex()
                     .items_center()
                     .gap(px(10.))
                     .px(px(16.))
-                    .py(px(14.))
+                    .h(px(60.))
+                    .flex_none()
                     .border_t_1()
                     .border_color(t.border)
-                    .child(self.export_button(t, false, cx))
-                    .children(self.export_cancel_buttons(t, cx))
-                    .child(ui::spacer())
+                    .child(
+                        ui::mono(t, trf("{} · {} in archive", &[&human_size(a.size), &human_size(a.stored)]))
+                            .text_size(px(11.))
+                            .text_color(t.text_faint)
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis(),
+                    )
                     .children(replaceable.then(|| replace(cx)))
+                    .children(self.export_segment_button(t, cx))
+                    .children(self.export_cancel_buttons(t, cx))
+                    .child(self.export_button(t, false, cx))
             } else {
                 // Narrow: the main action gets its own full-width row.
                 div()
@@ -3183,6 +3515,7 @@ impl Chomp {
                     .border_t_1()
                     .border_color(t.border)
                     .children(replaceable.then(|| replace(cx).w_full()))
+                    .children(self.export_segment_button(t, cx).map(|b| b.w_full()))
                     .children(self.export_cancel_buttons(t, cx).into_iter().map(|b| b.w_full()))
                     .child(div().flex().child(self.export_button(t, true, cx)))
             })
@@ -3279,8 +3612,9 @@ impl Chomp {
             .border_b_1()
             .border_color(t.border)
             .child(tab(0, tr("View").into(), cx))
-            .child(tab(1, "Hex".into(), cx))
+            .child(tab(3, tr("Data").into(), cx))
             .child(tab(2, self.relations_label(), cx))
+            .child(tab(1, "Hex".into(), cx))
             .child(ui::spacer())
             .when(textual, |d| {
                 d.child(small("font-down", "A−", -1., cx)).child(small("font-up", "A+", 1., cx)).child(
@@ -3316,6 +3650,9 @@ impl Chomp {
         let id = self.current_id();
         if tab == 2 {
             return self.relations_view(t, cx);
+        }
+        if tab == 3 {
+            return self.data_view(t, a, id, cx);
         }
         let box_h = (width * 9. / 16.).clamp(180., 640.);
         let frame = || div().flex_1().min_h(px(160.)).rounded(px(2.)).bg(t.bg_raised).overflow_hidden();
@@ -3541,150 +3878,6 @@ impl Chomp {
         .detach();
     }
 
-    /// A dictionary's textures one at a time: arrows to step, the picture
-    /// over a checkerboard (for alpha), and what it is.
-    fn texture_view(&self, t: &Theme, texs: Arc<Vec<chomp_vfs::texture::Texture>>, cx: &mut Context<Self>) -> AnyElement {
-        let frame = div().flex_1().min_h(px(160.)).rounded(px(2.)).bg(t.bg_raised).overflow_hidden().flex().flex_col();
-        if texs.is_empty() {
-            return frame.p(px(12.)).text_size(px(12.)).text_color(t.text_faint).child(tr("Empty dictionary")).into_any_element();
-        }
-        let view = self.tex.as_ref();
-        let i = view.map_or(0, |v| v.index).min(texs.len() - 1);
-        let tx = &texs[i];
-        let codec = chomp_vfs::texture::Codec::of(tx.format).map_or_else(|| format!("DXGI {}", tx.format), |c| c.name().to_string());
-        let hash = tx.hash.map_or_else(|| tr("unnamed").to_string(), |h| format!("{h:08x}"));
-        let mut info = format!("{}×{} · {codec} · {} mips", tx.width, tx.height, tx.mips);
-        match tx.shape {
-            chomp_vfs::texture::Shape::Cube => info += tr(" · cube map"),
-            chomp_vfs::texture::Shape::Volume => info += tr(" · volume"),
-            chomp_vfs::texture::Shape::Flat if tx.depth > 1 => info += &trf(" · {} layers", &[&tx.depth]),
-            chomp_vfs::texture::Shape::Flat => {}
-        }
-        let arrow = |id: &'static str, icon: &'static str, by: isize, on: bool, cx: &mut Context<Self>| {
-            div()
-                .id(id)
-                .size(px(24.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(px(2.))
-                .when(on, |d| {
-                    d.cursor_pointer().hover(|s| s.bg(t.bg_overlay)).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.step_texture(by, cx)))
-                })
-                .child(ui::icon(icon, 14., if on { t.text } else { t.text_faint }))
-        };
-        let picture: AnyElement = match view.and_then(|v| v.image.clone()) {
-            None => div().flex_1().flex().items_center().justify_center().text_size(px(12.)).text_color(t.text_faint).child(tr("Decoding…")).into_any_element(),
-            Some(Err(e)) => div().flex_1().p(px(12.)).text_size(px(12.)).text_color(t.danger).child(e).into_any_element(),
-            Some(Ok(img)) => {
-                let (light, dark) = (t.bg_overlay, t.bg_raised);
-                canvas(
-                    |_, _, _| (),
-                    move |bounds, _, window, _| {
-                        let sz = img.size(0);
-                        let (iw, ih) = (i32::from(sz.width) as f32, i32::from(sz.height) as f32);
-                        let (bw, bh) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
-                        if iw <= 0. || ih <= 0. {
-                            return;
-                        }
-                        // Fit inside, no larger than 4× the texture.
-                        let k = (bw / iw).min(bh / ih).min(4.);
-                        let (w, h) = (iw * k, ih * k);
-                        let (x0, y0) = (bounds.origin.x + px((bw - w) / 2.), bounds.origin.y + px((bh - h) / 2.));
-                        const SQ: f32 = 12.;
-                        window.paint_quad(gpui::fill(Bounds::new(point(x0, y0), size(px(w), px(h))), dark));
-                        let (nx, ny) = ((w / SQ).ceil() as i32, (h / SQ).ceil() as i32);
-                        for cy in 0..ny {
-                            for cxx in 0..nx {
-                                if (cxx + cy) % 2 == 0 {
-                                    let (qx, qy) = (cxx as f32 * SQ, cy as f32 * SQ);
-                                    let q = Bounds::new(point(x0 + px(qx), y0 + px(qy)), size(px(SQ.min(w - qx)), px(SQ.min(h - qy))));
-                                    window.paint_quad(gpui::fill(q, light));
-                                }
-                            }
-                        }
-                        let _ = window.paint_image(Bounds::new(point(x0, y0), size(px(w), px(h))), Corners::default(), img.clone(), 0, false);
-                    },
-                )
-                .flex_1()
-                .min_h(px(120.))
-                .m(px(8.))
-                .into_any_element()
-            }
-        };
-        let shown = frame
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .px(px(8.))
-                    .pt(px(8.))
-                    .child(arrow("tex-prev", "icons/chevron-left.svg", -1, i > 0, cx))
-                    .child(ui::mono(t, format!("{} / {}", i + 1, texs.len())).text_size(px(12.)))
-                    .child(arrow("tex-next", "icons/chevron-right.svg", 1, i + 1 < texs.len(), cx))
-                    .child(ui::mono(t, hash).text_size(px(12.)).text_color(t.text_muted).ml(px(6.)))
-                    .child(ui::spacer())
-                    .child(ui::mono(t, info).text_size(px(11.)).text_color(t.text_faint).overflow_hidden().whitespace_nowrap().text_ellipsis())
-            )
-            .child(self.texture_controls(t, tx, cx))
-            .child(picture);
-        if texs.len() < 2 {
-            return shown.into_any_element();
-        }
-        let list = self.texture_list(t, texs.clone(), i, cx);
-        div().flex_1().min_h_0().flex().flex_col().child(shown).children(list).into_any_element()
-    }
-
-    /// The dictionary's textures, to pick one.
-    fn texture_list(&self, t: &Theme, texs: Arc<Vec<chomp_vfs::texture::Texture>>, shown: usize, cx: &mut Context<Self>) -> [AnyElement; 2] {
-        let (text, faint, picked_bg, picked_text, hover) = (t.text, t.text_faint, t.text, t.text_on_light, t.bg_overlay);
-        let mono = t.font_mono.clone();
-        let list = uniform_list(
-            "textures",
-            texs.len(),
-            cx.processor(move |_this, range: std::ops::Range<usize>, _, cx| {
-                range
-                    .map(|i| {
-                        let picked = i == shown;
-                        let tx = &texs[i];
-                        let codec = chomp_vfs::texture::Codec::of(tx.format).map_or_else(|| format!("DXGI {}", tx.format), |c| c.name().to_string());
-                        let hash = tx.hash.map_or_else(|| tr("unnamed").to_string(), |h| format!("{h:08x}"));
-                        div()
-                            .id(("texture-row", i))
-                            .flex()
-                            .items_center()
-                            .gap(px(10.))
-                            .w_full()
-                            .h(px(26.))
-                            .px(px(8.))
-                            .rounded(px(2.))
-                            .cursor_pointer()
-                            .text_size(px(11.))
-                            .font_family(mono.clone())
-                            .whitespace_nowrap()
-                            .when(picked, |d| d.bg(picked_bg))
-                            .when(!picked, |d| d.hover(move |s| s.bg(hover)))
-                            .child(div().flex_1().min_w_0().overflow_hidden().text_color(if picked { picked_text } else { text }).child(format!("{:>3}  {hash}", i + 1)))
-                            .child(div().flex_none().text_color(if picked { picked_text } else { faint }).child(format!("{}×{} · {codec}", tx.width, tx.height)))
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                if this.tex.as_ref().is_none_or(|v| v.index != i) {
-                                    this.show_texture(i, cx);
-                                    cx.notify();
-                                }
-                            }))
-                    })
-                    .collect::<Vec<_>>()
-            }),
-        )
-        .track_scroll(&self.textures_scroll)
-        .size_full()
-        .p(px(4.))
-        .pr(px(12.));
-        // Six rows until dragged: the picture matters more.
-        self.pane(t, Pane::Textures, Some(166.), list, cx)
-    }
-
     fn line_h(&self) -> f32 {
         (self.view_font * 1.45).round()
     }
@@ -3865,239 +4058,24 @@ impl Chomp {
     /// Switches the interface's language and remembers it. Filter words in the
     /// query are rewritten in the new language.
     fn set_lang(&mut self, l: i18n::Lang, cx: &mut Context<Self>) {
-        let kind = self.active_kind();
-        let family = self.active_word(Word::Format).and_then(|f| self.family_of(&f));
+        let kinds = self.active_kinds();
+        let families = self.active_families();
+        let names = self.name_filter();
         i18n::set_lang(l);
         let _ = settings::set_lang(l);
-        self.query = self.query.split_whitespace().filter(|w| Word::Type.value(&w.to_lowercase()).is_none() && Word::Format.value(&w.to_lowercase()).is_none()).collect::<Vec<_>>().join(" ");
-        if let Some(k) = kind {
-            self.toggle_query_word(Word::Type, kind_word(k));
+        self.clear_filter_words();
+        for k in kinds {
+            self.add_filter_word(Word::Type, kind_word(k));
         }
-        if let Some(name) = family.and_then(|i| self.lib.as_ref().map(|lib| lib.families[i].name.clone())) {
-            self.toggle_query_word(Word::Format, &slug(&tr_label(&name)));
+        let family_names: Vec<_> = families.into_iter().filter_map(|i| self.lib.as_ref().map(|lib| lib.families[i].name.clone())).collect();
+        for name in family_names {
+            self.add_filter_word(Word::Format, &slug(&tr_label(&name)));
         }
+        if let Some(n) = names {
+            self.add_filter_word(Word::Name, n.word());
+        }
+        self.refilter();
         cx.notify();
-    }
-
-    fn fidelity_setting(&self, map: bool, t: &Theme, cx: &mut Context<Self>) -> Div {
-        let (key, label, current) = if map {
-            ("map_fidelity", tr("Map fidelity"), self.map_fidelity)
-        } else {
-            ("model_fidelity", tr("Model fidelity"), self.model_fidelity)
-        };
-        div().flex().items_center().gap(px(12.))
-            .child(div().flex_1().child(ui::display(t, label, 18.)))
-            .children((if map { &settings::Fidelity::MAP[..] } else { &settings::Fidelity::MODEL[..] }).iter().copied().enumerate().map(|(index, value)| {
-                ui::button(t, (key, index), value.label(), if value == current { Variant::Primary } else { Variant::Secondary })
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        if settings::set_fidelity(key, value).is_ok() {
-                            if map {
-                                this.map_fidelity = value;
-                                this.world = None;
-                            } else {
-                                this.model_fidelity = value;
-                                this.preview_for = None;
-                            }
-                        }
-                        cx.notify();
-                    }))
-            }))
-    }
-
-    fn settings(&self, t: &Theme, cx: &mut Context<Self>) -> Stateful<Div> {
-        let folder: SharedString = match (&self.indexing, &self.lib, &self.folder_error) {
-            (Some(job), _, _) => job.dir.display().to_string().into(),
-            (None, Some(lib), _) => lib.install.root.display().to_string().into(),
-            (None, None, Some(e)) => e.clone(),
-            (None, None, None) => tr("None").into(),
-        };
-        div()
-            .id("settings-scroll")
-            .flex_1()
-            .overflow_y_scroll()
-            .flex()
-            .flex_col()
-            .px(px(56.))
-            .py(px(44.))
-            .child(ui::section(t, tr("Settings")))
-            .child(div().w(px(56.)).h(px(2.)).bg(t.accent).mt(px(12.)).mb(px(22.)))
-
-            .child(div().flex().flex_col().gap(px(12.)).mb(px(18.)).max_w(px(820.)).p(px(16.)).bg(t.bg_surface)
-                .rounded(px(4.)).border_1().border_color(t.border)
-                .child(self.fidelity_setting(false, t, cx)))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(12.))
-                    .max_w(px(820.))
-                    .p(px(16.))
-                    .bg(t.bg_surface)
-                    .rounded(px(4.))
-                    .border_1()
-                    .border_color(t.border)
-                    .child(
-                        div().flex().items_center().gap(px(12.))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(ui::display(t, if self.indexing.is_some() { tr("Indexing game files…") } else { tr("Game folder") }, 18.))
-                                    .child(ui::mono(t, folder).text_color(t.text_faint).mt(px(6.)).overflow_hidden().whitespace_nowrap().text_ellipsis()),
-                            )
-                            .children(self.indexing.as_ref().map(|_| cancel_index_button(t, "settings-cancel-indexing", cx)))
-                            .child(
-                                ui::button(t, "settings-choose", tr("Choose folder…"), Variant::Secondary)
-                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.choose_folder(cx))),
-                            ),
-                    )
-                    .children(self.indexing.as_ref().map(|_| loading_track(t, "indexing-progress", None))),
-            )
-            .child(div().mt(px(14.)).max_w(px(820.)).text_size(px(12.)).text_color(t.text_faint).child(
-                tr("Chomp only reads the chosen folder. Plain indexes of signed archives can go in %LOCALAPPDATA%\\chomp\\toc."),
-            ))
-            .child(
-                div()
-                    .mt(px(22.))
-                    .max_w(px(820.))
-                    .p(px(16.))
-                    .bg(t.bg_surface)
-                    .rounded(px(4.))
-                    .border_1()
-                    .border_color(t.border)
-                    .flex()
-                    .items_center()
-                    .gap(px(12.))
-                    .child(div().flex_1().child(ui::display(t, tr("Language"), 18.)).child(
-                        div().mt(px(6.)).text_size(px(12.)).text_color(t.text_faint).child(tr("The interface's language. Names and file contents stay as the game has them.")),
-                    ))
-                    .child(div().flex().flex_none().h(px(26.)).rounded(px(2.)).overflow_hidden().bg(t.bg_app).children(i18n::Lang::ALL.into_iter().map(|l| {
-                        let on = i18n::lang() == l;
-                        div()
-                            .id(l.code())
-                            .flex()
-                            .items_center()
-                            .px(px(12.))
-                            .cursor_pointer()
-                            .bg(if on { t.text } else { gpui::transparent_black() })
-                            .text_color(if on { t.text_on_light } else { t.text_muted })
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.set_lang(l, cx)))
-                            .child(ui::display(t, l.name(), 13.))
-                    }))),
-            )
-            .child(
-                div()
-                    .mt(px(22.))
-                    .max_w(px(820.))
-                    .p(px(16.))
-                    .bg(t.bg_surface)
-                    .rounded(px(4.))
-                    .border_1()
-                    .border_color(t.border)
-                    .flex()
-                    .flex_col()
-                    .gap(px(14.))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(12.))
-                            .child(div().flex_1().child(ui::display(t, tr("When extracting"), 18.)).child(
-                                div().mt(px(6.)).text_size(px(12.)).text_color(t.text_faint).child(if self.extract_asks {
-                                    tr("Each file asks where to save, starting in the output folder.")
-                                } else {
-                                    tr("Files go to the output folder, in folders named after the archive's path.")
-                                }),
-                            ))
-                            .child(div().flex().flex_none().h(px(26.)).rounded(px(2.)).overflow_hidden().bg(t.bg_app).children(
-                                [(tr("Ask where to save"), true), (tr("Use the output folder"), false)].into_iter().map(|(label, ask)| {
-                                    let on = self.extract_asks == ask;
-                                    div()
-                                        .id(label)
-                                        .flex()
-                                        .items_center()
-                                        .px(px(12.))
-                                        .cursor_pointer()
-                                        .bg(if on { t.text } else { gpui::transparent_black() })
-                                        .text_color(if on { t.text_on_light } else { t.text_muted })
-                                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                            this.extract_asks = ask;
-                                            let _ = settings::set_extract_asks(ask);
-                                            cx.notify();
-                                        }))
-                                        .child(ui::display(t, label, 13.))
-                                }),
-                            )),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(12.))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(ui::display(t, tr("Output folder"), 18.))
-                                    .child(ui::mono(t, self.extract_dir.display().to_string()).text_color(t.text_faint).mt(px(6.)).overflow_hidden().whitespace_nowrap().text_ellipsis()),
-                            )
-                            .child(
-                                ui::button(t, "extract-choose", tr("Choose folder…"), Variant::Secondary)
-                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.choose_extract_dir(cx))),
-                            ),
-                    ),
-            )
-            .child(
-                div()
-                    .mt(px(22.))
-                    .max_w(px(820.))
-                    .p(px(16.))
-                    .bg(t.bg_surface)
-                    .rounded(px(4.))
-                    .border_1()
-                    .border_color(t.border)
-                    .flex()
-                    .items_center()
-                    .gap(px(12.))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(ui::display(t, tr("Cache"), 18.))
-                            .child(
-                                div()
-                                    .mt(px(6.))
-                                    .text_size(px(12.))
-                                    .text_color(t.text_faint)
-                                    .child(tr("Map indexes, file format caches, text search and references. Settings, mods and name lists are kept.")),
-                            )
-                            .children(self.cache_status.as_ref().map(|status| {
-                                ui::mono(t, status.clone())
-                                    .text_color(t.text_muted)
-                                    .mt(px(6.))
-                            })),
-                    )
-                    .child(
-                        ui::button(t, "settings-clear-cache", tr("Clear cache"), Variant::Secondary)
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                let (files, bytes) = world_catalog::clear_all_caches();
-                                this.world = None;
-                                this.refs = None;
-                                this.text = None;
-                                this.text_hits.clear();
-                                this.cache_status = Some(if files == 0 {
-                                    tr("Cache is already empty.").into()
-                                } else {
-                                    trf(
-                                        "Cleared {} files ({}). Caches will rebuild automatically as needed.",
-                                        &[&files.to_string(), &crate::data::human_size(bytes)],
-                                    )
-                                    .into()
-                                });
-                                cx.notify();
-                            })),
-                    ),
-            )
     }
 }
 
@@ -4150,6 +4128,10 @@ struct ModelView {
     /// The decoded geometry, kept when a BVH can be drawn over it.
     mesh: Option<Arc<chomp_render::Model>>,
     bvh: Option<bvh_ui::Overlay>,
+    /// The entry whose geometry is shown (a BVH shows its model's).
+    source: u32,
+    /// Render modes, detail levels and the texture carousel.
+    viewer: model_viewer_ui::State,
 }
 
 enum TextureInspection {
@@ -4784,10 +4766,19 @@ fn is_model(a: &Asset) -> bool {
 /// Reads and decodes a whole drawable or fragment, with its materials'
 /// color textures.
 fn load_model(lib: &Library, a: &Asset) -> Result<(chomp_render::Model, Vec<ModelTex>), String> {
+    load_model_level(lib, a, 0).map(|(model, used, _)| (model, used))
+}
+
+/// One detail level of a model, the textures its materials use, and the
+/// levels the drawable has.
+fn load_model_level(lib: &Library, a: &Asset, level: usize) -> Result<(chomp_render::Model, Vec<ModelTex>, Vec<usize>), String> {
     let raw = chomp_vfs::read_stored(&lib.file_path(a), a.offset, a.stored).map_err(|e| e.to_string())?;
     let b = chomp_vfs::decode(&raw, a.size).map_err(|e| tr_error(&e.0))?;
-    let m = if a.format.contains("fragment") { chomp_vfs::mesh::fragment(&b, a.size as usize) } else { chomp_vfs::mesh::drawable(&b, a.size as usize) }.map_err(|e| tr_error(&e))?;
-    Ok(render_model(lib, m, Some(&a.name)))
+    let fragment = a.format.contains("fragment");
+    let levels = chomp_vfs::mesh::drawable_levels(&b, a.size as usize, fragment);
+    let m = chomp_vfs::mesh::drawable_level(&b, a.size as usize, fragment, level).map_err(|e| tr_error(&e))?;
+    let (model, used) = render_model(lib, m, Some(&a.name));
+    Ok((model, used, levels))
 }
 
 fn billboard_view_yaw(model: &chomp_render::Model) -> Option<f32> {
@@ -5240,6 +5231,8 @@ impl Chomp {
         self.model = Some(ModelView {
             mesh: None,
             bvh,
+            source,
+            viewer: Default::default(),
             id,
             info: None,
             shown: 0,
@@ -5263,8 +5256,8 @@ impl Chomp {
             let billboard = a.name.contains("_bbd_");
             let decoded = cx.background_executor().spawn(async move {
                 match lib.assembly(source) {
-                    Some(asm) => load_assembly(&lib, asm),
-                    None => load_model(&lib, &a),
+                    Some(asm) => load_assembly(&lib, asm).map(|(model, used)| (model, used, Vec::new())),
+                    None => load_model_level(&lib, &a, 0),
                 }
             }).await;
             let ok = this
@@ -5272,10 +5265,11 @@ impl Chomp {
                     let Some(m) = this.model.as_mut().filter(|m| Rc::ptr_eq(&m.area, &area)) else { return false };
                     let ok = decoded.is_ok();
                     match decoded {
-                        Ok((model, used)) => {
+                        Ok((model, used, levels)) => {
                             // A reference model's textures are not for replacing from here.
                             m.textures = if reference { Vec::new() } else { used };
                             m.info = Some(Ok((model.positions.len(), model.indices.len() / 3, model.parts.len())));
+                            m.viewer.set_model(&model, levels, 0);
                             if billboard && let Some(yaw) = billboard_view_yaw(&model) {
                                 m.billboard_yaw = Some(yaw);
                                 m.view.yaw = yaw;
@@ -5320,7 +5314,7 @@ impl Chomp {
             billboard_yaw: None,
             view: chomp_render::View { zoom: 1.5, ..Default::default() },
             sent: None, image: None, ms: 0., playback: None, playback_error: None,
-            error: None, area: area.clone(), drag: None, textures: Vec::new(), tex_sel: 0, tex_inspection: None, tex_previews: Default::default(), tex_previews_busy: false, tex_override: Vec::new(), tex_request: 0, mesh: None, bvh: None,
+            error: None, area: area.clone(), drag: None, textures: Vec::new(), tex_sel: 0, tex_inspection: None, tex_previews: Default::default(), tex_previews_busy: false, tex_override: Vec::new(), tex_request: 0, mesh: None, bvh: None, source: id, viewer: Default::default(),
             seek: Default::default(),
         });
         let chosen = self.anim_ref;
@@ -5419,6 +5413,7 @@ impl Chomp {
         v.width = ((f32::from(b.size.width) * scale).round() as u32).min(4096);
         v.height = ((f32::from(b.size.height) * scale).round() as u32).min(4096);
         v.background = bg;
+        v.floor_grid = true;
         if m.sent != Some(v) {
             r.view(v);
             m.sent = Some(v);
@@ -5445,8 +5440,13 @@ impl Chomp {
             }
         }
         if let Some(mut f) = r.take_frame().filter(|f| f.model == m.shown) {
+            // The empty background goes clear, for the stage's grid and PNG captures.
+            let key = bg.map(|c| (c * 255.).round() as i32);
             for p in f.bgra.chunks_exact_mut(4) {
                 p.swap(0, 2); // BGRA -> RGBA for wgpui RenderImage
+                if (0..3).all(|k| (i32::from(p[k]) - key[k]).abs() <= 1) {
+                    p.copy_from_slice(&[0; 4]);
+                }
             }
             if let Some(img) = image::RgbaImage::from_raw(f.width, f.height, f.bgra) {
                 if let Some(old) = m.image.replace(Arc::new(RenderImage::new(vec![image::Frame::new(img)]))) {
@@ -5465,153 +5465,17 @@ impl Chomp {
         if changed {
             cx.notify();
         }
+        self.request_strip_previews(cx);
         true
-    }
-
-    fn model_view(&self, t: &Theme, m: &ModelView, cx: &mut Context<Self>) -> AnyElement {
-        let frame = || div().flex_1().min_h(px(160.)).rounded(px(2.)).bg(t.bg_raised).overflow_hidden();
-        let note = |text: SharedString, color| frame().p(px(12.)).child(div().text_color(color).text_size(px(12.)).child(text)).into_any_element();
-        let (verts, tris, parts) = match &m.info {
-            None => return note(tr("Reading model…").into(), t.text_faint),
-            Some(Err(e)) => return note(e.clone(), t.danger),
-            Some(Ok(n)) => *n,
-        };
-        if let Some(e) = m.error.clone() {
-            return note(trf("3D preview unavailable: {}", &[&e]).into(), t.danger);
-        }
-        let img = m.image.clone();
-        let area = m.area.clone();
-        let bg = gpui::Rgba::from(t.bg_raised);
-        let bg = [bg.r, bg.g, bg.b];
-        let picture = canvas(
-            move |b, window, _| area.set((b, window.scale_factor(), bg)),
-            move |bounds, _, window, _| {
-                let Some(img) = img else { return };
-                let sz = img.size(0);
-                let (iw, ih) = (i32::from(sz.width) as f32, i32::from(sz.height) as f32);
-                let (bw, bh) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
-                if iw <= 0. || ih <= 0. {
-                    return;
-                }
-                // While resizing the picture lags a frame: fit it, centered.
-                let k = (bw / iw).min(bh / ih);
-                let (w, h) = (iw * k, ih * k);
-                let origin = point(bounds.origin.x + px((bw - w) / 2.), bounds.origin.y + px((bh - h) / 2.));
-                let _ = window.paint_image(Bounds::new(origin, size(px(w), px(h))), Corners::default(), img, 0, false);
-            },
-        )
-        .size_full();
-        let grab = |this: &mut Self, e: &gpui::MouseDownEvent, _: &mut Window, _: &mut Context<Self>| {
-            if let Some(m) = this.model.as_mut() {
-                m.drag = Some(e.position);
-            }
-        };
-        let release = |this: &mut Self, _: &gpui::MouseUpEvent, _: &mut Window, _: &mut Context<Self>| {
-            if let Some(m) = this.model.as_mut() {
-                m.drag = None;
-            }
-        };
-        use chomp_render::Shading;
-        let next = match m.view.shading {
-            Shading::Textured => Shading::Materials,
-            Shading::Materials => Shading::Clay,
-            Shading::Clay => Shading::Textured,
-        };
-        let label = match next {
-            Shading::Textured => tr("Textures"),
-            Shading::Materials => tr("Color by material"),
-            Shading::Clay => tr("Plain"),
-        };
-        div()
-            .flex_1()
-            .flex()
-            .flex_col()
-            .gap(px(8.))
-            .min_h(px(200.))
-            .child(
-                frame()
-                    .id("model")
-                    .child(picture)
-                    .on_mouse_down(gpui::MouseButton::Left, cx.listener(grab))
-                    .on_mouse_down(gpui::MouseButton::Right, cx.listener(grab))
-                    .on_mouse_up(gpui::MouseButton::Left, cx.listener(release))
-                    .on_mouse_up(gpui::MouseButton::Right, cx.listener(release))
-                    .on_mouse_move(cx.listener(|this, e: &gpui::MouseMoveEvent, _, cx| {
-                        let Some(m) = this.model.as_mut() else { return };
-                        let (Some(last), Some(button)) = (m.drag, e.pressed_button) else {
-                            m.drag = None;
-                            return;
-                        };
-                        m.drag = Some(e.position);
-                        let (dx, dy) = (f32::from(e.position.x - last.x), f32::from(e.position.y - last.y));
-                        match button {
-                            gpui::MouseButton::Left => {
-                                m.view.yaw -= dx * 0.01;
-                                m.view.pitch = (m.view.pitch + dy * 0.01).clamp(-1.55, 1.55);
-                            }
-                            gpui::MouseButton::Right => {
-                                // Radii per pixel at the point looked at (40° field of view).
-                                let k = 2.13 * m.view.zoom / f32::from(m.area.get().0.size.height).max(1.);
-                                m.view.pan[0] -= dx * k;
-                                m.view.pan[1] += dy * k;
-                            }
-                            _ => return,
-                        }
-                        let id = m.id;
-                        this.poll_model(id, cx);
-                    }))
-                    .on_scroll_wheel(cx.listener(|this, e: &gpui::ScrollWheelEvent, _, cx| {
-                        let Some(m) = this.model.as_mut() else { return };
-                        let dy = f32::from(e.delta.pixel_delta(px(20.)).y);
-                        m.view.zoom = (m.view.zoom * (-dy * 0.002).exp()).clamp(0.02, 20.);
-                        let id = m.id;
-                        this.poll_model(id, cx);
-                    })),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(10.))
-                    .child(ui::button(t, "model-reset", tr("Reset view"), Variant::Secondary).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                        if let Some(m) = this.model.as_mut() {
-                            m.view = chomp_render::View { shading: m.view.shading, ..Default::default() };
-                            if let Some(yaw) = m.billboard_yaw {
-                                m.view.yaw = yaw;
-                                m.view.pitch = 0.;
-                            }
-                            let id = m.id;
-                            this.poll_model(id, cx);
-                        }
-                    })))
-                    .child(
-                        ui::button(t, "model-materials", label, Variant::Ghost).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                            if let Some(m) = this.model.as_mut() {
-                                m.view.shading = next;
-                                let id = m.id;
-                                this.poll_model(id, cx);
-                            }
-                        })),
-                    )
-                    .child(div().flex_1().text_size(px(11.)).text_color(t.text_faint).child(tr("Drag to turn · right-drag to move · wheel to zoom"))),
-            )
-            .children(m.playback.as_ref().map(|player| self.transport(t, m, player, cx)))
-            .children(self.bvh_controls(t, m, tris, cx))
-            .child(
-                ui::mono(t, trf("{} vertices · {} triangles · {} parts · {} ms", &[&group(verts), &group(tris), &group(parts), &dec(m.ms as f64, 1)]))
-                    .text_size(px(11.))
-                    .text_color(t.text_faint),
-            )
-            .children(self.model_textures(t, m, cx))
-            .into_any_element()
     }
 }
 
 struct TexView {
     id: u32,
     index: usize,
-    /// Which layer of an array or cube map.
+    /// Which layer of an array or cube map, and which mip.
     layer: u32,
+    mip: u32,
     /// Blue rebuilt from red and green.
     normal: bool,
     /// The channel and normal map choice the picture was made with.
@@ -5657,7 +5521,7 @@ impl Chomp {
     }
 
     fn video_view(&self, t: &Theme, v: &Video, box_h: f32, full: bool, cx: &mut Context<Self>) -> Div {
-        let screen = div().h(px(box_h)).rounded(px(2.)).bg(gpui::black()).overflow_hidden();
+        let screen = div().h(px(box_h)).rounded(px(4.)).border_1().border_color(t.border).bg(gpui::black()).overflow_hidden();
         let error = v.error.clone().or_else(|| v.player.as_ref().and_then(|p| p.error()).map(Into::into));
         if let Some(e) = error {
             return div().child(screen.p(px(12.)).child(div().text_color(t.danger).text_size(px(12.)).child(e)));
@@ -5690,106 +5554,179 @@ impl Chomp {
         let frames = info.frames;
         let playing = !p.paused();
         let label = if p.ended() { tr("Replay") } else if playing { tr("Pause") } else { tr("Play") };
+        let color = t.kind_color(AssetKind::Video);
+        // Full screen sits over the picture, where the eye already is.
+        let expand = ui::plate(t)
+            .id("fullscreen")
+            .absolute()
+            .top(px(8.))
+            .right(px(8.))
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .h(px(26.))
+            .px(px(8.))
+            .rounded(px(6.))
+            .cursor_pointer()
+            .child(ui::display(t, if full { tr("Exit full screen") } else { tr("Full screen") }, 11.))
+            .child(ui::key_dim(t, "F"))
+            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.toggle_fullscreen(window, cx)));
+        // One frame back or forward; it pauses first, so the picture stays.
+        let step = |id: &'static str, icon: &'static str, by: i64, cx: &mut Context<Self>| {
+            div()
+                .id(id)
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .size(px(28.))
+                .rounded(px(2.))
+                .border_1()
+                .border_color(t.border_strong)
+                .cursor_pointer()
+                .hover(|s| s.bg(t.bg_raised))
+                .child(ui::icon(icon, 14., t.text))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    if let Some(p) = this.video.as_ref().and_then(|v| v.player.as_ref()) {
+                        if !p.paused() && !p.ended() {
+                            p.toggle();
+                        }
+                        let last = p.info().map_or(0, |i| i.frames.saturating_sub(1)) as i64;
+                        p.seek((p.position() as i64 + by).clamp(0, last) as u32);
+                    }
+                    cx.notify();
+                }))
+        };
+        let seek = div()
+            .id("seek")
+            .relative()
+            .w_full()
+            .h(px(14.))
+            .flex()
+            .items_center()
+            .cursor_pointer()
+            .child(
+                div()
+                    .relative()
+                    .w_full()
+                    .h(px(6.))
+                    .rounded(px(3.))
+                    .bg(t.bg_overlay)
+                    .child(div().absolute().left_0().top_0().h_full().rounded(px(3.)).bg(color).w(relative(frac))),
+            )
+            .child(div().absolute().top(px(1.)).h(px(12.)).w(px(12.)).rounded(px(6.)).bg(t.text).left(relative(frac)).ml(px(-6.)))
+            .child({
+                let bar = bar.clone();
+                canvas(move |b, _, _| bar.set(b), |_, _, _, _| ()).absolute().size_full()
+            })
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(move |this, e: &gpui::MouseDownEvent, _, cx| {
+                    let b = bar.get();
+                    let w = f32::from(b.size.width);
+                    if w <= 0. || frames == 0 {
+                        return;
+                    }
+                    let f = (f32::from(e.position.x - b.origin.x) / w).clamp(0., 1.);
+                    if let Some(p) = this.video.as_ref().and_then(|v| v.player.as_ref()) {
+                        p.seek((f * (frames - 1) as f32).round() as u32);
+                    }
+                    cx.notify();
+                }),
+            );
+        let row = |label: &str, value: String| {
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(12.))
+                .py(px(6.))
+                .border_b_1()
+                .border_color(t.border)
+                .child(ui::display(t, label, 12.).font_weight(FontWeight::SEMIBOLD).text_color(t.text_faint))
+                .child(ui::mono(t, value).min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis())
+        };
         div()
             .flex()
             .flex_col()
-            .gap(px(8.))
-            .child(screen.relative().child(picture).children(self.subtitle_overlay(v, pos as f64 / fps, box_h)))
-            // The seek bar has its own row: the buttons would squeeze it out.
+            .gap(px(10.))
+            .child(screen.relative().child(picture).children(self.subtitle_overlay(v, pos as f64 / fps, box_h)).child(expand))
             .child(
                 div()
                     .flex()
-                    .items_center()
-                    .gap(px(10.))
+                    .flex_col()
+                    .gap(px(8.))
+                    .p(px(10.))
+                    .rounded(px(4.))
+                    .border_1()
+                    .border_color(t.border)
+                    .bg(t.bg_app)
                     .child(
                         div()
-                            .id("seek")
-                            .relative()
-                            .flex_1()
-                            .h(px(8.))
-                            .rounded(px(4.))
-                            .bg(t.bg_raised)
-                            .cursor_pointer()
-                            .child(div().absolute().left_0().top_0().h_full().rounded(px(4.)).bg(t.accent).w(relative(frac)))
-                            .child({
-                                let bar = bar.clone();
-                                canvas(move |b, _, _| bar.set(b), |_, _, _, _| ()).absolute().size_full()
-                            })
-                            .on_mouse_down(
-                                gpui::MouseButton::Left,
-                                cx.listener(move |this, e: &gpui::MouseDownEvent, _, cx| {
-                                    let b = bar.get();
-                                    let w = f32::from(b.size.width);
-                                    if w <= 0. || frames == 0 {
-                                        return;
-                                    }
-                                    let f = (f32::from(e.position.x - b.origin.x) / w).clamp(0., 1.);
-                                    if let Some(p) = this.video.as_ref().and_then(|v| v.player.as_ref()) {
-                                        p.seek((f * (frames - 1) as f32).round() as u32);
-                                    }
-                                    cx.notify();
-                                }),
-                            ),
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                ui::mono(t, format!("{} / {}", clock(pos as f64 / fps), clock(frames as f64 / fps)))
+                                    .text_size(px(11.))
+                                    .text_color(t.text_faint),
+                            )
+                            .child(ui::mono(t, trf("Frame {} / {}", &[&group(pos as usize), &group(frames as usize)])).text_size(px(11.)).text_color(color)),
                     )
+                    .child(seek)
                     .child(
-                        ui::mono(t, format!("{} / {}", clock(pos as f64 / fps), clock(frames as f64 / fps)))
-                            .text_size(px(11.))
-                            .text_color(t.text_faint),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .flex_wrap()
-                    .gap(px(10.))
-                    .child(
-                        ui::button(t, "play", label, Variant::Secondary)
-                            .child(ui::key(t, tr("Space")))
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_play(cx))),
+                        div()
+                            .flex()
+                            .items_center()
+                            .flex_wrap()
+                            .gap(px(6.))
+                            .child(step("frame-back", "icons/chevron-left.svg", -1, cx))
+                            .child(
+                                ui::button(t, "play", label, Variant::Neutral)
+                                    .h(px(28.))
+                                    .px(px(10.))
+                                    .bg(t.text)
+                                    .text_color(t.text_on_light)
+                                    .hover(|s| s.bg(t.text_muted))
+                                    .child(ui::key(t, tr("Space")).bg(t.text_on_light).text_color(t.text))
+                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_play(cx))),
+                            )
+                            .child(step("frame-forward", "icons/chevron-right.svg", 1, cx))
+                            .child(ui::spacer())
+                            .children(self.subtitle_controls(t, v, cx)),
                     )
-                    .child(
-                        ui::button(t, "fullscreen", if full { tr("Exit full screen") } else { tr("Full screen") }, Variant::Ghost)
-                            .child(ui::key(t, "F"))
-                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.toggle_fullscreen(window, cx))),
-                    )
-                    .children(self.subtitle_controls(t, v, cx)),
+                    .child(self.video_controls(t, cx)),
             )
-            .child(
-                ui::mono(
-                    t,
-                    trf(
-                        "{}×{} · {} fps · {} frames · {}",
-                        &[
-                            &info.width,
-                            &info.height,
-                            &dec(fps as f64, 2),
-                            &group(frames as usize),
-                            &match info.audio {
-                                Some((rate, ch)) => trf("audio {} Hz, {} channels", &[&rate, &ch]),
-                                None => tr("no audio").into(),
-                            },
-                        ],
-                    ),
-                )
-                .text_size(px(11.))
-                .text_color(t.text_faint),
-            )
+            .when(!full, |d| {
+                d.child(row(
+                    tr("Video"),
+                    trf("{}×{} · {} fps · {} frames", &[&info.width, &info.height, &dec(fps as f64, 2), &group(frames as usize)]),
+                ))
+                .child(row(
+                    tr("Audio track"),
+                    match info.audio {
+                        Some((rate, ch)) => trf("{} Hz, {} channels", &[&rate, &ch]),
+                        None => tr("no audio").into(),
+                    },
+                ))
+            })
     }
 }
 
 impl Chomp {
     fn sound_view(&self, t: &Theme, s: &Sounds, box_h: f32, cx: &mut Context<Self>) -> Div {
         let fill = self.pane_h[Pane::Tracks as usize].is_some() && s.bank.as_ref().is_some_and(|b| b.sounds.len() > 1);
+        // A wave reads at any height; a tall one only pushes the controls down.
         let frame = || {
-            let frame = div().rounded(px(2.)).bg(t.bg_raised).overflow_hidden();
-            if fill { frame.flex_1().min_h(px(80.)) } else { frame.h(px(box_h)) }
+            let frame = div().overflow_hidden();
+            if fill { frame.flex_1().min_h(px(80.)).max_h(px(WAVE_H)) } else { frame.h(px(box_h.min(WAVE_H))) }
         };
-        let note = |text: SharedString, color| frame().p(px(12.)).child(div().text_color(color).text_size(px(12.)).child(text));
+        let panel = || div().flex().flex_col().gap(px(8.)).p(px(12.)).rounded(px(4.)).border_1().border_color(t.border).bg(t.bg_app);
+        let note = |text: SharedString, color| frame().p(px(4.)).child(div().text_color(color).text_size(px(12.)).child(text));
         if let Some(e) = s.error.clone() {
-            return div().child(note(e, t.danger));
+            return div().child(panel().child(note(e, t.danger)));
         }
-        let Some(bank) = s.bank.as_ref() else { return div().child(note(tr("Opening sound bank…").into(), t.text_faint)) };
+        let Some(bank) = s.bank.as_ref() else { return div().child(panel().child(note(tr("Opening sound bank…").into(), t.text_faint))) };
         let n = bank.sounds.len();
         let snd = &bank.sounds[s.index];
         let wave: AnyElement = match &s.clip {
@@ -5798,8 +5735,8 @@ impl Chomp {
             Some(Ok(_)) => {
                 let peaks = s.peaks.clone();
                 let frac = s.voice.as_ref().map_or(0., |v| (v.secs() / v.clip.secs().max(1e-9)) as f32);
-                let (fg, played, head) = (t.text_faint, t.accent, t.text);
-                let cell = s.wave.clone();
+                let (fg, played, head) = (t.border_strong, t.kind_color(AssetKind::Audio), t.accent);
+                let (cell, segment) = (s.wave.clone(), self.segment);
                 frame()
                     .id("wave")
                     .cursor_pointer()
@@ -5813,16 +5750,26 @@ impl Chomp {
                                 }
                                 let mid = bh / 2.;
                                 let top = peaks.iter().fold(1e-6f32, |m, &(lo, hi)| m.max(-lo).max(hi));
-                                let cols = (bw as usize).max(1);
+                                // Bars 4 px wide, 2 px apart, each as tall as the loudest peak it covers.
+                                let cols = ((bw / 6.) as usize).max(1);
                                 for x in 0..cols {
-                                    let (lo, hi) = peaks[x * peaks.len() / cols];
-                                    let (y0, y1) = (mid - hi / top * (mid - 6.), mid - lo / top * (mid - 6.));
-                                    let color = if (x as f32) < frac * bw { played } else { fg };
-                                    let o = point(bounds.origin.x + px(x as f32), bounds.origin.y + px(y0));
-                                    window.paint_quad(gpui::fill(Bounds::new(o, size(px(1.), px((y1 - y0).max(1.)))), color));
+                                    let from = x * peaks.len() / cols;
+                                    let to = ((x + 1) * peaks.len() / cols).clamp(from + 1, peaks.len());
+                                    let amp = peaks[from..to].iter().fold(0f32, |m, &(lo, hi)| m.max(-lo).max(hi)) / top;
+                                    let h = (amp * (bh - 14.)).max(3.);
+                                    let color = if (x as f32 + 0.5) / cols as f32 <= frac { played } else { fg };
+                                    let o = point(bounds.origin.x + px(x as f32 * 6.), bounds.origin.y + px(mid - h / 2.));
+                                    window.paint_quad(gpui::fill(Bounds::new(o, size(px(4.), px(h))), color));
                                 }
-                                let o = point(bounds.origin.x + px(frac * bw), bounds.origin.y);
-                                window.paint_quad(gpui::fill(Bounds::new(o, size(px(1.), px(bh))), head));
+                                if let Some((a, b)) = segment {
+                                    let from = point(bounds.origin.x + px(a * bw), bounds.origin.y);
+                                    window.paint_quad(gpui::fill(Bounds::new(from, size(px((b - a) * bw), px(bh))), head.opacity(0.2)));
+                                }
+                                let o = point(bounds.origin.x + px(frac * bw - 1.), bounds.origin.y);
+                                window.paint_quad(gpui::fill(Bounds::new(o, size(px(2.), px(bh))), head));
+                                let mut dot = gpui::fill(Bounds::new(point(o.x - px(4.), o.y), size(px(10.), px(10.))), head);
+                                dot.corner_radii = Corners::all(px(5.));
+                                window.paint_quad(dot);
                             },
                         )
                         .size_full(),
@@ -5853,40 +5800,91 @@ impl Chomp {
             _ => format!("{} · {} Hz", sound::codec_name(snd.codec), snd.rate),
         };
         let tracks = (n > 1).then(|| self.track_list(t, s, bank.clone(), cx));
+        let step = |id: &'static str, icon: &'static str, by: isize, cx: &mut Context<Self>| {
+            div()
+                .id(id)
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .size(px(24.))
+                .rounded(px(2.))
+                .border_1()
+                .border_color(t.border_strong)
+                .cursor_pointer()
+                .hover(|d| d.bg(t.bg_raised))
+                .child(ui::icon(icon, 14., t.text))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.step_sound(by, cx)))
+        };
+        let row = |label: &str, value: String| {
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(12.))
+                .py(px(6.))
+                .border_b_1()
+                .border_color(t.border)
+                .child(ui::display(t, label, 12.).font_weight(FontWeight::SEMIBOLD).text_color(t.text_faint))
+                .child(ui::mono(t, value).min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis())
+        };
         div()
             .flex()
             .flex_col()
             .flex_1()
             .min_h_0()
-            .gap(px(8.))
-            .child(wave)
+            .gap(px(10.))
+            .child(
+                panel()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(ui::mono(t, tr("Click the wave to seek")).text_size(px(11.)).text_color(t.text_muted))
+                            .child(
+                                ui::mono(t, format!("{} / {}", clock(pos), clock(len))).text_size(px(11.)).text_color(t.text_faint),
+                            ),
+                    )
+                    .child(wave),
+            )
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap(px(10.))
+                    .p(px(10.))
+                    .rounded(px(4.))
+                    .border_1()
+                    .border_color(t.border)
+                    .bg(t.bg_app)
                     .child(
-                        ui::button(t, "play", label, Variant::Secondary)
-                            .child(ui::key(t, tr("Space")))
+                        ui::button(t, "play", label, Variant::Neutral)
+                            .h(px(32.))
+                            .px(px(12.))
+                            .bg(t.text)
+                            .text_color(t.text_on_light)
+                            .hover(|s| s.bg(t.text_muted))
+                            .child(ui::key(t, tr("Space")).bg(t.text_on_light).text_color(t.text))
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_play(cx))),
                     )
-                    .child(
-                        ui::button(t, "prev-sound", tr("Previous"), Variant::Ghost)
-                            .child(ui::key(t, "←"))
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.step_sound(-1, cx))),
-                    )
-                    .child(
-                        ui::button(t, "next-sound", tr("Next"), Variant::Ghost)
-                            .child(ui::key(t, "→"))
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.step_sound(1, cx))),
-                    )
-                    .child(div().flex_1())
-                    .child(ui::mono(t, format!("{} / {}", clock(pos), clock(len))).text_size(px(11.)).text_color(t.text_faint)),
+                    .child(ui::spacer())
+                    .children((n > 1).then(|| {
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(div().text_size(px(12.)).text_color(t.text_muted).child(tr("Sound in the bank")))
+                            .child(step("prev-sound", "icons/chevron-left.svg", -1, cx))
+                            .child(ui::mono(t, format!("{} / {}", group(s.index + 1), group(n))))
+                            .child(step("next-sound", "icons/chevron-right.svg", 1, cx))
+                    })),
             )
+            .child(self.audio_controls(t, cx))
             .child(
-                ui::mono(t, trf("sound {} of {} · id {} · {}", &[&group(s.index + 1), &group(n), &format!("{:08x}", snd.id), &info]))
-                    .text_size(px(11.))
-                    .text_color(t.text_faint),
+                div()
+                    .child(row(tr("Format"), info))
+                    .child(row(tr("Sound id"), format!("{:08x}", snd.id))),
             )
             .children(tracks.into_iter().flatten())
     }
@@ -5955,10 +5953,38 @@ impl Chomp {
     }
 }
 
+/// A count short enough for a card: 940, 12.4k, 223k, 1.2M.
+fn compact(n: usize) -> String {
+    let (v, unit) = match n {
+        1_000_000.. => (n as f64 / 1e6, "M"),
+        1_000.. => (n as f64 / 1e3, "k"),
+        _ => return group(n),
+    };
+    let s = if v < 10. { format!("{v:.1}") } else { format!("{v:.0}") };
+    let s = if i18n::lang() == i18n::Lang::Pt { s.replace('.', ",") } else { s };
+    format!("{s}{unit}")
+}
+
 fn cancel_index_button(t: &Theme, id: &'static str, cx: &mut Context<Chomp>) -> Stateful<Div> {
     ui::button(t, id, tr("Cancel indexing"), Variant::Secondary)
         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.cancel_indexing(cx)))
 }
+
+/// About how long the steps of opening an installation take, in
+/// milliseconds: only their ratios matter, for one progress bar over all.
+const PREPARE_MS: f32 = 1500.;
+const CATALOG_MS: f32 = 2000.;
+
+/// Reading `bytes` of archives, `cached` of them with their formats kept: about
+/// 0.65 s for 150 GB kept, 30 s for 150 GB not.
+fn archive_ms(cached: u64, bytes: u64) -> f32 {
+    const MB: f32 = (1u64 << 20) as f32;
+    let fresh = bytes.saturating_sub(cached);
+    cached as f32 / MB * 0.0042 + fresh as f32 / MB * 0.195
+}
+
+/// The tallest a sound's wave is drawn.
+const WAVE_H: f32 = 160.;
 
 fn loading_track(t: &Theme, animation_id: &'static str, progress: Option<f32>) -> Div {
     let fill = progress.filter(|&value| value > 0.);

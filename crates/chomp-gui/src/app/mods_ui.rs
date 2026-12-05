@@ -1,8 +1,8 @@
 //! The mod screen, and replacing a model's textures from the 3D view.
 
-use gpui::{AnyElement, ClickEvent, Context, div, img, prelude::*, px, uniform_list};
+use gpui::{AnyElement, ClickEvent, Context, div, img, prelude::*, px};
 
-use super::{Chomp, ModelTex, ModelView, Pane, TextureInspection, empty};
+use super::{Chomp, ModelTex, ModelView, TextureInspection, empty};
 use crate::i18n::{group, tr, tr_error, trf};
 use crate::mods;
 use crate::theme::Theme;
@@ -33,7 +33,7 @@ impl Chomp {
         }
     }
 
-    fn replace_texture(&mut self, t: ModelTex, cx: &mut Context<Self>) {
+    pub(super) fn replace_texture(&mut self, t: ModelTex, cx: &mut Context<Self>) {
         if !t.readable {
             self.say(tr_error("texture compressed with BCPack, not supported yet"), cx);
             return;
@@ -64,7 +64,7 @@ impl Chomp {
         .detach();
     }
 
-    fn revert_texture(&mut self, hash: u64, cx: &mut Context<Self>) {
+    pub(super) fn revert_texture(&mut self, hash: u64, cx: &mut Context<Self>) {
         self.modpack.remove(hash);
         self.mod_changed(cx);
         self.say(tr("Texture back to the game's"), cx);
@@ -172,7 +172,7 @@ impl Chomp {
         }).detach();
     }
 
-    fn restore_model_textures(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn restore_model_textures(&mut self, cx: &mut Context<Self>) {
         let Some(m) = self.model.as_mut() else { return };
         m.tex_request += 1;
         if let Some(renderer) = self.renderer.as_ref() {
@@ -181,7 +181,7 @@ impl Chomp {
         cx.notify();
     }
 
-    fn visible_model_texture_previews(&mut self, range: std::ops::Range<usize>, cx: &mut Context<Self>) {
+    pub(super) fn visible_model_texture_previews(&mut self, range: std::ops::Range<usize>, cx: &mut Context<Self>) {
         const CACHE: usize = 32;
         let Some(lib) = self.lib.clone() else { return };
         let Some(m) = self.model.as_mut().filter(|m| !m.tex_previews_busy) else { return };
@@ -219,7 +219,7 @@ impl Chomp {
     }
 
     /// Saves a model's texture, as the game has it, as a PNG.
-    fn export_model_texture(&mut self, t: ModelTex, cx: &mut Context<Self>) {
+    pub(super) fn export_model_texture(&mut self, t: ModelTex, cx: &mut Context<Self>) {
         let Some(lib) = self.lib.clone() else { return };
         let chosen = super::export_ui::ask_save_path(self.extract_dir.clone(), format!("{:016x}.png", t.hash), cx);
         cx.spawn(async move |this, cx| {
@@ -289,80 +289,6 @@ impl Chomp {
             .ok();
         })
         .detach();
-    }
-
-    /// The model's textures under the 3D view, in a list whose height drags:
-    /// pick one, save it, replace it.
-    pub(super) fn model_textures(&self, t: &Theme, m: &ModelView, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        if m.textures.is_empty() {
-            return Vec::new();
-        }
-        let theme = t.clone();
-        let list = uniform_list(
-            "model-textures",
-            m.textures.len(),
-            cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
-                this.visible_model_texture_previews(range.clone(), cx);
-                let t = &theme;
-                let Some(m) = this.model.as_ref() else { return Vec::new() };
-                range
-                    .filter_map(|k| {
-                        let tx = m.textures.get(k)?;
-                        let on = k == m.tex_sel;
-                        let preview = m.tex_previews.iter().find(|(hash, _)| *hash == tx.hash).and_then(|(_, image)| image.clone());
-                        let replaced = this.modpack.get(tx.hash).is_some();
-                        let (a, b, hash) = (tx.clone(), tx.clone(), tx.hash);
-                        Some(
-                            div()
-                                .id(("model-tex", k))
-                                .flex()
-                                .items_center()
-                                .gap(px(8.))
-                                .h(px(46.))
-                                .px(px(8.))
-                                .rounded(px(2.))
-                                .when(on, |d| d.bg(t.bg_raised))
-                                .cursor_pointer()
-                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.inspect_model_texture(k, cx)))
-                                .child(div().w(px(46.)).h(px(34.)).flex_none().bg(t.bg_app)
-                                    .children(preview.map(|picture| img(picture).size_full().object_fit(gpui::ObjectFit::Contain))))
-                                .child(div().w(px(8.)).h(px(8.)).rounded(px(4.)).flex_none().bg(if tx.color { t.accent } else { t.border }))
-                                .child(
-                                    ui::mono(t, format!("{:016x} · {}x{} · {}", tx.hash, tx.width, tx.height, tx.format))
-                                        .flex_1()
-                                        .min_w_0()
-                                        .text_size(px(11.))
-                                        .text_color(if tx.readable { t.text_muted } else { t.text_faint })
-                                        .overflow_hidden()
-                                        .whitespace_nowrap()
-                                        .text_ellipsis(),
-                                )
-                                .children(replaced.then(|| ui::tag(t, tr("Replaced"), t.accent)))
-                                .when(on, |d| {
-                                    d.child(ui::button(t, ("model-tex-png", k), tr("PNG…"), Variant::Ghost).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.export_model_texture(a.clone(), cx))))
-                                        .child(if replaced {
-                                            ui::button(t, ("model-tex-revert", k), tr("Revert"), Variant::Ghost).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.revert_texture(hash, cx)))
-                                        } else {
-                                            ui::button(t, ("model-tex-replace", k), tr("Replace…"), Variant::Secondary).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.replace_texture(b.clone(), cx)))
-                                        })
-                                }),
-                        )
-                    })
-                    .collect::<Vec<_>>()
-            }),
-        )
-        .track_scroll(&self.model_textures_scroll)
-        .size_full()
-        .p(px(4.))
-        .pr(px(12.));
-        let title = div().flex().items_center().justify_between().text_size(px(11.)).text_color(t.text_faint)
-            .child(trf("Textures · {}", &[&m.textures.len().to_string()]))
-            .child(ui::button(t, "model-texture-original", tr("Original textures"), Variant::Ghost)
-                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.restore_model_textures(cx))))
-            .into_any_element();
-        // Five rows until dragged: the model matters more.
-        let [edge, body] = self.pane(t, Pane::ModelTextures, Some(240.), list, cx);
-        vec![edge, title, body]
     }
 
     pub(super) fn inspected_model(&self) -> Option<&ModelView> {

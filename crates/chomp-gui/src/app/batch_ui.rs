@@ -45,6 +45,12 @@ impl Chomp {
     /// Writes the batch into the folder `name`, where the settings say or the
     /// dialog does.
     pub(super) fn export_batch(&mut self, a: &Asset, name: String, batch: Batch, cx: &mut Context<Self>) {
+        let base = folder_of(&self.extract_dir, a);
+        self.export_batch_to(base, name, batch, cx);
+    }
+
+    /// [`Chomp::export_batch`] into the folder `name` under `base`.
+    pub(super) fn export_batch_to(&mut self, base: PathBuf, name: String, batch: Batch, cx: &mut Context<Self>) {
         if self.batch_job.is_some() {
             return;
         }
@@ -57,8 +63,7 @@ impl Chomp {
             })
             .detach();
         } else {
-            let dest = folder_of(&self.extract_dir, a).join(name);
-            self.write_batch(batch, dest, cx);
+            self.write_batch(batch, base.join(name), cx);
         }
     }
 

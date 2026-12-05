@@ -158,6 +158,18 @@ pub(super) struct WorldCatalog {
     pub mesh_cache: std::sync::Mutex<DecodedMeshCache>,
     navigation: Vec<usize>,
     pub destinations: Vec<Destination>,
+    /// What the World leaves out of the tiles it reads; see [`WorldFilter`].
+    pub filter: std::sync::RwLock<WorldFilter>,
+}
+
+/// What the layers and the scene tree hide. A tile read leaves these out, so a
+/// change shows once the tiles are read again.
+#[derive(Clone, Default, PartialEq, Eq, Debug)]
+pub(super) struct WorldFilter {
+    /// Placements read from these map files.
+    pub files: HashSet<u32>,
+    pub terrain: bool,
+    pub objects: bool,
 }
 
 pub(super) fn terrain_path(path: &str) -> bool {
@@ -408,6 +420,7 @@ impl WorldCatalog {
             mesh_cache: std::sync::Mutex::new(DecodedMeshCache::new()),
             navigation,
             textures: Arc::new(lib.ttdb.unopened()),
+            filter: Default::default(),
         }
     }
 
@@ -1279,6 +1292,32 @@ pub(super) fn clear_all_caches() -> (usize, u64) {
     (files, bytes)
 }
 
+/// Where the app keeps its settings and caches: `%LOCALAPPDATA%\chomp`.
+pub(super) fn data_dir() -> Option<PathBuf> {
+    Some(PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("chomp"))
+}
+
+/// The files and bytes [`clear_all_caches`] would remove.
+pub(super) fn cache_usage() -> (usize, u64) {
+    let Some(root) = data_dir() else { return (0, 0) };
+    let (mut files, mut bytes) = (0usize, 0u64);
+    let mut count = |meta: std::fs::Metadata| {
+        if meta.is_file() {
+            files += 1;
+            bytes = bytes.saturating_add(meta.len());
+        }
+    };
+    for dir_name in ["map", "formats", "text"] {
+        if let Ok(entries) = std::fs::read_dir(root.join(dir_name)) {
+            entries.flatten().filter_map(|e| e.metadata().ok()).for_each(&mut count);
+        }
+    }
+    if let Ok(meta) = std::fs::metadata(root.join("refs.bin")) {
+        count(meta);
+    }
+    (files, bytes)
+}
+
 #[test]
 fn prune_stale_cache_removes_old_versions_only() {
     let dir = std::env::temp_dir().join(format!("chomp-prune-test-{}", std::process::id()));
@@ -1336,6 +1375,7 @@ fn travel_resolves_inside_and_nearby_cells_and_rejects_unknown_points() {
         interiors: Vec::new(),
         mesh_cache: std::sync::Mutex::new(DecodedMeshCache::new()),
         destinations: Vec::new(),
+        filter: Default::default(),
     };
     assert_eq!(
         catalog.travel_point(Vec2::new(125., 250.)),

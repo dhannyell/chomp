@@ -4,7 +4,7 @@
 
 use crate::i18n::{tr, tr_error, trf};
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -70,6 +70,11 @@ struct Shared {
     /// Frame to jump to, or -1.
     seek: AtomicI64,
     ended: AtomicBool,
+    /// Volume, a gain (1 = as recorded), as f32 bits.
+    gain: Arc<AtomicU32>,
+    /// Playback speed (1 = as recorded), as f32 bits. Off 1, the audio is
+    /// muted: it would need resampling to keep its pitch.
+    speed: AtomicU32,
 }
 
 pub struct Player {
@@ -80,7 +85,13 @@ pub struct Player {
 impl Player {
     pub fn start(source: Source) -> Self {
         // Opens paused on the first picture; playing is the user's call.
-        let shared = Arc::new(Shared { seek: AtomicI64::new(-1), paused: Arc::new(AtomicBool::new(true)), ..Default::default() });
+        let shared = Arc::new(Shared {
+            seek: AtomicI64::new(-1),
+            paused: Arc::new(AtomicBool::new(true)),
+            gain: Arc::new(AtomicU32::new(1f32.to_bits())),
+            speed: AtomicU32::new(1f32.to_bits()),
+            ..Default::default()
+        });
         let s = shared.clone();
         std::thread::Builder::new()
             .name("chomp-bink".into())
@@ -122,7 +133,20 @@ impl Player {
         }
     }
 
+    /// The volume: 0 is silent, 1 as recorded.
+    pub fn set_gain(&self, gain: f32) {
+        self.shared.gain.store(gain.clamp(0., 2.).to_bits(), Relaxed);
+    }
+
+    /// How fast it plays; the sound is muted off 1.
+    pub fn set_speed(&self, speed: f32) {
+        self.shared.speed.store(speed.clamp(0.25, 4.).to_bits(), Relaxed);
+    }
+
     pub fn seek(&self, frame: u32) {
+        // The position is the target from now on, so a second step or jump
+        // made before the decoder gets there counts from it.
+        self.shared.position.store(frame as u64, Relaxed);
         self.shared.seek.store(frame as i64, Relaxed);
     }
 
@@ -156,6 +180,7 @@ struct Ring {
 struct Mixer {
     ring: Arc<Mutex<Ring>>,
     paused: Arc<AtomicBool>,
+    gain: Arc<AtomicU32>,
     src_ch: usize,
     out_ch: usize,
     step: f64,
@@ -170,6 +195,7 @@ impl Mixer {
         }
         let mut ring = self.ring.lock().unwrap();
         let (sc, oc) = (self.src_ch, self.out_ch);
+        let gain = f32::from_bits(self.gain.load(Relaxed)) / 32768.;
         for frame in out.chunks_exact_mut(oc) {
             if ring.queue.len() < 2 * sc {
                 break;
@@ -179,7 +205,7 @@ impl Mixer {
                 let c = c.min(sc - 1);
                 let a = ring.queue[c] as f32;
                 let b = ring.queue[sc + c] as f32;
-                *o = (a + (b - a) * t) / 32768.;
+                *o = ((a + (b - a) * t) * gain).clamp(-1., 1.);
             }
             self.frac += self.step;
             while self.frac >= 1. {
@@ -199,13 +225,14 @@ struct Audio {
 }
 
 impl Audio {
-    fn open(rate: u32, channels: u16, paused: Arc<AtomicBool>) -> Result<Self, String> {
+    fn open(rate: u32, channels: u16, paused: Arc<AtomicBool>, gain: Arc<AtomicU32>) -> Result<Self, String> {
         let device = cpal::default_host().default_output_device().ok_or(tr("no audio output"))?;
         let cfg = device.default_output_config().map_err(|e| e.to_string())?;
         let ring = Arc::new(Mutex::new(Ring::default()));
         let mut mixer = Mixer {
             ring: ring.clone(),
             paused,
+            gain,
             src_ch: channels.max(1) as usize,
             out_ch: cfg.channels().max(1) as usize,
             step: rate as f64 / cfg.sample_rate().0 as f64,
@@ -267,13 +294,14 @@ fn run(source: &Source, s: &Arc<Shared>) -> Result<(), String> {
     let mut adec = track.and_then(|t| bink2::AudioDecoder::new(t, h.revision).ok());
     let audio_info = adec.as_ref().map(|a| (a.sample_rate(), a.channels()));
     *s.info.lock().unwrap() = Some(Info { width: h.width, height: h.height, fps, frames: file.num_frames() as u32, audio: audio_info });
-    let audio = audio_info.and_then(|(rate, ch)| Audio::open(rate, ch, s.paused.clone()).ok());
+    let audio = audio_info.and_then(|(rate, ch)| Audio::open(rate, ch, s.paused.clone(), s.gain.clone()).ok());
     let n = file.num_frames();
     let mut pcm = Vec::new();
     let mut seq = 0u64;
-    // Wall clock when there is no audio: start instant minus the position.
-    let mut wall = Instant::now();
-    let mut wall_paused: Option<Instant> = None;
+    // The media clock, for when there is no audio, or it is muted at another
+    // speed: seconds of the video, moved on by the real time passed times the speed.
+    let mut clock = 0f64;
+    let mut ticked = Instant::now();
     let mut i = 0usize;
     // Frames before this are decoded without being shown (after a seek).
     let mut show_from = 0usize;
@@ -292,8 +320,11 @@ fn run(source: &Source, s: &Arc<Shared>) -> Result<(), String> {
             if let Some(a) = &audio {
                 a.reset(t as f64 / fps);
             }
-            wall = Instant::now() - Duration::from_secs_f64(t as f64 / fps);
+            clock = t as f64 / fps;
+            ticked = Instant::now();
         }
+        let speed = f64::from(f32::from_bits(s.speed.load(Relaxed)));
+        let slow = (speed - 1.).abs() > 1e-3;
         if i >= n {
             s.ended.store(true, Relaxed);
             s.paused.store(true, Relaxed);
@@ -307,7 +338,13 @@ fn run(source: &Source, s: &Arc<Shared>) -> Result<(), String> {
             pcm.clear();
             if a.decode(p, &mut pcm).is_ok() && !skipping {
                 if let Some(out) = &audio {
-                    out.push(&pcm);
+                    // Off 1x the sound is not played; its clock follows the picture
+                    // so that it is in step again when the speed comes back.
+                    if slow {
+                        out.reset(i as f64 / fps);
+                    } else {
+                        out.push(&pcm);
+                    }
                 }
             }
         }
@@ -322,21 +359,21 @@ fn run(source: &Source, s: &Arc<Shared>) -> Result<(), String> {
                 break;
             }
             let paused = s.paused.load(Relaxed);
-            match (&audio, paused) {
-                (_, true) => {
-                    wall_paused.get_or_insert_with(Instant::now);
-                }
-                (_, false) => {
-                    if let Some(p) = wall_paused.take() {
-                        wall += p.elapsed();
-                    }
-                }
+            let passed = ticked.elapsed().as_secs_f64();
+            ticked = Instant::now();
+            let speed = f64::from(f32::from_bits(s.speed.load(Relaxed)));
+            let slow = (speed - 1.).abs() > 1e-3;
+            if !paused {
+                clock += passed * speed;
             }
             let now = match &audio {
                 // The audio clock, unless the queue ran dry (audio shorter than the video).
-                Some(a) if a.queued() > 0.0 => a.clock(),
+                Some(a) if !slow && a.queued() > 0.0 => {
+                    clock = a.clock();
+                    clock
+                }
                 _ if paused => due - 1.,
-                _ => wall.elapsed().as_secs_f64(),
+                _ => clock,
             };
             // The first picture after opening or a jump shows even when paused.
             if (!paused && now + 0.002 >= due) || i == show_from {
@@ -352,8 +389,8 @@ fn run(source: &Source, s: &Arc<Shared>) -> Result<(), String> {
         }
         if let Some(a) = &audio {
             if a.queued() == 0.0 {
-                // Keep the wall clock in step for when the audio is over.
-                wall = Instant::now() - Duration::from_secs_f64(due);
+                // Keep the clock in step for when the audio is over.
+                clock = due;
             }
         }
         if let Ok(f) = frame {

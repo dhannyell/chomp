@@ -122,11 +122,14 @@ pub struct Library {
     /// The vehicles' colours, found when a vehicle is first shown.
     recipe_tints: std::sync::OnceLock<Option<chomp_vfs::recipe_tints::RecipeTints>>,
     pub rigs: std::sync::OnceLock<Vec<(u32, std::collections::HashSet<u32>)>>,
-    pub captures: usize,
     pub index_ms: f64,
     pub indexed: usize,
     /// Format families, most common first.
     pub families: Vec<Family>,
+    /// Entries per type, most common first, types with none left out.
+    pub kind_counts: Vec<(AssetKind, usize)>,
+    /// Entries (assembly rows aside) whose name is known, not just a hash.
+    pub named: usize,
     archive_search: Vec<Box<str>>,
     format_search: Vec<Box<str>>,
     /// The models' textures, outside the archives.
@@ -194,13 +197,21 @@ impl Library {
         })
     }
 
+    #[cfg(test)]
     pub fn build(install: Install, ix: Index) -> Self {
+        Self::build_with(install, ix, &chomp_vfs::Count::default())
+    }
+
+    /// [`Library::build`], counting in `count` the bytes of the catalogs it reads.
+    pub fn build_with(install: Install, ix: Index, count: &chomp_vfs::Count) -> Self {
+        let read = |reads: fn(&chomp_vfs::Item) -> bool| ix.items.iter().filter(|i| reads(i)).map(|i| i.stored).sum::<u64>();
+        count.total.fetch_add(read(chomp_vfs::catalogs::reads) + read(chomp_vfs::groom::reads), std::sync::atomic::Ordering::Relaxed);
         let tree = tree(&ix);
         let indexed = ix.indexed_archives();
         let archive_labels: Vec<SharedString> = ix.archives.iter().map(|a| a.path.clone().into()).collect();
         let archive_search = archive_labels.iter().map(|path| path.to_lowercase().into_boxed_str()).collect();
         let bvh = bvh_links(&ix);
-        let ((characters, grooms), vehicles) = rayon::join(|| rayon::join(|| chomp_vfs::characters::find(&ix), || chomp_vfs::groom::links(&ix)), || chomp_vfs::vehicles::find(&ix));
+        let ((characters, vehicles), grooms) = rayon::join(|| chomp_vfs::catalogs::find(&ix, count), || chomp_vfs::groom::links_with(&ix, count));
         let (subtitle_files, text_tables) = subtitle_sources(&ix);
         let mut formats = HashMap::new();
         let mut format_search = Vec::new();
@@ -289,7 +300,27 @@ impl Library {
         let mut slots: Vec<Option<Family>> = families.into_iter().map(Some).collect();
         let families = order.iter().map(|&f| slots[f].take().unwrap()).collect();
         let ttdb = chomp_vfs::ttdb::Database::new(&install.root);
-        Self { install, assets, tree, bvh, characters, vehicles, grooms, assemblies, first_assembly, palettes: Default::default(), recipe_tints: Default::default(), rigs: Default::default(), subtitle_files, text_tables, movie_subtitles: Default::default(), captures: ix.captures, index_ms: ix.millis, indexed, families, archive_search, format_search, ttdb, mod_pictures: Default::default() }
+        let mut by_kind: Vec<(AssetKind, usize)> = Vec::new();
+        for a in &assets {
+            match by_kind.iter_mut().find(|(k, _)| *k == a.kind) {
+                Some((_, n)) => *n += 1,
+                None => by_kind.push((a.kind, 1)),
+            }
+        }
+        by_kind.sort_by_key(|&(_, n)| std::cmp::Reverse(n));
+        let named = assets[..first_assembly as usize].iter().filter(|a| !is_hash_name(a)).count();
+        Self { install, assets, tree, bvh, characters, vehicles, grooms, assemblies, first_assembly, palettes: Default::default(), recipe_tints: Default::default(), rigs: Default::default(), subtitle_files, text_tables, movie_subtitles: Default::default(), index_ms: ix.millis, indexed, families, kind_counts: by_kind, named, archive_search, format_search, ttdb, mod_pictures: Default::default() }
+    }
+}
+
+/// Whether an entry shows as its hash: the index names those with the hash in
+/// lowercase hex, or "#row" when it has none.
+pub fn is_hash_name(a: &Asset) -> bool {
+    let hex = |s: &str, n: usize| s.len() == n && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    match (a.hash, a.hash64) {
+        (Some(_), _) => hex(&a.name, 8),
+        (None, Some(_)) => hex(&a.name, 16),
+        (None, None) => a.name.starts_with('#'),
     }
 }
 
