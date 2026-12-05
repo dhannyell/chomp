@@ -22,6 +22,7 @@ pub mod ttdb;
 pub mod palettes;
 pub mod pamh;
 pub mod pso;
+pub mod recipe_tints;
 pub mod rbf;
 pub mod world_map;
 pub mod refs;

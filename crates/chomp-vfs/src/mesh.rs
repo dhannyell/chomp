@@ -46,6 +46,18 @@
 /// The vertex slots that hold texture coordinates.
 pub const UV_SLOTS: [usize; 4] = [3, 4, 14, 15];
 
+/// The vehicle shaders' material palette: 128 × 256, shared by every
+/// vehicle, one material's colour ramp per row (row 0 a debug pattern,
+/// rows 1 to 32 black: the vehicle's own paints, filled per instance). It
+/// is never a surface's texture: a vertex's colour is its vehicle's tint
+/// for the slot the alpha of its colour (slot 1) names
+/// ([`Mesh::vehicle_slots`], [`crate::recipe_tints`]). Its presence marks
+/// the vehicle shaders.
+pub const VEHICLE_PALETTE: u32 = 0x19df_25d7;
+
+/// Texture parameters whose sRGB textures are not a surface's colour.
+pub const NOT_COLOUR: [u32; 1] = [VEHICLE_PALETTE];
+
 const VIRTUAL: u64 = 0x5000_0000;
 const PHYSICAL: u64 = 0x6000_0000;
 
@@ -78,7 +90,15 @@ pub struct Mesh {
     /// byte; 0 when the geometry has none): what clothes hide by
     /// ([`crate::characters`]). A triangle's corners share one.
     pub regions: Vec<u8>,
+    /// One per position, up to the last geometry drawn with the vehicle
+    /// shaders (empty when none is): the vertex's slot in its vehicle's
+    /// recipe tints (slot 1's alpha, see [`crate::recipe_tints`]), or
+    /// [`NO_VEHICLE_SLOT`].
+    pub vehicle_slots: Vec<u16>,
 }
+
+/// A vertex no vehicle tint colours.
+pub const NO_VEHICLE_SLOT: u16 = u16::MAX;
 
 #[derive(Debug, Clone, Default)]
 pub struct Material {
@@ -466,6 +486,10 @@ impl Mesh {
         keep(&mut self.joints, &used);
         keep(&mut self.weights, &used);
         keep(&mut self.regions, &used);
+        if !self.vehicle_slots.is_empty() {
+            self.vehicle_slots.resize(n, NO_VEHICLE_SLOT);
+        }
+        keep(&mut self.vehicle_slots, &used);
         for i in &mut self.indices {
             *i = map[*i as usize];
         }
@@ -992,6 +1016,15 @@ fn geometry(r: &Res, at: usize, shader: u16, mesh: &mut Mesh, map_materials: boo
 
     let material = mesh.materials.get(shader as usize);
     let palette = material.map(|m| m.map_palette.as_slice()).unwrap_or_default();
+    // The vehicle shaders colour a vertex by the slot its colour's alpha
+    // names in the vehicle's tints.
+    if material.is_some_and(|m| m.texture_parameters.contains(&VEHICLE_PALETTE))
+        && let Some((at, 0x26)) = slot(1)
+        && need(at, 4).is_ok()
+    {
+        mesh.vehicle_slots.resize(base as usize, NO_VEHICLE_SLOT);
+        mesh.vehicle_slots.extend((0..nverts).map(|i| u16::from(r.b[at + 4 * i + 3])));
+    }
     if map_materials || !palette.is_empty() || !mesh.world_tints.is_empty() {
         mesh.world_tints.resize(base as usize, [255; 4]);
         let layered_terrain = material.is_some_and(|m| {

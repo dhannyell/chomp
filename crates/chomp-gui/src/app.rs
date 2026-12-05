@@ -4882,6 +4882,100 @@ fn billboard_art_in_model_preview() {
     }
 }
 
+#[test]
+#[ignore = "requires a local game installation, an output folder and a GPU"]
+fn vehicles_in_model_preview() {
+    // CHOMP_VEHICLES: names, separated by commas; CHOMP_VERIFY_DIR: where
+    // each view and the body's material slots go.
+    let mut install = chomp_vfs::open_install(std::env::var_os("CHOMP_GAME_ROOT").unwrap()).unwrap();
+    // The vehicles are in levels.rpf, their colours in another archive.
+    install.archives.retain(|path| ["levels.rpf", "common.rpf"].iter().any(|n| path.to_string_lossy().eq_ignore_ascii_case(n)));
+    let captures = chomp_vfs::Captures::load(&chomp_vfs::Captures::default_dirs());
+    let index = chomp_vfs::index_with_saved_names(&install, &captures);
+    let lib = Library::build(install, index);
+    let dir = std::path::PathBuf::from(std::env::var_os("CHOMP_VERIFY_DIR").unwrap());
+    std::fs::create_dir_all(&dir).unwrap();
+    let ttdb = lib.ttdb.unopened();
+    let mut viewer = chomp_render::Viewer::new();
+    for name in std::env::var("CHOMP_VEHICLES").unwrap().split(',') {
+        let Some(row) = (lib.first_assembly as usize..lib.assets.len()).find(|&k| lib.assets[k].name.as_ref() == name) else {
+            let some: Vec<&str> = (lib.first_assembly as usize..lib.assets.len()).filter(|&k| lib.assembly(k as u32).is_some_and(|a| a.kind() == "vehicle")).take(60).map(|k| lib.assets[k].name.as_ref()).collect();
+            panic!("no assembly {name}; some: {some:?}");
+        };
+        let asm = lib.assembly(row as u32).unwrap();
+        let body = &lib.assets[asm.parts[0] as usize];
+        let data = decoded_resource(&lib, body).unwrap();
+        let mut log = String::new();
+        for d in glb_drawables(&data, body).unwrap_or_default() {
+            let Ok(m) = chomp_vfs::mesh::drawable_in(&data, body.size as usize, d) else { continue };
+            for p in &m.parts {
+                let vs: Vec<usize> = m.indices[p.start as usize..(p.start + p.count) as usize].iter().map(|&i| i as usize).collect();
+                let span = |set: &Vec<[f32; 2]>| if set.is_empty() { String::from("-") } else {
+                    let (mut lo, mut hi) = ([f32::MAX; 2], [f32::MIN; 2]);
+                    for &v in &vs { for c in 0..2 { lo[c] = lo[c].min(set[v][c]); hi[c] = hi[c].max(set[v][c]); } }
+                    format!("{lo:.3?}..{hi:.3?}")
+                };
+                let mut tints: Vec<[u8; 4]> = vs.iter().filter_map(|&v| m.world_tints.get(v).copied()).collect();
+                tints.sort(); tints.dedup();
+                log += &format!("part shader {} tris {} uv {} | {} | {} | {} tints {:?}\n", p.shader, p.count / 3, span(&m.uv_sets[0]), span(&m.uv_sets[1]), span(&m.uv_sets[2]), span(&m.uv_sets[3]), &tints[..tints.len().min(12)]);
+            }
+            for (k, mat) in m.materials.iter().enumerate() {
+                log += &format!("material {k} shader {:08x} bucket {}\n", mat.shader_hash, mat.render_bucket);
+                for (p, &h) in mat.texture_parameters.iter().zip(&mat.textures) {
+                    let what = ttdb.find(h).map(|(s, i)| { let t = s.texture(i); format!("{}x{} f{} mips {}", t.width, t.height, t.format, t.mips) });
+                    log += &format!("  t {p:08x} {h:016x} {}\n", what.unwrap_or_default());
+                    if std::env::var_os("CHOMP_VEHICLE_TEXTURES").is_some() && let Some((s, i)) = ttdb.find(h) {
+                        let out = dir.join(format!("{name}_{p:08x}_{h:016x}.png"));
+                        if !out.exists() && let Some(image) = decode_model_texture(s, i, 512) {
+                            image::save_buffer(out, &image.rgba, image.width, image.height, image::ColorType::Rgba8).unwrap();
+                        }
+                    }
+                }
+                for (p, v) in &mat.constants {
+                    log += &format!("  c {p:08x} {:?}\n", v.iter().map(|w| f32::from_bits(*w)).collect::<Vec<_>>());
+                }
+            }
+        }
+        std::fs::write(dir.join(format!("{name}.txt")), log).unwrap();
+        let (model, _) = load_assembly(&lib, asm).unwrap();
+        let id = viewer.show(Arc::new(model));
+        for (k, yaw) in [0.8f32, 2.4].into_iter().enumerate() {
+            viewer.view(chomp_render::View { width: 1024, height: 640, yaw, pitch: 0.25, ..Default::default() });
+            let deadline = std::time::Instant::now() + Duration::from_secs(60);
+            let frame = loop {
+                if let Some(f) = viewer.take_frame().filter(|f| f.model == id && f.view.yaw == yaw) { break f; }
+                assert!(std::time::Instant::now() < deadline && viewer.error().is_none(), "{:?}", viewer.error());
+                std::thread::sleep(Duration::from_millis(8));
+            };
+            let mut rgba = frame.bgra;
+            rgba.chunks_exact_mut(4).for_each(|p| p.swap(0, 2));
+            image::save_buffer(dir.join(format!("{name}_{k}.png")), &rgba, frame.width, frame.height, image::ColorType::Rgba8).unwrap();
+        }
+    }
+}
+
+/// Colours a vehicle's vertices with its most even look (see
+/// [`chomp_vfs::recipe_tints::RecipeTints::even`]). `name` is the model's:
+/// the vehicle is the one with that name or level of detail.
+fn vehicle_tints(lib: &Library, name: &str, m: &mut chomp_vfs::mesh::Mesh) {
+    if m.vehicle_slots.iter().all(|&s| s == chomp_vfs::mesh::NO_VEHICLE_SLOT) {
+        return;
+    }
+    let vehicle = lib.vehicles.iter().find(|v| v.name == name || v.lods.iter().any(|&k| lib.assets.get(k as usize).is_some_and(|a| a.name.as_ref() == name)));
+    let mut used: HashMap<u16, usize> = HashMap::new();
+    for &s in m.vehicle_slots.iter().filter(|&&s| s != chomp_vfs::mesh::NO_VEHICLE_SLOT) {
+        *used.entry(s).or_default() += 1;
+    }
+    let used: Vec<(u16, usize)> = used.into_iter().collect();
+    let Some(combo) = lib.recipe_tints().and_then(|t| t.even(vehicle.map_or(name, |v| v.name.as_str()), &used)) else { return };
+    m.world_tints.resize(m.positions.len(), [255; 4]);
+    for (tint, &slot) in m.world_tints.iter_mut().zip(&m.vehicle_slots) {
+        if let Some([r, g, b]) = combo.colour(slot) {
+            *tint = [r, g, b, 255];
+        }
+    }
+}
+
 /// A mesh as the viewer draws it, and the textures it uses.
 fn render_model(lib: &Library, mut m: chomp_vfs::mesh::Mesh, asset_name: Option<&str>) -> (chomp_render::Model, Vec<ModelTex>) {
     let fidelity = settings::fidelity("model_fidelity");
@@ -4953,6 +5047,9 @@ fn render_model(lib: &Library, mut m: chomp_vfs::mesh::Mesh, asset_name: Option<
             material.detail().map(|d| game_data::material_detail(&d, mask, None))
         }).collect()
     };
+    if let Some(name) = asset_name {
+        vehicle_tints(lib, name, &mut m);
+    }
     let model = chomp_render::Model { normal_maps, pbr_maps, details, tints: m.world_tints, positions: m.positions, normals: m.normals, uvs: m.uvs, indices: m.indices, parts: m.parts.iter().map(|p| (p.start, p.count, p.shader)).collect(), textures };
     (model, used)
 }
@@ -4975,10 +5072,16 @@ pub(crate) fn preview_color_texture(
     decoded: &mut HashMap<u64, Option<Arc<chomp_render::Image>>>,
     side: u32,
 ) -> Option<Arc<chomp_render::Image>> {
+    // Failing those, any colour texture but the ones the shader reads
+    // otherwise than as the surface's colour.
+    let others: Vec<u64> = material.textures.iter().enumerate()
+        .filter(|&(slot, _)| !material.texture_parameters.get(slot).is_some_and(|p| chomp_vfs::mesh::NOT_COLOUR.contains(p)))
+        .map(|(_, &hash)| hash)
+        .collect();
     material.base_color_slots.iter()
         .filter_map(|&slot| material.textures.get(slot))
         .find_map(|hash| color_texture_at_size(lib, ttdb, std::slice::from_ref(hash), decoded, side))
-        .or_else(|| color_texture_at_size(lib, ttdb, &material.textures, decoded, side))
+        .or_else(|| color_texture_at_size(lib, ttdb, &others, decoded, side))
 }
 
 /// A material's color texture: the first of its textures stored in sRGB.
