@@ -196,3 +196,52 @@ pub fn u8_opt(key: &str, default: u8, max: u8) -> u8 {
 pub fn set_u8_opt(key: &str, value: u8) -> std::io::Result<()> {
     set(key, &value.to_string())
 }
+
+/// A place and look the World can fly back to, saved by name.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SavedCamera {
+    pub name: String,
+    pub eye: [f32; 3],
+    pub yaw: f32,
+    pub pitch: f32,
+}
+
+impl SavedCamera {
+    /// `name|x|y|z|yaw|pitch`: one entry of the setting.
+    fn encode(&self) -> String {
+        let name: String = self.name.chars().map(|c| if matches!(c, '|' | ';' | '=') || c.is_control() { ' ' } else { c }).collect();
+        format!("{}|{}|{}|{}|{}|{}", name.trim(), self.eye[0], self.eye[1], self.eye[2], self.yaw, self.pitch)
+    }
+
+    fn decode(entry: &str) -> Option<Self> {
+        let mut part = entry.split('|');
+        let name = part.next()?.trim().to_string();
+        let mut number = || part.next()?.trim().parse::<f32>().ok().filter(|n| n.is_finite());
+        let (x, y, z, yaw, pitch) = (number()?, number()?, number()?, number()?, number()?);
+        (!name.is_empty()).then_some(Self { name, eye: [x, y, z], yaw, pitch })
+    }
+}
+
+/// The cameras saved in the World, oldest first.
+pub fn world_cameras() -> Vec<SavedCamera> {
+    get("world_cameras").map(|v| v.split(';').filter_map(SavedCamera::decode).collect()).unwrap_or_default()
+}
+
+pub fn set_world_cameras(cameras: &[SavedCamera]) -> std::io::Result<()> {
+    set("world_cameras", &cameras.iter().map(SavedCamera::encode).collect::<Vec<_>>().join(";"))
+}
+
+#[cfg(test)]
+mod camera_tests {
+    use super::SavedCamera;
+
+    #[test]
+    fn a_saved_camera_survives_the_settings_line() {
+        let camera = SavedCamera { name: "pier; at dusk|1".into(), eye: [-1235.5, 130., 74.25], yaw: -2.09, pitch: 0.64 };
+        let back = SavedCamera::decode(&camera.encode()).unwrap();
+        assert_eq!(back.name, "pier  at dusk 1");
+        assert_eq!((back.eye, back.yaw, back.pitch), (camera.eye, camera.yaw, camera.pitch));
+        assert!(SavedCamera::decode("no numbers|1|2").is_none());
+        assert!(SavedCamera::decode("|1|2|3|4|5").is_none());
+    }
+}

@@ -40,6 +40,8 @@ embedded!(
     "icons/sliders-horizontal.svg",
     "icons/download.svg",
     "icons/arrow-left.svg",
+    "icons/panel-left-close.svg",
+    "icons/panel-left-open.svg",
     "icons/arrow-right.svg",
     "icons/map-pin.svg",
     "icons/star.svg",
@@ -51,6 +53,15 @@ embedded!(
     "icons/win-min.svg",
     "icons/win-max.svg",
     "icons/win-close.svg",
+    "icons/eye.svg",
+    "icons/eye-off.svg",
+    "icons/bookmark.svg",
+    "icons/maximize.svg",
+    "icons/minimize.svg",
+    "icons/sun.svg",
+    "icons/door.svg",
+    "icons/trash.svg",
+    "icons/help.svg",
 );
 
 pub struct Assets;

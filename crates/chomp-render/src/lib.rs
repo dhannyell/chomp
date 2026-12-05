@@ -410,7 +410,19 @@ pub struct View {
     pub lighting: Option<Lighting>,
     /// The sea where the camera is.
     pub water_optics: WaterOptics,
+    /// Draws only what lies inside this box, as `(min, max)` in world space:
+    /// a local view of one thing, the rest of the scene left out.
+    pub isolate: Option<([f32; 3], [f32; 3])>,
+    /// Streamed scenes to leave out, as [`HIDE_INTERIORS`] and [`HIDE_HORIZON`] bits.
+    pub hidden_scenes: u8,
 }
+
+/// The id of the distant-horizon scene among the streamed ones.
+pub const HORIZON_SCENE: u64 = u64::MAX;
+/// Set on the ids of interior scenes.
+pub const INTERIOR_SCENE_BIT: u64 = 1 << 63;
+pub const HIDE_INTERIORS: u8 = 1;
+pub const HIDE_HORIZON: u8 = 2;
 
 /// How sea water dims and colours what is seen through it, per metre.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -580,6 +592,8 @@ impl Default for View {
             horizon_tile_mask: [0, 0, 128, 0],
             lighting: None,
             water_optics: WaterOptics::default(),
+            isolate: None,
+            hidden_scenes: 0,
         }
     }
 }
@@ -1100,6 +1114,9 @@ struct Uniforms {
     water_surface: [f32; 4],
     /// The debug view code (see [`Shading`]) in X.
     debug: [f32; 4],
+    /// Lower corner of the isolated box, and 1 in W when there is one.
+    isolate_min: [f32; 4],
+    isolate_max: [f32; 4],
 }
 
 #[repr(C)]
@@ -1143,6 +1160,8 @@ struct U {
     water_phase: vec4<f32>,
     water_surface: vec4<f32>,
     debug: vec4<f32>,
+    isolate_min: vec4<f32>,
+    isolate_max: vec4<f32>,
 };
 @group(0) @binding(0) var<uniform> u: U;
 @group(1) @binding(0) var<uniform> tint: vec4<f32>;
@@ -1481,6 +1500,7 @@ fn distance_haze(world: vec3<f32>) -> f32 {
 }
 
 fn shaded(i: VOut, front: bool, cutout_cutoff: f32) -> vec4<f32> {
+    if (u.isolate_min.w > 0.5 && (any(i.world < u.isolate_min.xyz) || any(i.world > u.isolate_max.xyz))) { discard; }
     let geom_n = normalize(i.n);
     // Geometry seen from behind (single-sided planes) is lit as its front.
     let face_n = select(-geom_n, geom_n, front);
@@ -1731,6 +1751,7 @@ fn shaded(i: VOut, front: bool, cutout_cutoff: f32) -> vec4<f32> {
     return vec4<f32>(c.rgb, c.a * clamp(i.ao, 0.0, 1.0));
 }
 @fragment fn translucent(i: VOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+    if (u.isolate_min.w > 0.5 && (any(i.world < u.isolate_min.xyz) || any(i.world > u.isolate_max.xyz))) { discard; }
     var n = normalize(i.n);
     if (!front) { n = -n; }
     let px = dpdx(i.world);
@@ -4640,6 +4661,8 @@ impl Gpu {
                 [l.water.reflection, l.water.fog_opacity[0], l.water.fog_opacity[1], 1.]
             }),
             debug: [v.shading.debug_code(), 0., 0., 0.],
+            isolate_min: v.isolate.map_or([0.; 4], |(lo, _)| [lo[0], lo[1], lo[2], 1.]),
+            isolate_max: v.isolate.map_or([0.; 4], |(_, hi)| [hi[0], hi[1], hi[2], 0.]),
         };
         self.queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&u));
         let mut hu = u;
@@ -4651,7 +4674,14 @@ impl Gpu {
         // front-to-back (with the 12 km horizon last) so hardware Early-Z rejects occluded geometry.
         let planes = frustum(cam);
         let camera_xy = Vec3::from(v.fly_eye.unwrap_or_default()).truncate();
-        let mut visible: Vec<_> = self.tiles.values().filter(|mesh| {
+        let hidden = |id: u64| {
+            if id == HORIZON_SCENE {
+                v.hidden_scenes & HIDE_HORIZON != 0
+            } else {
+                id & INTERIOR_SCENE_BIT != 0 && v.hidden_scenes & HIDE_INTERIORS != 0
+            }
+        };
+        let mut visible: Vec<_> = self.tiles.iter().filter(|(id, _)| !hidden(**id)).map(|(_, mesh)| mesh).filter(|mesh| {
             let Some((lo, hi)) = mesh.visibility_bounds else { return true };
             if camera_xy.distance_squared(camera_xy.clamp(lo.truncate(), hi.truncate())) > tile_cull * tile_cull {
                 return false;

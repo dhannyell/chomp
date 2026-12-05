@@ -46,7 +46,7 @@ mod subs_ui;
 mod texture_export_ui;
 mod thumbnails;
 
-actions!(chomp, [SelectPrev, SelectNext, PageUp, PageDown, FocusSearch, Escape, Open, Replace, Extract, FindInGame, HistoryBack, HistoryForward, TogglePlay, ToggleFullscreen, WorldFullscreen, WorldMap, PrevSound, NextSound]);
+actions!(chomp, [SelectPrev, SelectNext, PageUp, PageDown, FocusSearch, Escape, Open, Replace, Extract, FindInGame, HistoryBack, HistoryForward, TogglePlay, ToggleFullscreen, WorldFullscreen, WorldMap, WorldFrame, WorldIsolate, WorldTree, WorldVisual, PrevSound, NextSound, ToggleRail, ToggleTree, WorldStats]);
 
 pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
@@ -64,8 +64,16 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("alt-left", HistoryBack, Some("Chomp")),
         KeyBinding::new("alt-right", HistoryForward, Some("Chomp")),
         KeyBinding::new("space", TogglePlay, Some("Results")),
-        KeyBinding::new("f", WorldFullscreen, Some("World")),
+        KeyBinding::new("f11", WorldFullscreen, Some("World")),
+        KeyBinding::new("f", WorldFrame, Some("World")),
+        KeyBinding::new("i", WorldIsolate, Some("World")),
+        KeyBinding::new("t", WorldTree, Some("World")),
+        KeyBinding::new("o", WorldVisual, Some("World")),
         KeyBinding::new("m", WorldMap, Some("World")),
+        KeyBinding::new("f3", WorldStats, Some("World")),
+        KeyBinding::new("\\", ToggleRail, Some("World")),
+        KeyBinding::new("\\", ToggleRail, Some("Results")),
+        KeyBinding::new("ctrl-b", ToggleTree, Some("Chomp")),
         KeyBinding::new("f", ToggleFullscreen, Some("Results")),
         KeyBinding::new("left", PrevSound, Some("Results")),
         KeyBinding::new("right", NextSound, Some("Results")),
@@ -168,9 +176,13 @@ struct Layout {
 
 impl Layout {
     /// `tree` and `detail` are the widths the user dragged the panels to.
-    fn of(window: &Window, tree_pref: Option<f32>, detail_pref: Option<f32>) -> Self {
+    /// `rail` is the side menu's width (none when hidden); `tree_hidden`
+    /// drops the archives panel.
+    fn of(window: &Window, tree_pref: Option<f32>, detail_pref: Option<f32>, rail: f32, tree_hidden: bool) -> Self {
         let w = f32::from(window.viewport_size().width);
-        let tree = if w >= 1500. {
+        let tree = if tree_hidden {
+            None
+        } else if w >= 1500. {
             Some(280.)
         } else if w >= 1240. {
             Some(236.)
@@ -189,7 +201,7 @@ impl Layout {
         let mut tree = tree.map(|d| tree_pref.unwrap_or(d).clamp(160., 600.));
         let mut detail = detail_pref.unwrap_or(detail).clamp(300., 1400.);
         // What is left for the results list, past the rail and the handles.
-        let room = |tree: Option<f32>, detail: f32| w - RAIL - tree.unwrap_or(0.) - detail - 2. * SPLIT;
+        let room = |tree: Option<f32>, detail: f32| w - rail - tree.unwrap_or(0.) - detail - 2. * SPLIT;
         let short = MIN_LIST - room(tree, detail);
         if short > 0. {
             detail = (detail - short).max(300.);
@@ -288,6 +300,9 @@ pub struct Chomp {
     /// Panel widths the user dragged to.
     tree_w: Option<f32>,
     detail_w: Option<f32>,
+    /// The side menu and the archives panel, folded away.
+    rail_hidden: bool,
+    tree_hidden: bool,
     drag: Option<Drag>,
     /// The grid's columns as last drawn.
     cols: usize,
@@ -321,8 +336,12 @@ pub struct Chomp {
     map_hour: f32,
     /// The game weather lighting the map, by its weather-file name.
     map_weather_name: String,
+    /// The cloudscape the sky follows; empty: the weather's own.
+    map_sky_name: String,
     /// Where the clock slider was last laid out.
     map_hour_bar: Rc<Cell<Bounds<Pixels>>>,
+    /// The World screen's panels, kept across travels.
+    world_ui: world_ui::panels::WorldUi,
     map_water: bool,
     map_resolution: u8,
     map_aa: u8,
@@ -443,6 +462,8 @@ impl Chomp {
             folder_error: None,
             tree_w: settings::width("tree"),
             detail_w: settings::width("detail"),
+            rail_hidden: settings::bool_opt("rail_hidden", false),
+            tree_hidden: settings::bool_opt("tree_hidden", false),
             drag: None,
             cols: 1,
             grid: false,
@@ -467,7 +488,9 @@ impl Chomp {
             map_weather: 0,
             map_hour: lighting::PRESET_HOURS[0],
             map_weather_name: lighting::PRESET_WEATHERS[0].to_string(),
+            map_sky_name: String::new(),
             map_hour_bar: Default::default(),
+            world_ui: world_ui::panels::WorldUi::new(cx),
             map_water: settings::bool_opt("map_water", true),
             map_resolution: settings::u8_opt("map_resolution", 0, 4),
             map_aa: if settings::has_key("map_aa") {
@@ -864,7 +887,24 @@ impl Chomp {
     }
 
     fn layout(&self, window: &Window) -> Layout {
-        Layout::of(window, self.tree_w, self.detail_w)
+        Layout::of(window, self.tree_w, self.detail_w, self.rail_w(), self.tree_hidden)
+    }
+
+    /// The side menu's width: none while it is hidden.
+    fn rail_w(&self) -> f32 {
+        if self.rail_hidden { 0. } else { RAIL }
+    }
+
+    fn toggle_rail(&mut self, cx: &mut Context<Self>) {
+        self.rail_hidden = !self.rail_hidden;
+        let _ = settings::set_bool_opt("rail_hidden", self.rail_hidden);
+        cx.notify();
+    }
+
+    fn toggle_tree(&mut self, cx: &mut Context<Self>) {
+        self.tree_hidden = !self.tree_hidden;
+        let _ = settings::set_bool_opt("tree_hidden", self.tree_hidden);
+        cx.notify();
     }
 
     /// Cards a grid row holds at the list's width.
@@ -912,7 +952,7 @@ impl Chomp {
         let x = f32::from(e.position.x);
         let w = f32::from(window.viewport_size().width);
         match d {
-            Drag::Tree => self.tree_w = Some((x - RAIL - SPLIT / 2.).clamp(160., 600.)),
+            Drag::Tree => self.tree_w = Some((x - self.rail_w() - SPLIT / 2.).clamp(160., 600.)),
             Drag::Detail => self.detail_w = Some((w - x - SPLIT / 2.).clamp(300., 1400.)),
             Drag::Search => self.search_drag(e.position),
             Drag::FloatingPreview { start, bounds, resize } => {
@@ -1084,7 +1124,7 @@ impl Chomp {
     }
 
     fn current(&self) -> Option<&Asset> {
-        self.selected.and_then(|s| self.hits.get(s)).map(|&i| &self.assets()[i as usize])
+        self.current_id().map(|i| &self.assets()[i as usize])
     }
 
     fn select(&mut self, ix: usize, cx: &mut Context<Self>) {
@@ -1430,6 +1470,9 @@ fn inspect(b: &[u8], at: usize) -> Vec<(&'static str, String)> {
 
 impl Chomp {
     fn current_id(&self) -> Option<u32> {
+        if let Some(asset) = self.world_selected_asset() {
+            return Some(asset);
+        }
         self.selected.and_then(|s| self.hits.get(s)).copied()
     }
 
@@ -1994,6 +2037,7 @@ impl Render for Chomp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = cx.theme().clone();
         let l = self.layout(window);
+        self.refresh_world_panels();
         self.ensure_preview(cx);
         self.prepare_world_surface(window, cx);
         for img in self.stale.drain(..) {
@@ -2035,19 +2079,18 @@ impl Render for Chomp {
                 .on_action(cx.listener(|this, _: &Escape, window, cx| {
                     if this.world.as_ref().is_some_and(|w| w.cartographic) {
                         this.close_cartography(window, cx);
-                    } else if !this.dismiss_world_selection(cx) {
+                    } else if !this.world_escape(window, cx) && !this.dismiss_world_selection(cx) {
                         this.toggle_world_fullscreen(window, cx);
                     }
                 }))
                 .on_action(cx.listener(|this, _: &WorldFullscreen, window, cx| this.toggle_world_fullscreen(window, cx)))
                 .on_action(cx.listener(|this, _: &WorldMap, window, cx| this.toggle_world_map(window, cx)))
+                .on_action(cx.listener(|this, _: &WorldFrame, _, cx| this.frame_world_selection(cx)))
+                .on_action(cx.listener(|this, _: &WorldIsolate, _, cx| this.toggle_world_isolate(cx)))
+                .on_action(cx.listener(|this, _: &WorldTree, _, cx| this.toggle_world_tree(cx)))
+                .on_action(cx.listener(|this, _: &WorldStats, _, cx| this.toggle_world_stats(cx)))
+                .on_action(cx.listener(|this, _: &WorldVisual, window, cx| this.toggle_world_popover(world_ui::panels::Popover::Visual, window, cx)))
                 .child(self.world_screen(&t, window, cx))
-                .child(div().absolute().right(px(16.)).bottom(px(16.)).bg(t.bg_surface).child(
-                    ui::button(&t, "world-exit-fullscreen", tr("Exit fullscreen"), Variant::Secondary)
-                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                            this.toggle_world_fullscreen(window, cx);
-                        }))
-                ))
                 .into_any_element();
         }
         let body = match self.screen {
@@ -2056,6 +2099,11 @@ impl Render for Chomp {
             Screen::World => div().key_context("World").flex().flex_1().min_h_0()
                 .on_action(cx.listener(|this, _: &WorldFullscreen, window, cx| this.toggle_world_fullscreen(window, cx)))
                 .on_action(cx.listener(|this, _: &WorldMap, window, cx| this.toggle_world_map(window, cx)))
+                .on_action(cx.listener(|this, _: &WorldFrame, _, cx| this.frame_world_selection(cx)))
+                .on_action(cx.listener(|this, _: &WorldIsolate, _, cx| this.toggle_world_isolate(cx)))
+                .on_action(cx.listener(|this, _: &WorldTree, _, cx| this.toggle_world_tree(cx)))
+                .on_action(cx.listener(|this, _: &WorldStats, _, cx| this.toggle_world_stats(cx)))
+                .on_action(cx.listener(|this, _: &WorldVisual, window, cx| this.toggle_world_popover(world_ui::panels::Popover::Visual, window, cx)))
                 .child(self.world_screen(&t, window, cx)).into_any_element(),
             Screen::Mods => self.mods_screen(&t, cx),
             Screen::Live => empty(&t, "icons/live.svg", tr("Game not connected"), tr("The live bridge comes in a later phase.")).into_any_element(),
@@ -2113,7 +2161,7 @@ impl Render for Chomp {
                     this.dock_floating_preview(cx);
                 } else if this.screen == Screen::World && this.world.as_ref().is_some_and(|w| w.cartographic) {
                     this.close_cartography(window, cx);
-                } else if this.screen == Screen::World && this.dismiss_world_selection(cx) {
+                } else if this.screen == Screen::World && (this.world_escape(window, cx) || this.dismiss_world_selection(cx)) {
                     return;
                 } else if this.search_focus.is_focused(window) {
                     if this.query.is_empty() {
@@ -2128,7 +2176,9 @@ impl Render for Chomp {
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &Open, window, cx| {
-                if this.screen == Screen::Home && this.lib.is_none() {
+                if this.screen == Screen::World {
+                    this.open_world_selection_in_library(window, cx);
+                } else if this.screen == Screen::Home && this.lib.is_none() {
                     this.choose_folder(cx);
                 } else if this.screen == Screen::Home {
                     if this.assets_ready() { this.screen = Screen::Browser; }
@@ -2155,8 +2205,14 @@ impl Render for Chomp {
             }))
             .on_action(cx.listener(|this, _: &HistoryBack, _, cx| this.step_history(-1, cx)))
             .on_action(cx.listener(|this, _: &HistoryForward, _, cx| this.step_history(1, cx)))
+            .on_action(cx.listener(|this, _: &ToggleRail, _, cx| this.toggle_rail(cx)))
+            .on_action(cx.listener(|this, _: &ToggleTree, _, cx| {
+                if this.screen == Screen::Browser {
+                    this.toggle_tree(cx);
+                }
+            }))
             .child(self.titlebar(&t, l, window, cx))
-            .child(div().flex().flex_1().min_h_0().child(self.rail(&t, cx)).child(div().flex_1().min_w_0().flex().child(body)))
+            .child(div().flex().flex_1().min_h_0().children((!self.rail_hidden).then(|| self.rail(&t, cx))).child(div().flex_1().min_w_0().flex().child(body)))
             .child(self.prompt_bar(&t, l, window))
             .children(floating)
             .children(texture)
@@ -2199,6 +2255,21 @@ impl Chomp {
             .border_color(t.border)
             .child(
                 div().flex().flex_1().min_w_0().h_full().items_center().overflow_hidden()
+                    .child(
+                        div()
+                            .id("rail-toggle")
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .justify_center()
+                            .size(px(28.))
+                            .ml(px(10.))
+                            .rounded(px(2.))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(t.bg_raised))
+                            .child(ui::icon(if self.rail_hidden { "icons/panel-left-open.svg" } else { "icons/panel-left-close.svg" }, 16., t.text_muted))
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_rail(cx))),
+                    )
                     .child(
                         div()
                             .id("brand")
@@ -2433,7 +2504,15 @@ impl Chomp {
             Screen::Browser if self.search_focus.is_focused(window) => vec![(tr("Results"), "⏎"), (tr("Clear"), "Esc")],
             Screen::Browser => self.selection_prompts(),
             Screen::World if self.world.as_ref().is_some_and(|w| w.cartographic) => vec![(tr("Map"), "M"), (tr("Back"), "Esc")],
-            Screen::World => vec![(tr("Fullscreen"), "F"), (tr("Map"), "M"), (tr("Back"), "Esc")],
+            Screen::World => vec![
+                (tr("Scene"), "T"),
+                (tr("Frame"), "F"),
+                (tr("Isolate"), "I"),
+                (tr("Visual"), "O"),
+                (tr("Map"), "M"),
+                (tr("Fullscreen"), "F11"),
+                (tr("Back"), "Esc"),
+            ],
             _ => vec![(tr("Back"), "Esc")],
         };
         // Narrow: keys only, the labels come back when there is room.
@@ -2922,9 +3001,24 @@ impl Chomp {
                     .items_center()
                     .px(px(14.))
                     .py(px(12.))
+                    .gap(px(8.))
                     .child(ui::section(t, "Archives"))
                     .child(ui::spacer())
-                    .child(ui::mono(t, group(total)).text_color(t.text_faint)),
+                    .child(ui::mono(t, group(total)).text_color(t.text_faint))
+                    .child(
+                        div()
+                            .id("tree-hide")
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .justify_center()
+                            .size(px(24.))
+                            .rounded(px(2.))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(t.bg_raised))
+                            .child(ui::icon("icons/panel-left-close.svg", 14., t.text_muted))
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_tree(cx))),
+                    ),
             )
             .child(
                 div()
@@ -2993,6 +3087,20 @@ impl Chomp {
                     .px(px(16.))
                     .border_b_1()
                     .border_color(t.border)
+                    .children(self.tree_hidden.then(|| {
+                        div()
+                            .id("tree-show")
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .justify_center()
+                            .size(px(28.))
+                            .rounded(px(2.))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(t.bg_raised))
+                            .child(ui::icon("icons/panel-left-open.svg", 16., t.text_muted))
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_tree(cx)))
+                    }))
                     .child(self.history_buttons(t, cx))
                     .child(self.breadcrumb(t, cx))
                     .child(

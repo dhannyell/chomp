@@ -158,6 +158,18 @@ pub(super) struct WorldCatalog {
     pub mesh_cache: std::sync::Mutex<DecodedMeshCache>,
     navigation: Vec<usize>,
     pub destinations: Vec<Destination>,
+    /// What the World leaves out of the tiles it reads; see [`WorldFilter`].
+    pub filter: std::sync::RwLock<WorldFilter>,
+}
+
+/// What the layers and the scene tree hide. A tile read leaves these out, so a
+/// change shows once the tiles are read again.
+#[derive(Clone, Default, PartialEq, Eq, Debug)]
+pub(super) struct WorldFilter {
+    /// Placements read from these map files.
+    pub files: HashSet<u32>,
+    pub terrain: bool,
+    pub objects: bool,
 }
 
 pub(super) fn terrain_path(path: &str) -> bool {
@@ -408,6 +420,7 @@ impl WorldCatalog {
             mesh_cache: std::sync::Mutex::new(DecodedMeshCache::new()),
             navigation,
             textures: Arc::new(lib.ttdb.unopened()),
+            filter: Default::default(),
         }
     }
 
@@ -1336,6 +1349,7 @@ fn travel_resolves_inside_and_nearby_cells_and_rejects_unknown_points() {
         interiors: Vec::new(),
         mesh_cache: std::sync::Mutex::new(DecodedMeshCache::new()),
         destinations: Vec::new(),
+        filter: Default::default(),
     };
     assert_eq!(
         catalog.travel_point(Vec2::new(125., 250.)),

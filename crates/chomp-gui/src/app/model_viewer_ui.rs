@@ -183,6 +183,12 @@ impl Chomp {
 
     /// The model's stage and the controls under it.
     pub(super) fn model_view(&self, t: &Theme, m: &ModelView, cx: &mut Context<Self>) -> AnyElement {
+        self.model_view_in(t, m, false, cx)
+    }
+
+    /// `compact`: the picture and the detail levels only, for a narrow dock
+    /// that is only reading.
+    pub(super) fn model_view_in(&self, t: &Theme, m: &ModelView, compact: bool, cx: &mut Context<Self>) -> AnyElement {
         let frame = || div().flex_1().min_h(px(160.)).rounded(px(2.)).bg(t.bg_raised).overflow_hidden();
         let note = |text: SharedString, color| frame().p(px(12.)).child(div().text_color(color).text_size(px(12.)).child(text)).into_any_element();
         let (verts, tris, parts) = match &m.info {
@@ -241,7 +247,8 @@ impl Chomp {
 
         // Top left: the render modes, and what the mode shows.
         let on_mode = mode_of(shading);
-        let modes = ui::seg(t).children(MODES.iter().enumerate().map(|(i, &(label, s))| {
+        // A narrow dock keeps the modes that fit: shaded, wireframe and UV.
+        let modes = ui::seg(t).children(MODES.iter().enumerate().filter(|&(i, _)| !compact || matches!(i, 0 | 1 | 4)).map(|(i, &(label, s))| {
             let enabled = match s {
                 Shading::VertexColor => m.viewer.has_colors,
                 Shading::Uv => m.viewer.has_uvs,
@@ -351,8 +358,8 @@ impl Chomp {
             .bg(t.bg_app)
             .overflow_hidden()
             .child(picture)
-            .child(div().absolute().top(px(8.)).left(px(8.)).right(px(8.)).flex().flex_wrap().items_start().gap(px(6.)).child(top_left).child(top_right))
-            .child(div().absolute().bottom(px(8.)).left(px(8.)).right(px(8.)).flex().items_center().justify_between().gap(px(8.)).child(hint).child(stats))
+            .child(div().absolute().top(px(8.)).left(px(8.)).right(px(8.)).flex().flex_wrap().items_start().gap(px(6.)).child(top_left).children((!compact).then_some(top_right)))
+            .child(div().absolute().bottom(px(8.)).left(px(8.)).right(px(8.)).flex().items_center().justify_between().gap(px(8.)).children((!compact).then_some(hint)).child(stats.ml_auto()))
             .on_mouse_down(gpui::MouseButton::Left, cx.listener(grab))
             .on_mouse_down(gpui::MouseButton::Right, cx.listener(grab))
             .on_mouse_up(gpui::MouseButton::Left, cx.listener(release))
@@ -407,6 +414,9 @@ impl Chomp {
         options = options.children(inline);
         let has_options = m.viewer.levels.len() > 1 || m.bvh.is_some();
 
+        if compact {
+            return div().flex_1().flex().flex_col().gap(px(8.)).min_h(px(200.)).child(stage).children(has_options.then_some(options)).into_any_element();
+        }
         div()
             .flex_1()
             .flex()
