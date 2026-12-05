@@ -48,6 +48,21 @@ pub fn set_extract_dir(dir: &std::path::Path) -> std::io::Result<()> {
     set("extract_dir", &dir.display().to_string())
 }
 
+/// The favorite entries, one `archive path<TAB>name` per line, in a file of
+/// their own beside the settings (a list can run to thousands).
+pub fn favorites() -> Vec<String> {
+    let Some(f) = file().map(|f| f.with_file_name("favorites.txt")) else { return Vec::new() };
+    std::fs::read_to_string(f).map(|t| t.lines().filter(|l| l.contains('\t')).map(str::to_string).collect()).unwrap_or_default()
+}
+
+pub fn set_favorites(keys: &[String]) -> std::io::Result<()> {
+    let Some(f) = file().map(|f| f.with_file_name("favorites.txt")) else { return Ok(()) };
+    if let Some(d) = f.parent() {
+        std::fs::create_dir_all(d)?;
+    }
+    std::fs::write(f, keys.iter().map(|k| format!("{k}\n")).collect::<String>())
+}
+
 /// Whether Extract asks where to save each file (the default).
 pub fn extract_asks() -> bool {
     get("extract_mode").is_none_or(|m| m != "folder")

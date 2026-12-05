@@ -62,7 +62,7 @@ impl Chomp {
         });
     }
 
-    fn say_audio_saved(&mut self, r: Result<u64, String>, dest: &std::path::Path, cx: &mut Context<Self>) {
+    pub(super) fn say_audio_saved(&mut self, r: Result<u64, String>, dest: &std::path::Path, cx: &mut Context<Self>) {
         let msg = match r {
             Ok(n) => trf("Audio saved · {} · {}", &[&human_size(n), &dest.display()]),
             Err(e) => trf("Audio export failed: {}", &[&e]),

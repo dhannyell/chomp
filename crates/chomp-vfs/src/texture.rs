@@ -442,8 +442,15 @@ pub fn picture_hdr(pixels: &[u8], t: &Texture, layout: &Layout) -> Result<Vec<f3
     Ok(out)
 }
 
-/// Mip 0 as RGBA (8 bits a channel), `width` × `height`.
+/// Mip 0 as RGBA (8 bits a channel), `width` × `height`. A two-channel
+/// normal map (BC5) comes with its blue rebuilt.
 pub fn picture(pixels: &[u8], t: &Texture, c: Codec, layout: &Layout) -> Result<Vec<u8>, String> {
+    picture_with(pixels, t, c, layout, true)
+}
+
+/// [`picture`], choosing whether a two-channel normal map (BC5) gets its
+/// blue rebuilt (`blue`) or keeps it empty, as stored.
+pub fn picture_with(pixels: &[u8], t: &Texture, c: Codec, layout: &Layout, blue: bool) -> Result<Vec<u8>, String> {
     let (w, h) = (t.width as usize, t.height as usize);
     let mut out = vec![0u8; w * h * 4];
     let eb = layout.element_bytes as usize;
@@ -491,7 +498,7 @@ pub fn picture(pixels: &[u8], t: &Texture, c: Codec, layout: &Layout) -> Result<
                     for i in 0..16 {
                         // Normal maps: blue from the other two.
                         let (r, g) = (two[i * 2], two[i * 2 + 1]);
-                        block[i * 4..i * 4 + 4].copy_from_slice(&[r, g, normal_blue(r, g), 255]);
+                        block[i * 4..i * 4 + 4].copy_from_slice(&[r, g, if blue { normal_blue(r, g) } else { 0 }, 255]);
                     }
                 }
                 Codec::Bc6 => {
@@ -616,6 +623,21 @@ mod tests {
 
     fn tex(w: u32, h: u32, mips: u32, swizzle: u32) -> Texture {
         Texture { hash: None, width: w, height: h, depth: 1, shape: Shape::Flat, mips, format: 77, swizzle, data: 0 }
+    }
+
+    #[test]
+    fn two_channel_normals_rebuild_their_blue_only_when_asked() {
+        // One BC5 block of zeros: red and green 0, a flat corner of the map.
+        let t = Texture { hash: None, width: 4, height: 4, depth: 1, shape: Shape::Flat, mips: 1, format: 83, swizzle: 0, data: 0 };
+        let c = Codec::of(83).unwrap();
+        let layout = Layout::linear(&t, c);
+        let px = [0u8; 16];
+        let rebuilt = picture(&px, &t, c, &layout).unwrap();
+        let bare = picture_with(&px, &t, c, &layout, false).unwrap();
+        assert_eq!(rebuilt[2], normal_blue(0, 0));
+        assert_eq!(bare[2], 0);
+        // Red, green and alpha do not depend on it.
+        assert_eq!((rebuilt[0], rebuilt[1], rebuilt[3]), (bare[0], bare[1], bare[3]));
     }
 
     #[test]

@@ -315,7 +315,7 @@ impl Library {
 
 /// Whether an entry shows as its hash: the index names those with the hash in
 /// lowercase hex, or "#row" when it has none.
-fn is_hash_name(a: &Asset) -> bool {
+pub fn is_hash_name(a: &Asset) -> bool {
     let hex = |s: &str, n: usize| s.len() == n && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
     match (a.hash, a.hash64) {
         (Some(_), _) => hex(&a.name, 8),

@@ -295,6 +295,44 @@ pub enum Shading {
     Materials,
     /// One color.
     Clay,
+    /// Triangle edges over a dark, hidden-line fill.
+    Wireframe,
+    /// The surface normal as RGB (X, Y, Z in world space).
+    Normals,
+    /// The raw vertex colour, without textures or lighting.
+    VertexColor,
+    /// Texture coordinates as red and green over a checker.
+    Uv,
+}
+
+impl Shading {
+    /// The mode the mesh shader draws instead of lighting: 0 for none.
+    fn debug_code(self) -> f32 {
+        match self {
+            Shading::Textured | Shading::Materials | Shading::Clay => 0.,
+            Shading::Normals => 1.,
+            Shading::VertexColor => 2.,
+            Shading::Uv => 3.,
+            Shading::Wireframe => 4.,
+        }
+    }
+}
+
+/// Each triangle edge once, as pairs of points, for drawing a wireframe.
+pub fn wire_edges(positions: &[[f32; 3]], indices: &[u32]) -> Vec<[f32; 3]> {
+    let mut seen = std::collections::HashSet::with_capacity(indices.len());
+    let mut out = Vec::with_capacity(indices.len() * 2);
+    for tri in indices.chunks_exact(3) {
+        for k in 0..3 {
+            let (a, b) = (tri[k], tri[(k + 1) % 3]);
+            let (Some(pa), Some(pb)) = (positions.get(a as usize), positions.get(b as usize)) else { continue };
+            if a != b && seen.insert((a.min(b), a.max(b))) {
+                out.push(*pa);
+                out.push(*pb);
+            }
+        }
+    }
+    out
 }
 
 impl Model {
@@ -739,6 +777,8 @@ fn run(rx: Receiver<Cmd>, shared: Arc<Mutex<Shared>>, target: Option<Box<dyn Sur
     let mut drawn_surface_size: Option<(u32, u32)> = None;
     let mut lines: Arc<Vec<[f32; 3]>> = Default::default();
     let mut new_lines = false;
+    // The model whose edges the GPU holds, and whether they follow a pose.
+    let mut wired: Option<u64> = None;
     let mut surface_retry = false;
     loop {
         if target.as_ref().is_some_and(|t| t.is_closed()) {
@@ -779,6 +819,10 @@ fn run(rx: Receiver<Cmd>, shared: Arc<Mutex<Shared>>, target: Option<Box<dyn Sur
                     pending_textures.clear();
                     lines = Default::default();
                     new_lines = true;
+                    wired = None;
+                    if let Some(g) = gpu.as_mut() {
+                        g.wire = None;
+                    }
                 }
                 Cmd::Lines(id, points) => {
                     if model.as_ref().is_some_and(|(shown, _)| *shown == id) {
@@ -937,8 +981,22 @@ fn run(rx: Receiver<Cmd>, shared: Arc<Mutex<Shared>>, target: Option<Box<dyn Sur
         if std::mem::take(&mut new_lines) {
             g.set_lines(&lines);
         }
-        if let (Scene::Model(m), Some(pose)) = (scene, pending_pose.take()) {
+        if let (Scene::Model(m), Some(pose)) = (&*scene, pending_pose.take()) {
             g.update_pose(m, &pose);
+            if wired == Some(*id) {
+                g.set_wire(&wire_edges(&pose.positions, &m.indices));
+            }
+        }
+        match (&*scene, v.shading == Shading::Wireframe) {
+            (Scene::Model(m), true) if wired != Some(*id) => {
+                g.set_wire(&wire_edges(&m.positions, &m.indices));
+                wired = Some(*id);
+            }
+            (_, false) if wired.is_some() => {
+                g.wire = None;
+                wired = None;
+            }
+            _ => {}
         }
         for ((tile, material), image) in std::mem::take(&mut pending_textures) {
             g.world_texture(tile, material, image.as_deref());
@@ -1040,6 +1098,8 @@ struct Uniforms {
     /// Reflection colour multiplier, surface fog opacity multiplier and
     /// offset, and 1 when the timecycle gives them.
     water_surface: [f32; 4],
+    /// The debug view code (see [`Shading`]) in X.
+    debug: [f32; 4],
 }
 
 #[repr(C)]
@@ -1082,6 +1142,7 @@ struct U {
     filmic_b: vec4<f32>,
     water_phase: vec4<f32>,
     water_surface: vec4<f32>,
+    debug: vec4<f32>,
 };
 @group(0) @binding(0) var<uniform> u: U;
 @group(1) @binding(0) var<uniform> tint: vec4<f32>;
@@ -1423,6 +1484,23 @@ fn shaded(i: VOut, front: bool, cutout_cutoff: f32) -> vec4<f32> {
     let geom_n = normalize(i.n);
     // Geometry seen from behind (single-sided planes) is lit as its front.
     let face_n = select(-geom_n, geom_n, front);
+    if (u.debug.x > 0.5) {
+        // A debug view: the value itself, as the picture should show it.
+        var shown = vec3<f32>(0.0);
+        if (u.debug.x < 1.5) {
+            shown = face_n * 0.5 + 0.5;
+        } else if (u.debug.x < 2.5) {
+            return vec4<f32>(i.tint, 1.0);
+        } else if (u.debug.x < 3.5) {
+            let cell = vec2<i32>(floor(i.uv * 8.0));
+            let shade = select(0.62, 1.0, ((cell.x + cell.y) & 1) == 0);
+            shown = vec3<f32>(fract(i.uv), 0.30) * shade;
+        } else {
+            // The fill that hides the edges behind it.
+            shown = vec3<f32>(0.075, 0.082, 0.10) + 0.05 * max(dot(face_n, normalize(vec3<f32>(0.3, 0.5, 0.8))), 0.0);
+        }
+        return vec4<f32>(srgb_to_linear(shown), 1.0);
+    }
     var n = face_n;
     let px = dpdx(i.world);
     let py = dpdy(i.world);
@@ -2361,6 +2439,12 @@ struct U { mvp: mat4x4<f32>, light: vec4<f32>, eye: vec4<f32> };
 @group(0) @binding(0) var<uniform> u: U;
 @vertex fn vs(@location(0) p: vec3<f32>) -> @builtin(position) vec4<f32> { return u.mvp * vec4<f32>(p, 1.0); }
 @fragment fn fs() -> @location(0) vec4<f32> { return vec4<f32>(0.99, 0.53, 0.05, 1.0); }
+// Edges lie on the surface they outline: pulled toward the eye.
+@vertex fn vs_wire(@location(0) p: vec3<f32>) -> @builtin(position) vec4<f32> {
+    let c = u.mvp * vec4<f32>(p, 1.0);
+    return vec4<f32>(c.xy, c.z - 0.0006 * c.w, c.w);
+}
+@fragment fn fs_wire() -> @location(0) vec4<f32> { return vec4<f32>(0.18, 0.62, 0.55, 1.0); }
 "#;
 
 const COLOR: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8UnormSrgb;
@@ -2519,6 +2603,7 @@ struct SampledPipelines {
     translucent_pipeline: wgpu::RenderPipeline,
     coverage_pipeline: wgpu::RenderPipeline,
     line_pipeline: wgpu::RenderPipeline,
+    wire_pipeline: wgpu::RenderPipeline,
     sky_pipeline: wgpu::RenderPipeline,
     bloom_extract_pipeline: wgpu::RenderPipeline,
     bloom_blur_pipeline: wgpu::RenderPipeline,
@@ -2584,6 +2669,8 @@ struct Gpu {
     sun_cached_clip: [Option<Mat4>; 3],
     sun_cached_shadows: u8,
     lines: Option<(wgpu::Buffer, u32)>,
+    /// The shown model's edges, in wireframe.
+    wire: Option<(wgpu::Buffer, u32)>,
     uniform: wgpu::Buffer,
     globals: wgpu::BindGroup,
     horizon_uniform: wgpu::Buffer,
@@ -3703,16 +3790,16 @@ impl Gpu {
             let ground_decal_pipeline = make_pipeline(Some(WorldSurface::GroundDecal), false, false);
             let translucent_pipeline = make_pipeline(Some(WorldSurface::Translucent), false, false);
             let coverage_pipeline = make_pipeline(Some(WorldSurface::Coverage), false, false);
-            let line_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            let make_lines = |vertex: &str, fragment: &str| device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("lines"),
                 layout: Some(&line_layout),
                 vertex: wgpu::VertexState {
                     module: &line_shader,
-                    entry_point: Some("vs"),
+                    entry_point: Some(vertex),
                     compilation_options: Default::default(),
                     buffers: &[Some(wgpu::VertexBufferLayout { array_stride: 12, step_mode: wgpu::VertexStepMode::Vertex, attributes: &wgpu::vertex_attr_array![0 => Float32x3] })],
                 },
-                fragment: Some(wgpu::FragmentState { module: &line_shader, entry_point: Some("fs"), compilation_options: Default::default(), targets: &[Some(HDR_COLOR.into())] }),
+                fragment: Some(wgpu::FragmentState { module: &line_shader, entry_point: Some(fragment), compilation_options: Default::default(), targets: &[Some(HDR_COLOR.into())] }),
                 primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::LineList, ..Default::default() },
                 depth_stencil: Some(wgpu::DepthStencilState {
                     format: DEPTH,
@@ -3725,6 +3812,8 @@ impl Gpu {
                 multiview_mask: None,
                 cache: None,
             });
+            let line_pipeline = make_lines("vs", "fs");
+            let wire_pipeline = make_lines("vs_wire", "fs_wire");
             let sky_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("daylight sky"),
                 layout: Some(&line_layout),
@@ -3822,7 +3911,7 @@ impl Gpu {
             SampledPipelines {
                 pipeline, solid_pipeline, horizon_solid_pipeline, terrain_pipeline, cutout_pipeline, cable_pipeline,
                 overlay_pipeline, ground_decal_pipeline, translucent_pipeline, coverage_pipeline,
-                line_pipeline, sky_pipeline,
+                line_pipeline, wire_pipeline, sky_pipeline,
                 bloom_extract_pipeline, bloom_blur_pipeline, post_pipeline, post_layout,
             }
         };
@@ -4005,7 +4094,7 @@ impl Gpu {
             device, queue, owns_device, timer, msaa_4x, msaa_1x, post_sampler,
             taa_resolve_layout, taa_present_layout, taa_resolve_pipeline, taa_present_pipeline,
             sun_pipeline, sun_cutout_pipeline, sun_depth_layers, sun_map, sun_uniforms, sun_globals,
-            sun_cached_clip: [None; 3], sun_cached_shadows: 2, lines: None,
+            sun_cached_clip: [None; 3], sun_cached_shadows: 2, lines: None, wire: None,
             uniform, globals, horizon_uniform, horizon_globals, uploader,
             target_gen: 0, target: None, taa: None,
             taa_prev_vp: None, taa_prev_eye: None, taa_prev_key: None,
@@ -4046,15 +4135,23 @@ impl Gpu {
         }
     }
 
-    fn set_lines(&mut self, points: &[[f32; 3]]) {
+    fn line_buffer(&self, points: &[[f32; 3]]) -> Option<(wgpu::Buffer, u32)> {
         use wgpu::util::DeviceExt;
         // As many as one buffer holds, in whole segments.
         let most = (self.device.limits().max_buffer_size / 12).min(u32::MAX as u64) as usize;
         let n = points.len().min(most) & !1;
-        self.lines = (n > 0).then(|| {
+        (n > 0).then(|| {
             let buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("lines"), contents: bytemuck::cast_slice(&points[..n]), usage: wgpu::BufferUsages::VERTEX });
             (buf, n as u32)
-        });
+        })
+    }
+
+    fn set_lines(&mut self, points: &[[f32; 3]]) {
+        self.lines = self.line_buffer(points);
+    }
+
+    fn set_wire(&mut self, points: &[[f32; 3]]) {
+        self.wire = self.line_buffer(points);
     }
 
     fn update_pose(&mut self, model: &Model, pose: &skin::Deformed) {
@@ -4281,7 +4378,7 @@ impl Gpu {
                 (Shading::Textured, Some(t)) => t,
                 (Shading::Materials, _) => &part.tint,
                 (Shading::Textured, None) if part.material >= WORLD_BUILDING_MATERIAL => &part.tint,
-                (Shading::Textured | Shading::Clay, _) => &mesh.plain,
+                (_, _) => &mesh.plain,
             };
             let look_ptr: *const wgpu::BindGroup = look;
             if look_ptr != current_look {
@@ -4542,6 +4639,7 @@ impl Gpu {
             water_surface: lighting.map_or([0.5, 1., 0., 0.], |l| {
                 [l.water.reflection, l.water.fog_opacity[0], l.water.fog_opacity[1], 1.]
             }),
+            debug: [v.shading.debug_code(), 0., 0., 0.],
         };
         self.queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&u));
         let mut hu = u;
@@ -4638,6 +4736,12 @@ impl Gpu {
             }
             if using_horizon_globals {
                 pass.set_bind_group(0, &self.globals, &[]);
+            }
+            if let Some((points, n)) = self.wire.as_ref().filter(|_| v.shading == Shading::Wireframe) {
+                pass.set_pipeline(&p.wire_pipeline);
+                pass.set_bind_group(0, &self.globals, &[]);
+                pass.set_vertex_buffer(0, points.slice(..));
+                pass.draw(0..*n, 0..1);
             }
             if let Some((points, n)) = self.lines.as_ref() {
                 pass.set_pipeline(&p.line_pipeline);
@@ -5212,6 +5316,16 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn wire_edges_keep_each_shared_edge_once() {
+        let positions = [[0., 0., 0.], [1., 0., 0.], [1., 1., 0.], [0., 1., 0.]];
+        // Two triangles sharing the edge 0-2: five edges, ten points.
+        let edges = wire_edges(&positions, &[0, 1, 2, 0, 2, 3]);
+        assert_eq!(edges.len(), 10);
+        // An index past the vertices is skipped, not drawn.
+        assert_eq!(wire_edges(&positions, &[0, 1, 9]).len(), 2);
+    }
 
     #[test]
     fn camera_frames_the_model() {

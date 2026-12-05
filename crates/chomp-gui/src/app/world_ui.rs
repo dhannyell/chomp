@@ -4021,6 +4021,16 @@ pub(super) struct WorldView {
 }
 
 impl Chomp {
+    /// Opens the world with the camera at `at`, a placement's position.
+    pub(super) fn open_world_at(&mut self, at: [f32; 3], cx: &mut Context<Self>) {
+        self.screen = Screen::World;
+        if !self.assets_ready() {
+            cx.notify();
+            return;
+        }
+        self.start_world(None, Some(WorldTravel { center: Vec3::from(at), camera: None }), cx);
+    }
+
     pub(super) fn open_world(&mut self, asset: Option<u32>, cx: &mut Context<Self>) {
         self.screen = Screen::World;
         if !self.assets_ready() {
@@ -7095,6 +7105,7 @@ impl Chomp {
             .child(ui::button(t, "world-selection-open", tr("Open in search"), Variant::Secondary)
                 .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                     this.screen = Screen::Browser;
+                    this.came_from_world = true;
                     this.reveal(id, cx);
                     window.focus(&this.list_focus, cx);
                 })))

@@ -26,6 +26,7 @@ pub mod pso;
 pub mod recipe_tints;
 pub mod rbf;
 pub mod world_map;
+pub mod worldpos;
 pub mod refs;
 pub mod repack;
 pub mod subtitles;
