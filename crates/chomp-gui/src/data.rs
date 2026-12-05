@@ -119,6 +119,8 @@ pub struct Library {
     /// when a character is first exported.
     /// The clothing palettes, found when a character is first shown.
     palettes: std::sync::OnceLock<Option<chomp_vfs::palettes::Palettes>>,
+    /// The vehicles' colours, found when a vehicle is first shown.
+    recipe_tints: std::sync::OnceLock<Option<chomp_vfs::recipe_tints::RecipeTints>>,
     pub rigs: std::sync::OnceLock<Vec<(u32, std::collections::HashSet<u32>)>>,
     pub captures: usize,
     pub index_ms: f64,
@@ -148,6 +150,21 @@ impl Library {
                 psos.into_iter().find_map(|a| {
                     let raw = chomp_vfs::read_stored(&self.file_path(a), a.offset, a.stored).ok()?;
                     chomp_vfs::palettes::Palettes::parse(&chomp_vfs::decode(&raw, a.size).ok()?)
+                })
+            })
+            .as_ref()
+    }
+
+    /// The vehicles' colours: the XML document that is theirs. It is among
+    /// the biggest, so the biggest are looked at first.
+    pub fn recipe_tints(&self) -> Option<&chomp_vfs::recipe_tints::RecipeTints> {
+        self.recipe_tints
+            .get_or_init(|| {
+                let mut docs: Vec<&Asset> = self.assets.iter().filter(|a| a.kind == AssetKind::Data && a.format.contains("XML")).collect();
+                docs.sort_by_key(|a| std::cmp::Reverse(a.size));
+                docs.into_iter().find_map(|a| {
+                    let raw = chomp_vfs::read_stored(&self.file_path(a), a.offset, a.stored).ok()?;
+                    chomp_vfs::recipe_tints::RecipeTints::parse(&chomp_vfs::decode(&raw, a.size).ok()?)
                 })
             })
             .as_ref()
@@ -272,7 +289,7 @@ impl Library {
         let mut slots: Vec<Option<Family>> = families.into_iter().map(Some).collect();
         let families = order.iter().map(|&f| slots[f].take().unwrap()).collect();
         let ttdb = chomp_vfs::ttdb::Database::new(&install.root);
-        Self { install, assets, tree, bvh, characters, vehicles, grooms, assemblies, first_assembly, palettes: Default::default(), rigs: Default::default(), subtitle_files, text_tables, movie_subtitles: Default::default(), captures: ix.captures, index_ms: ix.millis, indexed, families, archive_search, format_search, ttdb, mod_pictures: Default::default() }
+        Self { install, assets, tree, bvh, characters, vehicles, grooms, assemblies, first_assembly, palettes: Default::default(), recipe_tints: Default::default(), rigs: Default::default(), subtitle_files, text_tables, movie_subtitles: Default::default(), captures: ix.captures, index_ms: ix.millis, indexed, families, archive_search, format_search, ttdb, mod_pictures: Default::default() }
     }
 }
 

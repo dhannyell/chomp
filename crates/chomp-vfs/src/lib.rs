@@ -5,6 +5,7 @@
 //! Signed archive indexes can be supplied as captures or decrypted using
 //! cipher material read from the user's local executable.
 pub mod animation;
+pub mod animscene;
 pub mod assembly;
 pub mod awc;
 pub mod bvh;
@@ -21,6 +22,7 @@ pub mod ttdb;
 pub mod palettes;
 pub mod pamh;
 pub mod pso;
+pub mod recipe_tints;
 pub mod rbf;
 pub mod world_map;
 pub mod refs;
@@ -29,6 +31,7 @@ pub mod subtitles;
 pub mod rpf9;
 pub mod skin;
 pub mod textindex;
+pub mod timecycle;
 pub mod vehicles;
 pub mod texture;
 mod toc_cipher;

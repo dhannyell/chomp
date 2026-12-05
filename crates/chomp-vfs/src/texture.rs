@@ -417,6 +417,31 @@ pub fn detile_mip_chain(
     Ok(chain)
 }
 
+/// Mip 0 of a BC6H texture as linear RGB floats, `width` × `height`.
+pub fn picture_hdr(pixels: &[u8], t: &Texture, layout: &Layout) -> Result<Vec<f32>, String> {
+    let (w, h) = (t.width as usize, t.height as usize);
+    let mut out = vec![0f32; w * h * 3];
+    let mut half = [0u16; 4 * 4 * 3];
+    for by in 0..layout.rows {
+        for bx in 0..layout.cols {
+            let a = layout.address(bx, by);
+            let e = pixels.get(a..a + 16).ok_or_else(|| "truncated pixel data".to_string())?;
+            bcdec_rs::bc6h_half(e, &mut half, 12, t.format == 96);
+            for py in 0..4 {
+                for px in 0..4 {
+                    let (x, y) = (bx as usize * 4 + px, by as usize * 4 + py);
+                    if x < w && y < h {
+                        for ch in 0..3 {
+                            out[(y * w + x) * 3 + ch] = f16_to_f32(half[(py * 4 + px) * 3 + ch]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// Mip 0 as RGBA (8 bits a channel), `width` × `height`.
 pub fn picture(pixels: &[u8], t: &Texture, c: Codec, layout: &Layout) -> Result<Vec<u8>, String> {
     let (w, h) = (t.width as usize, t.height as usize);

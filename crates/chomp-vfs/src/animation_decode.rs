@@ -345,6 +345,7 @@ mod tests {
     }
     fn animation() -> Animation {
         Animation {
+            key: 0,
             name: "test".into(),
             frames: 2,
             duration: 1.,

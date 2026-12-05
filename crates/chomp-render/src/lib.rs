@@ -8,6 +8,7 @@
 //! the latest request when several arrive meanwhile, and leaves the newest
 //! picture for the UI to take. The UI thread never waits on the GPU.
 
+pub mod atmosphere;
 pub mod skin;
 
 pub use wgpu;
@@ -34,6 +35,123 @@ pub struct Model {
     /// Each material's color texture, by material number, when known.
     pub textures: Vec<Option<Arc<Image>>>,
     pub normal_maps: Vec<Option<Arc<Image>>>,
+    /// Each material's `speculartex` (R metalness, G roughness), by material number.
+    pub pbr_maps: Vec<Option<Arc<Image>>>,
+    /// Each material's detail settings, by material number.
+    pub details: Vec<Option<MaterialDetail>>,
+}
+
+/// How a material layers the shared detail atlas (see [`set_detail_atlas`])
+/// over its surface, with its mask (R intensity, G atlas level, A vertex
+/// colour weight). Mirrors the standard shader family's parameters.
+#[derive(Clone, Default)]
+pub struct MaterialDetail {
+    pub bumpiness: f32,
+    pub normal_scale: f32,
+    /// (24, 24) turns detail off.
+    pub tiling: [f32; 2],
+    /// Negative takes the value from the mask.
+    pub intensity: f32,
+    pub index: f32,
+    /// Degrees.
+    pub rotation: f32,
+    pub albedo: f32,
+    pub roughness: [f32; 2],
+    pub vertex_mask: f32,
+    pub vertex_contrast: f32,
+    /// Linear.
+    pub color: [f32; 3],
+    /// Atlas level per mask level: three 2-bit planes.
+    pub levels: [u32; 3],
+    /// Linear RGBA; none reads as (0, 0, 0.5, 1).
+    pub mask: Option<Arc<WorldTexture>>,
+    pub dirt: Option<MaterialDirt>,
+    /// A 4-layer material's height blend.
+    pub layers: Option<LayerBlend>,
+}
+
+/// How a 4-layer material weighs its layers by height: the layers' masks
+/// (G roughness, B height, A tint mask) as array layers 0 to 3, and per
+/// layer the height offset, scale and blend sharpness.
+#[derive(Clone)]
+pub struct LayerBlend {
+    pub masks: Arc<DetailAtlas>,
+    pub height_offset: [f32; 4],
+    pub height_scale: [f32; 4],
+    pub sharpness: [f32; 4],
+}
+
+/// A dirt layer on the second UV set (the world's `lookup_uv` stream).
+#[derive(Clone)]
+pub struct MaterialDirt {
+    /// sRGB colour, alpha the dirt mask.
+    pub texture: Arc<WorldTexture>,
+    pub level: f32,
+    pub contrast: f32,
+    pub threshold: bool,
+    pub uv_scale: [f32; 2],
+    pub uv_offset: [f32; 2],
+    pub roughness: f32,
+    pub metalness: f32,
+    pub overlay: bool,
+    pub blend: f32,
+}
+
+/// The game's shared detail atlas: linear RGBA8 layers with their mips,
+/// `mips[level]` holding every layer of that level one after another.
+pub struct DetailAtlas {
+    pub width: u32,
+    pub height: u32,
+    pub layers: u32,
+    pub mips: Vec<Vec<u8>>,
+}
+
+static DETAIL_ATLAS: Mutex<Option<Arc<DetailAtlas>>> = Mutex::new(None);
+
+/// Sets the detail atlas every viewer samples; materials built afterwards
+/// use it.
+pub fn set_detail_atlas(atlas: Arc<DetailAtlas>) {
+    *DETAIL_ATLAS.lock().unwrap() = Some(atlas);
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable, Default, PartialEq)]
+struct DetailU {
+    a: [f32; 4],
+    b: [f32; 4],
+    c: [f32; 4],
+    d: [f32; 4],
+    levels: [u32; 4],
+    /// Dirt: level, contrast, threshold, blend; UV scale and offset;
+    /// roughness, metalness, overlay, 1 when present.
+    e: [f32; 4],
+    f: [f32; 4],
+    g: [f32; 4],
+    /// Layer blend: height offsets, scales, exponents; 1 when present.
+    h: [f32; 4],
+    i: [f32; 4],
+    j: [f32; 4],
+    k: [f32; 4],
+}
+
+impl DetailU {
+    fn of(m: &MaterialDetail) -> Self {
+        Self {
+            a: [m.normal_scale, m.tiling[0], m.tiling[1], m.intensity],
+            b: [m.index, m.rotation, m.albedo, 1.0],
+            c: [m.roughness[0], m.roughness[1], m.vertex_mask, m.vertex_contrast],
+            d: [m.color[0], m.color[1], m.color[2], m.bumpiness],
+            levels: [m.levels[0], m.levels[1], m.levels[2], 0],
+            e: m.dirt.as_ref().map_or([0.; 4], |d| [d.level, d.contrast, f32::from(u8::from(d.threshold)), d.blend]),
+            f: m.dirt.as_ref().map_or([0.; 4], |d| [d.uv_scale[0], d.uv_scale[1], d.uv_offset[0], d.uv_offset[1]]),
+            g: m.dirt.as_ref().map_or([0.; 4], |d| [d.roughness, d.metalness, f32::from(u8::from(d.overlay)), 1.0]),
+            h: m.layers.as_ref().map_or([0.; 4], |l| l.height_offset),
+            i: m.layers.as_ref().map_or([1.; 4], |l| l.height_scale),
+            // The game's exponent: 20 at sharpness 0.2 and below, 1 at 0.77.
+            j: m.layers.as_ref().map_or([1.; 4], |l| l.sharpness.map(|s| 20. - 19. * ((s - 0.2) * 1.7544).clamp(0., 1.))),
+            k: [f32::from(u8::from(m.layers.is_some())), 0., 0., 0.],
+        }
+    }
 }
 
 #[repr(C)]
@@ -151,6 +269,7 @@ pub struct WorldUpload {
     pub textures: Vec<Option<Arc<WorldTexture>>>,
     pub normal_maps: Vec<Option<Arc<WorldTexture>>>,
     pub pbr_maps: Vec<Option<Arc<WorldTexture>>>,
+    pub details: Vec<Option<MaterialDetail>>,
     pub instances: WorldInstances,
     /// Extra textures for layered materials: three color layers, then the lookup.
     pub terrain_layers: std::collections::HashMap<u16, [Arc<WorldTexture>; 4]>,
@@ -239,9 +358,158 @@ pub struct View {
     pub local_light_colors: [[f32; 4]; 4],
     /// World-space eye for free flight. None uses the orbit camera.
     pub fly_eye: Option<[f32; 3]>,
+    /// Vertical field of view in radians; 0 is the usual 40°.
+    pub fov: f32,
+    /// A model seen from this place, facing along -(yaw, pitch) like free
+    /// flight but with the model views' depth: a cutscene's camera. Ignored
+    /// in free flight.
+    pub look_from: Option<[f32; 3]>,
     /// 5x5 occupancy mask of loaded world tiles `[center_tx, center_ty, tile_side, mask_bits]`
     /// used to discard overlapping low-detail horizon fragments.
     pub horizon_tile_mask: [i32; 4],
+    /// Sun, sky and exposure from the game's timecycle for free flight in
+    /// daylight; None keeps the `time_of_day` and `weather` presets.
+    pub lighting: Option<Lighting>,
+    /// The sea where the camera is.
+    pub water_optics: WaterOptics,
+}
+
+/// How sea water dims and colours what is seen through it, per metre.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct WaterOptics {
+    pub extinction: [f32; 3],
+    pub scattering: [f32; 3],
+}
+
+impl Default for WaterOptics {
+    /// Leonida's coastal bays, from the game's water fog atlas.
+    fn default() -> Self {
+        Self { extinction: [0.051, 0.0275, 0.0295], scattering: [0.0029, 0.0040, 0.0035] }
+    }
+}
+
+/// How brightly water glows with the light it scatters back up.
+const WATER_GLOW: f32 = 0.9;
+
+/// The sea at `env_params.y` over the scene behind it: what lies under the
+/// water dimmed over its true distance below the surface and replaced by
+/// the water's own scattered light, then the mirrored sky and sun.
+const WATER_OVER: &str = r#"
+// The game's water phase function: Henyey-Greenstein with the timecycle's
+// asymmetry per channel, summed over three octaves of halving asymmetry
+// and weight (1, 1/2, 1/4) for light scattered more than once.
+fn water_hg(g: vec3<f32>, c: f32) -> vec3<f32> {
+    let gg = g * g;
+    let denom = max(vec3<f32>(1.0) + gg - 2.0 * g * c, vec3<f32>(1e-4));
+    return (vec3<f32>(1.0) - gg) / (12.566371 * denom * sqrt(denom));
+}
+
+fn water_phase(g: vec3<f32>, c: f32) -> vec3<f32> {
+    return water_hg(g, c) + 0.5 * water_hg(g * 0.5, c) + 0.25 * water_hg(g * 0.25, c);
+}
+
+// Light the water scatters up towards the eye per unit albedo, deep water
+// lit by the sun refracted through the surface and by the sky above.
+fn water_inscatter(n: vec3<f32>, v: vec3<f32>, l: vec3<f32>) -> vec3<f32> {
+    let eta = 1.0 / 1.333;
+    let down_v = refract(-v, n, eta);
+    // Sky light from the upper hemisphere: the octave phase integrates to 7/4.
+    var light = u.sky_ambient.rgb * 0.875;
+    if (l.z > 0.0) {
+        let down_l = refract(-l, n, eta);
+        let ndotl = max(dot(n, l), 1e-3);
+        let enter = 1.0 - (0.02 + 0.98 * pow(1.0 - ndotl, 5.0));
+        let mu_v = max(-down_v.z, 1e-3);
+        let mu_l = max(-down_l.z, 1e-3);
+        let phase = water_phase(u.water_phase.rgb, dot(down_l, -down_v));
+        light += u.sun_color.rgb * 3.14159265 * enter * phase / (1.0 + mu_v / mu_l);
+    }
+    return light;
+}
+
+fn water_over(color: vec3<f32>, uv: vec2<f32>, d: f32) -> vec3<f32> {
+    let cam = u.camera_position.xyz;
+    let level = u.env_params.y;
+    if (u.env_params.z < 0.5 || u.eye.w <= 0.5 || cam.z <= level) { return color; }
+    let ray = normalize(reconstruct_world(uv, 0.5) - cam);
+    if (ray.z >= -1e-5) { return color; }
+    let t = (level - cam.z) / ray.z;
+    var scene = 1e7;
+    if (d > 1e-6) { scene = length(reconstruct_world(uv, d) - cam); }
+    if (t >= scene) { return color; }
+    let surface = cam + ray * t;
+    let p = surface.xy;
+    let v = -ray;
+    let fade = 1.0 - smoothstep(140.0, 950.0, t);
+    let wx = (cos(p.x * 0.21 + p.y * 0.08) * 0.045 + cos(p.x * 0.53 - p.y * 0.37) * 0.025) * fade;
+    let wy = (sin(p.y * 0.19 - p.x * 0.09) * 0.045 + sin(p.y * 0.49 + p.x * 0.31) * 0.025) * fade;
+    let n = normalize(vec3<f32>(wx, wy, 1.0));
+    let l = normalize(u.light.xyz);
+    let ndotv = max(dot(n, v), 0.001);
+    let fresnel = 0.02 + 0.98 * pow(1.0 - ndotv, 5.0);
+    let refl = reflect(-v, n);
+    // Shores, buildings and boats hide part of the sky the water would mirror;
+    // the timecycle's water_reflection_color_mult is 0.5.
+    let sky_refl = mix(u.fog_color.rgb * 0.85, u.sky_zenith.rgb * 1.1, smoothstep(0.0, 0.55, max(refl.z, 0.0))) * u.water_surface.x;
+    let spec = pow(max(dot(n, normalize(v + l)), 0.0), 180.0) * 1.35 * max(dot(n, l), 0.0);
+    // As the game's water fog: extinction never below scattering, and the
+    // water's colour their ratio.
+    let extinction = max(max(u.water_extinction.rgb, u.water_scattering.rgb), vec3<f32>(1e-4));
+    let albedo = clamp(u.water_scattering.rgb / extinction, vec3<f32>(0.0), vec3<f32>(1.0));
+    var glow: vec3<f32>;
+    if (u.water_surface.w > 0.5) {
+        glow = albedo * water_inscatter(n, v, l);
+    } else {
+        glow = albedo * (u.sky_zenith.rgb * 0.8 + u.sun_color.rgb * max(l.z, 0.0)) * u.water_scattering.w;
+    }
+    let through = exp(-extinction * (scene - t));
+    var opacity = 1.0 - through;
+    if (u.water_surface.w > 0.5) {
+        opacity = clamp(opacity * u.water_surface.y + u.water_surface.z, vec3<f32>(0.0), vec3<f32>(1.0));
+    }
+    let below = color * (1.0 - opacity) + glow * opacity;
+    let lit = mix(below, sky_refl, fresnel) + u.sun_color.rgb * spec;
+    let far = max(u.sun_color.w, 378.0);
+    let water_dist = length(p - cam.xy);
+    var haze = smoothstep(240.0, far, water_dist);
+    if (far > 1000.0) {
+        let k = 2.35 / max(far - 360.0, 1.0);
+        haze = max(1.0 - exp(-max(water_dist - 360.0, 0.0) * k), smoothstep(far * 0.72, far, water_dist) * 0.92);
+    }
+    return mix(lit, u.fog_color.rgb, clamp(haze, 0.0, 0.94));
+}
+"#;
+
+/// Outdoor light ready for display (exposure applied), linear RGB.
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+pub struct Lighting {
+    /// Towards the sun, or the moon at night (Z up).
+    pub direction: [f32; 3],
+    /// Direct light on a surface facing it.
+    pub direct: [f32; 3],
+    pub zenith: [f32; 3],
+    pub horizon: [f32; 3],
+    /// Mean sky radiance, the diffuse light on an upward surface.
+    pub ambient: [f32; 3],
+    /// The game's filmic tonemap curve (Hable's): A to F, then the white point.
+    pub filmic: [f32; 7],
+    /// How the sea's water lights up and mirrors at this hour.
+    pub water: WaterLight,
+}
+
+/// The timecycle's water: how the light it scatters is spread and how much
+/// of the sky its surface mirrors.
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+pub struct WaterLight {
+    /// Per channel scale of the water fog atlas's extinction and scattering.
+    pub extinction: [f32; 3],
+    pub scattering: [f32; 3],
+    /// Henyey-Greenstein asymmetry of its scattering per channel.
+    pub phase: [f32; 3],
+    /// Multiplier of the mirrored light.
+    pub reflection: f32,
+    /// Multiplier and offset of the opacity of the water over what lies below.
+    pub fog_opacity: [f32; 2],
 }
 
 impl Default for View {
@@ -269,7 +537,11 @@ impl Default for View {
             local_lights: [[0.; 4]; 4],
             local_light_colors: [[0.; 4]; 4],
             fly_eye: None,
+            fov: 0.,
+            look_from: None,
             horizon_tile_mask: [0, 0, 128, 0],
+            lighting: None,
+            water_optics: WaterOptics::default(),
         }
     }
 }
@@ -284,6 +556,9 @@ pub struct Frame {
     pub view: View,
     /// Time spent on the GPU thread for it.
     pub ms: f32,
+    /// GPU execution time of the frame's commands, from timestamp queries.
+    /// None when the adapter cannot time command encoders.
+    pub gpu_ms: Option<f32>,
 }
 
 /// Zero-copy GPU surface target (for example, `wgpui::WgpuSurfaceHandle`).
@@ -617,7 +892,7 @@ fn run(rx: Receiver<Cmd>, shared: Arc<Mutex<Shared>>, target: Option<Box<dyn Sur
                         textures: TextureSource::World(&upload.textures),
                         sphere: upload.instances.bounds,
                         normal_maps: TextureSource::World(&upload.normal_maps),
-                        pbr_maps: Some(&upload.pbr_maps),
+                        pbr_maps: TextureSource::World(&upload.pbr_maps), details: &upload.details,
                         terrain_layers: Some(&upload.terrain_layers),
                         terrain_normals: Some(&upload.terrain_normals),
                         terrain_vertices: &upload.terrain_vertices,
@@ -637,7 +912,7 @@ fn run(rx: Receiver<Cmd>, shared: Arc<Mutex<Shared>>, target: Option<Box<dyn Sur
                     indices: &m.indices, parts: &m.parts, textures: TextureSource::Images(&m.textures),
                     sphere: m.sphere(),
                     normal_maps: TextureSource::Images(&m.normal_maps),
-                    pbr_maps: None,
+                    pbr_maps: TextureSource::Images(&m.pbr_maps), details: &m.details,
                     terrain_layers: None,
                     terrain_normals: None,
                     terrain_vertices: &[],
@@ -650,7 +925,7 @@ fn run(rx: Receiver<Cmd>, shared: Arc<Mutex<Shared>>, target: Option<Box<dyn Sur
                         indices: &w.geometry.indices, parts: &w.parts, textures: TextureSource::World(&w.textures),
                         sphere: w.instances.bounds,
                         normal_maps: TextureSource::World(&w.normal_maps),
-                        pbr_maps: Some(&w.pbr_maps),
+                        pbr_maps: TextureSource::World(&w.pbr_maps), details: &w.details,
                         terrain_layers: Some(&w.terrain_layers),
                         terrain_normals: Some(&w.terrain_normals),
                         terrain_vertices: &w.terrain_vertices,
@@ -698,7 +973,7 @@ fn run(rx: Receiver<Cmd>, shared: Arc<Mutex<Shared>>, target: Option<Box<dyn Sur
             });
         } else {
             let start = std::time::Instant::now();
-            let (fw, fh, bgra) = g.draw(&v);
+            let (fw, fh, bgra, gpu_ms) = g.draw(&v);
             drawn = Some((*id, v));
             shared.lock().unwrap().frame = Some(Frame {
                 width: fw,
@@ -707,6 +982,7 @@ fn run(rx: Receiver<Cmd>, shared: Arc<Mutex<Shared>>, target: Option<Box<dyn Sur
                 model: *id,
                 view: v,
                 ms: start.elapsed().as_secs_f32() * 1000.,
+                gpu_ms,
             });
         }
     }
@@ -749,6 +1025,21 @@ struct Uniforms {
     local_light_colors: [[f32; 4]; 4],
     /// [center_tx, center_ty, tile_side, 25-bit occupancy mask] for horizon tile clipping.
     horizon_clip: [i32; 4],
+    /// Mean sky radiance for timecycle lighting (`sun_params.z` < 0).
+    sky_ambient: [f32; 4],
+    /// Sea water extinction per metre in RGB.
+    water_extinction: [f32; 4],
+    /// Sea water scattering per metre in RGB, brightness of its glow in W.
+    water_scattering: [f32; 4],
+    /// Filmic curve A, B, C, D.
+    filmic_a: [f32; 4],
+    /// Filmic curve E, F, white point, and 1 when it replaces ACES.
+    filmic_b: [f32; 4],
+    /// The water's Henyey-Greenstein asymmetry per channel in RGB.
+    water_phase: [f32; 4],
+    /// Reflection colour multiplier, surface fog opacity multiplier and
+    /// offset, and 1 when the timecycle gives them.
+    water_surface: [f32; 4],
 }
 
 #[repr(C)]
@@ -784,6 +1075,13 @@ struct U {
     local_lights: array<vec4<f32>, 4>,
     local_light_colors: array<vec4<f32>, 4>,
     horizon_clip: vec4<i32>,
+    sky_ambient: vec4<f32>,
+    water_extinction: vec4<f32>,
+    water_scattering: vec4<f32>,
+    filmic_a: vec4<f32>,
+    filmic_b: vec4<f32>,
+    water_phase: vec4<f32>,
+    water_surface: vec4<f32>,
 };
 @group(0) @binding(0) var<uniform> u: U;
 @group(1) @binding(0) var<uniform> tint: vec4<f32>;
@@ -797,6 +1095,35 @@ struct U {
 @group(1) @binding(8) var tnorm1: texture_2d<f32>;
 @group(1) @binding(9) var tnorm2: texture_2d<f32>;
 @group(1) @binding(10) var tnorm3: texture_2d<f32>;
+// The game's shared detail atlas and how this material uses it; `layer3`
+// holds the material's detail mask outside terrain.
+struct DetailU {
+    // normal scale, tiling u, tiling v, intensity (< 0: the mask's R)
+    a: vec4<f32>,
+    // atlas level (< 0: the mask's G through `levels`), rotation in degrees,
+    // albedo, 1 when the material has detail settings
+    b: vec4<f32>,
+    // roughness below / above mid detail, vertex colour mask, contrast
+    c: vec4<f32>,
+    // linear colour the contrast cuts toward, bumpiness
+    d: vec4<f32>,
+    levels: vec4<u32>,
+    // dirt (on `layer_lookup`, second UV set): level, contrast, threshold,
+    // blend; UV scale and offset; roughness, metalness, overlay, present
+    e: vec4<f32>,
+    f: vec4<f32>,
+    g: vec4<f32>,
+    // 4-layer height blend: per layer height offset, scale, exponent; x = 1
+    // when `layer_masks` holds the layers' masks
+    h: vec4<f32>,
+    i: vec4<f32>,
+    j: vec4<f32>,
+    k: vec4<f32>,
+}
+@group(1) @binding(11) var detail_atlas: texture_2d_array<f32>;
+@group(1) @binding(12) var<uniform> detail: DetailU;
+// 4-layer masks, array layer per layer: G roughness, B height, A tint mask.
+@group(1) @binding(13) var layer_masks: texture_2d_array<f32>;
 @group(2) @binding(0) var sun_depth: texture_depth_2d_array;
 @group(2) @binding(1) var sun_sampler: sampler_comparison;
 struct VOut { @builtin(position) pos: vec4<f32>, @location(0) n: vec3<f32>, @location(1) uv: vec2<f32>, @location(2) tint: vec3<f32>, @location(3) world: vec3<f32>, @location(4) weights: vec4<f32>, @location(5) lookup_uv: vec2<f32>, @location(6) ao: f32 };
@@ -961,6 +1288,49 @@ fn is_horizon_clipped(world: vec3<f32>) -> bool {
     return false;
 }
 
+fn rotate_turns(v: vec2<f32>, turns: f32) -> vec2<f32> {
+    let angle = fract(turns) * 6.2831853;
+    let s = sin(angle);
+    let c = cos(angle);
+    return vec2<f32>(c * v.x - s * v.y, s * v.x + c * v.y);
+}
+
+// What the standard deferred pass takes from the detail mask and atlas:
+// the detail slope (xy) and value (z, 0.5 is neutral), and the vertex
+// colour's weight (w) and its cut toward the material colour (returned
+// apart by `detail_vertex_cut`).
+fn detail_sample(uv: vec2<f32>, tx: vec2<f32>, ty: vec2<f32>) -> vec4<f32> {
+    let m = textureSampleGrad(layer3, smp, uv, tx, ty);
+    var slope = vec2<f32>(0.0);
+    var value = 0.5;
+    let on = !(detail.a.y == 24.0 && detail.a.z == 24.0);
+    if (on) {
+        let intensity = select(m.r, detail.a.w, detail.a.w >= 0.0);
+        let turns = detail.b.y / 360.0;
+        let duv = rotate_turns(uv, turns) * detail.a.yz;
+        let gx = rotate_turns(tx, turns) * detail.a.yz;
+        let gy = rotate_turns(ty, turns) * detail.a.yz;
+        var layer = i32(detail.b.x);
+        if (detail.b.x < 0.0) {
+            let shift = min(u32(m.g * 16.0), 15u) * 2u;
+            layer = i32(((detail.levels.x >> shift) & 3u)
+                | (((detail.levels.y >> shift) & 3u) << 2u)
+                | (((detail.levels.z >> shift) & 3u) << 4u));
+        }
+        layer = clamp(layer, 0, i32(textureNumLayers(detail_atlas)) - 1);
+        let d = textureSampleGrad(detail_atlas, smp, duv, layer, gx, gy).rgb;
+        slope = (d.rg * 2.0 - 1.0) * detail.a.x * intensity;
+        value = (d.b - 0.5) * intensity + 0.5;
+    }
+    let weight = 1.0 - detail.c.z * (1.0 - m.a);
+    return vec4<f32>(slope, value, weight);
+}
+
+fn smooth01(x: f32) -> f32 {
+    let t = clamp(x, 0.0, 1.0);
+    return t * t * (3.0 - 2.0 * t);
+}
+
 fn perturb_normal(
     n: vec3<f32>,
     rg: vec2<f32>,
@@ -1014,6 +1384,13 @@ fn ggx_specular(n: vec3<f32>, v: vec3<f32>, l: vec3<f32>, roughness: f32, f0: ve
 }
 
 fn hemisphere_skylight(n: vec3<f32>) -> vec3<f32> {
+    if (u.sun_params.z < 0.0) {
+        // Timecycle lighting: the sky's mean radiance from above, light
+        // bounced off ground of albedo 0.2 from below.
+        let sky = u.sky_ambient.rgb;
+        let ground = (u.sun_color.rgb * max(u.light.z, 0.0) + sky) * 0.2;
+        return mix(ground, sky, n.z * 0.5 + 0.5);
+    }
     let dusk = smoothstep(1.5, 3.0, u.sun_params.z);
     let g = mix(vec3<f32>(0.18, 0.17, 0.16), vec3<f32>(0.10, 0.09, 0.12), dusk);
     let s = mix(vec3<f32>(0.38, 0.46, 0.60), vec3<f32>(0.16, 0.20, 0.36), dusk);
@@ -1058,6 +1435,8 @@ fn shaded(i: VOut, front: bool, cutout_cutoff: f32) -> vec4<f32> {
     let cam_dist_sq = dot(to_cam, to_cam);
 
     var alpha = 1.0;
+    var dirt_amount = 0.0;
+    var dirt_color = vec3<f32>(0.0);
     var albedo = tint.rgb;
     var vertex_color = i.tint;
     var roughness = 0.80;
@@ -1066,11 +1445,26 @@ fn shaded(i: VOut, front: bool, cutout_cutoff: f32) -> vec4<f32> {
     var sss = 0.0;
 
     if (tint.w == 2.0 || tint.w == 5.0) {
+        // The lookup's (or the vertex's) R, G and B weigh layers 0 to 2,
+        // what they leave layer 3.
         let lookup = textureSampleGrad(layer_lookup, smp, i.lookup_uv, ltx, lty).rgb;
-        let secondary = mix(lookup, i.weights.rgb, i.weights.a);
-        let base_from_lookup = clamp(1.0 - dot(lookup, vec3<f32>(1.0)), 0.0, 1.0);
-        let base_from_vertex = clamp(1.0 - dot(i.weights.rgb, vec3<f32>(1.0)), 0.0, 1.0);
-        let weights = vec4<f32>(mix(base_from_lookup, base_from_vertex, i.weights.a), secondary);
+        let mixed = mix(lookup, i.weights.rgb, i.weights.a);
+        var weights = vec4<f32>(clamp(mixed, vec3<f32>(0.0), vec3<f32>(1.0)), clamp(1.0 - dot(mixed, vec3<f32>(1.0)), 0.0, 1.0));
+        var layer_rough = vec4<f32>(0.84);
+        if (detail.k.x > 0.5) {
+            // Height blend: each layer's mask height raises its weight, the
+            // weights sharpen against the highest.
+            let m0 = textureSampleGrad(layer_masks, smp, i.uv, 0, tx, ty);
+            let m1 = textureSampleGrad(layer_masks, smp, i.uv, 1, tx, ty);
+            let m2 = textureSampleGrad(layer_masks, smp, i.uv, 2, tx, ty);
+            let m3 = textureSampleGrad(layer_masks, smp, i.uv, 3, tx, ty);
+            let heights = vec4<f32>(m0.b, m1.b, m2.b, m3.b);
+            let h = clamp(max(vec4<f32>(0.01), (heights - detail.h) * detail.i) * weights, vec4<f32>(0.0), vec4<f32>(1.0));
+            let highest = max(max(max(h.x, h.y), max(h.z, h.w)), 1e-4);
+            let p = exp2(log2(max(h / highest, vec4<f32>(1e-20))) * detail.j) - 0.001;
+            weights = clamp(p / max(dot(p, vec4<f32>(1.0)) - 0.001, 1e-4), vec4<f32>(0.0), vec4<f32>(1.0));
+            layer_rough = vec4<f32>(m0.g, m1.g, m2.g, m3.g);
+        }
         let total_w = max(dot(weights, vec4<f32>(1.0)), 0.001);
         albedo = (
             textureSampleGrad(tex, smp, i.uv, tx, ty).rgb * weights.x
@@ -1079,7 +1473,7 @@ fn shaded(i: VOut, front: bool, cutout_cutoff: f32) -> vec4<f32> {
             + textureSampleGrad(layer3, smp, i.uv, tx, ty).rgb * weights.w
         ) / total_w;
         vertex_color = vec3<f32>(1.0);
-        roughness = 0.84;
+        roughness = dot(weights, layer_rough) / total_w;
         spec_f0 = 0.032;
         if (tint.w == 5.0 && cam_dist_sq < 25600.0) {
             let n0 = textureSampleGrad(tnorm0, smp, i.uv, tx, ty).rg * 2.0 - 1.0;
@@ -1096,23 +1490,62 @@ fn shaded(i: VOut, front: bool, cutout_cutoff: f32) -> vec4<f32> {
             return vec4<f32>(0.0, 0.0, 0.0, alpha);
         }
         albedo = t.rgb;
+        var detail_value = 0.5;
+        // Dirt needs the second UV set, which the terrain vertex stream
+        // carries and marks with weight alpha.
+        if (detail.g.w > 0.5 && i.weights.a > 0.5) {
+            let scale = detail.f.xy;
+            let duv = vec2<f32>(scale.x * i.lookup_uv.x + detail.f.z, detail.f.w + 1.0 - scale.y * (1.0 - i.lookup_uv.y));
+            let dt = textureSampleGrad(layer_lookup, smp, duv, ltx * scale, lty * scale);
+            var amount = dt.a * detail.e.x;
+            if (detail.e.z > 0.5) {
+                amount = clamp((dt.a - 1.0 + detail.e.x) * detail.e.y, 0.0, 1.0);
+            }
+            dirt_amount = amount;
+            dirt_color = dt.rgb;
+        }
         if (tint.w == 3.0 || tint.w == 4.0) {
-            let rg = textureSampleGrad(layer1, smp, i.uv, tx, ty).rg * 2.0 - 1.0;
+            var rg = textureSampleGrad(layer1, smp, i.uv, tx, ty).rg * 2.0 - 1.0;
+            if (detail.b.w > 0.5) {
+                let ds = detail_sample(i.uv, tx, ty);
+                // The bump and detail slopes combine as the game does, then
+                // the material's bumpiness scales the sum.
+                rg = (rg * (1.0 - dot(rg, ds.xy) * 0.5) + ds.xy) * detail.d.w;
+                detail_value = ds.z;
+                albedo *= 1.0 + detail.b.z * (2.0 * clamp(ds.z, 0.0, 1.0) - 1.0);
+                let weight = ds.w + detail.c.w * (smooth01(2.0 * ds.w) - ds.w);
+                vertex_color = mix(vec3<f32>(1.0), vertex_color, weight);
+                vertex_color = mix(vertex_color, detail.d.rgb, detail.c.w * smooth01(2.0 * ds.w - 1.0));
+            }
             n = perturb_normal(n, rg, px, py, tx, ty);
         }
         if (tint.w == 4.0) {
             let pbr = textureSampleGrad(layer2, smp, i.uv, tx, ty);
-            roughness = clamp(pbr.g, 0.08, 0.96);
-            spec_f0 = clamp(0.08 * pbr.b, 0.015, 0.08);
+            // The game's deferred pass reads only RG of speculartex:
+            // R is metalness, G is roughness. Dielectric F0 stays 0.04.
+            // Detail roughens where its value is low and smooths where high.
+            let rough = pbr.g + detail.c.x * clamp(1.0 - 2.0 * detail_value, 0.0, 1.0)
+                + 0.5 * detail.c.y * clamp(2.0 * detail_value - 1.0, 0.0, 1.0);
+            roughness = clamp(rough + detail.g.x * dirt_amount, 0.04, 1.0);
             if (cutout_cutoff > 0.0) {
                 sss = pbr.r;
-            } else if (pbr.b > 0.65) {
-                metalness = clamp((pbr.r - 0.35) / 0.65, 0.0, 1.0);
+            } else {
+                metalness = clamp(pbr.r - detail.g.y * dirt_amount, 0.0, 1.0);
             }
         }
     }
 
-    let base_color = albedo * vertex_color;
+    var base_color = albedo * vertex_color;
+    if (dirt_amount > 0.0) {
+        let weight = detail.e.w * dirt_amount;
+        var c = dirt_color;
+        if (detail.g.z > 0.5) {
+            // Overlay the dirt on the base, desaturated as much as it is dirty.
+            let base = mix(base_color, vec3<f32>(dot(base_color, vec3<f32>(0.2126, 0.7152, 0.0722))), weight);
+            c = select(1.0 - 2.0 * (1.0 - c) * (1.0 - base), 2.0 * c * base, c < vec3<f32>(0.5));
+        }
+        base_color = mix(base_color, c, weight);
+    }
     let ao = mix(0.28, 1.0, clamp(i.ao, 0.0, 1.0));
     var c: vec3<f32>;
     if (u.eye.w > 0.5) {
@@ -1205,13 +1638,19 @@ fn shaded(i: VOut, front: bool, cutout_cutoff: f32) -> vec4<f32> {
     }
     return vec4<f32>(c.rgb, 1.0);
 }
+// Overlays carry opacity in vertex alpha, not occlusion.
 @fragment fn ground_decal(i: VOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
-    let c = shaded(i, front, 0.0);
+    var lit = i;
+    lit.ao = 1.0;
+    let c = shaded(lit, front, 0.0);
     // The native shader also multiplies by an external coverage factor.
     return vec4<f32>(c.rgb, c.a * 0.24);
 }
 @fragment fn overlay(i: VOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
-    return shaded(i, front, 0.0);
+    var lit = i;
+    lit.ao = 1.0;
+    let c = shaded(lit, front, 0.0);
+    return vec4<f32>(c.rgb, c.a * clamp(i.ao, 0.0, 1.0));
 }
 @fragment fn translucent(i: VOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     var n = normalize(i.n);
@@ -1270,6 +1709,13 @@ struct U {
     local_lights: array<vec4<f32>, 4>,
     local_light_colors: array<vec4<f32>, 4>,
     horizon_clip: vec4<i32>,
+    sky_ambient: vec4<f32>,
+    water_extinction: vec4<f32>,
+    water_scattering: vec4<f32>,
+    filmic_a: vec4<f32>,
+    filmic_b: vec4<f32>,
+    water_phase: vec4<f32>,
+    water_surface: vec4<f32>,
 };
 @group(0) @binding(0) var<uniform> u: U;
 struct SkyVertex { @builtin(position) pos: vec4<f32>, @location(0) ndc: vec2<f32> };
@@ -1428,71 +1874,6 @@ fn hg_phase(cos_theta: f32, g: f32) -> f32 {
 }
 "#;
 
-const WATER_SHADER: &str = r#"
-struct U {
-    mvp: mat4x4<f32>,
-    inv_mvp: mat4x4<f32>,
-    light: vec4<f32>,
-    eye: vec4<f32>,
-    fog_color: vec4<f32>,
-    camera_position: vec4<f32>,
-    sun_color: vec4<f32>,
-    sky_zenith: vec4<f32>,
-    sun_clip: array<mat4x4<f32>, 3>,
-    sun_params: vec4<f32>,
-    env_params: vec4<f32>,
-    local_lights: array<vec4<f32>, 4>,
-    local_light_colors: array<vec4<f32>, 4>,
-    horizon_clip: vec4<i32>,
-};
-@group(0) @binding(0) var<uniform> u: U;
-struct WaterOut { @builtin(position) pos: vec4<f32>, @location(0) world: vec3<f32> };
-@vertex fn vs(@builtin(vertex_index) index: u32) -> WaterOut {
-    let corners = array(
-        vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, -1.0), vec2<f32>(1.0, 1.0),
-        vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, 1.0), vec2<f32>(-1.0, 1.0),
-    );
-    let span = max(u.sun_color.w, 600.0) * 1.45;
-    let world = vec3<f32>(
-        u.camera_position.x + corners[index].x * span,
-        u.camera_position.y + corners[index].y * span,
-        u.env_params.y,
-    );
-    return WaterOut(u.mvp * vec4<f32>(world, 1.0), world);
-}
-@fragment fn fs(w: WaterOut) -> @location(0) vec4<f32> {
-    let p = w.world.xy;
-    let to_cam = u.camera_position.xyz - w.world;
-    let dist = length(to_cam);
-    let v = to_cam / max(dist, 1e-4);
-    let fade = 1.0 - smoothstep(140.0, 950.0, dist);
-    let wx = (cos(p.x * 0.21 + p.y * 0.08) * 0.045 + cos(p.x * 0.53 - p.y * 0.37) * 0.025) * fade;
-    let wy = (sin(p.y * 0.19 - p.x * 0.09) * 0.045 + sin(p.y * 0.49 + p.x * 0.31) * 0.025) * fade;
-    let n = normalize(vec3<f32>(wx, wy, 1.0));
-    let l = normalize(u.light.xyz);
-    let ndotv = max(dot(n, v), 0.001);
-    let fresnel = 0.02 + 0.98 * pow(1.0 - ndotv, 5.0);
-    let refl = reflect(-v, n);
-    let sky_refl = mix(u.fog_color.rgb * 0.85, u.sky_zenith.rgb * 1.1, smoothstep(0.0, 0.55, max(refl.z, 0.0)));
-    let h = normalize(v + l);
-    let ndoth = max(dot(n, h), 0.0);
-    let spec = pow(ndoth, 180.0) * 1.35 * max(dot(n, l), 0.0);
-    let deep = vec3<f32>(0.015, 0.068, 0.095) * (0.55 + 0.45 * u.sky_zenith.w);
-    let shallow = vec3<f32>(0.04, 0.16, 0.19) * (0.55 + 0.45 * u.sky_zenith.w);
-    let water_body = mix(shallow, deep, clamp(ndotv, 0.0, 1.0)) * (u.sky_zenith.rgb * 0.8 + u.sun_color.rgb * 0.35 * max(l.z, 0.1));
-    let lit = mix(water_body, sky_refl, clamp(fresnel * 0.92, 0.04, 0.92)) + u.sun_color.rgb * spec;
-    let far = max(u.sun_color.w, 378.0);
-    let water_dist = length(w.world.xy - u.camera_position.xy);
-    var haze = smoothstep(240.0, far, water_dist);
-    if (far > 1000.0) {
-        let k = 2.35 / max(far - 360.0, 1.0);
-        haze = max(1.0 - exp(-max(water_dist - 360.0, 0.0) * k), smoothstep(far * 0.72, far, water_dist) * 0.92);
-    }
-    haze = clamp(haze, 0.0, 0.94);
-    let alpha = clamp(mix(0.84, 0.98, fresnel), 0.80, 0.98);
-    return vec4<f32>(mix(lit, u.fog_color.rgb, haze), alpha);
-}
-"#;
 
 const POST_SHADER: &str = r#"
 struct U {
@@ -1510,6 +1891,13 @@ struct U {
     local_lights: array<vec4<f32>, 4>,
     local_light_colors: array<vec4<f32>, 4>,
     horizon_clip: vec4<i32>,
+    sky_ambient: vec4<f32>,
+    water_extinction: vec4<f32>,
+    water_scattering: vec4<f32>,
+    filmic_a: vec4<f32>,
+    filmic_b: vec4<f32>,
+    water_phase: vec4<f32>,
+    water_surface: vec4<f32>,
 };
 @group(0) @binding(0) var<uniform> u: U;
 @group(1) @binding(0) var hdr_tex: texture_2d<f32>;
@@ -1565,7 +1953,24 @@ fn load_world(px: vec2<i32>, dims: vec2<i32>, fallback: vec3<f32>) -> vec3<f32> 
 }
 
 fn aces_filmic(x: vec3<f32>) -> vec3<f32> {
+    if (u.filmic_b.w > 0.5) { return game_filmic(x); }
     return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+fn hable(x: vec3<f32>) -> vec3<f32> {
+    let a = u.filmic_a.x; let b = u.filmic_a.y; let c = u.filmic_a.z; let d = u.filmic_a.w;
+    let e = u.filmic_b.x; let f = u.filmic_b.y;
+    return (x * (a * x + c * b) + d * e) / (x * (a * x + b) + d * f) - e / f;
+}
+
+// The game's tonemap (PS_SimpleTonemap): Hable's curve over its white point,
+// then gamma 2.2 for the display. Returned linear for the sRGB encoding that
+// follows, so the display gets the game's gamma-2.2 value.
+fn game_filmic(x: vec3<f32>) -> vec3<f32> {
+    let w = vec3<f32>(u.filmic_b.z);
+    let mapped = clamp(hable(max(x, vec3<f32>(0.0))) / hable(w), vec3<f32>(0.0), vec3<f32>(1.0));
+    let display = pow(mapped, vec3<f32>(1.0 / 2.2));
+    return select(pow((display + 0.055) / 1.055, vec3<f32>(2.4)), display / 12.92, display <= vec3<f32>(0.04045));
 }
 
 fn linear_to_srgb(c: vec3<f32>) -> vec3<f32> {
@@ -1645,6 +2050,7 @@ fn encode_output(c: vec3<f32>) -> vec4<f32> {
             }
         }
     }
+    color = water_over(color, (vec2<f32>(px) + 0.5) / vec2<f32>(dims), d);
     let bloom = textureSample(bloom_tex, post_smp, v.uv).rgb;
     color += bloom * 0.15;
     color *= u.sky_zenith.w;
@@ -1668,6 +2074,13 @@ struct U {
     local_lights: array<vec4<f32>, 4>,
     local_light_colors: array<vec4<f32>, 4>,
     horizon_clip: vec4<i32>,
+    sky_ambient: vec4<f32>,
+    water_extinction: vec4<f32>,
+    water_scattering: vec4<f32>,
+    filmic_a: vec4<f32>,
+    filmic_b: vec4<f32>,
+    water_phase: vec4<f32>,
+    water_surface: vec4<f32>,
 };
 struct TaaU {
     prev_vp: mat4x4<f32>,
@@ -1768,7 +2181,24 @@ fn sample_history_catmull_rom(uv: vec2<f32>) -> vec3<f32> {
 }
 
 fn aces_filmic(x: vec3<f32>) -> vec3<f32> {
+    if (u.filmic_b.w > 0.5) { return game_filmic(x); }
     return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+fn hable(x: vec3<f32>) -> vec3<f32> {
+    let a = u.filmic_a.x; let b = u.filmic_a.y; let c = u.filmic_a.z; let d = u.filmic_a.w;
+    let e = u.filmic_b.x; let f = u.filmic_b.y;
+    return (x * (a * x + c * b) + d * e) / (x * (a * x + b) + d * f) - e / f;
+}
+
+// The game's tonemap (PS_SimpleTonemap): Hable's curve over its white point,
+// then gamma 2.2 for the display. Returned linear for the sRGB encoding that
+// follows, so the display gets the game's gamma-2.2 value.
+fn game_filmic(x: vec3<f32>) -> vec3<f32> {
+    let w = vec3<f32>(u.filmic_b.z);
+    let mapped = clamp(hable(max(x, vec3<f32>(0.0))) / hable(w), vec3<f32>(0.0), vec3<f32>(1.0));
+    let display = pow(mapped, vec3<f32>(1.0 / 2.2));
+    return select(pow((display + 0.055) / 1.055, vec3<f32>(2.4)), display / 12.92, display <= vec3<f32>(0.04045));
 }
 
 fn linear_to_srgb(c: vec3<f32>) -> vec3<f32> {
@@ -1830,7 +2260,7 @@ fn encode_output(c: vec3<f32>) -> vec4<f32> {
             }
         }
     }
-    let curr_color = max(hdr * gtao_mul, vec3<f32>(0.0));
+    let curr_color = max(water_over(hdr * gtao_mul, (vec2<f32>(px) + 0.5) / vec2<f32>(dims), d), vec3<f32>(0.0));
     if (taa.params.y < 0.5) {
         return vec4<f32>(curr_color, 1.0);
     }
@@ -1873,7 +2303,10 @@ fn encode_output(c: vec3<f32>) -> vec4<f32> {
             let npx = clamp(center_px + vec2<i32>(dx, dy), vec2<i32>(0), dims - vec2<i32>(1));
             let raw_s = textureLoad(hdr_tex, npx, 0).rgb;
             let safe_s = select(vec3<f32>(0.0), raw_s, all(raw_s >= vec3<f32>(0.0)) && all(raw_s < vec3<f32>(65504.0)));
-            let sy = rgb_to_ycocg(tonemap_karis(safe_s * gtao_mul));
+            // The neighbourhood the history is clamped to sees the water too,
+            // or it would pull the history back to the sea floor.
+            let wet = water_over(safe_s * gtao_mul, (vec2<f32>(npx) + 0.5) / vec2<f32>(dims), textureLoad(depth_tex, npx, 0));
+            let sy = rgb_to_ycocg(tonemap_karis(max(wet, vec3<f32>(0.0))));
             m1 += sy;
             m2 += sy * sy;
         }
@@ -1977,6 +2410,7 @@ struct Mesh {
     world_textures: std::collections::HashMap<u16, (wgpu::BindGroup, Arc<wgpu::TextureView>)>,
     part_normals: std::collections::HashMap<u16, Arc<wgpu::TextureView>>,
     part_pbrs: std::collections::HashMap<u16, Arc<wgpu::TextureView>>,
+    part_details: std::collections::HashMap<u16, (DetailU, Option<Arc<wgpu::TextureView>>, Option<Arc<wgpu::TextureView>>)>,
     /// Strong references keeping globally cached TextureViews alive while this mesh is resident.
     _texture_refs: Vec<Arc<wgpu::TextureView>>,
     plain: wgpu::BindGroup,
@@ -2065,7 +2499,8 @@ struct UploadMesh<'a> {
     parts: &'a [(u32, u32, u16)],
     textures: TextureSource<'a>,
     normal_maps: TextureSource<'a>,
-    pbr_maps: Option<&'a [Option<Arc<WorldTexture>>]>,
+    pbr_maps: TextureSource<'a>,
+    details: &'a [Option<MaterialDetail>],
     terrain_layers: Option<&'a std::collections::HashMap<u16, [Arc<WorldTexture>; 4]>>,
     terrain_normals: Option<&'a std::collections::HashMap<u16, [Option<Arc<WorldTexture>>; 4]>>,
     terrain_vertices: &'a [TerrainVertex],
@@ -2085,17 +2520,54 @@ struct SampledPipelines {
     coverage_pipeline: wgpu::RenderPipeline,
     line_pipeline: wgpu::RenderPipeline,
     sky_pipeline: wgpu::RenderPipeline,
-    water_pipeline: wgpu::RenderPipeline,
     bloom_extract_pipeline: wgpu::RenderPipeline,
     bloom_blur_pipeline: wgpu::RenderPipeline,
     post_pipeline: wgpu::RenderPipeline,
     post_layout: wgpu::BindGroupLayout,
 }
 
+/// Timestamp queries around an offscreen frame.
+struct GpuTimer {
+    queries: wgpu::QuerySet,
+    resolve: wgpu::Buffer,
+    read: wgpu::Buffer,
+    period_ns: f32,
+}
+
+/// Frame timing is opt-in (CHOMP_GPU_TIMER=1) so normal sessions keep the
+/// device features and command streams they had before.
+fn gpu_timer_requested() -> bool {
+    std::env::var_os("CHOMP_GPU_TIMER").is_some_and(|v| v != "0")
+}
+
+impl GpuTimer {
+    fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Option<Self> {
+        if !gpu_timer_requested() {
+            return None;
+        }
+        let needed = wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS;
+        if !device.features().contains(needed) {
+            return None;
+        }
+        let buffer = |label, usage| device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(label), size: 16, usage, mapped_at_creation: false,
+        });
+        Some(Self {
+            queries: device.create_query_set(&wgpu::QuerySetDescriptor {
+                label: Some("frame timer"), ty: wgpu::QueryType::Timestamp, count: 2,
+            }),
+            resolve: buffer("frame timer resolve", wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC),
+            read: buffer("frame timer read", wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST),
+            period_ns: queue.get_timestamp_period(),
+        })
+    }
+}
+
 struct Gpu {
     device: wgpu::Device,
     queue: wgpu::Queue,
     owns_device: bool,
+    timer: Option<GpuTimer>,
     msaa_4x: SampledPipelines,
     msaa_1x: SampledPipelines,
     post_sampler: wgpu::Sampler,
@@ -2140,6 +2612,13 @@ struct MeshUploader {
     white: Arc<wgpu::TextureView>,
     flat_normal: Arc<wgpu::TextureView>,
     neutral_pbr: Arc<wgpu::TextureView>,
+    /// What a material without a detail mask reads: no detail, full vertex colour.
+    neutral_mask: Arc<wgpu::TextureView>,
+    /// The detail atlas on this device, by the address of what it came from.
+    atlas: Arc<Mutex<Option<(usize, Arc<wgpu::TextureView>)>>>,
+    empty_atlas: Arc<wgpu::TextureView>,
+    /// 4-layer masks by the address of what they came from.
+    layer_masks: Arc<Mutex<std::collections::HashMap<usize, (std::sync::Weak<DetailAtlas>, Weak<wgpu::TextureView>)>>>,
     bc_supported: bool,
     cache: TextureCache,
 }
@@ -2147,7 +2626,38 @@ struct MeshUploader {
 impl MeshUploader {
     /// A part's look: a color, times the texture when one is given.
     fn tint(&self, color: [f32; 3], texture: Option<&wgpu::TextureView>) -> wgpu::BindGroup {
-        self.material(color, texture, None, None, None, None)
+        self.material(color, texture, None, None, None, None, None, None)
+    }
+
+    /// A 4-layer material's masks on this device, uploaded once while used.
+    fn layer_masks_view(&self, masks: &Arc<DetailAtlas>) -> Arc<wgpu::TextureView> {
+        let key = Arc::as_ptr(masks) as usize;
+        let mut held = self.layer_masks.lock().unwrap();
+        if let Some((source, view)) = held.get(&key)
+            && source.upgrade().is_some_and(|s| Arc::ptr_eq(&s, masks))
+            && let Some(view) = view.upgrade()
+        {
+            return view;
+        }
+        let view = Arc::new(upload_atlas(&self.device, &self.queue, masks));
+        if held.len() > 512 {
+            held.retain(|_, (source, view)| source.strong_count() > 0 && view.strong_count() > 0);
+        }
+        held.insert(key, (Arc::downgrade(masks), Arc::downgrade(&view)));
+        view
+    }
+
+    /// The detail atlas as this device holds it, uploading it the first time.
+    fn atlas_view(&self) -> Arc<wgpu::TextureView> {
+        let Some(atlas) = DETAIL_ATLAS.lock().unwrap().clone() else { return self.empty_atlas.clone() };
+        let key = Arc::as_ptr(&atlas) as usize;
+        let mut held = self.atlas.lock().unwrap();
+        if let Some((k, view)) = held.as_ref() && *k == key {
+            return view.clone();
+        }
+        let view = Arc::new(upload_atlas(&self.device, &self.queue, &atlas));
+        *held = Some((key, view.clone()));
+        view
     }
 
     fn material(
@@ -2158,8 +2668,18 @@ impl MeshUploader {
         terrain_normals: Option<&[Arc<wgpu::TextureView>; 4]>,
         normal_map: Option<&wgpu::TextureView>,
         pbr_map: Option<&wgpu::TextureView>,
+        detail: Option<(&DetailU, Option<&wgpu::TextureView>, Option<&wgpu::TextureView>)>,
+        layer_masks: Option<&wgpu::TextureView>,
     ) -> wgpu::BindGroup {
         use wgpu::util::DeviceExt;
+        let detail_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("detail"),
+            contents: bytemuck::bytes_of(&detail.map_or(DetailU::default(), |(d, _, _)| *d)),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        let atlas = self.atlas_view();
+        let mask = detail.and_then(|(_, m, _)| m).unwrap_or(&self.neutral_mask);
+        let dirt = detail.and_then(|(_, _, d)| d).unwrap_or(&self.white);
         let mode = if layers.is_some() {
             if terrain_normals.is_some() { 5. } else { 2. }
         } else if pbr_map.is_some() {
@@ -2188,12 +2708,15 @@ impl MeshUploader {
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&self.sampler) },
                 wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(layers.map_or(normal_map.unwrap_or(&self.flat_normal), |views| &views[0])) },
                 wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(layers.map_or(pbr_map.unwrap_or(&self.neutral_pbr), |views| &views[1])) },
-                wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(layers.map_or(&self.white, |views| &views[2])) },
-                wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(layers.map_or(&self.white, |views| &views[3])) },
+                wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(layers.map_or(mask, |views| &views[2])) },
+                wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(layers.map_or(dirt, |views| &views[3])) },
                 wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(tn(0)) },
                 wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(tn(1)) },
                 wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::TextureView(tn(2)) },
                 wgpu::BindGroupEntry { binding: 10, resource: wgpu::BindingResource::TextureView(tn(3)) },
+                wgpu::BindGroupEntry { binding: 11, resource: wgpu::BindingResource::TextureView(&atlas) },
+                wgpu::BindGroupEntry { binding: 12, resource: detail_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 13, resource: wgpu::BindingResource::TextureView(layer_masks.unwrap_or(&self.empty_atlas)) },
             ],
         })
     }
@@ -2226,6 +2749,7 @@ impl MeshUploader {
         let mut texture_refs: Vec<Arc<wgpu::TextureView>> = Vec::new();
         let mut part_normals: std::collections::HashMap<u16, Arc<wgpu::TextureView>> = std::collections::HashMap::new();
         let mut part_pbrs: std::collections::HashMap<u16, Arc<wgpu::TextureView>> = std::collections::HashMap::new();
+        let mut part_details: std::collections::HashMap<u16, (DetailU, Option<Arc<wgpu::TextureView>>, Option<Arc<wgpu::TextureView>>)> = std::collections::HashMap::new();
         let batch_bytes = std::cell::Cell::new(0usize);
         let mut view_of_img = |img: &Arc<Image>, srgb: bool| -> Arc<wgpu::TextureView> {
             uploaded_img.entry((Arc::as_ptr(img), srgb))
@@ -2305,12 +2829,18 @@ impl MeshUploader {
                         None
                     };
                     let pbr_map = if layers.is_none() {
-                        m.pbr_maps.and_then(|list| {
-                            list.get(mat as usize)
+                        match m.pbr_maps {
+                            TextureSource::Images(list) => list
+                                .get(mat as usize)
+                                .and_then(Option::as_ref)
+                                .filter(|image| image.width > 0 && image.height > 0)
+                                .map(|image| view_of_img(image, false)),
+                            TextureSource::World(list) => list
+                                .get(mat as usize)
                                 .and_then(Option::as_ref)
                                 .filter(|tex| tex.width > 0 && tex.height > 0)
-                                .map(|tex| view_of_world(tex, false))
-                        })
+                                .map(|tex| view_of_world(tex, false)),
+                        }
                     } else {
                         None
                     };
@@ -2320,6 +2850,28 @@ impl MeshUploader {
                     if let Some(pm) = &pbr_map {
                         part_pbrs.insert(mat, pm.clone());
                     }
+                    let layer_masks = layers.as_ref()
+                        .and(m.details.get(mat as usize).and_then(Option::as_ref))
+                        .and_then(|d| d.layers.as_ref())
+                        .map(|l| self.layer_masks_view(&l.masks));
+                    let detail = if layers.is_some() {
+                        m.details.get(mat as usize).and_then(Option::as_ref)
+                            .filter(|d| d.layers.is_some())
+                            .map(|d| (DetailU::of(d), None, None))
+                    } else {
+                        m.details.get(mat as usize).and_then(Option::as_ref).map(|d| {
+                            let mask = d.mask.as_ref()
+                                .filter(|tex| tex.width > 0 && tex.height > 0)
+                                .map(|tex| view_of_world(tex, false));
+                            let dirt = d.dirt.as_ref()
+                                .filter(|dirt| dirt.texture.width > 0 && dirt.texture.height > 0)
+                                .map(|dirt| view_of_world(&dirt.texture, true));
+                            (DetailU::of(d), mask, dirt)
+                        })
+                    };
+                    if let Some(d) = &detail && layers.is_none() {
+                        part_details.insert(mat, d.clone());
+                    }
                     self.material(
                         [1., 1., 1.],
                         Some(&base),
@@ -2327,6 +2879,8 @@ impl MeshUploader {
                         terrain_normals.as_ref(),
                         normal_map.as_deref(),
                         pbr_map.as_deref(),
+                        detail.as_ref().map(|(d, m, dirt)| (d, m.as_deref(), dirt.as_deref())),
+                        layer_masks.as_deref(),
                     )
                 });
                 (self.tint(material_color(mat), None), textured)
@@ -2372,7 +2926,7 @@ impl MeshUploader {
             return Mesh {
                 vertices: vec![(0, vbuf, None)], ibuf, instance_buffer, parts,
                 layer_ranges: [0..n_parts, n_parts..n_parts, n_parts..n_parts],
-                world_textures: Default::default(), part_normals, part_pbrs,
+                world_textures: Default::default(), part_normals, part_pbrs, part_details,
                 _texture_refs: texture_refs, plain, sphere: m.sphere,
                 visibility_bounds: None, cast_shadows: true, clip_loaded_tiles: false,
                 baked_solid_shadows: Vec::new(),
@@ -2423,7 +2977,8 @@ impl MeshUploader {
             }
             let Some(draw) = world.draws.get(i) else { continue };
             let layer = surface_layer(Some(draw.surface));
-            let layered_terrain = m.terrain_layers.is_some_and(|layers| layers.contains_key(&mat));
+            let layered_terrain = m.terrain_layers.is_some_and(|layers| layers.contains_key(&mat))
+                || (draw.surface == WorldSurface::Solid && uses_second_uv(&m, mat));
             if layer == 0 {
                 let is_bakeable = matches!(draw.surface, WorldSurface::Solid | WorldSurface::Cutout)
                     && draw.visibility.is_none()
@@ -2709,7 +3264,8 @@ impl MeshUploader {
                 } else {
                     instanced_aabb(local_lo, local_hi, &transforms[draw.instances.start as usize..draw.instances.end as usize])
                 };
-                let layered_terrain = m.terrain_layers.is_some_and(|layers| layers.contains_key(&mat));
+                let layered_terrain = m.terrain_layers.is_some_and(|layers| layers.contains_key(&mat))
+                    || (draw.surface == WorldSurface::Solid && uses_second_uv(&m, mat));
                 if let Some(prev) = parts.last_mut()
                     && prev.start + prev.count == idx_start
                     && prev.page == page_idx
@@ -2785,6 +3341,7 @@ impl MeshUploader {
             world_textures: Default::default(),
             part_normals,
             part_pbrs,
+            part_details,
             _texture_refs: texture_refs,
             plain,
             sphere: m.sphere,
@@ -2815,9 +3372,15 @@ impl Gpu {
         .map_err(|e| format!("no GPU adapter: {e}"))?;
         let bc_features = adapter.features() & wgpu::Features::TEXTURE_COMPRESSION_BC;
         let bc_supported = bc_features.contains(wgpu::Features::TEXTURE_COMPRESSION_BC);
+        let timer_features = if gpu_timer_requested() {
+            adapter.features()
+                & (wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS)
+        } else {
+            wgpu::Features::empty()
+        };
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("chomp-render"),
-            required_features: bc_features,
+            required_features: bc_features | timer_features,
             required_limits: adapter.limits(),
             ..Default::default()
         }))
@@ -2832,6 +3395,11 @@ impl Gpu {
         output_format: wgpu::TextureFormat,
         owns_device: bool,
     ) -> Result<Self, String> {
+        // Building every pipeline compiles dozens of shaders. Several renderers
+        // doing it at once on D3D12 can exhaust the shader compiler's memory
+        // (E_OUTOFMEMORY) or stall it, so setups take turns.
+        static SETUP: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _setup = SETUP.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("mesh"), source: wgpu::ShaderSource::Wgsl(SHADER.into()) });
         let uniform_layout = |vis| {
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -2874,6 +3442,32 @@ impl Gpu {
                 tex_entry(8),
                 tex_entry(9),
                 tex_entry(10),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 11,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2Array,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 12,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 13,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2Array,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
             ],
         });
         let sun_map_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -3004,18 +3598,14 @@ impl Gpu {
             label: Some("daylight sky"),
             source: wgpu::ShaderSource::Wgsl(SKY_SHADER.into()),
         });
-        let water_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("ocean water"),
-            source: wgpu::ShaderSource::Wgsl(WATER_SHADER.into()),
-        });
         let post_src = if output_format.is_srgb() {
-            POST_SHADER.to_string()
+            POST_SHADER.to_string() + WATER_OVER
         } else {
             assert!(POST_SHADER.contains("// encode_output"));
             POST_SHADER.replace(
                 "return vec4<f32>(c, 1.0); // encode_output",
                 "return vec4<f32>(linear_to_srgb(c), 1.0);",
-            )
+            ) + WATER_OVER
         };
         let post_shader_msaa = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("post process msaa"),
@@ -3156,29 +3746,6 @@ impl Gpu {
                 multiview_mask: None,
                 cache: None,
             });
-            let mut water_target = wgpu::ColorTargetState::from(HDR_COLOR);
-            water_target.blend = Some(wgpu::BlendState::ALPHA_BLENDING);
-            let water_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("ocean water"),
-                layout: Some(&line_layout),
-                vertex: wgpu::VertexState {
-                    module: &water_shader, entry_point: Some("vs"),
-                    compilation_options: Default::default(), buffers: &[],
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &water_shader, entry_point: Some("fs"),
-                    compilation_options: Default::default(), targets: &[Some(water_target)],
-                }),
-                primitive: wgpu::PrimitiveState { cull_mode: None, ..Default::default() },
-                depth_stencil: Some(wgpu::DepthStencilState {
-                    format: DEPTH, depth_write_enabled: Some(false),
-                    depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
-                    stencil: Default::default(), bias: Default::default(),
-                }),
-                multisample: wgpu::MultisampleState { count: samples, ..Default::default() },
-                multiview_mask: None,
-                cache: None,
-            });
             let post_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("post layout"),
                 entries: &[
@@ -3255,7 +3822,7 @@ impl Gpu {
             SampledPipelines {
                 pipeline, solid_pipeline, horizon_solid_pipeline, terrain_pipeline, cutout_pipeline, cable_pipeline,
                 overlay_pipeline, ground_decal_pipeline, translucent_pipeline, coverage_pipeline,
-                line_pipeline, sky_pipeline, water_pipeline,
+                line_pipeline, sky_pipeline,
                 bloom_extract_pipeline, bloom_blur_pipeline, post_pipeline, post_layout,
             }
         };
@@ -3270,13 +3837,13 @@ impl Gpu {
             ..Default::default()
         });
         let taa_src = if output_format.is_srgb() {
-            TAA_SHADER.to_string()
+            TAA_SHADER.to_string() + WATER_OVER
         } else {
             assert!(TAA_SHADER.contains("// encode_output"));
             TAA_SHADER.replace(
                 "return vec4<f32>(c, 1.0); // encode_output",
                 "return vec4<f32>(linear_to_srgb(c), 1.0);",
-            )
+            ) + WATER_OVER
         };
         let taa_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("taa"),
@@ -3416,6 +3983,8 @@ impl Gpu {
         let white = Arc::new(upload_image(&device, &queue, &Image { width: 1, height: 1, rgba: vec![255; 4] }));
         let flat_normal = Arc::new(upload_pixels(&device, &queue, &Image { width: 1, height: 1, rgba: vec![128, 128, 255, 255] }, false));
         let neutral_pbr = Arc::new(upload_pixels(&device, &queue, &Image { width: 1, height: 1, rgba: vec![0, 210, 128, 255] }, false));
+        let neutral_mask = Arc::new(upload_pixels(&device, &queue, &Image { width: 1, height: 1, rgba: vec![0, 0, 128, 255] }, false));
+        let empty_atlas = Arc::new(upload_atlas(&device, &queue, &DetailAtlas { width: 1, height: 1, layers: 1, mips: vec![vec![128, 128, 128, 255]] }));
         let uploader = MeshUploader {
             device: device.clone(),
             queue: queue.clone(),
@@ -3424,11 +3993,16 @@ impl Gpu {
             white,
             flat_normal,
             neutral_pbr,
+            neutral_mask,
+            atlas: Arc::new(Mutex::new(None)),
+            empty_atlas,
+            layer_masks: Default::default(),
             bc_supported,
             cache: Arc::new(Mutex::new(std::collections::HashMap::new())),
         };
+        let timer = GpuTimer::new(&device, &queue);
         Ok(Self {
-            device, queue, owns_device, msaa_4x, msaa_1x, post_sampler,
+            device, queue, owns_device, timer, msaa_4x, msaa_1x, post_sampler,
             taa_resolve_layout, taa_present_layout, taa_resolve_pipeline, taa_present_pipeline,
             sun_pipeline, sun_cutout_pipeline, sun_depth_layers, sun_map, sun_uniforms, sun_globals,
             sun_cached_clip: [None; 3], sun_cached_shadows: 2, lines: None,
@@ -3464,7 +4038,8 @@ impl Gpu {
             let (view, _) = self.uploader.upload_cached_world_texture(tex, true);
             let normal_map = mesh.part_normals.get(&material).map(|v| v.as_ref());
             let pbr_map = mesh.part_pbrs.get(&material).map(|v| v.as_ref());
-            let bg = self.uploader.material([1., 1., 1.], Some(&view), None, None, normal_map, pbr_map);
+            let detail = mesh.part_details.get(&material).map(|(d, m, dirt)| (d, m.as_deref(), dirt.as_deref()));
+            let bg = self.uploader.material([1., 1., 1.], Some(&view), None, None, normal_map, pbr_map, detail, None);
             mesh.world_textures.insert(material, (bg, view));
         } else {
             mesh.world_textures.remove(&material);
@@ -3869,6 +4444,15 @@ impl Gpu {
             }
             _ => {}
         }
+        let lighting = v.lighting.filter(|_| daylight);
+        if let Some(l) = lighting {
+            sun_rgb = l.direct;
+            fog_rgb = l.horizon;
+            zenith_rgb = l.zenith;
+        }
+        let light = lighting.map_or(light, |l| Vec3::from(l.direction).normalize());
+        // Timecycle light arrives already exposed by the game's own auto-exposure.
+        let exposure = if lighting.is_some() { 1. } else { exposure };
         let fog = if daylight { fog_rgb } else { color };
         let bg = color.map(f64::from);
         let position = Vec3::from(v.fly_eye.unwrap_or_default());
@@ -3931,18 +4515,33 @@ impl Gpu {
         let u = Uniforms {
             mvp: render_cam.to_cols_array_2d(),
             inv_mvp: render_cam.inverse().to_cols_array_2d(),
-            light: light.extend((CAMERA_FOV * 0.5).tan()).to_array(),
+            light: light.extend((field_of_view(&v) * 0.5).tan()).to_array(),
             eye: eye_dir.extend(f32::from(daylight)).to_array(),
             fog_color: Vec3::from(fog).extend(f32::from(main.is_none())).to_array(),
             camera_position: position.extend(h as f32).to_array(),
             sun_color: Vec3::from(sun_rgb).extend(fog_far).to_array(),
             sky_zenith: Vec3::from(zenith_rgb).extend(exposure).to_array(),
             sun_clip: active_sun_clip.map(|m| m.to_cols_array_2d()),
-            sun_params: [f32::from(v.clouds), v.shadows as f32, v.time_of_day as f32, 1. / SUN_MAP_SIZE as f32],
+            sun_params: [f32::from(v.clouds), v.shadows as f32, if lighting.is_some() { -1. } else { v.time_of_day as f32 }, 1. / SUN_MAP_SIZE as f32],
             env_params: [v.weather as f32, 0.0, f32::from(v.water), f32::from(v.gtao)],
             local_lights: v.local_lights,
             local_light_colors: v.local_light_colors,
             horizon_clip: [0, 0, 128, 0],
+            sky_ambient: lighting.map_or([0.; 4], |l| Vec3::from(l.ambient).extend(0.).to_array()),
+            water_extinction: (Vec3::from(v.water_optics.extinction)
+                * lighting.map_or(Vec3::ONE, |l| Vec3::from(l.water.extinction)))
+            .extend(0.)
+            .to_array(),
+            water_scattering: (Vec3::from(v.water_optics.scattering)
+                * lighting.map_or(Vec3::ONE, |l| Vec3::from(l.water.scattering)))
+            .extend(WATER_GLOW)
+            .to_array(),
+            filmic_a: lighting.map_or([0.; 4], |l| [l.filmic[0], l.filmic[1], l.filmic[2], l.filmic[3]]),
+            filmic_b: lighting.map_or([0.; 4], |l| [l.filmic[4], l.filmic[5], l.filmic[6], 1.]),
+            water_phase: lighting.map_or([0.; 4], |l| Vec3::from(l.water.phase).extend(0.).to_array()),
+            water_surface: lighting.map_or([0.5, 1., 0., 0.], |l| {
+                [l.water.reflection, l.water.fog_opacity[0], l.water.fog_opacity[1], 1.]
+            }),
         };
         self.queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&u));
         let mut hu = u;
@@ -4039,11 +4638,6 @@ impl Gpu {
             }
             if using_horizon_globals {
                 pass.set_bind_group(0, &self.globals, &[]);
-            }
-            if daylight && v.water {
-                pass.set_pipeline(&p.water_pipeline);
-                pass.set_bind_group(0, &self.globals, &[]);
-                pass.draw(0..6, 0..1);
             }
             if let Some((points, n)) = self.lines.as_ref() {
                 pass.set_pipeline(&p.line_pipeline);
@@ -4197,9 +4791,9 @@ impl Gpu {
         }
     }
 
-    fn draw(&mut self, v: &View) -> (u32, u32, Vec<u8>) {
+    fn draw(&mut self, v: &View) -> (u32, u32, Vec<u8>, Option<f32>) {
         if v.width == 0 || v.height == 0 {
-            return (0, 0, Vec::new());
+            return (0, 0, Vec::new(), None);
         }
         let (w, h) = self.clamp_dimensions(v.width, v.height);
         let samples = if v.msaa && !v.taa { SAMPLES } else { 1 };
@@ -4215,7 +4809,15 @@ impl Gpu {
         };
         let clamped_view = View { width: w, height: h, ..*v };
         let mut enc = self.device.create_command_encoder(&Default::default());
+        if let Some(t) = &self.timer {
+            enc.write_timestamp(&t.queries, 0);
+        }
         self.encode_frame(&clamped_view, &resolve_view, (w, h), &mut enc);
+        if let Some(t) = &self.timer {
+            enc.write_timestamp(&t.queries, 1);
+            enc.resolve_query_set(&t.queries, 0..2, &t.resolve, 0);
+            enc.copy_buffer_to_buffer(&t.resolve, 0, &t.read, 0, 16);
+        }
         enc.copy_texture_to_buffer(
             resolve.as_image_copy(),
             wgpu::TexelCopyBufferInfo {
@@ -4227,9 +4829,20 @@ impl Gpu {
         let frame_submission = self.queue.submit([enc.finish()]);
         let slice = readback.slice(..);
         slice.map_async(wgpu::MapMode::Read, |_| ());
+        if let Some(t) = &self.timer {
+            t.read.slice(..).map_async(wgpu::MapMode::Read, |_| ());
+        }
         let _ = self.device.poll(wgpu::PollType::Wait {
             submission_index: Some(frame_submission),
             timeout: None,
+        });
+        let gpu_ms = self.timer.as_ref().and_then(|t| {
+            let ticks = t.read.slice(..).get_mapped_range().ok().map(|data| {
+                let at = |i: usize| u64::from_le_bytes(data[i * 8..i * 8 + 8].try_into().unwrap());
+                at(1).saturating_sub(at(0))
+            });
+            t.read.unmap();
+            ticks.map(|ticks| ticks as f32 * t.period_ns / 1e6)
         });
         let row_bytes = (w * 4) as usize;
         let mut out = Vec::with_capacity(row_bytes * h as usize);
@@ -4244,7 +4857,7 @@ impl Gpu {
         }
         readback.unmap();
         out.resize(row_bytes * h as usize, 0);
-        (w, h, out)
+        (w, h, out, gpu_ms)
     }
 }
 
@@ -4404,6 +5017,42 @@ fn upload_image(device: &wgpu::Device, queue: &wgpu::Queue, img: &Image) -> wgpu
     upload_pixels(device, queue, img, true)
 }
 
+/// Whether a material samples the second UV set (a dirt layer), which only
+/// the terrain vertex stream carries.
+fn uses_second_uv(m: &UploadMesh<'_>, mat: u16) -> bool {
+    !m.terrain_vertices.is_empty()
+        && m.details.get(mat as usize).and_then(Option::as_ref).is_some_and(|d| d.dirt.is_some())
+}
+
+/// The detail atlas as a linear 2D array with its mips.
+fn upload_atlas(device: &wgpu::Device, queue: &wgpu::Queue, atlas: &DetailAtlas) -> wgpu::TextureView {
+    let (w, h, layers) = (atlas.width.max(1), atlas.height.max(1), atlas.layers.max(1));
+    let levels = (atlas.mips.len() as u32).max(1);
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("detail atlas"),
+        size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: layers },
+        mip_level_count: levels,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    for (level, data) in atlas.mips.iter().enumerate() {
+        let (lw, lh) = ((w >> level).max(1), (h >> level).max(1));
+        if data.len() < (lw * lh * 4 * layers) as usize {
+            break;
+        }
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo { texture: &tex, mip_level: level as u32, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+            data,
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(lw * 4), rows_per_image: Some(lh) },
+            wgpu::Extent3d { width: lw, height: lh, depth_or_array_layers: layers },
+        );
+    }
+    tex.create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::D2Array), ..Default::default() })
+}
+
 fn upload_pixels(device: &wgpu::Device, queue: &wgpu::Queue, img: &Image, srgb: bool) -> wgpu::TextureView {
     let (w, h) = (img.width.max(1), img.height.max(1));
     let levels = if srgb { 32 - w.max(h).leading_zeros() } else { 1 };
@@ -4499,8 +5148,12 @@ fn halton(mut index: u32, base: u32) -> f32 {
 
 const CAMERA_FOV: f32 = 40f32.to_radians();
 
+fn field_of_view(v: &View) -> f32 {
+    if v.fov > 0. { v.fov.clamp(1f32.to_radians(), 170f32.to_radians()) } else { CAMERA_FOV }
+}
+
 fn camera((center, radius): (Vec3, f32), v: &View) -> (Mat4, Vec3, Vec3) {
-    let fov = CAMERA_FOV;
+    let fov = field_of_view(v);
     let dist = radius / (fov / 2.).sin() * v.zoom.max(0.01);
     let dir = Vec3::new(v.pitch.cos() * v.yaw.cos(), v.pitch.cos() * v.yaw.sin(), v.pitch.sin());
     let right = Vec3::Z.cross(dir).try_normalize().unwrap_or(Vec3::X);
@@ -4510,6 +5163,9 @@ fn camera((center, radius): (Vec3, f32), v: &View) -> (Mat4, Vec3, Vec3) {
         let eye = Vec3::from(eye);
         let far_cap = if v.far_horizon { 16_000. } else { 500. };
         (eye, eye - dir, 0.15, (eye.distance(center) + radius * 2.).max(far_cap))
+    } else if let Some(eye) = v.look_from {
+        let eye = Vec3::from(eye);
+        (eye, eye - dir, 0.05, (eye.distance(center) + radius * 2.).max(200.))
     } else {
         (target + dir * dist, target, (dist - radius * 1.5).max(radius * 0.002), dist + radius * 1.5)
     };
@@ -4597,10 +5253,12 @@ mod tests {
             normals: vec![[0., -1., 0.]; 3],
             uvs: vec![[0.25, 0.5]; 3],
             parts: vec![(0, 3, 0)],
-            textures: vec![Some(blue.clone())],
+            // The lookup's R weighs layer 0, the base texture.
+            textures: vec![Some(red)],
             normal_maps: Vec::new(),
             pbr_maps: Vec::new(),
-            terrain_layers: [(0, [red, blue.clone(), blue, mask])].into(),
+            details: Vec::new(),
+            terrain_layers: [(0, [blue.clone(), blue.clone(), blue, mask])].into(),
             terrain_normals: Default::default(),
             terrain_vertices: vec![TerrainVertex { lookup_uv: [0.75, 0.5], weights: [0; 4] }; 3],
             instances: WorldInstances {
@@ -4659,6 +5317,7 @@ mod tests {
                 textures: vec![Some(rgba([140, 140, 140, 255]))],
                 normal_maps: Vec::new(),
                 pbr_maps: vec![Some(rgba(pbr))],
+                details: Vec::new(),
                 terrain_layers: Default::default(),
                 terrain_normals: Default::default(),
                 terrain_vertices: Vec::new(),
@@ -4722,6 +5381,7 @@ mod tests {
             textures: vec![Some(rgba([180, 180, 180, 255]))],
             normal_maps: Vec::new(),
             pbr_maps: vec![Some(rgba([0, 190, 128, 255]))],
+            details: Vec::new(),
             terrain_layers: Default::default(),
             terrain_normals: Default::default(),
             terrain_vertices: Vec::new(),
@@ -4786,6 +5446,7 @@ mod tests {
             textures: vec![Some(rgba([180, 180, 180, 255]))],
             normal_maps: Vec::new(),
             pbr_maps: vec![Some(rgba([0, 200, 128, 255]))],
+            details: Vec::new(),
             terrain_layers: Default::default(),
             terrain_normals: Default::default(),
             terrain_vertices: Vec::new(),
@@ -4865,6 +5526,8 @@ mod tests {
         let mut render = |normal_maps| {
             let id = viewer.show(Arc::new(Model {
                 tints: Vec::new(),
+                pbr_maps: Vec::new(),
+                details: Vec::new(),
                 positions: vec![[-1., 0., -1.], [1., 0., -1.], [0., 0., 1.]],
                 normals: vec![[0., -1., 0.]; 3],
                 uvs: vec![[0., 1.], [1., 1.], [0.5, 0.]],
@@ -4903,6 +5566,8 @@ mod tests {
         let mut v = Viewer::new();
         let id = v.show(Arc::new(Model {
             tints: Vec::new(),
+            pbr_maps: Vec::new(),
+            details: Vec::new(),
             positions: vec![[-1., 0., -1.], [1., 0., -1.], [0., 0., 1.]],
             normals: vec![[0., -1., 0.]; 3],
             uvs: Vec::new(),
@@ -4997,7 +5662,8 @@ mod tests {
             parts: &[(0, 3, 0), (3, 3, 0)],
             textures: TextureSource::World(&[Some(tex)]),
             normal_maps: TextureSource::World(&[]),
-            pbr_maps: None,
+            pbr_maps: TextureSource::World(&[]),
+            details: &[],
             terrain_layers: None,
             terrain_normals: None,
             terrain_vertices: &[],
@@ -5032,6 +5698,7 @@ mod tests {
             textures: vec![Some(rgba([180, 140, 120, 255]))],
             normal_maps: Vec::new(),
             pbr_maps: Vec::new(),
+            details: Vec::new(),
             terrain_layers: Default::default(),
             terrain_normals: Default::default(),
             terrain_vertices: Vec::new(),

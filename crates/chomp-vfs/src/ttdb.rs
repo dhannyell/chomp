@@ -36,6 +36,9 @@ struct Entry {
     mips: u32,
     format: u32,
     tile_mode: u32,
+    /// Layers (arrays, cube faces) or slices (volumes), and what they are.
+    depth: u32,
+    shape: crate::texture::Shape,
     /// First page and the next texture's (the end of its pixels).
     page: u64,
     end: u64,
@@ -142,6 +145,14 @@ impl Store {
                     mips: ((a >> 28) & 0xf) as u32 + 1,
                     format: ((a >> 35) & 0x7f) as u32,
                     tile_mode: ((a >> 56) & 0xf) as u32,
+                    // Bits 42-52 hold depth - 1, bits 53-55 the kind:
+                    // 1 flat, 2 cube map, 3 volume, 5 array.
+                    depth: ((a >> 42) & 0x7ff) as u32 + 1,
+                    shape: match (a >> 53) & 7 {
+                        2 => crate::texture::Shape::Cube,
+                        3 => crate::texture::Shape::Volume,
+                        _ => crate::texture::Shape::Flat,
+                    },
                     page: c & 0x1f_ffff,
                     end: u64::MAX,
                 }
@@ -173,8 +184,8 @@ impl Store {
     pub fn texture(&self, i: usize) -> Texture {
         let e = &self.entries[i];
         let swizzle = if e.tile_mode == 0 { 10 } else { SWIZZLE };
-        let mut t = Texture { hash: None, width: e.width, height: e.height, depth: 1,
-            shape: crate::texture::Shape::Flat, mips: e.mips, format: e.format, swizzle, data: 0 };
+        let mut t = Texture { hash: None, width: e.width, height: e.height, depth: e.depth,
+            shape: e.shape, mips: e.mips, format: e.format, swizzle, data: 0 };
         let Some(codec) = Codec::of(e.format) else { return t };
         if (e.tile_mode == 1 && t.mips == 2) || (swizzle == SWIZZLE && in_tail(e.width, e.height, codec)) {
             t.mips = 1;
@@ -184,7 +195,7 @@ impl Store {
         // next 4 KiB page can recover the count for an ordinary 2D texture.
         let spacing = e.end.saturating_sub(e.page).saturating_mul(PAGE);
         let fits = |texture: &Texture| crate::texture::Layout::tiled(texture, codec)
-            .is_ok_and(|layout| (layout.byte_len() as u64).next_multiple_of(PAGE) == spacing);
+            .is_ok_and(|layout| (layout.byte_len() as u64 * texture.depth as u64).next_multiple_of(PAGE) == spacing);
         if e.tile_mode <= 3 && spacing <= 128 << 20 && !fits(&t) {
             let max_mips = (32 - t.width.max(t.height).leading_zeros()).min(16);
             let mut matches = (1..=max_mips).filter(|&mips| {

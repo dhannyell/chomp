@@ -46,6 +46,18 @@
 /// The vertex slots that hold texture coordinates.
 pub const UV_SLOTS: [usize; 4] = [3, 4, 14, 15];
 
+/// The vehicle shaders' material palette: 128 × 256, shared by every
+/// vehicle, one material's colour ramp per row (row 0 a debug pattern,
+/// rows 1 to 32 black: the vehicle's own paints, filled per instance). It
+/// is never a surface's texture: a vertex's colour is its vehicle's tint
+/// for the slot the alpha of its colour (slot 1) names
+/// ([`Mesh::vehicle_slots`], [`crate::recipe_tints`]). Its presence marks
+/// the vehicle shaders.
+pub const VEHICLE_PALETTE: u32 = 0x19df_25d7;
+
+/// Texture parameters whose sRGB textures are not a surface's colour.
+pub const NOT_COLOUR: [u32; 1] = [VEHICLE_PALETTE];
+
 const VIRTUAL: u64 = 0x5000_0000;
 const PHYSICAL: u64 = 0x6000_0000;
 
@@ -78,7 +90,15 @@ pub struct Mesh {
     /// byte; 0 when the geometry has none): what clothes hide by
     /// ([`crate::characters`]). A triangle's corners share one.
     pub regions: Vec<u8>,
+    /// One per position, up to the last geometry drawn with the vehicle
+    /// shaders (empty when none is): the vertex's slot in its vehicle's
+    /// recipe tints (slot 1's alpha, see [`crate::recipe_tints`]), or
+    /// [`NO_VEHICLE_SLOT`].
+    pub vehicle_slots: Vec<u16>,
 }
+
+/// A vertex no vehicle tint colours.
+pub const NO_VEHICLE_SLOT: u16 = u16::MAX;
 
 #[derive(Debug, Clone, Default)]
 pub struct Material {
@@ -92,6 +112,62 @@ pub struct Material {
     /// A colour for it when it has no colour texture (sRGB): a garment's
     /// palette hue, set by whoever assembles it.
     pub tint: Option<[u8; 3]>,
+    /// The shader's numeric parameters: name hash and the raw 32-bit words
+    /// of its value, from the constant buffer the drawable carries.
+    pub constants: Vec<(u32, Vec<u32>)>,
+}
+
+/// How a material layers the game's shared detail atlas over its surface,
+/// and how its mask texture (`speculartex2`) gates the vertex colour. The
+/// parameter names are hashes the standard shader family shares.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Detail {
+    /// Scale of the bump map's slope.
+    pub bumpiness: f32,
+    /// Detail normal strength and UV tiling; tiling (24, 24) turns detail off.
+    pub normal_scale: f32,
+    pub tiling: [f32; 2],
+    /// Intensity and atlas level; negative takes them from the mask (R, G).
+    pub intensity: f32,
+    pub index: f32,
+    /// UV rotation, degrees.
+    pub rotation: f32,
+    /// How the detail's blue channel brightens or darkens the albedo, and
+    /// roughens (below 0.5) or smooths (above) the surface.
+    pub albedo: f32,
+    pub roughness: [f32; 2],
+    /// The mask's alpha weight over the vertex colour, and how sharply it
+    /// cuts toward `color`.
+    pub vertex_mask: f32,
+    pub vertex_contrast: f32,
+    /// Linear-space target colour of that cut (the parameter is sRGB).
+    pub color: [f32; 3],
+    /// Atlas level for each of 16 mask levels: three 2-bit planes.
+    pub levels: [u32; 3],
+}
+
+/// A dirt layer (`standard_dirt`): a colour texture on the second UV set,
+/// blended in by its alpha and the material's dirt level.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Dirt {
+    pub texture: u64,
+    pub level: f32,
+    /// With `threshold`, the mask becomes (alpha - 1 + level) × contrast;
+    /// otherwise alpha × level.
+    pub contrast: f32,
+    pub threshold: bool,
+    pub uv_scale: [f32; 2],
+    pub uv_offset: [f32; 2],
+    /// Added roughness and removed metalness at full dirt.
+    pub roughness: f32,
+    pub metalness: f32,
+    /// Overlay the dirt on a desaturated base rather than replace it.
+    pub overlay: bool,
+    pub blend: f32,
+}
+
+fn srgb_to_linear(c: f32) -> f32 {
+    if c > 0.04045 { ((c + 0.055) / 1.055).powf(2.4) } else { c / 12.92 }
 }
 
 impl Material {
@@ -142,7 +218,72 @@ impl Material {
             })
     }
 
-    /// PBR material map (`R`: metalness/SSS, `G`: roughness, `B`: dielectric specular F0).
+    /// A numeric parameter's words.
+    pub fn constant(&self, name: u32) -> Option<&[u32]> {
+        self.constants.iter().find(|(n, _)| *n == name).map(|(_, v)| v.as_slice())
+    }
+
+    fn float(&self, name: u32, i: usize) -> Option<f32> {
+        self.constant(name)?.get(i).map(|&w| f32::from_bits(w))
+    }
+
+    /// The mask that drives detail intensity (R), atlas level (G) and the
+    /// vertex colour's weight (A).
+    pub fn detail_mask(&self) -> Option<u64> {
+        let slot = self.texture_parameters.iter().position(|&p| p == 0x739e_3d0d)?;
+        self.textures.get(slot).copied().filter(|&h| h != 0)
+    }
+
+    /// The dirt layer, for shaders that carry one.
+    pub fn dirt(&self) -> Option<Dirt> {
+        let level = self.float(0x3eec_fe54, 0)?;
+        let slot = self.texture_parameters.iter().position(|&p| p == 0x0df4_7048)?;
+        let texture = self.textures.get(slot).copied().filter(|&h| h != 0)?;
+        let f = |name, i, default| self.float(name, i).unwrap_or(default);
+        Some(Dirt {
+            texture,
+            level,
+            contrast: f(0x2a81_4c6c, 0, 1.0),
+            threshold: f(0x3ba2_82d1, 0, 0.0) != 0.0,
+            uv_scale: [f(0xdc50_e20b, 0, 1.0), f(0xdc50_e20b, 1, 1.0)],
+            uv_offset: [f(0x90f2_0d1d, 0, 0.0), f(0x90f2_0d1d, 1, 0.0)],
+            roughness: f(0x67b3_7bf1, 0, 0.0),
+            metalness: f(0xe10f_e286, 0, 0.0),
+            overlay: f(0x4580_13dc, 0, 0.0) != 0.0,
+            blend: f(0x3bb5_eb4c, 0, 1.0),
+        })
+    }
+
+    /// Detail settings, for shaders that sample the detail atlas.
+    pub fn detail(&self) -> Option<Detail> {
+        if !self.texture_parameters.contains(&0x0cd2_7763) {
+            return None;
+        }
+        let v = self.constant(0x6022_028b)?;
+        let at = |i: usize| v.get(i).map_or(0.0, |&w| f32::from_bits(w));
+        let f = |name, default| self.float(name, 0).unwrap_or(default);
+        let color = self.constant(0xb1b1_6aaf).unwrap_or(&[]);
+        let c = |i: usize| srgb_to_linear(color.get(i).map_or(1.0, |&w| f32::from_bits(w)));
+        let levels = self.constant(0xa6b9_e97a).unwrap_or(&[]);
+        let l = |i: usize, identity| levels.get(i).copied().unwrap_or(identity);
+        Some(Detail {
+            bumpiness: f(0xf671_2b81, 1.0),
+            normal_scale: at(1),
+            tiling: [at(2), at(3)],
+            intensity: f(0x8fa9_9d25, -1.0),
+            index: f(0x24ff_d0a6, -1.0),
+            rotation: f(0x5698_ff22, 0.0),
+            albedo: f(0xc21f_39d4, 0.0),
+            roughness: [f(0xc510_1d8d, 0.0), f(0x7068_d742, 0.0)],
+            vertex_mask: f(0x3819_99f3, 0.0),
+            vertex_contrast: f(0x7351_1514, 0.0),
+            color: [c(0), c(1), c(2)],
+            levels: [l(0, 0xe4e4_e4e4), l(1, 0xffaa_5500), l(2, 0)],
+        })
+    }
+
+    /// PBR material map (`speculartex`): `R` metalness, `G` roughness. The game's deferred
+    /// pass samples only these two channels.
     pub fn pbr_map(&self) -> Option<u64> {
         self.texture_parameters
             .iter()
@@ -173,6 +314,44 @@ impl Material {
         Some(hashes)
     }
 
+    /// For the standard decal shaders, the scale of their opacity beyond the
+    /// texture's and the vertex colour's alpha (the remaining factor is the
+    /// draw's, not the material's).
+    pub fn decal_alpha(&self) -> Option<f32> {
+        const DECALS: [&str; 15] = [
+            "standard_decal", "standard_decal_blend", "standard_decal_ground", "standard_decal_blend_ground",
+            "standard_decal_hbb", "standard_decal_hbb_ground", "standard_pxm_decal", "standard_pxm_decal_ground",
+            "standard_2lyr_decal", "standard_2lyr_decal_blend", "standard_2lyr_decal_ground",
+            "standard_2lyr_decal_blend_ground", "standard_2lyr_decal_hbb_ground", "standard_2lyr_pxm_decal",
+            "standard_2lyr_pxm_decal_ground",
+        ];
+        DECALS.iter().any(|name| crate::rpf9::joaat(name) == self.shader_hash).then_some(1.)
+    }
+
+    /// 4-layer material masks, layers 0 to 3: G roughness, B height, A tint
+    /// mask.
+    pub fn terrain_layer_masks(&self) -> Option<[u64; 4]> {
+        const PARAMS: [u32; 4] = [0x3022_de38, 0x4211_0214, 0x0cd6_179f, 0x3ea3_7b39];
+        let mut hashes = [0u64; 4];
+        for (dst, parameter) in hashes.iter_mut().zip(PARAMS) {
+            let slot = self.texture_parameters.iter().position(|&p| p == parameter)?;
+            *dst = *self.textures.get(slot).filter(|&&h| h != 0)?;
+        }
+        Some(hashes)
+    }
+
+    /// How a 4-layer material blends by height, per layer.
+    pub fn layer_heights(&self) -> LayerHeights {
+        let vec4 = |name, default: f32| {
+            self.constant(name).filter(|w| w.len() >= 4).map_or([default; 4], |w| std::array::from_fn(|i| f32::from_bits(w[i])))
+        };
+        LayerHeights {
+            offset: vec4(0x0375_4af2, 0.),
+            scale: vec4(0xb233_9a6c, 1.),
+            sharpness: vec4(0xcbc6_c5b3, 0.5),
+        }
+    }
+
     /// 4-layer terrain normal map hashes (0 for any layer missing a normal map).
     pub fn terrain_layer_normals(&self) -> Option<[u64; 4]> {
         const PARAMS: [u32; 4] = [0x27db_d2be, 0x7e1f_7f44, 0x4c75_9bf1, 0xde84_c011];
@@ -191,6 +370,16 @@ impl Material {
     }
 }
 
+
+/// A 4-layer material's height blend: each layer's mask height becomes
+/// `max(0.01, (height - offset) * scale)`, weighs the layer, and the
+/// weights sharpen by an exponent from `sharpness`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LayerHeights {
+    pub offset: [f32; 4],
+    pub scale: [f32; 4],
+    pub sharpness: [f32; 4],
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct Part {
@@ -297,6 +486,10 @@ impl Mesh {
         keep(&mut self.joints, &used);
         keep(&mut self.weights, &used);
         keep(&mut self.regions, &used);
+        if !self.vehicle_slots.is_empty() {
+            self.vehicle_slots.resize(n, NO_VEHICLE_SLOT);
+        }
+        keep(&mut self.vehicle_slots, &used);
         for i in &mut self.indices {
             *i = map[*i as usize];
         }
@@ -523,26 +716,60 @@ pub fn world_drawable_budgeted(
     max_vertices: usize,
     max_indices: usize,
 ) -> Result<Mesh, String> {
+    let mut lods = world_drawable_lods(b, virtual_size, fragment, member)?;
+    let sizes = lods.iter().map(|m| (m.positions.len(), m.indices.len()));
+    let pick = pick_world_lod(sizes, preferred_vertices, max_vertices, max_indices)
+        .ok_or("drawable without supported models")?;
+    Ok(lods.swap_remove(pick))
+}
+
+/// Every readable detail level of a map drawable, highest detail first.
+/// Pair with [`pick_world_lod`] to choose one under a budget, so callers can
+/// cache the decoded levels independently of the budget they were read for.
+pub fn world_drawable_lods(
+    b: &[u8],
+    virtual_size: usize,
+    fragment: bool,
+    member: Option<usize>,
+) -> Result<Vec<Mesh>, String> {
     let r = Res { b, virt_end: virtual_size.min(b.len()), phys: virtual_size & !0xf };
     let d = match (member, fragment) {
         (Some(d), _) => d,
         (None, true) => r.virt(0x18).ok_or("fragment without a drawable")?,
         (None, false) => 0,
     };
-    let mut fallback = None;
-    for o in (0x50..=0x68).step_by(8) {
-        let Ok(mesh) = drawable_lod(&r, d, o, true) else { continue };
-        if mesh.indices.is_empty() || mesh.indices.len() > max_indices || mesh.positions.len() > max_vertices {
+    let lods: Vec<Mesh> = (0x50..=0x68)
+        .step_by(8)
+        .filter_map(|o| drawable_lod(&r, d, o, true).ok())
+        .filter(|mesh| !mesh.indices.is_empty())
+        .collect();
+    if lods.is_empty() {
+        return Err("drawable without supported models".into());
+    }
+    Ok(lods)
+}
+
+/// Given each level's (vertices, indices), highest detail first: the first
+/// level within `preferred_vertices`, else the smallest that fits the limits.
+pub fn pick_world_lod(
+    sizes: impl IntoIterator<Item = (usize, usize)>,
+    preferred_vertices: usize,
+    max_vertices: usize,
+    max_indices: usize,
+) -> Option<usize> {
+    let mut fallback: Option<(usize, usize)> = None;
+    for (i, (vertices, indices)) in sizes.into_iter().enumerate() {
+        if indices > max_indices || vertices > max_vertices {
             continue;
         }
-        if mesh.positions.len() <= preferred_vertices {
-            return Ok(mesh);
+        if vertices <= preferred_vertices {
+            return Some(i);
         }
-        if fallback.as_ref().is_none_or(|previous: &Mesh| mesh.positions.len() < previous.positions.len()) {
-            fallback = Some(mesh);
+        if fallback.is_none_or(|(_, smallest)| vertices < smallest) {
+            fallback = Some((i, vertices));
         }
     }
-    fallback.ok_or_else(|| "drawable without supported models".into())
+    fallback.map(|(i, _)| i)
 }
 
 fn drawable_at(r: &Res, at: usize) -> Result<Mesh, String> {
@@ -645,6 +872,28 @@ fn materials(r: &Res, at: usize) -> Vec<Material> {
                 base
             }).unwrap_or_default();
             let render_bucket = r.b.get(s + 0x3c).copied().unwrap_or(1);
+            // Numeric parameters follow the textures in the table: {name,
+            // u8 kind, u12 offset, u12 size}. Shader+0x08 points at one u64
+            // per constant buffer (buffer `kind >> 2` for kinds ending in
+            // binary 11), the buffers' data following.
+            let mut constants = Vec::new();
+            if let (Some(params), Some(cb)) = (r.virt(s + 0x20), r.virt(s + 0x08)) {
+                let total = r.u32(params + 4).map_or(0, |w| (w & 0xff) as usize);
+                for i in n..total.min(256) {
+                    let record = params + 8 + i * 8;
+                    let (Some(name), Some(v)) = (r.u32(record), r.u32(record + 4)) else { break };
+                    if v & 3 != 3 {
+                        continue;
+                    }
+                    let buffer = (v & 0xff) as usize >> 2;
+                    let Some(data) = r.virt(cb + 8 * buffer).or((buffer == 0).then_some(cb + 8)) else { continue };
+                    let (offset, size) = (((v >> 8) & 0xfff) as usize, (v >> 20) as usize);
+                    let words: Option<Vec<u32>> = (0..size / 4).map(|k| r.u32(data + offset + 4 * k)).collect();
+                    if let Some(words) = words {
+                        constants.push((name, words));
+                    }
+                }
+            }
             let map_palette = texture_parameters.iter().position(|&name| name == 0x2c8d_7182)
                 .and_then(|slot| r.virt(slots? + 8 * slot))
                 .and_then(|header| material_palette(r, group, header))
@@ -652,7 +901,7 @@ fn materials(r: &Res, at: usize) -> Vec<Material> {
                     if p[..3] == [255, 187, 255] { [255; 4] } else { [p[0], p[1], p[2], 255] }
                 }).collect())
                 .unwrap_or_default();
-            Material { textures, base_color_slots, render_bucket, shader_hash: r.u32(s).unwrap_or(0), texture_parameters, map_palette, tint: None }
+            Material { textures, base_color_slots, render_bucket, shader_hash: r.u32(s).unwrap_or(0), texture_parameters, map_palette, tint: None, constants }
         })
         .collect()
 }
@@ -767,6 +1016,15 @@ fn geometry(r: &Res, at: usize, shader: u16, mesh: &mut Mesh, map_materials: boo
 
     let material = mesh.materials.get(shader as usize);
     let palette = material.map(|m| m.map_palette.as_slice()).unwrap_or_default();
+    // The vehicle shaders colour a vertex by the slot its colour's alpha
+    // names in the vehicle's tints.
+    if material.is_some_and(|m| m.texture_parameters.contains(&VEHICLE_PALETTE))
+        && let Some((at, 0x26)) = slot(1)
+        && need(at, 4).is_ok()
+    {
+        mesh.vehicle_slots.resize(base as usize, NO_VEHICLE_SLOT);
+        mesh.vehicle_slots.extend((0..nverts).map(|i| u16::from(r.b[at + 4 * i + 3])));
+    }
     if map_materials || !palette.is_empty() || !mesh.world_tints.is_empty() {
         mesh.world_tints.resize(base as usize, [255; 4]);
         let layered_terrain = material.is_some_and(|m| {
@@ -785,7 +1043,11 @@ fn geometry(r: &Res, at: usize, shader: u16, mesh: &mut Mesh, map_materials: boo
         let colors = slot(1).filter(|&(at, fmt)| fmt == 0x26 && need(at, 4).is_ok());
         // Channel R of slot 1 carries baked natural (sky) ambient occlusion on standard
         // world shaders; ignore all-zero streams so unbaked/special meshes never turn black.
-        let use_natural_ao = map_materials && !layered_terrain
+        // Overlays carry opacity in alpha instead: the decal shaders scale
+        // their texture's alpha by slot 1's A and a material constant.
+        let overlay = map_materials && material.is_some_and(|m| m.render_bucket & 4 != 0);
+        let decal_alpha = material.filter(|_| overlay).and_then(Material::decal_alpha);
+        let use_natural_ao = map_materials && !layered_terrain && !overlay
             && colors.is_some_and(|(at, _)| (0..nverts).any(|i| r.b[at + 4 * i] > 0));
         mesh.world_tints.extend((0..nverts).map(|i| {
             let mut rgba = colors
@@ -794,6 +1056,10 @@ fn geometry(r: &Res, at: usize, shader: u16, mesh: &mut Mesh, map_materials: boo
                 .unwrap_or([255; 4]);
             if use_natural_ao && let Some((at, _)) = colors {
                 rgba[3] = r.b[at + 4 * i];
+            }
+            if overlay {
+                let vertex = colors.map_or(1., |(at, _)| f32::from(r.b[at + 4 * i + 3]) / 255.);
+                rgba[3] = decal_alpha.map_or(255, |scale| (vertex * scale * 255.).round().clamp(0., 255.) as u8);
             }
             rgba
         }));

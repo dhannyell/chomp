@@ -1,4 +1,5 @@
 //! Background preparation and playback for a clip, skeleton and one-geometry mesh.
+pub mod cutscene;
 use crate::data::{Asset, Library};
 use chomp_render::{Model, skin};
 use chomp_vfs::{animation, mesh};
@@ -29,7 +30,7 @@ pub fn human_reference(lib: &Library) -> Option<(u32, u32)> {
         reference(lib, 0x78189d0486205147, "packs.rpf/349c9e7328f87e97", "resource 0x4")?,
     ))
 }
-fn read(lib: &Library, a: &Asset) -> Result<Vec<u8>, String> {
+pub(crate) fn read(lib: &Library, a: &Asset) -> Result<Vec<u8>, String> {
     if a.stored > MAX_RESOURCE || a.size > MAX_RESOURCE {
         return Err("Resource is too large for animation preview".into());
     }
@@ -60,7 +61,7 @@ pub(crate) fn skeleton(b: &[u8]) -> Result<Vec<animation::Bone>, String> {
     }
     Err("Selected skeleton does not contain a supported skeleton".into())
 }
-fn local(p: &[animation::LocalTransform]) -> Vec<Mat4> {
+pub(crate) fn local(p: &[animation::LocalTransform]) -> Vec<Mat4> {
     p.iter()
         .map(|x| {
             Mat4::from_scale_rotation_translation(
@@ -83,11 +84,11 @@ struct SkinPart {
 /// The skeleton and skinned model a clip plays on: the costly part to load,
 /// the same for every clip, so it is kept between selections.
 pub struct Rig {
-    bones: Vec<animation::Bone>,
+    pub(crate) bones: Vec<animation::Bone>,
     parents: Vec<Option<usize>>,
     rest: Vec<Mat4>,
     parts: Vec<SkinPart>,
-    model: Arc<Model>,
+    pub(crate) model: Arc<Model>,
     joints: Vec<[u8; 8]>,
     weights: Vec<[u8; 8]>,
 }
@@ -142,7 +143,7 @@ fn asset(lib: &Library, id: u32) -> Result<&Asset, String> {
 
 /// The skeleton and model to use: the user's picks, and the human reference
 /// for what was not picked.
-fn rig_ids(lib: &Library, chosen: [Option<u32>; 2]) -> Result<[u32; 2], String> {
+pub(crate) fn rig_ids(lib: &Library, chosen: [Option<u32>; 2]) -> Result<[u32; 2], String> {
     if let [Some(skeleton), Some(model)] = chosen {
         return Ok([skeleton, model]);
     }
@@ -150,7 +151,7 @@ fn rig_ids(lib: &Library, chosen: [Option<u32>; 2]) -> Result<[u32; 2], String> 
     Ok([chosen[0].unwrap_or(skeleton), chosen[1].unwrap_or(model)])
 }
 
-fn build_rig(lib: &Library, ids: [u32; 2]) -> Result<Rig, String> {
+pub(crate) fn build_rig(lib: &Library, ids: [u32; 2]) -> Result<Rig, String> {
     let skeleton_data = read(lib, asset(lib, ids[0])?)?;
     let model_asset = asset(lib, ids[1])?;
     let bytes = read(lib, model_asset)?;
@@ -299,6 +300,8 @@ where
     let model = Arc::new(Model {
         tints: m.world_tints,
         normal_maps: Vec::new(),
+        pbr_maps: Vec::new(),
+        details: Vec::new(),
         positions: m.positions,
         normals: m.normals,
         uvs: m.uvs,
@@ -330,6 +333,15 @@ pub struct Snapshot {
     pub index: usize,
     pub count: usize,
     pub error: Option<String>,
+    /// Where a cutscene's camera looks from, when it has one.
+    pub camera: Option<Shot>,
+}
+/// A camera: its place, the way it faces and its vertical field of view in degrees.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Shot {
+    pub eye: [f32; 3],
+    pub forward: [f32; 3],
+    pub fov: f32,
 }
 pub enum Command {
     Pause(bool),
@@ -374,7 +386,14 @@ impl Prepared {
         if matched == 0 {
             return Err("The animation does not match the selected skeleton".into());
         }
-        let world = skin::world_transforms(&local(&pose), &rig.parents)?;
+        rig.deform(&pose)
+    }
+}
+impl Rig {
+    /// The model skinned to a pose.
+    pub(crate) fn deform(&self, pose: &[animation::LocalTransform]) -> Result<skin::Deformed, String> {
+        let rig = self;
+        let world = skin::world_transforms(&local(pose), &rig.parents)?;
         let mut result = skin::Deformed {
             positions: rig.model.positions.clone(),
             normals: rig.model.normals.clone(),
@@ -425,6 +444,7 @@ fn start(p: Prepared) -> Result<(Arc<Model>, Playback), String> {
         index: 0,
         count: p.groups.len(),
         error: None,
+        camera: None,
     }));
     let shared = latest.clone();
     std::thread::Builder::new()

@@ -20,6 +20,14 @@ pub struct Placement {
     pub lod: u8,
     /// Native RAGE `lodDist` in meters (0.0 when absent or batch-instanced).
     pub lod_dist: f32,
+    /// Distance from this entity within which its children replace it (0.0 when absent).
+    pub child_lod_dist: f32,
+    /// Index of this entity's lower-detail parent among the entities of its
+    /// parent map (-1 when none). Most maps do not name that map.
+    pub parent_index: i16,
+    /// Index among the map's entities, which children's `parent_index` refers to
+    /// (`u32::MAX` for instanced placements).
+    pub entity_index: u32,
     pub kind: PlacementKind,
     /// Per-instance linear tint/AO: RGB sRGB color multiplier (255 = neutral), A natural AO (255 = full sky).
     pub tint: [u8; 4],
@@ -183,9 +191,11 @@ impl<'a> Map<'a> {
     }
 
     fn entity_refs<'b>(&'b self, refs: &'b [u8]) -> impl Iterator<Item = Placement> + 'b {
-        refs.chunks_exact(8).filter_map(|slot| {
+        refs.chunks_exact(8).enumerate().filter_map(|(index, slot)| {
             let (class, record) = self.resolve(u64_at(slot, 0)?)?;
-            self.entity(class, record)
+            let mut pose = self.entity(class, record)?;
+            pose.entity_index = index as u32;
+            Some(pose)
         })
     }
 
@@ -219,10 +229,18 @@ impl<'a> Map<'a> {
         } else {
             [-rx, -ry, -rz, rw]
         };
-        let lod_dist = if self.field(class, 0x60, 0x21) {
-            f32_at(record, 0x60).filter(|&d| d > 0.0 && d <= 50_000.0).unwrap_or(0.0)
+        let distance = |offset| {
+            if self.field(class, offset, 0x21) {
+                f32_at(record, offset as usize).filter(|&d| d > 0.0 && d <= 50_000.0).unwrap_or(0.0)
+            } else {
+                0.0
+            }
+        };
+        let (lod_dist, child_lod_dist) = (distance(0x60), distance(0x64));
+        let parent_index = if self.field(class, 0x5c, 0x12) {
+            u16_at(record, 0x5c).map_or(-1, |v| v as i16)
         } else {
-            0.0
+            -1
         };
         let pose = Placement {
             model, kind,
@@ -232,6 +250,9 @@ impl<'a> Map<'a> {
             scale: [f32_at(record, 0x54)?, f32_at(record, 0x54)?, f32_at(record, 0x58)?],
             lod: *record.get(0x7e)?,
             lod_dist,
+            child_lod_dist,
+            parent_index,
+            entity_index: u32::MAX,
             tint: [255; 4],
         };
         (pose.scale.iter().all(|s| (0.001..=100.).contains(s))
@@ -339,6 +360,9 @@ impl<'a> Map<'a> {
                     scale: scale.to_array(),
                     lod: 5,
                     lod_dist: 0.0,
+                    child_lod_dist: 0.0,
+                    parent_index: -1,
+                    entity_index: u32::MAX,
                     kind,
                     tint,
                 });
@@ -420,6 +444,33 @@ fn grass_pose(
     };
     let scale = min_scale + (max_scale - min_scale) * f32::from(*item.get(11)?) / 255.;
     Some((pos, rotation, Vec3::splat(scale), tint))
+}
+
+/// `(archetype name, lodDist)` for every archetype of a resident type file.
+pub fn archetype_lod_dists(data: &[u8], virtual_size: usize) -> Vec<(u32, f32)> {
+    const BASE: u32 = 0x82d6_fc83;
+    let Some(doc) = Document::resident_map(data, virtual_size & !0xf) else {
+        return Vec::new();
+    };
+    let Some(schema) = doc.structures.get(&BASE) else {
+        return Vec::new();
+    };
+    let size = schema.size as usize;
+    let has = |offset, kind| schema.fields.iter().any(|f| f.offset == offset && f.kind == kind);
+    if !(0x8c..=1024).contains(&size) || !has(0x38, 0x21) || !has(0x78, 0x4a) {
+        return Vec::new();
+    }
+    doc.blocks
+        .iter()
+        .filter(|&&(kind, _, _)| kind == BASE)
+        .flat_map(|&(_, bytes, start)| {
+            data[start..start + bytes].chunks_exact(size).filter_map(|record| {
+                let name = u32_at(record, 0x78)?;
+                let distance = f32_at(record, 0x38).filter(|d| (0.0..=50_000.0).contains(d) && *d > 0.0)?;
+                (name != 0).then_some((name, distance))
+            })
+        })
+        .collect()
 }
 
 pub fn placements(data: &[u8], virtual_size: usize) -> Option<Vec<Placement>> {
@@ -979,8 +1030,9 @@ pub fn interior_entities(
     result
 }
 
-/// All `(archetype_name, asset_name)` alias pairs from a resident type file where `asset_name != 0`.
-pub fn all_archetype_assets(data: &[u8], virtual_size: usize) -> Vec<(u32, u32)> {
+/// All `(archetype_name, asset_name, asset_path_hash)` of a resident type file
+/// where `asset_name != 0`; the path hash is 0 when absent.
+pub fn all_archetype_assets(data: &[u8], virtual_size: usize) -> Vec<(u32, u32, u64)> {
     const BASE: u32 = 0x82d6_fc83;
     let Some(doc) = Document::resident_map(data, virtual_size & !0xf) else {
         return Vec::new();
@@ -1001,7 +1053,10 @@ pub fn all_archetype_assets(data: &[u8], virtual_size: usize) -> Vec<(u32, u32)>
                 .filter_map(|record| {
                     let name = u32_at(record, 0x74)?;
                     let asset = u32_at(record, 0x88)?;
-                    (name != 0 && asset != 0).then_some((name, asset))
+                    // The asset's path hash, which finds its drawable when the
+                    // archive does not name it.
+                    let path = u64_at(record, 0x08).unwrap_or(0);
+                    (name != 0 && asset != 0).then_some((name, asset, path))
                 })
         })
         .collect()
