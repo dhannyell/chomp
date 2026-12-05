@@ -1355,6 +1355,9 @@ fn read_world_area(
             }
         }
     }
+    if let Some((catalog, _)) = stream {
+        catalog.find_unnamed_models(lib, &wanted32, &mut by_name);
+    }
 
     let mut mesh = WorldMeshBuf {
         normal_maps: Vec::new(),
@@ -2973,6 +2976,7 @@ pub(super) fn read_interior(
             }
         }
     }
+    catalog.find_unnamed_models(lib, &wanted32, &mut by_name);
     let mut by_alias = HashMap::<u32, Vec<u32>>::new();
     for (target, sources) in &alias_targets {
         if let Some(ids) = by_name.get(target) {
@@ -3409,6 +3413,7 @@ pub(super) fn read_horizon(
             }
         }
     }
+    catalog.find_unnamed_models(lib, &wanted32, &mut by_name);
     let mut by_alias = HashMap::<u32, Vec<u32>>::new();
     for (target, sources) in &alias_targets {
         if let Some(ids) = by_name.get(target) {
@@ -9062,3 +9067,4 @@ fn watkins_material_samples(
         }
     }
 }
+

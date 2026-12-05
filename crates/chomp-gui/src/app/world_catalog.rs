@@ -143,6 +143,9 @@ pub(super) struct WorldCatalog {
     pub textures: Arc<chomp_vfs::ttdb::Database>,
     pub aliases: HashMap<u64, u64>,
     pub archetype_aliases: HashMap<u32, u32>,
+    /// The path hash of each archetype's drawable, by archetype name and by
+    /// asset name: it finds drawables the archives list without a name.
+    pub archetype_models: HashMap<u32, u64>,
     /// Each archetype's own `lodDist`: how far its entities are drawn when the
     /// entity does not override it.
     pub archetype_lod_dists: HashMap<u32, f32>,
@@ -383,7 +386,7 @@ impl WorldCatalog {
                 }
             }
         }
-        let (interiors, archetype_aliases) = load_mlo_catalog(lib, &cells, &navigation);
+        let (interiors, archetype_aliases, archetype_models) = load_mlo_catalog(lib, &cells, &navigation);
         let dictionary_members = load_dictionary_members(lib);
         let archetype_lod_dists = load_archetype_lod_dists(lib);
         let text = super::game_data::TextFiles::load(lib);
@@ -395,6 +398,7 @@ impl WorldCatalog {
             destinations,
             aliases,
             archetype_aliases,
+            archetype_models,
             archetype_lod_dists,
             weathers,
             water,
@@ -403,6 +407,32 @@ impl WorldCatalog {
             mesh_cache: std::sync::Mutex::new(DecodedMeshCache::new()),
             navigation,
             textures: Arc::new(lib.ttdb.unopened()),
+        }
+    }
+
+    /// Adds to `by_name` the models among `wanted` that the archives list only
+    /// by path hash: their archetype gives that hash where no name matches.
+    pub fn find_unnamed_models(
+        &self,
+        lib: &Library,
+        wanted: &HashSet<u32>,
+        by_name: &mut HashMap<u32, Vec<u32>>,
+    ) {
+        let mut names_by_path = HashMap::<u64, Vec<u32>>::new();
+        for &name in wanted.iter().filter(|name| !by_name.contains_key(name)) {
+            if let Some(&path) = self.archetype_models.get(&name) {
+                names_by_path.entry(path).or_default().push(name);
+            }
+        }
+        if names_by_path.is_empty() {
+            return;
+        }
+        for (id, a) in lib.assets.iter().enumerate().filter(|(_, a)| is_model(a)) {
+            if let Some(names) = a.hash64.and_then(|h| names_by_path.get(&h)) {
+                for &name in names {
+                    by_name.entry(name).or_default().push(id as u32);
+                }
+            }
         }
     }
 
@@ -546,7 +576,7 @@ fn load_mlo_catalog(
     lib: &Library,
     cells: &[CellBounds],
     navigation: &[usize],
-) -> (Vec<CatalogInterior>, HashMap<u32, u32>) {
+) -> MloCatalog {
     let typ_candidates: Vec<(usize, &Asset)> = lib
         .assets
         .iter()
@@ -554,7 +584,7 @@ fn load_mlo_catalog(
         .filter(|(_, a)| is_type_asset(a))
         .collect();
     if typ_candidates.is_empty() {
-        return (Vec::new(), HashMap::new());
+        return (Vec::new(), HashMap::new(), HashMap::new());
     }
     let map_assets: Vec<usize> = navigation
         .iter()
@@ -565,7 +595,7 @@ fn load_mlo_catalog(
         && let Some(cached) = read_mlo_cache(path, lib)
     {
         if let Some(dir) = path.parent() {
-            prune_stale_cache(dir, "mlos-", "mlos-v2-");
+            prune_stale_cache(dir, "mlos-", "mlos-v3-");
         }
         return cached;
     }
@@ -584,9 +614,14 @@ fn load_mlo_catalog(
         let mut by_model = HashMap::<u64, (u32, chomp_vfs::world_map::MloArchetypeInfo)>::new();
         let mut by_name = HashMap::<u32, (u32, chomp_vfs::world_map::MloArchetypeInfo)>::new();
         let mut archetype_aliases = HashMap::<u32, u32>::new();
+        let mut archetype_models = HashMap::<u32, u64>::new();
         for (typ_id, archs, aliases) in typ_results {
-            for (name, asset) in aliases {
+            for (name, asset, path) in aliases {
                 archetype_aliases.entry(name).or_insert(asset);
+                if path != 0 {
+                    archetype_models.entry(name).or_insert(path);
+                    archetype_models.entry(asset).or_insert(path);
+                }
             }
             for arch in archs {
                 if arch.model != 0 {
@@ -599,7 +634,7 @@ fn load_mlo_catalog(
         }
 
         if by_model.is_empty() && by_name.is_empty() {
-            return (Vec::new(), archetype_aliases);
+            return (Vec::new(), archetype_aliases, archetype_models);
         }
 
         let instances: Vec<chomp_vfs::world_map::MloInstance> = map_assets
@@ -661,20 +696,20 @@ fn load_mlo_catalog(
                 entity_sets: arch.entity_sets.clone(),
             });
         }
-        (interiors, archetype_aliases)
+        (interiors, archetype_aliases, archetype_models)
     };
 
     let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(8));
-    let (interiors, archetype_aliases) = match rayon::ThreadPoolBuilder::new().num_threads(workers).build() {
+    let (interiors, archetype_aliases, archetype_models) = match rayon::ThreadPoolBuilder::new().num_threads(workers).build() {
         Ok(pool) => pool.install(discover),
         Err(_) => discover(),
     };
     if let Some(path) = &cache_file
         && (!interiors.is_empty() || !archetype_aliases.is_empty())
     {
-        let _ = save_mlo_cache(path, &interiors, &archetype_aliases);
+        let _ = save_mlo_cache(path, &interiors, &archetype_aliases, &archetype_models);
     }
-    (interiors, archetype_aliases)
+    (interiors, archetype_aliases, archetype_models)
 }
 
 fn mlo_cache_path(
@@ -701,7 +736,7 @@ fn mlo_cache_path(
         PathBuf::from(std::env::var_os("LOCALAPPDATA")?)
             .join("chomp")
             .join("map")
-            .join(format!("mlos-v2-{:016x}.bin", stamp.finish())),
+            .join(format!("mlos-v3-{:016x}.bin", stamp.finish())),
     )
 }
 
@@ -709,13 +744,19 @@ fn save_mlo_cache(
     path: &Path,
     interiors: &[CatalogInterior],
     archetype_aliases: &HashMap<u32, u32>,
+    archetype_models: &HashMap<u32, u64>,
 ) -> std::io::Result<()> {
     std::fs::create_dir_all(path.parent().unwrap())?;
     let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
     let mut f = std::io::BufWriter::new(std::fs::File::create(&tmp)?);
-    f.write_all(b"MLO1")?;
+    f.write_all(b"MLO2")?;
     f.write_all(&(archetype_aliases.len() as u32).to_le_bytes())?;
     for (&k, &v) in archetype_aliases {
+        f.write_all(&k.to_le_bytes())?;
+        f.write_all(&v.to_le_bytes())?;
+    }
+    f.write_all(&(archetype_models.len() as u32).to_le_bytes())?;
+    for (&k, &v) in archetype_models {
         f.write_all(&k.to_le_bytes())?;
         f.write_all(&v.to_le_bytes())?;
     }
@@ -760,17 +801,19 @@ fn save_mlo_cache(
         }
     }
     if let Some(dir) = path.parent() {
-        prune_stale_cache(dir, "mlos-", "mlos-v2-");
+        prune_stale_cache(dir, "mlos-", "mlos-v3-");
     }
     Ok(())
 }
 
-fn read_mlo_cache(path: &Path, lib: &Library) -> Option<(Vec<CatalogInterior>, HashMap<u32, u32>)> {
+type MloCatalog = (Vec<CatalogInterior>, HashMap<u32, u32>, HashMap<u32, u64>);
+
+fn read_mlo_cache(path: &Path, lib: &Library) -> Option<MloCatalog> {
     if path.metadata().ok()?.len() > 32 << 20 {
         return None;
     }
     let bytes = std::fs::read(path).ok()?;
-    if bytes.get(..4)? != b"MLO1" {
+    if bytes.get(..4)? != b"MLO2" {
         return None;
     }
     let mut cur = 4usize;
@@ -794,6 +837,13 @@ fn read_mlo_cache(path: &Path, lib: &Library) -> Option<(Vec<CatalogInterior>, H
         let k = take_u32(&mut cur)?;
         let v = take_u32(&mut cur)?;
         aliases.insert(k, v);
+    }
+    let model_count = take_u32(&mut cur)? as usize;
+    let mut models = HashMap::with_capacity(model_count.min(400_000));
+    for _ in 0..model_count {
+        let k = take_u32(&mut cur)?;
+        let v = take_u64(&mut cur)?;
+        models.insert(k, v);
     }
     let interior_count = take_u32(&mut cur)? as usize;
     let mut interiors = Vec::with_capacity(interior_count.min(20_000));
@@ -853,7 +903,7 @@ fn read_mlo_cache(path: &Path, lib: &Library) -> Option<(Vec<CatalogInterior>, H
             entity_sets,
         });
     }
-    (cur == bytes.len()).then_some((interiors, aliases))
+    (cur == bytes.len()).then_some((interiors, aliases, models))
 }
 
 fn valid_bounds(min: Vec3, max: Vec3) -> bool {
@@ -1281,6 +1331,7 @@ fn travel_resolves_inside_and_nearby_cells_and_rejects_unknown_points() {
         weathers: Vec::new(),
         water: Default::default(),
         dictionary_members: HashMap::new(),
+        archetype_models: HashMap::new(),
         interiors: Vec::new(),
         mesh_cache: std::sync::Mutex::new(DecodedMeshCache::new()),
         destinations: Vec::new(),

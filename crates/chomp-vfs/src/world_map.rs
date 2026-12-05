@@ -1030,8 +1030,9 @@ pub fn interior_entities(
     result
 }
 
-/// All `(archetype_name, asset_name)` alias pairs from a resident type file where `asset_name != 0`.
-pub fn all_archetype_assets(data: &[u8], virtual_size: usize) -> Vec<(u32, u32)> {
+/// All `(archetype_name, asset_name, asset_path_hash)` of a resident type file
+/// where `asset_name != 0`; the path hash is 0 when absent.
+pub fn all_archetype_assets(data: &[u8], virtual_size: usize) -> Vec<(u32, u32, u64)> {
     const BASE: u32 = 0x82d6_fc83;
     let Some(doc) = Document::resident_map(data, virtual_size & !0xf) else {
         return Vec::new();
@@ -1052,7 +1053,10 @@ pub fn all_archetype_assets(data: &[u8], virtual_size: usize) -> Vec<(u32, u32)>
                 .filter_map(|record| {
                     let name = u32_at(record, 0x74)?;
                     let asset = u32_at(record, 0x88)?;
-                    (name != 0 && asset != 0).then_some((name, asset))
+                    // The asset's path hash, which finds its drawable when the
+                    // archive does not name it.
+                    let path = u64_at(record, 0x08).unwrap_or(0);
+                    (name != 0 && asset != 0).then_some((name, asset, path))
                 })
         })
         .collect()
