@@ -110,6 +110,7 @@ mod tests {
 pub(super) fn material_detail(
     d: &chomp_vfs::mesh::Detail,
     mask: Option<Arc<chomp_render::WorldTexture>>,
+    dirt: Option<(chomp_vfs::mesh::Dirt, Arc<chomp_render::WorldTexture>)>,
 ) -> chomp_render::MaterialDetail {
     chomp_render::MaterialDetail {
         bumpiness: d.bumpiness,
@@ -125,6 +126,19 @@ pub(super) fn material_detail(
         color: d.color,
         levels: d.levels,
         mask,
+        dirt: dirt.map(|(dirt, texture)| chomp_render::MaterialDirt {
+            texture,
+            level: dirt.level,
+            contrast: dirt.contrast,
+            threshold: dirt.threshold,
+            uv_scale: dirt.uv_scale,
+            uv_offset: dirt.uv_offset,
+            roughness: dirt.roughness,
+            metalness: dirt.metalness,
+            overlay: dirt.overlay,
+            blend: dirt.blend,
+        }),
+        layers: None,
     }
 }
 

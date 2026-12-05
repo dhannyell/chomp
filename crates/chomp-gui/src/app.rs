@@ -4950,7 +4950,7 @@ fn render_model(lib: &Library, mut m: chomp_vfs::mesh::Mesh, asset_name: Option<
         let masks = preview_maps(&ttdb, &m.materials, &[0x739e_3d0d], false);
         m.materials.iter().zip(masks).map(|(material, mask)| {
             let mask = mask.map(|image| Arc::new(chomp_render::WorldTexture::from_image(chomp_render::Image { width: image.width, height: image.height, rgba: image.rgba.clone() })));
-            material.detail().map(|d| game_data::material_detail(&d, mask))
+            material.detail().map(|d| game_data::material_detail(&d, mask, None))
         }).collect()
     };
     let model = chomp_render::Model { normal_maps, pbr_maps, details, tints: m.world_tints, positions: m.positions, normals: m.normals, uvs: m.uvs, indices: m.indices, parts: m.parts.iter().map(|p| (p.start, p.count, p.shader)).collect(), textures };

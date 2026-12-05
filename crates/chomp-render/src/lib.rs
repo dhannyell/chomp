@@ -44,7 +44,7 @@ pub struct Model {
 /// How a material layers the shared detail atlas (see [`set_detail_atlas`])
 /// over its surface, with its mask (R intensity, G atlas level, A vertex
 /// colour weight). Mirrors the standard shader family's parameters.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct MaterialDetail {
     pub bumpiness: f32,
     pub normal_scale: f32,
@@ -65,6 +65,36 @@ pub struct MaterialDetail {
     pub levels: [u32; 3],
     /// Linear RGBA; none reads as (0, 0, 0.5, 1).
     pub mask: Option<Arc<WorldTexture>>,
+    pub dirt: Option<MaterialDirt>,
+    /// A 4-layer material's height blend.
+    pub layers: Option<LayerBlend>,
+}
+
+/// How a 4-layer material weighs its layers by height: the layers' masks
+/// (G roughness, B height, A tint mask) as array layers 0 to 3, and per
+/// layer the height offset, scale and blend sharpness.
+#[derive(Clone)]
+pub struct LayerBlend {
+    pub masks: Arc<DetailAtlas>,
+    pub height_offset: [f32; 4],
+    pub height_scale: [f32; 4],
+    pub sharpness: [f32; 4],
+}
+
+/// A dirt layer on the second UV set (the world's `lookup_uv` stream).
+#[derive(Clone)]
+pub struct MaterialDirt {
+    /// sRGB colour, alpha the dirt mask.
+    pub texture: Arc<WorldTexture>,
+    pub level: f32,
+    pub contrast: f32,
+    pub threshold: bool,
+    pub uv_scale: [f32; 2],
+    pub uv_offset: [f32; 2],
+    pub roughness: f32,
+    pub metalness: f32,
+    pub overlay: bool,
+    pub blend: f32,
 }
 
 /// The game's shared detail atlas: linear RGBA8 layers with their mips,
@@ -92,6 +122,16 @@ struct DetailU {
     c: [f32; 4],
     d: [f32; 4],
     levels: [u32; 4],
+    /// Dirt: level, contrast, threshold, blend; UV scale and offset;
+    /// roughness, metalness, overlay, 1 when present.
+    e: [f32; 4],
+    f: [f32; 4],
+    g: [f32; 4],
+    /// Layer blend: height offsets, scales, exponents; 1 when present.
+    h: [f32; 4],
+    i: [f32; 4],
+    j: [f32; 4],
+    k: [f32; 4],
 }
 
 impl DetailU {
@@ -102,6 +142,14 @@ impl DetailU {
             c: [m.roughness[0], m.roughness[1], m.vertex_mask, m.vertex_contrast],
             d: [m.color[0], m.color[1], m.color[2], m.bumpiness],
             levels: [m.levels[0], m.levels[1], m.levels[2], 0],
+            e: m.dirt.as_ref().map_or([0.; 4], |d| [d.level, d.contrast, f32::from(u8::from(d.threshold)), d.blend]),
+            f: m.dirt.as_ref().map_or([0.; 4], |d| [d.uv_scale[0], d.uv_scale[1], d.uv_offset[0], d.uv_offset[1]]),
+            g: m.dirt.as_ref().map_or([0.; 4], |d| [d.roughness, d.metalness, f32::from(u8::from(d.overlay)), 1.0]),
+            h: m.layers.as_ref().map_or([0.; 4], |l| l.height_offset),
+            i: m.layers.as_ref().map_or([1.; 4], |l| l.height_scale),
+            // The game's exponent: 20 at sharpness 0.2 and below, 1 at 0.77.
+            j: m.layers.as_ref().map_or([1.; 4], |l| l.sharpness.map(|s| 20. - 19. * ((s - 0.2) * 1.7544).clamp(0., 1.))),
+            k: [f32::from(u8::from(m.layers.is_some())), 0., 0., 0.],
         }
     }
 }
@@ -1060,9 +1108,22 @@ struct DetailU {
     // linear colour the contrast cuts toward, bumpiness
     d: vec4<f32>,
     levels: vec4<u32>,
+    // dirt (on `layer_lookup`, second UV set): level, contrast, threshold,
+    // blend; UV scale and offset; roughness, metalness, overlay, present
+    e: vec4<f32>,
+    f: vec4<f32>,
+    g: vec4<f32>,
+    // 4-layer height blend: per layer height offset, scale, exponent; x = 1
+    // when `layer_masks` holds the layers' masks
+    h: vec4<f32>,
+    i: vec4<f32>,
+    j: vec4<f32>,
+    k: vec4<f32>,
 }
 @group(1) @binding(11) var detail_atlas: texture_2d_array<f32>;
 @group(1) @binding(12) var<uniform> detail: DetailU;
+// 4-layer masks, array layer per layer: G roughness, B height, A tint mask.
+@group(1) @binding(13) var layer_masks: texture_2d_array<f32>;
 @group(2) @binding(0) var sun_depth: texture_depth_2d_array;
 @group(2) @binding(1) var sun_sampler: sampler_comparison;
 struct VOut { @builtin(position) pos: vec4<f32>, @location(0) n: vec3<f32>, @location(1) uv: vec2<f32>, @location(2) tint: vec3<f32>, @location(3) world: vec3<f32>, @location(4) weights: vec4<f32>, @location(5) lookup_uv: vec2<f32>, @location(6) ao: f32 };
@@ -1374,6 +1435,8 @@ fn shaded(i: VOut, front: bool, cutout_cutoff: f32) -> vec4<f32> {
     let cam_dist_sq = dot(to_cam, to_cam);
 
     var alpha = 1.0;
+    var dirt_amount = 0.0;
+    var dirt_color = vec3<f32>(0.0);
     var albedo = tint.rgb;
     var vertex_color = i.tint;
     var roughness = 0.80;
@@ -1382,11 +1445,26 @@ fn shaded(i: VOut, front: bool, cutout_cutoff: f32) -> vec4<f32> {
     var sss = 0.0;
 
     if (tint.w == 2.0 || tint.w == 5.0) {
+        // The lookup's (or the vertex's) R, G and B weigh layers 0 to 2,
+        // what they leave layer 3.
         let lookup = textureSampleGrad(layer_lookup, smp, i.lookup_uv, ltx, lty).rgb;
-        let secondary = mix(lookup, i.weights.rgb, i.weights.a);
-        let base_from_lookup = clamp(1.0 - dot(lookup, vec3<f32>(1.0)), 0.0, 1.0);
-        let base_from_vertex = clamp(1.0 - dot(i.weights.rgb, vec3<f32>(1.0)), 0.0, 1.0);
-        let weights = vec4<f32>(mix(base_from_lookup, base_from_vertex, i.weights.a), secondary);
+        let mixed = mix(lookup, i.weights.rgb, i.weights.a);
+        var weights = vec4<f32>(clamp(mixed, vec3<f32>(0.0), vec3<f32>(1.0)), clamp(1.0 - dot(mixed, vec3<f32>(1.0)), 0.0, 1.0));
+        var layer_rough = vec4<f32>(0.84);
+        if (detail.k.x > 0.5) {
+            // Height blend: each layer's mask height raises its weight, the
+            // weights sharpen against the highest.
+            let m0 = textureSampleGrad(layer_masks, smp, i.uv, 0, tx, ty);
+            let m1 = textureSampleGrad(layer_masks, smp, i.uv, 1, tx, ty);
+            let m2 = textureSampleGrad(layer_masks, smp, i.uv, 2, tx, ty);
+            let m3 = textureSampleGrad(layer_masks, smp, i.uv, 3, tx, ty);
+            let heights = vec4<f32>(m0.b, m1.b, m2.b, m3.b);
+            let h = clamp(max(vec4<f32>(0.01), (heights - detail.h) * detail.i) * weights, vec4<f32>(0.0), vec4<f32>(1.0));
+            let highest = max(max(max(h.x, h.y), max(h.z, h.w)), 1e-4);
+            let p = exp2(log2(max(h / highest, vec4<f32>(1e-20))) * detail.j) - 0.001;
+            weights = clamp(p / max(dot(p, vec4<f32>(1.0)) - 0.001, 1e-4), vec4<f32>(0.0), vec4<f32>(1.0));
+            layer_rough = vec4<f32>(m0.g, m1.g, m2.g, m3.g);
+        }
         let total_w = max(dot(weights, vec4<f32>(1.0)), 0.001);
         albedo = (
             textureSampleGrad(tex, smp, i.uv, tx, ty).rgb * weights.x
@@ -1395,7 +1473,7 @@ fn shaded(i: VOut, front: bool, cutout_cutoff: f32) -> vec4<f32> {
             + textureSampleGrad(layer3, smp, i.uv, tx, ty).rgb * weights.w
         ) / total_w;
         vertex_color = vec3<f32>(1.0);
-        roughness = 0.84;
+        roughness = dot(weights, layer_rough) / total_w;
         spec_f0 = 0.032;
         if (tint.w == 5.0 && cam_dist_sq < 25600.0) {
             let n0 = textureSampleGrad(tnorm0, smp, i.uv, tx, ty).rg * 2.0 - 1.0;
@@ -1413,6 +1491,19 @@ fn shaded(i: VOut, front: bool, cutout_cutoff: f32) -> vec4<f32> {
         }
         albedo = t.rgb;
         var detail_value = 0.5;
+        // Dirt needs the second UV set, which the terrain vertex stream
+        // carries and marks with weight alpha.
+        if (detail.g.w > 0.5 && i.weights.a > 0.5) {
+            let scale = detail.f.xy;
+            let duv = vec2<f32>(scale.x * i.lookup_uv.x + detail.f.z, detail.f.w + 1.0 - scale.y * (1.0 - i.lookup_uv.y));
+            let dt = textureSampleGrad(layer_lookup, smp, duv, ltx * scale, lty * scale);
+            var amount = dt.a * detail.e.x;
+            if (detail.e.z > 0.5) {
+                amount = clamp((dt.a - 1.0 + detail.e.x) * detail.e.y, 0.0, 1.0);
+            }
+            dirt_amount = amount;
+            dirt_color = dt.rgb;
+        }
         if (tint.w == 3.0 || tint.w == 4.0) {
             var rg = textureSampleGrad(layer1, smp, i.uv, tx, ty).rg * 2.0 - 1.0;
             if (detail.b.w > 0.5) {
@@ -1435,16 +1526,26 @@ fn shaded(i: VOut, front: bool, cutout_cutoff: f32) -> vec4<f32> {
             // Detail roughens where its value is low and smooths where high.
             let rough = pbr.g + detail.c.x * clamp(1.0 - 2.0 * detail_value, 0.0, 1.0)
                 + 0.5 * detail.c.y * clamp(2.0 * detail_value - 1.0, 0.0, 1.0);
-            roughness = clamp(rough, 0.04, 1.0);
+            roughness = clamp(rough + detail.g.x * dirt_amount, 0.04, 1.0);
             if (cutout_cutoff > 0.0) {
                 sss = pbr.r;
             } else {
-                metalness = pbr.r;
+                metalness = clamp(pbr.r - detail.g.y * dirt_amount, 0.0, 1.0);
             }
         }
     }
 
-    let base_color = albedo * vertex_color;
+    var base_color = albedo * vertex_color;
+    if (dirt_amount > 0.0) {
+        let weight = detail.e.w * dirt_amount;
+        var c = dirt_color;
+        if (detail.g.z > 0.5) {
+            // Overlay the dirt on the base, desaturated as much as it is dirty.
+            let base = mix(base_color, vec3<f32>(dot(base_color, vec3<f32>(0.2126, 0.7152, 0.0722))), weight);
+            c = select(1.0 - 2.0 * (1.0 - c) * (1.0 - base), 2.0 * c * base, c < vec3<f32>(0.5));
+        }
+        base_color = mix(base_color, c, weight);
+    }
     let ao = mix(0.28, 1.0, clamp(i.ao, 0.0, 1.0));
     var c: vec3<f32>;
     if (u.eye.w > 0.5) {
@@ -1537,13 +1638,19 @@ fn shaded(i: VOut, front: bool, cutout_cutoff: f32) -> vec4<f32> {
     }
     return vec4<f32>(c.rgb, 1.0);
 }
+// Overlays carry opacity in vertex alpha, not occlusion.
 @fragment fn ground_decal(i: VOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
-    let c = shaded(i, front, 0.0);
+    var lit = i;
+    lit.ao = 1.0;
+    let c = shaded(lit, front, 0.0);
     // The native shader also multiplies by an external coverage factor.
     return vec4<f32>(c.rgb, c.a * 0.24);
 }
 @fragment fn overlay(i: VOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
-    return shaded(i, front, 0.0);
+    var lit = i;
+    lit.ao = 1.0;
+    let c = shaded(lit, front, 0.0);
+    return vec4<f32>(c.rgb, c.a * clamp(i.ao, 0.0, 1.0));
 }
 @fragment fn translucent(i: VOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     var n = normalize(i.n);
@@ -2303,7 +2410,7 @@ struct Mesh {
     world_textures: std::collections::HashMap<u16, (wgpu::BindGroup, Arc<wgpu::TextureView>)>,
     part_normals: std::collections::HashMap<u16, Arc<wgpu::TextureView>>,
     part_pbrs: std::collections::HashMap<u16, Arc<wgpu::TextureView>>,
-    part_details: std::collections::HashMap<u16, (DetailU, Option<Arc<wgpu::TextureView>>)>,
+    part_details: std::collections::HashMap<u16, (DetailU, Option<Arc<wgpu::TextureView>>, Option<Arc<wgpu::TextureView>>)>,
     /// Strong references keeping globally cached TextureViews alive while this mesh is resident.
     _texture_refs: Vec<Arc<wgpu::TextureView>>,
     plain: wgpu::BindGroup,
@@ -2510,6 +2617,8 @@ struct MeshUploader {
     /// The detail atlas on this device, by the address of what it came from.
     atlas: Arc<Mutex<Option<(usize, Arc<wgpu::TextureView>)>>>,
     empty_atlas: Arc<wgpu::TextureView>,
+    /// 4-layer masks by the address of what they came from.
+    layer_masks: Arc<Mutex<std::collections::HashMap<usize, (std::sync::Weak<DetailAtlas>, Weak<wgpu::TextureView>)>>>,
     bc_supported: bool,
     cache: TextureCache,
 }
@@ -2517,7 +2626,25 @@ struct MeshUploader {
 impl MeshUploader {
     /// A part's look: a color, times the texture when one is given.
     fn tint(&self, color: [f32; 3], texture: Option<&wgpu::TextureView>) -> wgpu::BindGroup {
-        self.material(color, texture, None, None, None, None, None)
+        self.material(color, texture, None, None, None, None, None, None)
+    }
+
+    /// A 4-layer material's masks on this device, uploaded once while used.
+    fn layer_masks_view(&self, masks: &Arc<DetailAtlas>) -> Arc<wgpu::TextureView> {
+        let key = Arc::as_ptr(masks) as usize;
+        let mut held = self.layer_masks.lock().unwrap();
+        if let Some((source, view)) = held.get(&key)
+            && source.upgrade().is_some_and(|s| Arc::ptr_eq(&s, masks))
+            && let Some(view) = view.upgrade()
+        {
+            return view;
+        }
+        let view = Arc::new(upload_atlas(&self.device, &self.queue, masks));
+        if held.len() > 512 {
+            held.retain(|_, (source, view)| source.strong_count() > 0 && view.strong_count() > 0);
+        }
+        held.insert(key, (Arc::downgrade(masks), Arc::downgrade(&view)));
+        view
     }
 
     /// The detail atlas as this device holds it, uploading it the first time.
@@ -2541,16 +2668,18 @@ impl MeshUploader {
         terrain_normals: Option<&[Arc<wgpu::TextureView>; 4]>,
         normal_map: Option<&wgpu::TextureView>,
         pbr_map: Option<&wgpu::TextureView>,
-        detail: Option<(&DetailU, Option<&wgpu::TextureView>)>,
+        detail: Option<(&DetailU, Option<&wgpu::TextureView>, Option<&wgpu::TextureView>)>,
+        layer_masks: Option<&wgpu::TextureView>,
     ) -> wgpu::BindGroup {
         use wgpu::util::DeviceExt;
         let detail_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("detail"),
-            contents: bytemuck::bytes_of(&detail.map_or(DetailU::default(), |(d, _)| *d)),
+            contents: bytemuck::bytes_of(&detail.map_or(DetailU::default(), |(d, _, _)| *d)),
             usage: wgpu::BufferUsages::UNIFORM,
         });
         let atlas = self.atlas_view();
-        let mask = detail.and_then(|(_, m)| m).unwrap_or(&self.neutral_mask);
+        let mask = detail.and_then(|(_, m, _)| m).unwrap_or(&self.neutral_mask);
+        let dirt = detail.and_then(|(_, _, d)| d).unwrap_or(&self.white);
         let mode = if layers.is_some() {
             if terrain_normals.is_some() { 5. } else { 2. }
         } else if pbr_map.is_some() {
@@ -2580,13 +2709,14 @@ impl MeshUploader {
                 wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(layers.map_or(normal_map.unwrap_or(&self.flat_normal), |views| &views[0])) },
                 wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(layers.map_or(pbr_map.unwrap_or(&self.neutral_pbr), |views| &views[1])) },
                 wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(layers.map_or(mask, |views| &views[2])) },
-                wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(layers.map_or(&self.white, |views| &views[3])) },
+                wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(layers.map_or(dirt, |views| &views[3])) },
                 wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(tn(0)) },
                 wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(tn(1)) },
                 wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::TextureView(tn(2)) },
                 wgpu::BindGroupEntry { binding: 10, resource: wgpu::BindingResource::TextureView(tn(3)) },
                 wgpu::BindGroupEntry { binding: 11, resource: wgpu::BindingResource::TextureView(&atlas) },
                 wgpu::BindGroupEntry { binding: 12, resource: detail_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 13, resource: wgpu::BindingResource::TextureView(layer_masks.unwrap_or(&self.empty_atlas)) },
             ],
         })
     }
@@ -2619,7 +2749,7 @@ impl MeshUploader {
         let mut texture_refs: Vec<Arc<wgpu::TextureView>> = Vec::new();
         let mut part_normals: std::collections::HashMap<u16, Arc<wgpu::TextureView>> = std::collections::HashMap::new();
         let mut part_pbrs: std::collections::HashMap<u16, Arc<wgpu::TextureView>> = std::collections::HashMap::new();
-        let mut part_details: std::collections::HashMap<u16, (DetailU, Option<Arc<wgpu::TextureView>>)> = std::collections::HashMap::new();
+        let mut part_details: std::collections::HashMap<u16, (DetailU, Option<Arc<wgpu::TextureView>>, Option<Arc<wgpu::TextureView>>)> = std::collections::HashMap::new();
         let batch_bytes = std::cell::Cell::new(0usize);
         let mut view_of_img = |img: &Arc<Image>, srgb: bool| -> Arc<wgpu::TextureView> {
             uploaded_img.entry((Arc::as_ptr(img), srgb))
@@ -2720,17 +2850,26 @@ impl MeshUploader {
                     if let Some(pm) = &pbr_map {
                         part_pbrs.insert(mat, pm.clone());
                     }
-                    let detail = if layers.is_none() {
+                    let layer_masks = layers.as_ref()
+                        .and(m.details.get(mat as usize).and_then(Option::as_ref))
+                        .and_then(|d| d.layers.as_ref())
+                        .map(|l| self.layer_masks_view(&l.masks));
+                    let detail = if layers.is_some() {
+                        m.details.get(mat as usize).and_then(Option::as_ref)
+                            .filter(|d| d.layers.is_some())
+                            .map(|d| (DetailU::of(d), None, None))
+                    } else {
                         m.details.get(mat as usize).and_then(Option::as_ref).map(|d| {
                             let mask = d.mask.as_ref()
                                 .filter(|tex| tex.width > 0 && tex.height > 0)
                                 .map(|tex| view_of_world(tex, false));
-                            (DetailU::of(d), mask)
+                            let dirt = d.dirt.as_ref()
+                                .filter(|dirt| dirt.texture.width > 0 && dirt.texture.height > 0)
+                                .map(|dirt| view_of_world(&dirt.texture, true));
+                            (DetailU::of(d), mask, dirt)
                         })
-                    } else {
-                        None
                     };
-                    if let Some(d) = &detail {
+                    if let Some(d) = &detail && layers.is_none() {
                         part_details.insert(mat, d.clone());
                     }
                     self.material(
@@ -2740,7 +2879,8 @@ impl MeshUploader {
                         terrain_normals.as_ref(),
                         normal_map.as_deref(),
                         pbr_map.as_deref(),
-                        detail.as_ref().map(|(d, m)| (d, m.as_deref())),
+                        detail.as_ref().map(|(d, m, dirt)| (d, m.as_deref(), dirt.as_deref())),
+                        layer_masks.as_deref(),
                     )
                 });
                 (self.tint(material_color(mat), None), textured)
@@ -2837,7 +2977,8 @@ impl MeshUploader {
             }
             let Some(draw) = world.draws.get(i) else { continue };
             let layer = surface_layer(Some(draw.surface));
-            let layered_terrain = m.terrain_layers.is_some_and(|layers| layers.contains_key(&mat));
+            let layered_terrain = m.terrain_layers.is_some_and(|layers| layers.contains_key(&mat))
+                || (draw.surface == WorldSurface::Solid && uses_second_uv(&m, mat));
             if layer == 0 {
                 let is_bakeable = matches!(draw.surface, WorldSurface::Solid | WorldSurface::Cutout)
                     && draw.visibility.is_none()
@@ -3123,7 +3264,8 @@ impl MeshUploader {
                 } else {
                     instanced_aabb(local_lo, local_hi, &transforms[draw.instances.start as usize..draw.instances.end as usize])
                 };
-                let layered_terrain = m.terrain_layers.is_some_and(|layers| layers.contains_key(&mat));
+                let layered_terrain = m.terrain_layers.is_some_and(|layers| layers.contains_key(&mat))
+                    || (draw.surface == WorldSurface::Solid && uses_second_uv(&m, mat));
                 if let Some(prev) = parts.last_mut()
                     && prev.start + prev.count == idx_start
                     && prev.page == page_idx
@@ -3314,6 +3456,16 @@ impl Gpu {
                     binding: 12,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 13,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2Array,
+                        multisampled: false,
+                    },
                     count: None,
                 },
             ],
@@ -3844,6 +3996,7 @@ impl Gpu {
             neutral_mask,
             atlas: Arc::new(Mutex::new(None)),
             empty_atlas,
+            layer_masks: Default::default(),
             bc_supported,
             cache: Arc::new(Mutex::new(std::collections::HashMap::new())),
         };
@@ -3885,8 +4038,8 @@ impl Gpu {
             let (view, _) = self.uploader.upload_cached_world_texture(tex, true);
             let normal_map = mesh.part_normals.get(&material).map(|v| v.as_ref());
             let pbr_map = mesh.part_pbrs.get(&material).map(|v| v.as_ref());
-            let detail = mesh.part_details.get(&material).map(|(d, m)| (d, m.as_deref()));
-            let bg = self.uploader.material([1., 1., 1.], Some(&view), None, None, normal_map, pbr_map, detail);
+            let detail = mesh.part_details.get(&material).map(|(d, m, dirt)| (d, m.as_deref(), dirt.as_deref()));
+            let bg = self.uploader.material([1., 1., 1.], Some(&view), None, None, normal_map, pbr_map, detail, None);
             mesh.world_textures.insert(material, (bg, view));
         } else {
             mesh.world_textures.remove(&material);
@@ -4864,6 +5017,13 @@ fn upload_image(device: &wgpu::Device, queue: &wgpu::Queue, img: &Image) -> wgpu
     upload_pixels(device, queue, img, true)
 }
 
+/// Whether a material samples the second UV set (a dirt layer), which only
+/// the terrain vertex stream carries.
+fn uses_second_uv(m: &UploadMesh<'_>, mat: u16) -> bool {
+    !m.terrain_vertices.is_empty()
+        && m.details.get(mat as usize).and_then(Option::as_ref).is_some_and(|d| d.dirt.is_some())
+}
+
 /// The detail atlas as a linear 2D array with its mips.
 fn upload_atlas(device: &wgpu::Device, queue: &wgpu::Queue, atlas: &DetailAtlas) -> wgpu::TextureView {
     let (w, h, layers) = (atlas.width.max(1), atlas.height.max(1), atlas.layers.max(1));
@@ -5093,11 +5253,12 @@ mod tests {
             normals: vec![[0., -1., 0.]; 3],
             uvs: vec![[0.25, 0.5]; 3],
             parts: vec![(0, 3, 0)],
-            textures: vec![Some(blue.clone())],
+            // The lookup's R weighs layer 0, the base texture.
+            textures: vec![Some(red)],
             normal_maps: Vec::new(),
             pbr_maps: Vec::new(),
             details: Vec::new(),
-            terrain_layers: [(0, [red, blue.clone(), blue, mask])].into(),
+            terrain_layers: [(0, [blue.clone(), blue.clone(), blue, mask])].into(),
             terrain_normals: Default::default(),
             terrain_vertices: vec![TerrainVertex { lookup_uv: [0.75, 0.5], weights: [0; 4] }; 3],
             instances: WorldInstances {

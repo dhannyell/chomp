@@ -330,7 +330,8 @@ impl WorldMaterials<'_> {
     fn load_detail(&mut self, descriptor: &chomp_vfs::mesh::Material) -> Option<chomp_render::MaterialDetail> {
         let d = descriptor.detail()?;
         let mask = descriptor.detail_mask().and_then(|hash| self.load_linear_map(hash));
-        Some(super::game_data::material_detail(&d, mask))
+        let dirt = descriptor.dirt().and_then(|dirt| Some((dirt, self.load_linear_map(dirt.texture)?)));
+        Some(super::game_data::material_detail(&d, mask, dirt))
     }
 
     fn load_terrain_normals(
@@ -410,10 +411,29 @@ impl WorldMaterials<'_> {
                             if let Some(tnorms) = self.load_terrain_normals(descriptor) {
                                 self.terrain_normals.insert(slot, tnorms);
                             }
+                            let blend = descriptor.terrain_layer_masks().and_then(|masks| {
+                                let masks = masks.map(|hash| self.aliases.and_then(|aliases| aliases.get(&hash)).copied().unwrap_or(hash));
+                                let atlas = layer_masks(&self.database, masks, side.min(LAYER_MASK_SIDE))?;
+                                let bytes = atlas.mips.iter().map(Vec::len).sum::<usize>();
+                                if self.bytes + bytes > self.byte_limit {
+                                    return None;
+                                }
+                                self.bytes += bytes;
+                                let heights = descriptor.layer_heights();
+                                Some(chomp_render::LayerBlend {
+                                    masks: Arc::new(atlas),
+                                    height_offset: heights.offset,
+                                    height_scale: heights.scale,
+                                    sharpness: heights.sharpness,
+                                })
+                            });
                             mesh.textures.push(Some(base));
                             mesh.normal_maps.resize(mesh.textures.len(), None);
                             mesh.pbr_maps.resize(mesh.textures.len(), None);
                             mesh.details.resize(mesh.textures.len(), None);
+                            if let Some(blend) = blend {
+                                mesh.details[slot as usize] = Some(chomp_render::MaterialDetail { layers: Some(blend), ..Default::default() });
+                            }
                             return Some(slot);
                         }
                         let bytes = (side * side * 4) as usize;
@@ -601,6 +621,50 @@ impl WorldMaterials<'_> {
     }
 }
 
+/// Largest side of a 4-layer material's masks.
+const LAYER_MASK_SIDE: u32 = 256;
+
+/// A 4-layer material's masks (layers 0 to 3) as one linear array at
+/// `side`, with box-filtered mips.
+fn layer_masks(database: &chomp_vfs::ttdb::Database, hashes: [u64; 4], side: u32) -> Option<chomp_render::DetailAtlas> {
+    let side = side.max(1);
+    let mut level = Vec::with_capacity((side * side * 16) as usize);
+    for hash in hashes {
+        let (store, index) = database.find(hash)?;
+        let (image, _) = world_texture(store, index, side, WorldTextureKind::Color)?;
+        if image.width == 0 || image.height == 0 {
+            return None;
+        }
+        for y in 0..side {
+            for x in 0..side {
+                let at = (((y * image.height / side) * image.width + x * image.width / side) * 4) as usize;
+                level.extend_from_slice(&image.rgba[at..at + 4]);
+            }
+        }
+    }
+    let mut mips = vec![level];
+    let mut size = side;
+    while size > 1 {
+        let half = size / 2;
+        let above = mips.last().unwrap();
+        let mut next = Vec::with_capacity((half * half * 16) as usize);
+        for layer in 0..4 {
+            let plane = &above[(layer * size * size * 4) as usize..];
+            for y in 0..half {
+                for x in 0..half {
+                    for c in 0..4 {
+                        let texel = |dx: u32, dy: u32| u32::from(plane[(((2 * y + dy) * size + 2 * x + dx) * 4 + c) as usize]);
+                        next.push(((texel(0, 0) + texel(1, 0) + texel(0, 1) + texel(1, 1) + 2) / 4) as u8);
+                    }
+                }
+            }
+        }
+        mips.push(next);
+        size = half;
+    }
+    Some(chomp_render::DetailAtlas { width: side, height: side, layers: 4, mips })
+}
+
 fn blend_terrain_layers(
     database: &chomp_vfs::ttdb::Database,
     [layer0, layer1, layer2, layer3, _]: [u64; 5],
@@ -625,9 +689,9 @@ fn blend_terrain_layers(
     for y in 0..side {
         for x in 0..side {
             let [r, g, b, _] = sample(mask, x, y);
-            // Experimental mapping of the lookup channels to the three secondary layers.
+            // The lookup's R, G and B weigh layers 0 to 2, what they leave layer 3.
             let sum = u32::from(r) + u32::from(g) + u32::from(b);
-            let weights = [255u32.saturating_sub(sum), r.into(), g.into(), b.into()];
+            let weights = [r.into(), g.into(), b.into(), 255u32.saturating_sub(sum)];
             let total = sum.max(255);
             let colors = layers.each_ref().map(|layer| sample(layer, x, y));
             for channel in 0..3 {
@@ -1989,6 +2053,12 @@ fn read_world_area(
                 {
                     tex_jobs.insert((alias_of(mh), materials.pbr_side, WorldTextureKind::Color));
                 }
+                if materials.pbr_side > 0
+                    && descriptor.detail().is_some()
+                    && let Some(dirt) = descriptor.dirt()
+                {
+                    tex_jobs.insert((alias_of(dirt.texture), materials.pbr_side, WorldTextureKind::Color));
+                }
             }
         }
         let db = &materials.database;
@@ -2291,6 +2361,21 @@ fn read_world_area(
             mesh.uvs.extend_from_slice(&part.uvs);
         }
         for (piece, material, _, _) in &pieces {
+            // A dirt layer reads the second UV set through the same stream,
+            // marked by weight alpha.
+            let dirt = mesh.details.get(*material as usize).and_then(Option::as_ref).is_some_and(|d| d.dirt.is_some());
+            if dirt && !materials.terrain_layers.contains_key(material) {
+                terrain_vertices.resize(mesh.positions.len(), chomp_render::TerrainVertex::default());
+                let start = piece.start as usize;
+                for &vertex in &part.indices[start..start + piece.count as usize] {
+                    let i = vertex as usize;
+                    terrain_vertices[base as usize + i] = chomp_render::TerrainVertex {
+                        lookup_uv: part.uv_sets[1].get(i).copied().unwrap_or([0., 0.]),
+                        weights: [0, 0, 0, 255],
+                    };
+                }
+                continue;
+            }
             if !materials.terrain_layers.contains_key(material) {
                 continue;
             }
