@@ -332,6 +332,8 @@ pub struct Lighting {
     pub horizon: [f32; 3],
     /// Mean sky radiance, the diffuse light on an upward surface.
     pub ambient: [f32; 3],
+    /// The game's filmic tonemap curve (Hable's): A to F, then the white point.
+    pub filmic: [f32; 7],
 }
 
 impl Default for View {
@@ -853,6 +855,10 @@ struct Uniforms {
     water_extinction: [f32; 4],
     /// Sea water scattering per metre in RGB, brightness of its glow in W.
     water_scattering: [f32; 4],
+    /// Filmic curve A, B, C, D.
+    filmic_a: [f32; 4],
+    /// Filmic curve E, F, white point, and 1 when it replaces ACES.
+    filmic_b: [f32; 4],
 }
 
 #[repr(C)]
@@ -891,6 +897,8 @@ struct U {
     sky_ambient: vec4<f32>,
     water_extinction: vec4<f32>,
     water_scattering: vec4<f32>,
+    filmic_a: vec4<f32>,
+    filmic_b: vec4<f32>,
 };
 @group(0) @binding(0) var<uniform> u: U;
 @group(1) @binding(0) var<uniform> tint: vec4<f32>;
@@ -1387,6 +1395,8 @@ struct U {
     sky_ambient: vec4<f32>,
     water_extinction: vec4<f32>,
     water_scattering: vec4<f32>,
+    filmic_a: vec4<f32>,
+    filmic_b: vec4<f32>,
 };
 @group(0) @binding(0) var<uniform> u: U;
 struct SkyVertex { @builtin(position) pos: vec4<f32>, @location(0) ndc: vec2<f32> };
@@ -1565,6 +1575,8 @@ struct U {
     sky_ambient: vec4<f32>,
     water_extinction: vec4<f32>,
     water_scattering: vec4<f32>,
+    filmic_a: vec4<f32>,
+    filmic_b: vec4<f32>,
 };
 @group(0) @binding(0) var<uniform> u: U;
 @group(1) @binding(0) var hdr_tex: texture_2d<f32>;
@@ -1620,7 +1632,24 @@ fn load_world(px: vec2<i32>, dims: vec2<i32>, fallback: vec3<f32>) -> vec3<f32> 
 }
 
 fn aces_filmic(x: vec3<f32>) -> vec3<f32> {
+    if (u.filmic_b.w > 0.5) { return game_filmic(x); }
     return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+fn hable(x: vec3<f32>) -> vec3<f32> {
+    let a = u.filmic_a.x; let b = u.filmic_a.y; let c = u.filmic_a.z; let d = u.filmic_a.w;
+    let e = u.filmic_b.x; let f = u.filmic_b.y;
+    return (x * (a * x + c * b) + d * e) / (x * (a * x + b) + d * f) - e / f;
+}
+
+// The game's tonemap (PS_SimpleTonemap): Hable's curve over its white point,
+// then gamma 2.2 for the display. Returned linear for the sRGB encoding that
+// follows, so the display gets the game's gamma-2.2 value.
+fn game_filmic(x: vec3<f32>) -> vec3<f32> {
+    let w = vec3<f32>(u.filmic_b.z);
+    let mapped = clamp(hable(max(x, vec3<f32>(0.0))) / hable(w), vec3<f32>(0.0), vec3<f32>(1.0));
+    let display = pow(mapped, vec3<f32>(1.0 / 2.2));
+    return select(pow((display + 0.055) / 1.055, vec3<f32>(2.4)), display / 12.92, display <= vec3<f32>(0.04045));
 }
 
 fn linear_to_srgb(c: vec3<f32>) -> vec3<f32> {
@@ -1727,6 +1756,8 @@ struct U {
     sky_ambient: vec4<f32>,
     water_extinction: vec4<f32>,
     water_scattering: vec4<f32>,
+    filmic_a: vec4<f32>,
+    filmic_b: vec4<f32>,
 };
 struct TaaU {
     prev_vp: mat4x4<f32>,
@@ -1827,7 +1858,24 @@ fn sample_history_catmull_rom(uv: vec2<f32>) -> vec3<f32> {
 }
 
 fn aces_filmic(x: vec3<f32>) -> vec3<f32> {
+    if (u.filmic_b.w > 0.5) { return game_filmic(x); }
     return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+fn hable(x: vec3<f32>) -> vec3<f32> {
+    let a = u.filmic_a.x; let b = u.filmic_a.y; let c = u.filmic_a.z; let d = u.filmic_a.w;
+    let e = u.filmic_b.x; let f = u.filmic_b.y;
+    return (x * (a * x + c * b) + d * e) / (x * (a * x + b) + d * f) - e / f;
+}
+
+// The game's tonemap (PS_SimpleTonemap): Hable's curve over its white point,
+// then gamma 2.2 for the display. Returned linear for the sRGB encoding that
+// follows, so the display gets the game's gamma-2.2 value.
+fn game_filmic(x: vec3<f32>) -> vec3<f32> {
+    let w = vec3<f32>(u.filmic_b.z);
+    let mapped = clamp(hable(max(x, vec3<f32>(0.0))) / hable(w), vec3<f32>(0.0), vec3<f32>(1.0));
+    let display = pow(mapped, vec3<f32>(1.0 / 2.2));
+    return select(pow((display + 0.055) / 1.055, vec3<f32>(2.4)), display / 12.92, display <= vec3<f32>(0.04045));
 }
 
 fn linear_to_srgb(c: vec3<f32>) -> vec3<f32> {
@@ -3960,6 +4008,8 @@ impl Gpu {
             zenith_rgb = l.zenith;
         }
         let light = lighting.map_or(light, |l| Vec3::from(l.direction).normalize());
+        // Timecycle light arrives already exposed by the game's own auto-exposure.
+        let exposure = if lighting.is_some() { 1. } else { exposure };
         let fog = if daylight { fog_rgb } else { color };
         let bg = color.map(f64::from);
         let position = Vec3::from(v.fly_eye.unwrap_or_default());
@@ -4037,6 +4087,8 @@ impl Gpu {
             sky_ambient: lighting.map_or([0.; 4], |l| Vec3::from(l.ambient).extend(0.).to_array()),
             water_extinction: Vec3::from(v.water_optics.extinction).extend(0.).to_array(),
             water_scattering: Vec3::from(v.water_optics.scattering).extend(WATER_GLOW).to_array(),
+            filmic_a: lighting.map_or([0.; 4], |l| [l.filmic[0], l.filmic[1], l.filmic[2], l.filmic[3]]),
+            filmic_b: lighting.map_or([0.; 4], |l| [l.filmic[4], l.filmic[5], l.filmic[6], 1.]),
         };
         self.queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&u));
         let mut hu = u;

@@ -70,10 +70,6 @@ const LONGITUDE: f32 = -80.2;
 const UTC_OFFSET: f32 = -4.;
 const DAY_OF_YEAR: f32 = 172.;
 
-/// Brings the game's display brightness to this renderer's: the light a
-/// sunlit surface faces at clear noon matches the hand-tuned noon preset.
-const DISPLAY_SCALE: f32 = 32.;
-
 /// The game's weathers in the weather file's order, each with its
 /// timecycle (and none when `CHOMP_TIMECYCLE` is `0`). The weather file
 /// (`CContentsOfWeatherXmlFile`) lists the timecycle files and which cycle
@@ -110,6 +106,12 @@ pub(super) fn load_weathers(text: &TextFiles) -> Vec<Weather> {
         })
         .collect()
 }
+
+/// The game's luminance for this sky's radiance. Taken as 1/π: with it the
+/// clear noon sky lands under the game's lowest exposure (-11 EV) and on
+/// the colours of an in-game capture; at the full scale it overshoots the
+/// clamp by 1.5 EV and washes out.
+const GAME_UNITS: f32 = 1. / std::f32::consts::PI;
 
 fn luminance(c: Vec3) -> f32 {
     c.dot(Vec3::new(0.2126, 0.7152, 0.0722))
@@ -174,20 +176,24 @@ pub(super) fn timecycle_lighting(c: &Cycle, hour: f32) -> Lighting {
         (moon, light_colour * moon_lux * moon_sky.transmittance * g("light_dir_moon_mult", 1.))
     };
 
-    // Auto-exposure meters the screen: grey surfaces facing every way (walls
-    // catch a low sun that roofs miss) and the sky above them. Their mean
-    // meets the key value, shifted by the compensation the timecycle gives
-    // for that brightness.
+    // Auto-exposure (PS_CalculateExposure) meters the screen: grey surfaces
+    // facing every way (walls catch a low sun that roofs miss) and the sky
+    // above them. Its exposure in EV is log2(key / luminance), positive in
+    // the dark, shifted by the compensation curve the timecycle draws over
+    // that same EV, and clamped.
     let ambient = ambient * g("sky_scattering_irradiance_scale", 1.);
     let facing = 0.5 + 0.5 * direction.z.max(0.);
-    let surfaces = 0.18 * (luminance(direct) * facing / std::f32::consts::PI + luminance(ambient));
-    let scene = (0.6 * surfaces + 0.4 * luminance((zenith + horizon) * 0.5)).max(1e-4);
-    let ev100 = (scene * 8.).log2();
-    let (input_min, input_max) = (g("postfx_exposure_compensation_input_ev_min", -14.), g("postfx_exposure_compensation_input_ev_max", 10.));
-    let t = ((ev100 - input_min) / (input_max - input_min)).clamp(0., 1.).powf(g("postfx_exposure_compensation_curve_exp", 0.25));
-    let (ev_min, ev_max) = (g("postfx_exposure_compensation_ev_min", 4.), g("postfx_exposure_compensation_ev_max", -4.));
-    let compensation = ev_min + (ev_max - ev_min) * t + g("postfx_exposure", 0.);
-    let exposure = DISPLAY_SCALE * g("postfx_exposure_key_value", 0.18) * compensation.exp2() / scene;
+    // The game averages the log of the screen's luminance, so the shade and
+    // the sky weigh in as much as the sunlit surfaces.
+    let lit = 0.18 * (luminance(direct) * facing / std::f32::consts::PI + luminance(ambient));
+    let shade = 0.18 * luminance(ambient);
+    let sky = luminance((zenith + horizon) * 0.5);
+    let scene = (0.3 * lit.max(1e-6).log2() + 0.3 * shade.max(1e-6).log2() + 0.4 * sky.max(1e-6).log2()).exp2();
+    let scene = scene * GAME_UNITS;
+    let metered = (g("postfx_exposure_key_value", 0.18) / scene).log2();
+    let ev = (metered + compensation(c, hour, metered) + g("postfx_exposure", 0.) + g("postfx_exposure_tweak", 0.))
+        .clamp(g("postfx_exposure_min", -11.), g("postfx_exposure_max", 32.));
+    let exposure = ev.exp2() * GAME_UNITS;
 
     Lighting {
         direction: direction.to_array(),
@@ -196,7 +202,59 @@ pub(super) fn timecycle_lighting(c: &Cycle, hour: f32) -> Lighting {
         zenith: (zenith * exposure).to_array(),
         horizon: (horizon * exposure).to_array(),
         ambient: (ambient * exposure).to_array(),
+        filmic: filmic(c, hour, ev.exp2()),
     }
+}
+
+/// The exposure compensation in EV for an exposure of `ev`: the timecycle's
+/// Hermite curve through its control points with tangents, or its older
+/// power curve when it has none.
+fn compensation(c: &Cycle, hour: f32, ev: f32) -> f32 {
+    let g = |name: &str, default| c.get(name, hour, default);
+    let points: Vec<[f32; 4]> = (0..8)
+        .map_while(|i| {
+            let p = |field: &str| c.sample(&format!("postfx_exposure_compensation_ev_cp{i}_{field}"), hour);
+            Some([p("x")?, p("y")?, p("tan_in")?, p("tan_out")?])
+        })
+        .collect();
+    if let (Some(first), Some(last)) = (points.first(), points.last()) {
+        if ev <= first[0] {
+            return first[1];
+        }
+        if ev >= last[0] {
+            return last[1];
+        }
+        for pair in points.windows(2) {
+            let ([x0, y0, _, out], [x1, y1, into, _]) = (pair[0], pair[1]);
+            if ev <= x1 && x1 > x0 {
+                let h = x1 - x0;
+                let t = (ev - x0) / h;
+                let (t2, t3) = (t * t, t * t * t);
+                return (2. * t3 - 3. * t2 + 1.) * y0
+                    + (t3 - 2. * t2 + t) * h * out
+                    + (-2. * t3 + 3. * t2) * y1
+                    + (t3 - t2) * h * into;
+            }
+        }
+    }
+    let (input_min, input_max) = (g("postfx_exposure_compensation_input_ev_min", -14.), g("postfx_exposure_compensation_input_ev_max", 10.));
+    let t = ((ev - input_min) / (input_max - input_min)).clamp(0., 1.).powf(g("postfx_exposure_compensation_curve_exp", 0.25));
+    let (ev_min, ev_max) = (g("postfx_exposure_compensation_ev_min", 4.), g("postfx_exposure_compensation_ev_max", -4.));
+    ev_min + (ev_max - ev_min) * t
+}
+
+/// The filmic curve for an exposure multiplier: the timecycle's dark curve
+/// at or above 2^`filmic_exposure_dark`, its bright one at or below
+/// 2^`filmic_exposure_bright`, blended between (PS_CalculateExposure).
+fn filmic(c: &Cycle, hour: f32, exposure: f32) -> [f32; 7] {
+    let g = |name: &str, default| c.get(name, hour, default);
+    let (dark, bright) = (g("postfx_tonemap_filmic_exposure_dark", 1.).exp2(), g("postfx_tonemap_filmic_exposure_bright", -2.).exp2());
+    let t = if (bright - dark).abs() > 1e-6 { ((exposure - dark) / (bright - dark)).clamp(0., 1.) } else { 0. };
+    let defaults = [0.22, 0.3, 0.1, 0.2, 0.01, 0.3, 4.];
+    ["a", "b", "c", "d", "e", "f", "w"].iter().zip(defaults).map(|(k, d)| {
+        let low = g(&format!("postfx_tonemap_filmic_{k}"), d);
+        low + (g(&format!("postfx_tonemap_filmic_{k}_bright"), low) - low) * t
+    }).collect::<Vec<_>>().try_into().unwrap()
 }
 
 #[cfg(test)]
@@ -222,9 +280,10 @@ mod tests {
         let noon = timecycle_lighting(&cycle, 13.);
         let golden = timecycle_lighting(&cycle, 19.);
         assert!(noon.direction[2] > 0.95 && golden.direction[2] > 0. && golden.direction[0] < -0.8);
-        // Clear noon lands on the renderer's own scale.
+        // A grey card in the clear noon sun reaches the filmic curve's middle,
+        // under its white point.
         let lum = |c: [f32; 3]| luminance(Vec3::from(c));
-        assert!((1.2..2.6).contains(&lum(noon.direct)), "{noon:?}");
+        assert!((0.4..1.5).contains(&(0.18 * lum(noon.direct))), "{noon:?}");
         assert!(noon.zenith[2] > noon.zenith[0] && golden.direct[0] > golden.direct[2] * 1.5, "{golden:?}");
     }
 }
