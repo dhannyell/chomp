@@ -8,6 +8,7 @@
 //! the latest request when several arrive meanwhile, and leaves the newest
 //! picture for the UI to take. The UI thread never waits on the GPU.
 
+pub mod atmosphere;
 pub mod skin;
 
 pub use wgpu;
@@ -248,6 +249,89 @@ pub struct View {
     /// 5x5 occupancy mask of loaded world tiles `[center_tx, center_ty, tile_side, mask_bits]`
     /// used to discard overlapping low-detail horizon fragments.
     pub horizon_tile_mask: [i32; 4],
+    /// Sun, sky and exposure from the game's timecycle for free flight in
+    /// daylight; None keeps the `time_of_day` and `weather` presets.
+    pub lighting: Option<Lighting>,
+    /// The sea where the camera is.
+    pub water_optics: WaterOptics,
+}
+
+/// How sea water dims and colours what is seen through it, per metre.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct WaterOptics {
+    pub extinction: [f32; 3],
+    pub scattering: [f32; 3],
+}
+
+impl Default for WaterOptics {
+    /// Leonida's coastal bays, from the game's water fog atlas.
+    fn default() -> Self {
+        Self { extinction: [0.051, 0.0275, 0.0295], scattering: [0.0029, 0.0040, 0.0035] }
+    }
+}
+
+/// How brightly water glows with the light it scatters back up.
+const WATER_GLOW: f32 = 0.9;
+
+/// The sea at `env_params.y` over the scene behind it: what lies under the
+/// water dimmed over its true distance below the surface and replaced by
+/// the water's own scattered light, then the mirrored sky and sun.
+const WATER_OVER: &str = r#"
+fn water_over(color: vec3<f32>, uv: vec2<f32>, d: f32) -> vec3<f32> {
+    let cam = u.camera_position.xyz;
+    let level = u.env_params.y;
+    if (u.env_params.z < 0.5 || u.eye.w <= 0.5 || cam.z <= level) { return color; }
+    let ray = normalize(reconstruct_world(uv, 0.5) - cam);
+    if (ray.z >= -1e-5) { return color; }
+    let t = (level - cam.z) / ray.z;
+    var scene = 1e7;
+    if (d > 1e-6) { scene = length(reconstruct_world(uv, d) - cam); }
+    if (t >= scene) { return color; }
+    let surface = cam + ray * t;
+    let p = surface.xy;
+    let v = -ray;
+    let fade = 1.0 - smoothstep(140.0, 950.0, t);
+    let wx = (cos(p.x * 0.21 + p.y * 0.08) * 0.045 + cos(p.x * 0.53 - p.y * 0.37) * 0.025) * fade;
+    let wy = (sin(p.y * 0.19 - p.x * 0.09) * 0.045 + sin(p.y * 0.49 + p.x * 0.31) * 0.025) * fade;
+    let n = normalize(vec3<f32>(wx, wy, 1.0));
+    let l = normalize(u.light.xyz);
+    let ndotv = max(dot(n, v), 0.001);
+    let fresnel = 0.02 + 0.98 * pow(1.0 - ndotv, 5.0);
+    let refl = reflect(-v, n);
+    // Shores, buildings and boats hide part of the sky the water would mirror;
+    // the timecycle's water_reflection_color_mult is 0.5.
+    let sky_refl = mix(u.fog_color.rgb * 0.85, u.sky_zenith.rgb * 1.1, smoothstep(0.0, 0.55, max(refl.z, 0.0))) * 0.5;
+    let spec = pow(max(dot(n, normalize(v + l)), 0.0), 180.0) * 1.35 * max(dot(n, l), 0.0);
+    let extinction = max(u.water_extinction.rgb, vec3<f32>(1e-4));
+    let albedo = clamp(u.water_scattering.rgb / extinction, vec3<f32>(0.0), vec3<f32>(1.0));
+    var sky_in = u.sky_zenith.rgb * 0.8;
+    if (u.sun_params.z < 0.0) { sky_in = u.sky_ambient.rgb; }
+    let glow = albedo * (sky_in + u.sun_color.rgb * max(l.z, 0.0)) * u.water_scattering.w;
+    let through = exp(-extinction * (scene - t));
+    let below = color * through + glow * (1.0 - through);
+    let lit = mix(below, sky_refl, fresnel) + u.sun_color.rgb * spec;
+    let far = max(u.sun_color.w, 378.0);
+    let water_dist = length(p - cam.xy);
+    var haze = smoothstep(240.0, far, water_dist);
+    if (far > 1000.0) {
+        let k = 2.35 / max(far - 360.0, 1.0);
+        haze = max(1.0 - exp(-max(water_dist - 360.0, 0.0) * k), smoothstep(far * 0.72, far, water_dist) * 0.92);
+    }
+    return mix(lit, u.fog_color.rgb, clamp(haze, 0.0, 0.94));
+}
+"#;
+
+/// Outdoor light ready for display (exposure applied), linear RGB.
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+pub struct Lighting {
+    /// Towards the sun, or the moon at night (Z up).
+    pub direction: [f32; 3],
+    /// Direct light on a surface facing it.
+    pub direct: [f32; 3],
+    pub zenith: [f32; 3],
+    pub horizon: [f32; 3],
+    /// Mean sky radiance, the diffuse light on an upward surface.
+    pub ambient: [f32; 3],
 }
 
 impl Default for View {
@@ -278,6 +362,8 @@ impl Default for View {
             fov: 0.,
             look_from: None,
             horizon_tile_mask: [0, 0, 128, 0],
+            lighting: None,
+            water_optics: WaterOptics::default(),
         }
     }
 }
@@ -761,6 +847,12 @@ struct Uniforms {
     local_light_colors: [[f32; 4]; 4],
     /// [center_tx, center_ty, tile_side, 25-bit occupancy mask] for horizon tile clipping.
     horizon_clip: [i32; 4],
+    /// Mean sky radiance for timecycle lighting (`sun_params.z` < 0).
+    sky_ambient: [f32; 4],
+    /// Sea water extinction per metre in RGB.
+    water_extinction: [f32; 4],
+    /// Sea water scattering per metre in RGB, brightness of its glow in W.
+    water_scattering: [f32; 4],
 }
 
 #[repr(C)]
@@ -796,6 +888,9 @@ struct U {
     local_lights: array<vec4<f32>, 4>,
     local_light_colors: array<vec4<f32>, 4>,
     horizon_clip: vec4<i32>,
+    sky_ambient: vec4<f32>,
+    water_extinction: vec4<f32>,
+    water_scattering: vec4<f32>,
 };
 @group(0) @binding(0) var<uniform> u: U;
 @group(1) @binding(0) var<uniform> tint: vec4<f32>;
@@ -1026,6 +1121,13 @@ fn ggx_specular(n: vec3<f32>, v: vec3<f32>, l: vec3<f32>, roughness: f32, f0: ve
 }
 
 fn hemisphere_skylight(n: vec3<f32>) -> vec3<f32> {
+    if (u.sun_params.z < 0.0) {
+        // Timecycle lighting: the sky's mean radiance from above, light
+        // bounced off ground of albedo 0.2 from below.
+        let sky = u.sky_ambient.rgb;
+        let ground = (u.sun_color.rgb * max(u.light.z, 0.0) + sky) * 0.2;
+        return mix(ground, sky, n.z * 0.5 + 0.5);
+    }
     let dusk = smoothstep(1.5, 3.0, u.sun_params.z);
     let g = mix(vec3<f32>(0.18, 0.17, 0.16), vec3<f32>(0.10, 0.09, 0.12), dusk);
     let s = mix(vec3<f32>(0.38, 0.46, 0.60), vec3<f32>(0.16, 0.20, 0.36), dusk);
@@ -1282,6 +1384,9 @@ struct U {
     local_lights: array<vec4<f32>, 4>,
     local_light_colors: array<vec4<f32>, 4>,
     horizon_clip: vec4<i32>,
+    sky_ambient: vec4<f32>,
+    water_extinction: vec4<f32>,
+    water_scattering: vec4<f32>,
 };
 @group(0) @binding(0) var<uniform> u: U;
 struct SkyVertex { @builtin(position) pos: vec4<f32>, @location(0) ndc: vec2<f32> };
@@ -1440,71 +1545,6 @@ fn hg_phase(cos_theta: f32, g: f32) -> f32 {
 }
 "#;
 
-const WATER_SHADER: &str = r#"
-struct U {
-    mvp: mat4x4<f32>,
-    inv_mvp: mat4x4<f32>,
-    light: vec4<f32>,
-    eye: vec4<f32>,
-    fog_color: vec4<f32>,
-    camera_position: vec4<f32>,
-    sun_color: vec4<f32>,
-    sky_zenith: vec4<f32>,
-    sun_clip: array<mat4x4<f32>, 3>,
-    sun_params: vec4<f32>,
-    env_params: vec4<f32>,
-    local_lights: array<vec4<f32>, 4>,
-    local_light_colors: array<vec4<f32>, 4>,
-    horizon_clip: vec4<i32>,
-};
-@group(0) @binding(0) var<uniform> u: U;
-struct WaterOut { @builtin(position) pos: vec4<f32>, @location(0) world: vec3<f32> };
-@vertex fn vs(@builtin(vertex_index) index: u32) -> WaterOut {
-    let corners = array(
-        vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, -1.0), vec2<f32>(1.0, 1.0),
-        vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, 1.0), vec2<f32>(-1.0, 1.0),
-    );
-    let span = max(u.sun_color.w, 600.0) * 1.45;
-    let world = vec3<f32>(
-        u.camera_position.x + corners[index].x * span,
-        u.camera_position.y + corners[index].y * span,
-        u.env_params.y,
-    );
-    return WaterOut(u.mvp * vec4<f32>(world, 1.0), world);
-}
-@fragment fn fs(w: WaterOut) -> @location(0) vec4<f32> {
-    let p = w.world.xy;
-    let to_cam = u.camera_position.xyz - w.world;
-    let dist = length(to_cam);
-    let v = to_cam / max(dist, 1e-4);
-    let fade = 1.0 - smoothstep(140.0, 950.0, dist);
-    let wx = (cos(p.x * 0.21 + p.y * 0.08) * 0.045 + cos(p.x * 0.53 - p.y * 0.37) * 0.025) * fade;
-    let wy = (sin(p.y * 0.19 - p.x * 0.09) * 0.045 + sin(p.y * 0.49 + p.x * 0.31) * 0.025) * fade;
-    let n = normalize(vec3<f32>(wx, wy, 1.0));
-    let l = normalize(u.light.xyz);
-    let ndotv = max(dot(n, v), 0.001);
-    let fresnel = 0.02 + 0.98 * pow(1.0 - ndotv, 5.0);
-    let refl = reflect(-v, n);
-    let sky_refl = mix(u.fog_color.rgb * 0.85, u.sky_zenith.rgb * 1.1, smoothstep(0.0, 0.55, max(refl.z, 0.0)));
-    let h = normalize(v + l);
-    let ndoth = max(dot(n, h), 0.0);
-    let spec = pow(ndoth, 180.0) * 1.35 * max(dot(n, l), 0.0);
-    let deep = vec3<f32>(0.015, 0.068, 0.095) * (0.55 + 0.45 * u.sky_zenith.w);
-    let shallow = vec3<f32>(0.04, 0.16, 0.19) * (0.55 + 0.45 * u.sky_zenith.w);
-    let water_body = mix(shallow, deep, clamp(ndotv, 0.0, 1.0)) * (u.sky_zenith.rgb * 0.8 + u.sun_color.rgb * 0.35 * max(l.z, 0.1));
-    let lit = mix(water_body, sky_refl, clamp(fresnel * 0.92, 0.04, 0.92)) + u.sun_color.rgb * spec;
-    let far = max(u.sun_color.w, 378.0);
-    let water_dist = length(w.world.xy - u.camera_position.xy);
-    var haze = smoothstep(240.0, far, water_dist);
-    if (far > 1000.0) {
-        let k = 2.35 / max(far - 360.0, 1.0);
-        haze = max(1.0 - exp(-max(water_dist - 360.0, 0.0) * k), smoothstep(far * 0.72, far, water_dist) * 0.92);
-    }
-    haze = clamp(haze, 0.0, 0.94);
-    let alpha = clamp(mix(0.84, 0.98, fresnel), 0.80, 0.98);
-    return vec4<f32>(mix(lit, u.fog_color.rgb, haze), alpha);
-}
-"#;
 
 const POST_SHADER: &str = r#"
 struct U {
@@ -1522,6 +1562,9 @@ struct U {
     local_lights: array<vec4<f32>, 4>,
     local_light_colors: array<vec4<f32>, 4>,
     horizon_clip: vec4<i32>,
+    sky_ambient: vec4<f32>,
+    water_extinction: vec4<f32>,
+    water_scattering: vec4<f32>,
 };
 @group(0) @binding(0) var<uniform> u: U;
 @group(1) @binding(0) var hdr_tex: texture_2d<f32>;
@@ -1657,6 +1700,7 @@ fn encode_output(c: vec3<f32>) -> vec4<f32> {
             }
         }
     }
+    color = water_over(color, (vec2<f32>(px) + 0.5) / vec2<f32>(dims), d);
     let bloom = textureSample(bloom_tex, post_smp, v.uv).rgb;
     color += bloom * 0.15;
     color *= u.sky_zenith.w;
@@ -1680,6 +1724,9 @@ struct U {
     local_lights: array<vec4<f32>, 4>,
     local_light_colors: array<vec4<f32>, 4>,
     horizon_clip: vec4<i32>,
+    sky_ambient: vec4<f32>,
+    water_extinction: vec4<f32>,
+    water_scattering: vec4<f32>,
 };
 struct TaaU {
     prev_vp: mat4x4<f32>,
@@ -1842,7 +1889,7 @@ fn encode_output(c: vec3<f32>) -> vec4<f32> {
             }
         }
     }
-    let curr_color = max(hdr * gtao_mul, vec3<f32>(0.0));
+    let curr_color = max(water_over(hdr * gtao_mul, (vec2<f32>(px) + 0.5) / vec2<f32>(dims), d), vec3<f32>(0.0));
     if (taa.params.y < 0.5) {
         return vec4<f32>(curr_color, 1.0);
     }
@@ -2097,7 +2144,6 @@ struct SampledPipelines {
     coverage_pipeline: wgpu::RenderPipeline,
     line_pipeline: wgpu::RenderPipeline,
     sky_pipeline: wgpu::RenderPipeline,
-    water_pipeline: wgpu::RenderPipeline,
     bloom_extract_pipeline: wgpu::RenderPipeline,
     bloom_blur_pipeline: wgpu::RenderPipeline,
     post_pipeline: wgpu::RenderPipeline,
@@ -3065,18 +3111,14 @@ impl Gpu {
             label: Some("daylight sky"),
             source: wgpu::ShaderSource::Wgsl(SKY_SHADER.into()),
         });
-        let water_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("ocean water"),
-            source: wgpu::ShaderSource::Wgsl(WATER_SHADER.into()),
-        });
         let post_src = if output_format.is_srgb() {
-            POST_SHADER.to_string()
+            POST_SHADER.to_string() + WATER_OVER
         } else {
             assert!(POST_SHADER.contains("// encode_output"));
             POST_SHADER.replace(
                 "return vec4<f32>(c, 1.0); // encode_output",
                 "return vec4<f32>(linear_to_srgb(c), 1.0);",
-            )
+            ) + WATER_OVER
         };
         let post_shader_msaa = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("post process msaa"),
@@ -3217,29 +3259,6 @@ impl Gpu {
                 multiview_mask: None,
                 cache: None,
             });
-            let mut water_target = wgpu::ColorTargetState::from(HDR_COLOR);
-            water_target.blend = Some(wgpu::BlendState::ALPHA_BLENDING);
-            let water_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("ocean water"),
-                layout: Some(&line_layout),
-                vertex: wgpu::VertexState {
-                    module: &water_shader, entry_point: Some("vs"),
-                    compilation_options: Default::default(), buffers: &[],
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &water_shader, entry_point: Some("fs"),
-                    compilation_options: Default::default(), targets: &[Some(water_target)],
-                }),
-                primitive: wgpu::PrimitiveState { cull_mode: None, ..Default::default() },
-                depth_stencil: Some(wgpu::DepthStencilState {
-                    format: DEPTH, depth_write_enabled: Some(false),
-                    depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
-                    stencil: Default::default(), bias: Default::default(),
-                }),
-                multisample: wgpu::MultisampleState { count: samples, ..Default::default() },
-                multiview_mask: None,
-                cache: None,
-            });
             let post_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("post layout"),
                 entries: &[
@@ -3316,7 +3335,7 @@ impl Gpu {
             SampledPipelines {
                 pipeline, solid_pipeline, horizon_solid_pipeline, terrain_pipeline, cutout_pipeline, cable_pipeline,
                 overlay_pipeline, ground_decal_pipeline, translucent_pipeline, coverage_pipeline,
-                line_pipeline, sky_pipeline, water_pipeline,
+                line_pipeline, sky_pipeline,
                 bloom_extract_pipeline, bloom_blur_pipeline, post_pipeline, post_layout,
             }
         };
@@ -3331,13 +3350,13 @@ impl Gpu {
             ..Default::default()
         });
         let taa_src = if output_format.is_srgb() {
-            TAA_SHADER.to_string()
+            TAA_SHADER.to_string() + WATER_OVER
         } else {
             assert!(TAA_SHADER.contains("// encode_output"));
             TAA_SHADER.replace(
                 "return vec4<f32>(c, 1.0); // encode_output",
                 "return vec4<f32>(linear_to_srgb(c), 1.0);",
-            )
+            ) + WATER_OVER
         };
         let taa_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("taa"),
@@ -3931,6 +3950,13 @@ impl Gpu {
             }
             _ => {}
         }
+        let lighting = v.lighting.filter(|_| daylight);
+        if let Some(l) = lighting {
+            sun_rgb = l.direct;
+            fog_rgb = l.horizon;
+            zenith_rgb = l.zenith;
+        }
+        let light = lighting.map_or(light, |l| Vec3::from(l.direction).normalize());
         let fog = if daylight { fog_rgb } else { color };
         let bg = color.map(f64::from);
         let position = Vec3::from(v.fly_eye.unwrap_or_default());
@@ -4000,11 +4026,14 @@ impl Gpu {
             sun_color: Vec3::from(sun_rgb).extend(fog_far).to_array(),
             sky_zenith: Vec3::from(zenith_rgb).extend(exposure).to_array(),
             sun_clip: active_sun_clip.map(|m| m.to_cols_array_2d()),
-            sun_params: [f32::from(v.clouds), v.shadows as f32, v.time_of_day as f32, 1. / SUN_MAP_SIZE as f32],
+            sun_params: [f32::from(v.clouds), v.shadows as f32, if lighting.is_some() { -1. } else { v.time_of_day as f32 }, 1. / SUN_MAP_SIZE as f32],
             env_params: [v.weather as f32, 0.0, f32::from(v.water), f32::from(v.gtao)],
             local_lights: v.local_lights,
             local_light_colors: v.local_light_colors,
             horizon_clip: [0, 0, 128, 0],
+            sky_ambient: lighting.map_or([0.; 4], |l| Vec3::from(l.ambient).extend(0.).to_array()),
+            water_extinction: Vec3::from(v.water_optics.extinction).extend(0.).to_array(),
+            water_scattering: Vec3::from(v.water_optics.scattering).extend(WATER_GLOW).to_array(),
         };
         self.queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&u));
         let mut hu = u;
@@ -4101,11 +4130,6 @@ impl Gpu {
             }
             if using_horizon_globals {
                 pass.set_bind_group(0, &self.globals, &[]);
-            }
-            if daylight && v.water {
-                pass.set_pipeline(&p.water_pipeline);
-                pass.set_bind_group(0, &self.globals, &[]);
-                pass.draw(0..6, 0..1);
             }
             if let Some((points, n)) = self.lines.as_ref() {
                 pass.set_pipeline(&p.line_pipeline);

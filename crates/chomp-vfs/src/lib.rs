@@ -30,6 +30,7 @@ pub mod subtitles;
 pub mod rpf9;
 pub mod skin;
 pub mod textindex;
+pub mod timecycle;
 pub mod vehicles;
 pub mod texture;
 mod toc_cipher;

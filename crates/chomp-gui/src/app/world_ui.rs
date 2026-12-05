@@ -4286,6 +4286,14 @@ impl Chomp {
             local_lights,
             local_light_colors,
             horizon_tile_mask,
+            lighting: w.tiled.as_ref().and_then(|t| {
+                t.catalog.preset_lighting.get(&(self.map_time_of_day, self.map_weather)).copied()
+            }),
+            water_optics: w.tiled.as_ref()
+                .zip(self.lib.as_deref())
+                .zip(w.view.fly_eye)
+                .and_then(|((t, lib), eye)| t.catalog.water.optics(lib, Vec2::new(eye[0], eye[1])))
+                .unwrap_or_default(),
             ..w.view
         };
         let surface_resized = w.viewer_uses_surface && w.sent_surface_size != surface_size;
@@ -8686,6 +8694,8 @@ fn map_frame_benchmark() {
     let pitch = env_f32("CHOMP_BENCH_PITCH").unwrap_or(0.035);
     let frames = std::env::var("CHOMP_BENCH_FRAMES").ok().and_then(|s| s.parse().ok()).unwrap_or(240usize);
     let output = std::env::var_os("CHOMP_BENCH_OUTPUT").map(std::path::PathBuf::from);
+    let time_of_day = std::env::var("CHOMP_CAPTURE_TIME_OF_DAY").ok().and_then(|s| s.parse().ok()).unwrap_or(0u8);
+    let weather = std::env::var("CHOMP_CAPTURE_WEATHER").ok().and_then(|s| s.parse().ok()).unwrap_or(0u8);
 
     let install = chomp_vfs::open_install(std::env::var_os("CHOMP_GAME_ROOT").unwrap()).unwrap();
     let index = chomp_vfs::index_with_saved_names(
@@ -8720,6 +8730,10 @@ fn map_frame_benchmark() {
         msaa: true,
         fly_eye: Some(eye.to_array()),
         horizon_tile_mask: [center.0, center.1, TILE_SIDE as i32, near_mask as i32],
+        time_of_day,
+        weather,
+        lighting: catalog.preset_lighting.get(&(time_of_day, weather)).copied(),
+        water_optics: catalog.water.optics(&lib, eye.truncate()).unwrap_or_default(),
         ..View::default()
     };
 
