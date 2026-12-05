@@ -170,6 +170,17 @@ pub fn set_fidelity(key: &str, value: Fidelity) -> std::io::Result<()> {
     set(key, value.code())
 }
 
+/// What Export writes for a kind of entry (`export_model`, `export_texture`,
+/// `export_audio`): the index into `options` of the saved choice, 0 (the
+/// first, as stored) when none is.
+pub fn export_choice(key: &str, options: &[&str]) -> usize {
+    get(key).and_then(|v| options.iter().position(|o| *o == v)).unwrap_or(0)
+}
+
+pub fn set_export_choice(key: &str, value: &str) -> std::io::Result<()> {
+    set(key, value)
+}
+
 pub fn has_key(key: &str) -> bool {
     get(key).is_some()
 }

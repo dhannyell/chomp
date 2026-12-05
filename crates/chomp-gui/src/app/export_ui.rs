@@ -7,6 +7,12 @@ use crate::sound::Format;
 use raw_window_handle::{DisplayHandle, HandleError, HasDisplayHandle, HasWindowHandle, WindowHandle};
 use std::path::PathBuf;
 
+/// What Settings offers for each kind, in the order of its control: the first
+/// is the entry as stored. The saved value is the name the exporter's menu uses.
+pub(super) const MODEL_FORMATS: [&str; 2] = ["stored", "glb"];
+pub(super) const TEXTURE_FORMATS: [&str; 3] = ["stored", "png", "dds"];
+pub(super) const AUDIO_FORMATS: [&str; 3] = ["stored", "wav", "ogg"];
+
 #[derive(Clone, Copy)]
 enum Choice {
     Mp4,
@@ -167,6 +173,41 @@ impl Chomp {
             Choice::Channels => self.export_channels(cx),
             Choice::Bank(format) => self.export_bank(format, cx),
         }
+    }
+
+    /// What Export does: the format chosen in Settings for this kind of entry
+    /// when it can be written, else the entry as stored. True when it did.
+    pub(super) fn export_default(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(a) = self.current() else { return false };
+        let id = self.current_id();
+        let wanted = if self.sounds.as_ref().is_some_and(|s| Some(s.id) == id && s.bank.is_some()) {
+            match settings::export_choice("export_audio", &AUDIO_FORMATS) {
+                1 => Some(Choice::Sound(Format::Wav)),
+                2 => Some(Choice::Sound(Format::Ogg)),
+                _ => None,
+            }
+        } else if self.shown_preview().is_some_and(|p| p.textures.is_some()) {
+            match settings::export_choice("export_texture", &TEXTURE_FORMATS) {
+                1 => Some(Choice::Png),
+                2 => Some(Choice::Dds),
+                _ => None,
+            }
+        } else if (is_model(a) || a.format.contains("resource 0x4 ")) && settings::export_choice("export_model", &MODEL_FORMATS) == 1 {
+            Some(Choice::Glb)
+        } else {
+            None
+        };
+        let Some(wanted) = wanted else { return false };
+        // Only a format the entry can be written in (a sound's codec, a texture still loading).
+        let offered = self.export_choices().into_iter().any(|(c, _)| match (c, wanted) {
+            (Choice::Png, Choice::Png) | (Choice::Dds, Choice::Dds) | (Choice::Glb, Choice::Glb) => true,
+            (Choice::Sound(x), Choice::Sound(y)) => x == y,
+            _ => false,
+        });
+        if offered {
+            self.export_as(wanted, cx);
+        }
+        offered
     }
 
     /// The split button. `fill` stretches it over its row.

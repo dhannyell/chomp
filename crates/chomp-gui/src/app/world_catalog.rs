@@ -1292,6 +1292,32 @@ pub(super) fn clear_all_caches() -> (usize, u64) {
     (files, bytes)
 }
 
+/// Where the app keeps its settings and caches: `%LOCALAPPDATA%\chomp`.
+pub(super) fn data_dir() -> Option<PathBuf> {
+    Some(PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("chomp"))
+}
+
+/// The files and bytes [`clear_all_caches`] would remove.
+pub(super) fn cache_usage() -> (usize, u64) {
+    let Some(root) = data_dir() else { return (0, 0) };
+    let (mut files, mut bytes) = (0usize, 0u64);
+    let mut count = |meta: std::fs::Metadata| {
+        if meta.is_file() {
+            files += 1;
+            bytes = bytes.saturating_add(meta.len());
+        }
+    };
+    for dir_name in ["map", "formats", "text"] {
+        if let Ok(entries) = std::fs::read_dir(root.join(dir_name)) {
+            entries.flatten().filter_map(|e| e.metadata().ok()).for_each(&mut count);
+        }
+    }
+    if let Ok(meta) = std::fs::metadata(root.join("refs.bin")) {
+        count(meta);
+    }
+    (files, bytes)
+}
+
 #[test]
 fn prune_stale_cache_removes_old_versions_only() {
     let dir = std::env::temp_dir().join(format!("chomp-prune-test-{}", std::process::id()));

@@ -5072,7 +5072,7 @@ impl Chomp {
         }
     }
 
-    fn set_map_fidelity(&mut self, value: settings::Fidelity, cx: &mut Context<Self>) {
+    pub(in crate::app) fn set_map_fidelity(&mut self, value: settings::Fidelity, cx: &mut Context<Self>) {
         if self.map_fidelity == value {
             return;
         }

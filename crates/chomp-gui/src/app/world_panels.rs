@@ -454,7 +454,7 @@ impl Chomp {
         ui.tree_dirty = true;
     }
 
-    fn set_world_lod_scale(&mut self, fraction: f32, cx: &mut Context<Self>) {
+    pub(in crate::app) fn set_world_lod_scale(&mut self, fraction: f32, cx: &mut Context<Self>) {
         let step = (fraction * f32::from(world_ui::LOD_SCALE_STEPS)).round() as u8;
         let scale = world_ui::lod_scale_of_step(step);
         if scale == world_ui::lod_scale() {
@@ -463,6 +463,28 @@ impl Chomp {
         world_ui::set_lod_scale(scale);
         let _ = settings::set_u8_opt("map_lod_scale", step);
         self.world_ui.lod_changed = Some(Instant::now());
+        cx.notify();
+    }
+
+    /// Anti-aliasing: 0 off, 1 TAA, 2 MSAA 4x; kept, and applied to the open World.
+    pub(in crate::app) fn set_map_aa(&mut self, i: usize, cx: &mut Context<Self>) {
+        self.map_aa = i as u8;
+        let _ = settings::set_u8_opt("map_aa", i as u8);
+        if let Some(w) = self.world.as_mut() {
+            w.view.msaa = i == 2;
+            w.view.taa = i == 1;
+            w.taa_settle = if i == 1 && w.viewer_uses_surface { 8 } else { 0 };
+        }
+        cx.notify();
+    }
+
+    /// Shadows: 0 off, 1 medium, 2 high; kept, and applied to the open World.
+    pub(in crate::app) fn set_map_shadows(&mut self, i: usize, cx: &mut Context<Self>) {
+        self.map_shadows = i as u8;
+        let _ = settings::set_u8_opt("map_shadows", i as u8);
+        if let Some(w) = self.world.as_mut() {
+            w.view.shadows = i as u8;
+        }
         cx.notify();
     }
 
@@ -1286,11 +1308,11 @@ impl Chomp {
             .child(row("layer-stats", !ui.stats_hidden, tr("Statistics (F3)").into()).on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_world_stats(cx))))
     }
 
-    fn option_row(&self, t: &Theme, label: SharedString, control: impl IntoElement) -> Div {
+    pub(in crate::app) fn option_row(&self, t: &Theme, label: SharedString, control: impl IntoElement) -> Div {
         div().flex().items_center().justify_between().gap(px(8.)).child(div().text_size(px(12.)).text_color(t.text_muted).child(label)).child(control)
     }
 
-    fn seg_options(&self, t: &Theme, id: &'static str, labels: Vec<SharedString>, on: usize, cx: &mut Context<Self>, apply: fn(&mut Chomp, usize, &mut Context<Chomp>)) -> Div {
+    pub(in crate::app) fn seg_options(&self, t: &Theme, id: &'static str, labels: Vec<SharedString>, on: usize, cx: &mut Context<Self>, apply: fn(&mut Chomp, usize, &mut Context<Chomp>)) -> Div {
         ui::seg(t).children(labels.into_iter().enumerate().map(|(i, label)| {
             ui::seg_item(t, (id, i), label, i == on, true).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| apply(this, i, cx)))
         }))
@@ -1298,7 +1320,7 @@ impl Chomp {
 
     /// A slider: the track filled to `fraction`, a thumb, and `set` called
     /// with the fraction under the mouse while it is pressed.
-    fn slider(&self, t: &Theme, id: &'static str, fraction: f32, bar: Rc<Cell<Bounds<Pixels>>>, set: fn(&mut Chomp, f32, &mut Context<Chomp>), cx: &mut Context<Self>) -> Stateful<Div> {
+    pub(in crate::app) fn slider(&self, t: &Theme, id: &'static str, fraction: f32, bar: Rc<Cell<Bounds<Pixels>>>, set: fn(&mut Chomp, f32, &mut Context<Chomp>), cx: &mut Context<Self>) -> Stateful<Div> {
         let fraction = fraction.clamp(0., 1.);
         let at = {
             let bar = bar.clone();
@@ -1548,28 +1570,12 @@ impl Chomp {
                 .child(self.option_row(
                     t,
                     tr("Anti-aliasing").into(),
-                    self.seg_options(t, "visual-aa", vec![tr("Off").into(), tr("TAA").into(), tr("MSAA 4x").into()], self.map_aa as usize, cx, |this, i, cx| {
-                        this.map_aa = i as u8;
-                        let _ = settings::set_u8_opt("map_aa", i as u8);
-                        if let Some(w) = this.world.as_mut() {
-                            w.view.msaa = i == 2;
-                            w.view.taa = i == 1;
-                            w.taa_settle = if i == 1 && w.viewer_uses_surface { 8 } else { 0 };
-                        }
-                        cx.notify();
-                    }),
+                    self.seg_options(t, "visual-aa", vec![tr("Off").into(), tr("TAA").into(), tr("MSAA 4x").into()], self.map_aa as usize, cx, |this, i, cx| this.set_map_aa(i, cx)),
                 ))
                 .child(self.option_row(
                     t,
                     tr("Shadows").into(),
-                    self.seg_options(t, "visual-shadows", vec![tr("Off").into(), tr("Medium").into(), tr("High").into()], self.map_shadows as usize, cx, |this, i, cx| {
-                        this.map_shadows = i as u8;
-                        let _ = settings::set_u8_opt("map_shadows", i as u8);
-                        if let Some(w) = this.world.as_mut() {
-                            w.view.shadows = i as u8;
-                        }
-                        cx.notify();
-                    }),
+                    self.seg_options(t, "visual-shadows", vec![tr("Off").into(), tr("Medium").into(), tr("High").into()], self.map_shadows as usize, cx, |this, i, cx| this.set_map_shadows(i, cx)),
                 ))
                 .child(self.option_row(t, tr("Ambient occlusion").into(), toggle(self, "visual-gtao", self.map_gtao, cx, |this, i, cx| {
                     this.map_gtao = i == 0;

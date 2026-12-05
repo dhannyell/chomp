@@ -42,6 +42,7 @@ mod floating_preview;
 mod mods_ui;
 mod model_viewer_ui;
 mod search_ui;
+mod settings_ui;
 mod subs_ui;
 mod texture_export_ui;
 mod thumbnails;
@@ -410,6 +411,7 @@ pub struct Chomp {
     built: Option<(std::path::PathBuf, String)>,
     building: bool,
     cache_status: Option<SharedString>,
+    settings_ui: settings_ui::State,
 }
 
 impl Chomp {
@@ -545,6 +547,7 @@ impl Chomp {
             built: None,
             building: false,
             cache_status: None,
+            settings_ui: Default::default(),
         };
         if let Some(dir) = start {
             me.open_folder(dir, false, cx);
@@ -1821,6 +1824,9 @@ impl Chomp {
     /// Writes the selected entry, decoded: where the user picks, or under the
     /// output folder in folders named after the archive path.
     fn extract(&mut self, cx: &mut Context<Self>) {
+        if self.export_default(cx) {
+            return;
+        }
         let (Some(id), Some(lib)) = (self.current_id(), self.lib.clone()) else { return };
         let a = lib.assets[id as usize].clone();
         let ext = chomp_vfs::extension(&a.format);
@@ -4070,227 +4076,6 @@ impl Chomp {
         }
         self.refilter();
         cx.notify();
-    }
-
-    fn fidelity_setting(&self, map: bool, t: &Theme, cx: &mut Context<Self>) -> Div {
-        let (key, label, current) = if map {
-            ("map_fidelity", tr("Map fidelity"), self.map_fidelity)
-        } else {
-            ("model_fidelity", tr("Model fidelity"), self.model_fidelity)
-        };
-        div().flex().items_center().gap(px(12.))
-            .child(div().flex_1().child(ui::display(t, label, 18.)))
-            .children((if map { &settings::Fidelity::MAP[..] } else { &settings::Fidelity::MODEL[..] }).iter().copied().enumerate().map(|(index, value)| {
-                ui::button(t, (key, index), value.label(), if value == current { Variant::Primary } else { Variant::Secondary })
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        if settings::set_fidelity(key, value).is_ok() {
-                            if map {
-                                this.map_fidelity = value;
-                                this.world = None;
-                            } else {
-                                this.model_fidelity = value;
-                                this.preview_for = None;
-                            }
-                        }
-                        cx.notify();
-                    }))
-            }))
-    }
-
-    fn settings(&self, t: &Theme, cx: &mut Context<Self>) -> Stateful<Div> {
-        let folder: SharedString = match (&self.indexing, &self.lib, &self.folder_error) {
-            (Some(job), _, _) => job.dir.display().to_string().into(),
-            (None, Some(lib), _) => lib.install.root.display().to_string().into(),
-            (None, None, Some(e)) => e.clone(),
-            (None, None, None) => tr("None").into(),
-        };
-        div()
-            .id("settings-scroll")
-            .flex_1()
-            .overflow_y_scroll()
-            .flex()
-            .flex_col()
-            .px(px(56.))
-            .py(px(44.))
-            .child(ui::section(t, tr("Settings")))
-            .child(div().w(px(56.)).h(px(2.)).bg(t.accent).mt(px(12.)).mb(px(22.)))
-
-            .child(div().flex().flex_col().gap(px(12.)).mb(px(18.)).max_w(px(820.)).p(px(16.)).bg(t.bg_surface)
-                .rounded(px(4.)).border_1().border_color(t.border)
-                .child(self.fidelity_setting(false, t, cx)))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(12.))
-                    .max_w(px(820.))
-                    .p(px(16.))
-                    .bg(t.bg_surface)
-                    .rounded(px(4.))
-                    .border_1()
-                    .border_color(t.border)
-                    .child(
-                        div().flex().items_center().gap(px(12.))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(ui::display(t, if self.indexing.is_some() { tr("Indexing game files…") } else { tr("Game folder") }, 18.))
-                                    .child(ui::mono(t, folder).text_color(t.text_faint).mt(px(6.)).overflow_hidden().whitespace_nowrap().text_ellipsis()),
-                            )
-                            .children(self.indexing.as_ref().map(|_| cancel_index_button(t, "settings-cancel-indexing", cx)))
-                            .child(
-                                ui::button(t, "settings-choose", tr("Choose folder…"), Variant::Secondary)
-                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.choose_folder(cx))),
-                            ),
-                    )
-                    .children(self.indexing.as_ref().map(|_| loading_track(t, "indexing-progress", None))),
-            )
-            .child(div().mt(px(14.)).max_w(px(820.)).text_size(px(12.)).text_color(t.text_faint).child(
-                tr("Chomp only reads the chosen folder. Plain indexes of signed archives can go in %LOCALAPPDATA%\\chomp\\toc."),
-            ))
-            .child(
-                div()
-                    .mt(px(22.))
-                    .max_w(px(820.))
-                    .p(px(16.))
-                    .bg(t.bg_surface)
-                    .rounded(px(4.))
-                    .border_1()
-                    .border_color(t.border)
-                    .flex()
-                    .items_center()
-                    .gap(px(12.))
-                    .child(div().flex_1().child(ui::display(t, tr("Language"), 18.)).child(
-                        div().mt(px(6.)).text_size(px(12.)).text_color(t.text_faint).child(tr("The interface's language. Names and file contents stay as the game has them.")),
-                    ))
-                    .child(div().flex().flex_none().h(px(26.)).rounded(px(2.)).overflow_hidden().bg(t.bg_app).children(i18n::Lang::ALL.into_iter().map(|l| {
-                        let on = i18n::lang() == l;
-                        div()
-                            .id(l.code())
-                            .flex()
-                            .items_center()
-                            .px(px(12.))
-                            .cursor_pointer()
-                            .bg(if on { t.text } else { gpui::transparent_black() })
-                            .text_color(if on { t.text_on_light } else { t.text_muted })
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.set_lang(l, cx)))
-                            .child(ui::display(t, l.name(), 13.))
-                    }))),
-            )
-            .child(
-                div()
-                    .mt(px(22.))
-                    .max_w(px(820.))
-                    .p(px(16.))
-                    .bg(t.bg_surface)
-                    .rounded(px(4.))
-                    .border_1()
-                    .border_color(t.border)
-                    .flex()
-                    .flex_col()
-                    .gap(px(14.))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(12.))
-                            .child(div().flex_1().child(ui::display(t, tr("When extracting"), 18.)).child(
-                                div().mt(px(6.)).text_size(px(12.)).text_color(t.text_faint).child(if self.extract_asks {
-                                    tr("Each file asks where to save, starting in the output folder.")
-                                } else {
-                                    tr("Files go to the output folder, in folders named after the archive's path.")
-                                }),
-                            ))
-                            .child(div().flex().flex_none().h(px(26.)).rounded(px(2.)).overflow_hidden().bg(t.bg_app).children(
-                                [(tr("Ask where to save"), true), (tr("Use the output folder"), false)].into_iter().map(|(label, ask)| {
-                                    let on = self.extract_asks == ask;
-                                    div()
-                                        .id(label)
-                                        .flex()
-                                        .items_center()
-                                        .px(px(12.))
-                                        .cursor_pointer()
-                                        .bg(if on { t.text } else { gpui::transparent_black() })
-                                        .text_color(if on { t.text_on_light } else { t.text_muted })
-                                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                            this.extract_asks = ask;
-                                            let _ = settings::set_extract_asks(ask);
-                                            cx.notify();
-                                        }))
-                                        .child(ui::display(t, label, 13.))
-                                }),
-                            )),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(12.))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(ui::display(t, tr("Output folder"), 18.))
-                                    .child(ui::mono(t, self.extract_dir.display().to_string()).text_color(t.text_faint).mt(px(6.)).overflow_hidden().whitespace_nowrap().text_ellipsis()),
-                            )
-                            .child(
-                                ui::button(t, "extract-choose", tr("Choose folder…"), Variant::Secondary)
-                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.choose_extract_dir(cx))),
-                            ),
-                    ),
-            )
-            .child(
-                div()
-                    .mt(px(22.))
-                    .max_w(px(820.))
-                    .p(px(16.))
-                    .bg(t.bg_surface)
-                    .rounded(px(4.))
-                    .border_1()
-                    .border_color(t.border)
-                    .flex()
-                    .items_center()
-                    .gap(px(12.))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(ui::display(t, tr("Cache"), 18.))
-                            .child(
-                                div()
-                                    .mt(px(6.))
-                                    .text_size(px(12.))
-                                    .text_color(t.text_faint)
-                                    .child(tr("Map indexes, file format caches, text search and references. Settings, mods and name lists are kept.")),
-                            )
-                            .children(self.cache_status.as_ref().map(|status| {
-                                ui::mono(t, status.clone())
-                                    .text_color(t.text_muted)
-                                    .mt(px(6.))
-                            })),
-                    )
-                    .child(
-                        ui::button(t, "settings-clear-cache", tr("Clear cache"), Variant::Secondary)
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                let (files, bytes) = world_catalog::clear_all_caches();
-                                this.world = None;
-                                this.refs = None;
-                                this.text = None;
-                                this.text_hits.clear();
-                                this.cache_status = Some(if files == 0 {
-                                    tr("Cache is already empty.").into()
-                                } else {
-                                    trf(
-                                        "Cleared {} files ({}). Caches will rebuild automatically as needed.",
-                                        &[&files.to_string(), &crate::data::human_size(bytes)],
-                                    )
-                                    .into()
-                                });
-                                cx.notify();
-                            })),
-                    ),
-            )
     }
 }
 
