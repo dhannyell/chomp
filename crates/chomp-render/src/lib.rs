@@ -1932,7 +1932,10 @@ fn encode_output(c: vec3<f32>) -> vec4<f32> {
             let npx = clamp(center_px + vec2<i32>(dx, dy), vec2<i32>(0), dims - vec2<i32>(1));
             let raw_s = textureLoad(hdr_tex, npx, 0).rgb;
             let safe_s = select(vec3<f32>(0.0), raw_s, all(raw_s >= vec3<f32>(0.0)) && all(raw_s < vec3<f32>(65504.0)));
-            let sy = rgb_to_ycocg(tonemap_karis(safe_s * gtao_mul));
+            // The neighbourhood the history is clamped to sees the water too,
+            // or it would pull the history back to the sea floor.
+            let wet = water_over(safe_s * gtao_mul, (vec2<f32>(npx) + 0.5) / vec2<f32>(dims), textureLoad(depth_tex, npx, 0));
+            let sy = rgb_to_ycocg(tonemap_karis(max(wet, vec3<f32>(0.0))));
             m1 += sy;
             m2 += sy * sy;
         }

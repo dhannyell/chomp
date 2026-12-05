@@ -287,6 +287,12 @@ pub struct Chomp {
     map_fidelity: settings::Fidelity,
     map_time_of_day: u8,
     map_weather: u8,
+    /// Clock hour of the game's timecycle lighting.
+    map_hour: f32,
+    /// The game weather lighting the map, by its weather-file name.
+    map_weather_name: String,
+    /// Where the clock slider was last laid out.
+    map_hour_bar: Rc<Cell<Bounds<Pixels>>>,
     map_water: bool,
     map_resolution: u8,
     map_aa: u8,
@@ -409,6 +415,9 @@ impl Chomp {
             map_fidelity: settings::fidelity("map_fidelity"),
             map_time_of_day: 0,
             map_weather: 0,
+            map_hour: lighting::PRESET_HOURS[0],
+            map_weather_name: lighting::PRESET_WEATHERS[0].to_string(),
+            map_hour_bar: Default::default(),
             map_water: settings::bool_opt("map_water", true),
             map_resolution: settings::u8_opt("map_resolution", 0, 4),
             map_aa: if settings::has_key("map_aa") {

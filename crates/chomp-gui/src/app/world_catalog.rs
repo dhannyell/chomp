@@ -146,9 +146,8 @@ pub(super) struct WorldCatalog {
     /// Each archetype's own `lodDist`: how far its entities are drawn when the
     /// entity does not override it.
     pub archetype_lod_dists: HashMap<u32, f32>,
-    /// Outdoor light for each (time of day, weather) preset, from the game's
-    /// timecycles; empty without them.
-    pub preset_lighting: HashMap<(u8, u8), chomp_render::Lighting>,
+    /// The game's weathers with their timecycles; empty without them.
+    pub weathers: Vec<super::lighting::Weather>,
     /// The game's water fog atlas, decoded tile by tile as the camera visits.
     pub water: super::water::WaterAtlas,
     pub dictionary_members: HashMap<u32, Vec<(u32, usize)>>,
@@ -388,7 +387,7 @@ impl WorldCatalog {
         let dictionary_members = load_dictionary_members(lib);
         let archetype_lod_dists = load_archetype_lod_dists(lib);
         let text = super::game_data::TextFiles::load(lib);
-        let preset_lighting = super::lighting::load_preset_lighting(&text);
+        let weathers = super::lighting::load_weathers(&text);
         let water = super::water::WaterAtlas::load(lib, &text);
         Self {
             cells,
@@ -397,7 +396,7 @@ impl WorldCatalog {
             aliases,
             archetype_aliases,
             archetype_lod_dists,
-            preset_lighting,
+            weathers,
             water,
             dictionary_members,
             interiors,
@@ -1279,7 +1278,7 @@ fn travel_resolves_inside_and_nearby_cells_and_rejects_unknown_points() {
         aliases: HashMap::new(),
         archetype_aliases: HashMap::new(),
         archetype_lod_dists: HashMap::new(),
-        preset_lighting: HashMap::new(),
+        weathers: Vec::new(),
         water: Default::default(),
         dictionary_members: HashMap::new(),
         interiors: Vec::new(),

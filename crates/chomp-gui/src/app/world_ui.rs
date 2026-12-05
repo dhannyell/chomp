@@ -4268,13 +4268,14 @@ impl Chomp {
                 cx.notify();
             }
         }
+        let game_weather = w.tiled.as_ref().and_then(|t| super::lighting::weather(&t.catalog.weathers, &self.map_weather_name));
         let mut v = View {
             width,
             height,
             background: bg,
             daylight: self.map_fidelity.daylight(),
             time_of_day: self.map_time_of_day,
-            weather: self.map_weather,
+            weather: game_weather.map_or(self.map_weather, |g| g.cloud_preset(self.map_hour)),
             water: self.map_water,
             shadows: self.map_shadows,
             gtao: self.map_gtao,
@@ -4286,9 +4287,7 @@ impl Chomp {
             local_lights,
             local_light_colors,
             horizon_tile_mask,
-            lighting: w.tiled.as_ref().and_then(|t| {
-                t.catalog.preset_lighting.get(&(self.map_time_of_day, self.map_weather)).copied()
-            }),
+            lighting: game_weather.map(|g| g.lighting(self.map_hour)),
             water_optics: w.tiled.as_ref()
                 .zip(self.lib.as_deref())
                 .zip(w.view.fly_eye)
@@ -4871,6 +4870,15 @@ impl Chomp {
             });
         })
         .detach();
+    }
+
+    /// Sets the timecycle clock, to the quarter hour.
+    fn set_map_hour(&mut self, hour: f32, cx: &mut Context<Self>) {
+        let hour = ((hour * 4.).round() / 4.).rem_euclid(24.);
+        if self.map_hour != hour {
+            self.map_hour = hour;
+            cx.notify();
+        }
     }
 
     fn set_map_fidelity(&mut self, value: settings::Fidelity, cx: &mut Context<Self>) {
@@ -6015,7 +6023,7 @@ impl Chomp {
             (2u8, tr("Golden")),
             (3u8, tr("Dusk")),
         ];
-        let time_row = div()
+        let preset_time_row = div()
             .flex()
             .flex_col()
             .gap(px(6.))
@@ -6069,7 +6077,7 @@ impl Chomp {
             (1u8, tr("Cloudy")),
             (2u8, tr("Overcast")),
         ];
-        let weather_row = div()
+        let preset_weather_row = div()
             .flex()
             .flex_col()
             .gap(px(6.))
@@ -6117,6 +6125,95 @@ impl Chomp {
                             .child(label)
                     })),
             );
+
+        // With the game's timecycles: any clock hour, and every weather the
+        // game defines.
+        let game_catalog = self
+            .world
+            .as_ref()
+            .and_then(|w| w.tiled.as_ref())
+            .map(|t| t.catalog.clone())
+            .filter(|c| !c.weathers.is_empty());
+        let section = |title: SharedString| {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .pt(px(8.))
+                .border_t_1()
+                .border_color(t.border)
+                .child(div().text_size(px(11.)).text_color(t.text_muted).child(title))
+        };
+        let chip = |id: (&'static str, usize), active: bool, label: SharedString| {
+            div()
+                .id(id)
+                .py(px(4.))
+                .px(px(6.))
+                .rounded(px(3.))
+                .cursor_pointer()
+                .text_size(px(11.))
+                .bg(if active { t.accent } else { gpui::transparent_black() })
+                .text_color(if active { t.text_on_light } else { t.text_muted })
+                .hover(move |el| if active { el } else { el.bg(t.bg_raised).text_color(t.text) })
+                .child(label)
+        };
+        let (time_row, weather_row) = match &game_catalog {
+            None => (preset_time_row, preset_weather_row),
+            Some(catalog) => {
+                let hour = self.map_hour;
+                let clock: SharedString = format!("{:02}:{:02}", hour as u32, ((hour.fract() * 60.).round() as u32).min(59)).into();
+                let bar = self.map_hour_bar.clone();
+                let hour_at = std::rc::Rc::new(move |x: Pixels| {
+                    let b = bar.get();
+                    let w = f32::from(b.size.width);
+                    (w > 0.).then(|| (f32::from(x - b.origin.x) / w).clamp(0., 1.) * 24.)
+                });
+                let hour_at_drag = hour_at.clone();
+                let slider = div()
+                    .id("hud-hour")
+                    .relative()
+                    .flex_1()
+                    .h(px(8.))
+                    .rounded(px(4.))
+                    .bg(t.bg_raised)
+                    .cursor_pointer()
+                    .child(div().absolute().left_0().top_0().h_full().rounded(px(4.)).bg(t.accent).w(relative(hour / 24.)))
+                    .child({
+                        let bar = self.map_hour_bar.clone();
+                        canvas(move |b, _, _| bar.set(b), |_, _, _, _| ()).absolute().size_full()
+                    })
+                    .on_mouse_down(gpui::MouseButton::Left, cx.listener(move |this, e: &gpui::MouseDownEvent, _, cx| {
+                        if let Some(h) = hour_at(e.position.x) {
+                            this.set_map_hour(h, cx);
+                        }
+                    }))
+                    .on_mouse_move(cx.listener(move |this, e: &gpui::MouseMoveEvent, _, cx| {
+                        if e.pressed_button == Some(gpui::MouseButton::Left)
+                            && let Some(h) = hour_at_drag(e.position.x)
+                        {
+                            this.set_map_hour(h, cx);
+                        }
+                    }));
+                let presets = [(tr("Morning"), 9.), (tr("Noon"), 13.), (tr("Golden"), 19.), (tr("Dusk"), 20.), (tr("Night"), 0.)];
+                let time = section(tr("Time of day").into())
+                    .child(div().flex().items_center().gap(px(10.)).child(slider).child(ui::mono(t, clock).text_size(px(11.)).text_color(t.text)))
+                    .child(div().flex().flex_wrap().gap(px(2.)).children(presets.into_iter().enumerate().map(|(i, (label, at))| {
+                        chip(("hud-hour-preset", i), hour == at, label.into())
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.set_map_hour(at, cx)))
+                    })));
+                let weather = section(tr("Weather").into()).child(div().flex().flex_wrap().gap(px(2.)).children(
+                    catalog.weathers.iter().enumerate().map(|(i, w)| {
+                        let name = w.name.clone();
+                        chip(("hud-game-weather", i), w.name.eq_ignore_ascii_case(&self.map_weather_name), w.label().into())
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                this.map_weather_name = name.clone();
+                                cx.notify();
+                            }))
+                    }),
+                ));
+                (time, weather)
+            }
+        };
 
         let water_row = div()
             .flex()
@@ -8696,6 +8793,12 @@ fn map_frame_benchmark() {
     let output = std::env::var_os("CHOMP_BENCH_OUTPUT").map(std::path::PathBuf::from);
     let time_of_day = std::env::var("CHOMP_CAPTURE_TIME_OF_DAY").ok().and_then(|s| s.parse().ok()).unwrap_or(0u8);
     let weather = std::env::var("CHOMP_CAPTURE_WEATHER").ok().and_then(|s| s.parse().ok()).unwrap_or(0u8);
+    let anti_aliasing = std::env::var("CHOMP_BENCH_AA").unwrap_or_else(|_| "msaa".into());
+    // `CHOMP_CAPTURE_HOUR` and `CHOMP_CAPTURE_WEATHER_NAME` pick any clock
+    // hour and game weather; the preset indices above stand in for them.
+    let hour = env_f32("CHOMP_CAPTURE_HOUR").unwrap_or(super::lighting::PRESET_HOURS[usize::from(time_of_day.min(3))]);
+    let weather_name = std::env::var("CHOMP_CAPTURE_WEATHER_NAME")
+        .unwrap_or_else(|_| super::lighting::PRESET_WEATHERS[usize::from(weather.min(2))].to_string());
 
     let install = chomp_vfs::open_install(std::env::var_os("CHOMP_GAME_ROOT").unwrap()).unwrap();
     let index = chomp_vfs::index_with_saved_names(
@@ -8704,6 +8807,7 @@ fn map_frame_benchmark() {
     );
     let lib = Library::build(install, index);
     let catalog = WorldCatalog::load(&lib);
+    let game_weather = super::lighting::weather(&catalog.weathers, &weather_name);
 
     let center = TileKey::at(eye.truncate());
     let near = opening_tiles(eye.truncate());
@@ -8727,12 +8831,14 @@ fn map_frame_benchmark() {
         shadows: 2,
         gtao: true,
         clouds: true,
-        msaa: true,
+        // `CHOMP_BENCH_AA`: msaa (default), taa or off.
+        msaa: anti_aliasing == "msaa",
+        taa: anti_aliasing == "taa",
         fly_eye: Some(eye.to_array()),
         horizon_tile_mask: [center.0, center.1, TILE_SIDE as i32, near_mask as i32],
         time_of_day,
-        weather,
-        lighting: catalog.preset_lighting.get(&(time_of_day, weather)).copied(),
+        weather: game_weather.map_or(weather, |g| g.cloud_preset(hour)),
+        lighting: game_weather.map(|g| g.lighting(hour)),
         water_optics: catalog.water.optics(&lib, eye.truncate()).unwrap_or_default(),
         ..View::default()
     };

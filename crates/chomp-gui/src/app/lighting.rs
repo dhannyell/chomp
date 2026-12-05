@@ -14,7 +14,54 @@ pub(super) const PRESET_HOURS: [f32; 4] = [13., 9., 19., 20.];
 
 /// Weather of each weather preset (Clear, Cloudy, Overcast), as the weather
 /// file names them.
-const PRESET_WEATHERS: [&str; 3] = ["sunny", "clouds", "overcast"];
+pub(super) const PRESET_WEATHERS: [&str; 3] = ["sunny", "clouds", "overcast"];
+
+/// One of the game's weathers and its timecycle.
+#[derive(Debug)]
+pub(super) struct Weather {
+    /// As the weather file writes it.
+    pub name: String,
+    pub cycle: Cycle,
+    /// The light last asked for, kept while the clock stands still.
+    last: std::sync::Mutex<Option<(f32, Lighting)>>,
+}
+
+impl Weather {
+    pub fn new(name: String, cycle: Cycle) -> Self {
+        Self { name, cycle, last: Default::default() }
+    }
+
+    /// Outdoor light at a clock hour.
+    pub fn lighting(&self, hour: f32) -> Lighting {
+        let mut last = self.last.lock().unwrap();
+        if let Some((at, light)) = *last
+            && at == hour
+        {
+            return light;
+        }
+        let light = timecycle_lighting(&self.cycle, hour);
+        *last = Some((hour, light));
+        light
+    }
+
+    /// The name for people: `CLOUDSCAPE_MIXED_HEAVY` as "Cloudscape mixed heavy".
+    pub fn label(&self) -> String {
+        let words = self.name.replace('_', " ").to_lowercase();
+        let mut chars = words.chars();
+        chars.next().map_or(String::new(), |c| c.to_uppercase().chain(chars).collect())
+    }
+
+    /// The renderer's own cloud preset (clear, cloudy, overcast) nearest
+    /// this weather's cloud cover.
+    pub fn cloud_preset(&self, hour: f32) -> u8 {
+        (self.cycle.get("cloud_cover", hour, 0.).clamp(0., 1.) * 2.).round() as u8
+    }
+}
+
+/// The weather named `name` (any case).
+pub(super) fn weather<'a>(weathers: &'a [Weather], name: &str) -> Option<&'a Weather> {
+    weathers.iter().find(|w| w.name.eq_ignore_ascii_case(name))
+}
 
 /// Leonida's south-east coast in late June, on summer time. The game data
 /// does not give its place on Earth.
@@ -27,51 +74,41 @@ const DAY_OF_YEAR: f32 = 172.;
 /// sunlit surface faces at clear noon matches the hand-tuned noon preset.
 const DISPLAY_SCALE: f32 = 32.;
 
-/// The weather timecycles by weather name (lowercase). The weather file
+/// The game's weathers in the weather file's order, each with its
+/// timecycle (and none when `CHOMP_TIMECYCLE` is `0`). The weather file
 /// (`CContentsOfWeatherXmlFile`) lists the timecycle files and which cycle
-/// each weather uses; without one, every timecycle file stands for the
-/// weather of its own cycle name.
-fn weather_cycles(text: &TextFiles) -> HashMap<String, Cycle> {
-    let parse = |xml: &str| Cycle::parse(xml).map(|c| (c.name.to_ascii_lowercase(), c));
-    let Some((_, weather)) = text.with_root("CContentsOfWeatherXmlFile").next() else {
-        return text.with_root("timecycle_keyframe_data").filter_map(|(_, xml)| parse(xml)).collect();
+/// each weather uses; without one, every timecycle file is a weather of its
+/// own cycle's name.
+pub(super) fn load_weathers(text: &TextFiles) -> Vec<Weather> {
+    if std::env::var("CHOMP_TIMECYCLE").is_ok_and(|v| v == "0") {
+        return Vec::new();
+    }
+    let Some((_, file)) = text.with_root("CContentsOfWeatherXmlFile").next() else {
+        return text
+            .with_root("timecycle_keyframe_data")
+            .filter_map(|(_, xml)| Cycle::parse(xml))
+            .map(|cycle| Weather::new(cycle.name.clone(), cycle))
+            .collect();
     };
     let section = |name: &str| {
-        weather
-            .split_once(&format!("<{name}>"))
+        file.split_once(&format!("<{name}>"))
             .and_then(|(_, rest)| rest.split_once(&format!("</{name}>")))
             .map_or("", |(body, _)| body)
     };
     let cycles: HashMap<String, Cycle> = elements(section("WeatherTimeCycleFileNames"), "Item")
         .into_iter()
-        .filter_map(|path| parse(text.resolve(path)?))
+        .filter_map(|path| Cycle::parse(text.resolve(path)?))
+        .map(|c| (c.name.to_ascii_lowercase(), c))
         .collect();
     // Each weather type names itself first and its cycle further on.
     section("WeatherTypeDatas")
         .split("</TimeCycleName>")
         .filter_map(|item| {
-            let weather = elements(item, "Name").into_iter().next()?;
+            let name = elements(item, "Name").into_iter().next()?;
             let cycle = item.rsplit_once("<TimeCycleName>")?.1.trim();
-            Some((weather.to_ascii_lowercase(), cycles.get(&cycle.to_ascii_lowercase())?.clone()))
+            Some(Weather::new(name.to_string(), cycles.get(&cycle.to_ascii_lowercase())?.clone()))
         })
         .collect()
-}
-
-/// Lighting for every time-of-day and weather preset, when the game has
-/// weather timecycles (and `CHOMP_TIMECYCLE` is not `0`).
-pub(super) fn load_preset_lighting(text: &TextFiles) -> HashMap<(u8, u8), Lighting> {
-    if std::env::var("CHOMP_TIMECYCLE").is_ok_and(|v| v == "0") {
-        return HashMap::new();
-    }
-    let cycles = weather_cycles(text);
-    let mut presets = HashMap::new();
-    for (weather, name) in PRESET_WEATHERS.iter().enumerate() {
-        let Some(cycle) = cycles.get(*name) else { continue };
-        for (time, &hour) in PRESET_HOURS.iter().enumerate() {
-            presets.insert((time as u8, weather as u8), timecycle_lighting(cycle, hour));
-        }
-    }
-    presets
 }
 
 fn luminance(c: Vec3) -> f32 {
