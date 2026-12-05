@@ -335,6 +335,49 @@ pub fn wire_edges(positions: &[[f32; 3]], indices: &[u32]) -> Vec<[f32; 3]> {
     out
 }
 
+/// A grid on the floor under these points (Z up), as line segments of
+/// `[x, y, z, alpha]`: lines 1, 2 or 5 times a power of ten apart, about
+/// ten cells to the edge, fading out towards it.
+pub fn floor_grid(positions: &[[f32; 3]]) -> Vec<[f32; 4]> {
+    if positions.is_empty() {
+        return Vec::new();
+    }
+    let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
+    for p in positions {
+        let p = Vec3::from(*p);
+        lo = lo.min(p);
+        hi = hi.max(p);
+    }
+    let center = (lo + hi) / 2.;
+    let reach = ((hi - lo).length() * 0.9).max(1e-3);
+    let raw = reach / 10.;
+    let pow = 10f32.powf(raw.log10().floor());
+    let step = [1., 2., 5., 10.].into_iter().map(|k| k * pow).find(|s| *s >= raw * 0.999).unwrap_or(raw);
+    let n = (reach / step).ceil() as i32;
+    let (cx, cy) = ((center.x / step).round() * step, (center.y / step).round() * step);
+    let fade = |x: f32, y: f32| {
+        let d = ((x - center.x).powi(2) + (y - center.y).powi(2)).sqrt() / reach;
+        (1. - d).clamp(0., 1.).powf(1.6)
+    };
+    const SEGMENTS: i32 = 24;
+    let mut out = Vec::with_capacity(((2 * n + 1) * 2 * SEGMENTS * 2) as usize);
+    for i in -n..=n {
+        let along = i as f32 * step;
+        let weight = if i == 0 { 1.8 } else { 1. };
+        for axis in 0..2 {
+            for s in 0..SEGMENTS {
+                let t0 = -reach + 2. * reach * s as f32 / SEGMENTS as f32;
+                let t1 = -reach + 2. * reach * (s + 1) as f32 / SEGMENTS as f32;
+                for t in [t0, t1] {
+                    let (x, y) = if axis == 0 { (cx + along, cy + t) } else { (cx + t, cy + along) };
+                    out.push([x, y, lo.z, weight * fade(x, y)]);
+                }
+            }
+        }
+    }
+    out
+}
+
 impl Model {
     /// Center and radius of the bounding sphere around the bounding box.
     pub fn sphere(&self) -> (Vec3, f32) {
@@ -415,6 +458,8 @@ pub struct View {
     pub isolate: Option<([f32; 3], [f32; 3])>,
     /// Streamed scenes to leave out, as [`HIDE_INTERIORS`] and [`HIDE_HORIZON`] bits.
     pub hidden_scenes: u8,
+    /// A grid on the floor under a model, fading towards its edge.
+    pub floor_grid: bool,
 }
 
 /// The id of the distant-horizon scene among the streamed ones.
@@ -594,6 +639,7 @@ impl Default for View {
             water_optics: WaterOptics::default(),
             isolate: None,
             hidden_scenes: 0,
+            floor_grid: false,
         }
     }
 }
@@ -836,6 +882,7 @@ fn run(rx: Receiver<Cmd>, shared: Arc<Mutex<Shared>>, target: Option<Box<dyn Sur
                     wired = None;
                     if let Some(g) = gpu.as_mut() {
                         g.wire = None;
+                        g.floor = None;
                     }
                 }
                 Cmd::Lines(id, points) => {
@@ -965,16 +1012,19 @@ fn run(rx: Receiver<Cmd>, shared: Arc<Mutex<Shared>>, target: Option<Box<dyn Sur
             }
         } else if g.mesh.as_ref().is_none_or(|(mid, _)| mid != id) {
             match scene {
-                Scene::Model(m) => g.upload(*id, UploadMesh {
-                    tints: &m.tints, positions: &m.positions, normals: &m.normals, uvs: &m.uvs,
-                    indices: &m.indices, parts: &m.parts, textures: TextureSource::Images(&m.textures),
-                    sphere: m.sphere(),
-                    normal_maps: TextureSource::Images(&m.normal_maps),
-                    pbr_maps: TextureSource::Images(&m.pbr_maps), details: &m.details,
-                    terrain_layers: None,
-                    terrain_normals: None,
-                    terrain_vertices: &[],
-                }, None),
+                Scene::Model(m) => {
+                    g.set_floor(&floor_grid(&m.positions));
+                    g.upload(*id, UploadMesh {
+                        tints: &m.tints, positions: &m.positions, normals: &m.normals, uvs: &m.uvs,
+                        indices: &m.indices, parts: &m.parts, textures: TextureSource::Images(&m.textures),
+                        sphere: m.sphere(),
+                        normal_maps: TextureSource::Images(&m.normal_maps),
+                        pbr_maps: TextureSource::Images(&m.pbr_maps), details: &m.details,
+                        terrain_layers: None,
+                        terrain_normals: None,
+                        terrain_vertices: &[],
+                    }, None)
+                }
                 Scene::Tiles => unreachable!(),
                 Scene::World(pending) => {
                     let Some(w) = pending.take() else { continue };
@@ -2466,6 +2516,15 @@ struct U { mvp: mat4x4<f32>, light: vec4<f32>, eye: vec4<f32> };
     return vec4<f32>(c.xy, c.z - 0.0006 * c.w, c.w);
 }
 @fragment fn fs_wire() -> @location(0) vec4<f32> { return vec4<f32>(0.18, 0.62, 0.55, 1.0); }
+// The floor grid: a faint line whose opacity rides in the vertex's w.
+struct GridOut { @builtin(position) pos: vec4<f32>, @location(0) alpha: f32 };
+@vertex fn vs_grid(@location(0) p: vec4<f32>) -> GridOut {
+    var o: GridOut;
+    o.pos = u.mvp * vec4<f32>(p.xyz, 1.0);
+    o.alpha = p.w;
+    return o;
+}
+@fragment fn fs_grid(i: GridOut) -> @location(0) vec4<f32> { return vec4<f32>(0.33, 0.35, 0.47, 0.17 * i.alpha); }
 "#;
 
 const COLOR: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8UnormSrgb;
@@ -2625,6 +2684,7 @@ struct SampledPipelines {
     coverage_pipeline: wgpu::RenderPipeline,
     line_pipeline: wgpu::RenderPipeline,
     wire_pipeline: wgpu::RenderPipeline,
+    grid_pipeline: wgpu::RenderPipeline,
     sky_pipeline: wgpu::RenderPipeline,
     bloom_extract_pipeline: wgpu::RenderPipeline,
     bloom_blur_pipeline: wgpu::RenderPipeline,
@@ -2692,6 +2752,8 @@ struct Gpu {
     lines: Option<(wgpu::Buffer, u32)>,
     /// The shown model's edges, in wireframe.
     wire: Option<(wgpu::Buffer, u32)>,
+    /// The floor grid under the shown model, `[x, y, z, alpha]` per point.
+    floor: Option<(wgpu::Buffer, u32)>,
     uniform: wgpu::Buffer,
     globals: wgpu::BindGroup,
     horizon_uniform: wgpu::Buffer,
@@ -3835,6 +3897,33 @@ impl Gpu {
             });
             let line_pipeline = make_lines("vs", "fs");
             let wire_pipeline = make_lines("vs_wire", "fs_wire");
+            let grid_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("floor grid"),
+                layout: Some(&line_layout),
+                vertex: wgpu::VertexState {
+                    module: &line_shader,
+                    entry_point: Some("vs_grid"),
+                    compilation_options: Default::default(),
+                    buffers: &[Some(wgpu::VertexBufferLayout { array_stride: 16, step_mode: wgpu::VertexStepMode::Vertex, attributes: &wgpu::vertex_attr_array![0 => Float32x4] })],
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &line_shader,
+                    entry_point: Some("fs_grid"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState { format: HDR_COLOR, blend: Some(wgpu::BlendState::ALPHA_BLENDING), write_mask: wgpu::ColorWrites::ALL })],
+                }),
+                primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::LineList, ..Default::default() },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: DEPTH,
+                    depth_write_enabled: Some(false),
+                    depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
+                multisample: wgpu::MultisampleState { count: samples, ..Default::default() },
+                multiview_mask: None,
+                cache: None,
+            });
             let sky_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("daylight sky"),
                 layout: Some(&line_layout),
@@ -3932,7 +4021,7 @@ impl Gpu {
             SampledPipelines {
                 pipeline, solid_pipeline, horizon_solid_pipeline, terrain_pipeline, cutout_pipeline, cable_pipeline,
                 overlay_pipeline, ground_decal_pipeline, translucent_pipeline, coverage_pipeline,
-                line_pipeline, wire_pipeline, sky_pipeline,
+                line_pipeline, wire_pipeline, grid_pipeline, sky_pipeline,
                 bloom_extract_pipeline, bloom_blur_pipeline, post_pipeline, post_layout,
             }
         };
@@ -4115,7 +4204,7 @@ impl Gpu {
             device, queue, owns_device, timer, msaa_4x, msaa_1x, post_sampler,
             taa_resolve_layout, taa_present_layout, taa_resolve_pipeline, taa_present_pipeline,
             sun_pipeline, sun_cutout_pipeline, sun_depth_layers, sun_map, sun_uniforms, sun_globals,
-            sun_cached_clip: [None; 3], sun_cached_shadows: 2, lines: None, wire: None,
+            sun_cached_clip: [None; 3], sun_cached_shadows: 2, lines: None, wire: None, floor: None,
             uniform, globals, horizon_uniform, horizon_globals, uploader,
             target_gen: 0, target: None, taa: None,
             taa_prev_vp: None, taa_prev_eye: None, taa_prev_key: None,
@@ -4173,6 +4262,15 @@ impl Gpu {
 
     fn set_wire(&mut self, points: &[[f32; 3]]) {
         self.wire = self.line_buffer(points);
+    }
+
+    fn set_floor(&mut self, points: &[[f32; 4]]) {
+        use wgpu::util::DeviceExt;
+        let n = points.len() & !1;
+        self.floor = (n > 0).then(|| {
+            let buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("floor grid"), contents: bytemuck::cast_slice(&points[..n]), usage: wgpu::BufferUsages::VERTEX });
+            (buf, n as u32)
+        });
     }
 
     fn update_pose(&mut self, model: &Model, pose: &skin::Deformed) {
@@ -4769,6 +4867,12 @@ impl Gpu {
             }
             if let Some((points, n)) = self.wire.as_ref().filter(|_| v.shading == Shading::Wireframe) {
                 pass.set_pipeline(&p.wire_pipeline);
+                pass.set_bind_group(0, &self.globals, &[]);
+                pass.set_vertex_buffer(0, points.slice(..));
+                pass.draw(0..*n, 0..1);
+            }
+            if let Some((points, n)) = self.floor.as_ref().filter(|_| v.floor_grid && !daylight && v.fly_eye.is_none() && v.look_from.is_none()) {
+                pass.set_pipeline(&p.grid_pipeline);
                 pass.set_bind_group(0, &self.globals, &[]);
                 pass.set_vertex_buffer(0, points.slice(..));
                 pass.draw(0..*n, 0..1);

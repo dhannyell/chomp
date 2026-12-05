@@ -5413,6 +5413,7 @@ impl Chomp {
         v.width = ((f32::from(b.size.width) * scale).round() as u32).min(4096);
         v.height = ((f32::from(b.size.height) * scale).round() as u32).min(4096);
         v.background = bg;
+        v.floor_grid = true;
         if m.sent != Some(v) {
             r.view(v);
             m.sent = Some(v);

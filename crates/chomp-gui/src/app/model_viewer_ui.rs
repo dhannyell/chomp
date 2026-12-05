@@ -204,22 +204,10 @@ impl Chomp {
         let area = m.area.clone();
         let bg = gpui::Rgba::from(t.bg_app);
         let bg = [bg.r, bg.g, bg.b];
-        let grid = t.text.opacity(0.05);
         let picture = canvas(
             move |b, window, _| area.set((b, window.scale_factor(), bg)),
             move |bounds, _, window, _| {
                 let (bw, bh) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
-                // The grid under the model: its picture is clear where it is empty.
-                let mut at = 0.;
-                while at < bw {
-                    window.paint_quad(gpui::fill(Bounds::new(point(bounds.origin.x + px(at), bounds.origin.y), size(px(1.), bounds.size.height)), grid));
-                    at += 24.;
-                }
-                at = 0.;
-                while at < bh {
-                    window.paint_quad(gpui::fill(Bounds::new(point(bounds.origin.x, bounds.origin.y + px(at)), size(bounds.size.width, px(1.))), grid));
-                    at += 24.;
-                }
                 let Some(img) = img else { return };
                 let sz = img.size(0);
                 let (iw, ih) = (i32::from(sz.width) as f32, i32::from(sz.height) as f32);
