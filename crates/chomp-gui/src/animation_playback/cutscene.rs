@@ -174,6 +174,7 @@ fn copies(m: &Model, count: usize) -> Result<Model, String> {
     let mut out = Model {
         tints: Vec::new(),
         normal_maps: m.normal_maps.clone(),
+        pbr_maps: m.pbr_maps.clone(),
         positions: Vec::new(),
         normals: Vec::new(),
         uvs: Vec::new(),
@@ -325,6 +326,7 @@ mod tests {
         let m = Model {
             tints: Vec::new(),
             normal_maps: Vec::new(),
+            pbr_maps: Vec::new(),
             positions: vec![[0.; 3]; 3],
             normals: vec![[0., 0., 1.]; 3],
             uvs: vec![[0.; 2]; 3],

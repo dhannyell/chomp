@@ -99,6 +99,7 @@ fn main() -> Result<(), String> {
     let draw = Model {
         tints: model.world_tints,
         normal_maps: Vec::new(),
+        pbr_maps: Vec::new(),
         positions: model.positions,
         normals: model.normals,
         uvs: model.uvs,

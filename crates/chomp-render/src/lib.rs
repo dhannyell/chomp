@@ -35,6 +35,8 @@ pub struct Model {
     /// Each material's color texture, by material number, when known.
     pub textures: Vec<Option<Arc<Image>>>,
     pub normal_maps: Vec<Option<Arc<Image>>>,
+    /// Each material's `speculartex` (R metalness, G roughness), by material number.
+    pub pbr_maps: Vec<Option<Arc<Image>>>,
 }
 
 #[repr(C)]
@@ -774,7 +776,7 @@ fn run(rx: Receiver<Cmd>, shared: Arc<Mutex<Shared>>, target: Option<Box<dyn Sur
                         textures: TextureSource::World(&upload.textures),
                         sphere: upload.instances.bounds,
                         normal_maps: TextureSource::World(&upload.normal_maps),
-                        pbr_maps: Some(&upload.pbr_maps),
+                        pbr_maps: TextureSource::World(&upload.pbr_maps),
                         terrain_layers: Some(&upload.terrain_layers),
                         terrain_normals: Some(&upload.terrain_normals),
                         terrain_vertices: &upload.terrain_vertices,
@@ -794,7 +796,7 @@ fn run(rx: Receiver<Cmd>, shared: Arc<Mutex<Shared>>, target: Option<Box<dyn Sur
                     indices: &m.indices, parts: &m.parts, textures: TextureSource::Images(&m.textures),
                     sphere: m.sphere(),
                     normal_maps: TextureSource::Images(&m.normal_maps),
-                    pbr_maps: None,
+                    pbr_maps: TextureSource::Images(&m.pbr_maps),
                     terrain_layers: None,
                     terrain_normals: None,
                     terrain_vertices: &[],
@@ -807,7 +809,7 @@ fn run(rx: Receiver<Cmd>, shared: Arc<Mutex<Shared>>, target: Option<Box<dyn Sur
                         indices: &w.geometry.indices, parts: &w.parts, textures: TextureSource::World(&w.textures),
                         sphere: w.instances.bounds,
                         normal_maps: TextureSource::World(&w.normal_maps),
-                        pbr_maps: Some(&w.pbr_maps),
+                        pbr_maps: TextureSource::World(&w.pbr_maps),
                         terrain_layers: Some(&w.terrain_layers),
                         terrain_normals: Some(&w.terrain_normals),
                         terrain_vertices: &w.terrain_vertices,
@@ -1289,12 +1291,13 @@ fn shaded(i: VOut, front: bool, cutout_cutoff: f32) -> vec4<f32> {
         }
         if (tint.w == 4.0) {
             let pbr = textureSampleGrad(layer2, smp, i.uv, tx, ty);
-            roughness = clamp(pbr.g, 0.08, 0.96);
-            spec_f0 = clamp(0.08 * pbr.b, 0.015, 0.08);
+            // The game's deferred pass reads only RG of speculartex:
+            // R is metalness, G is roughness. Dielectric F0 stays 0.04.
+            roughness = clamp(pbr.g, 0.04, 1.0);
             if (cutout_cutoff > 0.0) {
                 sss = pbr.r;
-            } else if (pbr.b > 0.65) {
-                metalness = clamp((pbr.r - 0.35) / 0.65, 0.0, 1.0);
+            } else {
+                metalness = pbr.r;
             }
         }
     }
@@ -2246,7 +2249,7 @@ struct UploadMesh<'a> {
     parts: &'a [(u32, u32, u16)],
     textures: TextureSource<'a>,
     normal_maps: TextureSource<'a>,
-    pbr_maps: Option<&'a [Option<Arc<WorldTexture>>]>,
+    pbr_maps: TextureSource<'a>,
     terrain_layers: Option<&'a std::collections::HashMap<u16, [Arc<WorldTexture>; 4]>>,
     terrain_normals: Option<&'a std::collections::HashMap<u16, [Option<Arc<WorldTexture>>; 4]>>,
     terrain_vertices: &'a [TerrainVertex],
@@ -2523,12 +2526,18 @@ impl MeshUploader {
                         None
                     };
                     let pbr_map = if layers.is_none() {
-                        m.pbr_maps.and_then(|list| {
-                            list.get(mat as usize)
+                        match m.pbr_maps {
+                            TextureSource::Images(list) => list
+                                .get(mat as usize)
+                                .and_then(Option::as_ref)
+                                .filter(|image| image.width > 0 && image.height > 0)
+                                .map(|image| view_of_img(image, false)),
+                            TextureSource::World(list) => list
+                                .get(mat as usize)
                                 .and_then(Option::as_ref)
                                 .filter(|tex| tex.width > 0 && tex.height > 0)
-                                .map(|tex| view_of_world(tex, false))
-                        })
+                                .map(|tex| view_of_world(tex, false)),
+                        }
                     } else {
                         None
                     };
@@ -5113,6 +5122,7 @@ mod tests {
         let mut render = |normal_maps| {
             let id = viewer.show(Arc::new(Model {
                 tints: Vec::new(),
+                pbr_maps: Vec::new(),
                 positions: vec![[-1., 0., -1.], [1., 0., -1.], [0., 0., 1.]],
                 normals: vec![[0., -1., 0.]; 3],
                 uvs: vec![[0., 1.], [1., 1.], [0.5, 0.]],
@@ -5151,6 +5161,7 @@ mod tests {
         let mut v = Viewer::new();
         let id = v.show(Arc::new(Model {
             tints: Vec::new(),
+            pbr_maps: Vec::new(),
             positions: vec![[-1., 0., -1.], [1., 0., -1.], [0., 0., 1.]],
             normals: vec![[0., -1., 0.]; 3],
             uvs: Vec::new(),
@@ -5245,7 +5256,7 @@ mod tests {
             parts: &[(0, 3, 0), (3, 3, 0)],
             textures: TextureSource::World(&[Some(tex)]),
             normal_maps: TextureSource::World(&[]),
-            pbr_maps: None,
+            pbr_maps: TextureSource::World(&[]),
             terrain_layers: None,
             terrain_normals: None,
             terrain_vertices: &[],

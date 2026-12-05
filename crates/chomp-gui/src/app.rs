@@ -4935,14 +4935,14 @@ fn render_model(lib: &Library, mut m: chomp_vfs::mesh::Mesh, asset_name: Option<
     }
     // Color textures first, the biggest first.
     used.sort_by_key(|t| (!t.color, std::cmp::Reverse(t.width as u64 * t.height as u64)));
-    let normal_maps = if fidelity == settings::Fidelity::High
+    let (normal_maps, pbr_maps) = if fidelity == settings::Fidelity::High
         || std::env::var_os("CHOMP_EXPERIMENTAL_MODEL_NORMALS").is_some()
     {
-        preview_normal_maps(&ttdb, &m.materials)
+        (preview_maps(&ttdb, &m.materials, &[0x1e77_bf4c, 0xd7c3_8241], true), preview_maps(&ttdb, &m.materials, &[0xc6f4_6e79, 0x4d56_d7fe], false))
     } else {
-        Vec::new()
+        (Vec::new(), Vec::new())
     };
-    let model = chomp_render::Model { normal_maps, tints: m.world_tints, positions: m.positions, normals: m.normals, uvs: m.uvs, indices: m.indices, parts: m.parts.iter().map(|p| (p.start, p.count, p.shader)).collect(), textures };
+    let model = chomp_render::Model { normal_maps, pbr_maps, tints: m.world_tints, positions: m.positions, normals: m.normals, uvs: m.uvs, indices: m.indices, parts: m.parts.iter().map(|p| (p.start, p.count, p.shader)).collect(), textures };
     (model, used)
 }
 
@@ -5034,9 +5034,13 @@ fn decode_model_texture(store: &chomp_vfs::ttdb::Store, i: usize, side: u32) -> 
     Some(shrink(rgba, t.width, t.height, side))
 }
 
-fn preview_normal_maps(
+/// Each material's first texture bound to one of `parameters`, decoded
+/// linear; `two_channel` keeps only BC5-style normal map formats.
+fn preview_maps(
     ttdb: &chomp_vfs::ttdb::Database,
     materials: &[chomp_vfs::mesh::Material],
+    parameters: &[u32],
+    two_channel: bool,
 ) -> Vec<Option<Arc<chomp_render::Image>>> {
     use chomp_vfs::texture;
     const MAX_SIDE: u32 = 512;
@@ -5044,12 +5048,12 @@ fn preview_normal_maps(
     let mut images = HashMap::new();
     materials.iter().map(|material| {
         material.texture_parameters.iter().zip(&material.textures)
-            .filter(|&(&parameter, &hash)| hash != 0 && matches!(parameter, 0x1e77_bf4c | 0xd7c3_8241))
+            .filter(|&(parameter, &hash)| hash != 0 && parameters.contains(parameter))
             .find_map(|(_, &hash)| {
                 images.entry(hash).or_insert_with(|| {
                     let (store, index) = ttdb.find(hash)?;
                     let header = store.texture(index);
-                    if !matches!(header.format, 71 | 83 | 98) || header.width.max(header.height) <= 4 {
+                    if (two_channel && !matches!(header.format, 71 | 83 | 98)) || header.width.max(header.height) <= 4 {
                         return None;
                     }
                     let codec = texture::Codec::of(header.format)?;

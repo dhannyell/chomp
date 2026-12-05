@@ -142,7 +142,8 @@ impl Material {
             })
     }
 
-    /// PBR material map (`R`: metalness/SSS, `G`: roughness, `B`: dielectric specular F0).
+    /// PBR material map (`speculartex`): `R` metalness, `G` roughness. The game's deferred
+    /// pass samples only these two channels.
     pub fn pbr_map(&self) -> Option<u64> {
         self.texture_parameters
             .iter()

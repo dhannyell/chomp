@@ -24,6 +24,7 @@ fn main() {
     let model = chomp_render::Model {
         tints: m.world_tints,
         normal_maps: Vec::new(),
+        pbr_maps: Vec::new(),
         positions: m.positions,
         normals: m.normals,
         uvs: m.uvs,
