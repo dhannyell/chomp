@@ -3,7 +3,7 @@
 //! game's auto-exposure settles on.
 
 use super::*;
-use chomp_render::Lighting;
+use chomp_render::{Lighting, WaterLight};
 use glam::Vec3;
 use chomp_render::atmosphere::{Atmosphere, sun_direction};
 use chomp_vfs::timecycle::Cycle;
@@ -203,6 +203,25 @@ pub(super) fn timecycle_lighting(c: &Cycle, hour: f32) -> Lighting {
         horizon: (horizon * exposure).to_array(),
         ambient: (ambient * exposure).to_array(),
         filmic: filmic(c, hour, ev.exp2()),
+        water: water_light(c, hour),
+    }
+}
+
+/// The timecycle's sea water at an hour.
+fn water_light(c: &Cycle, hour: f32) -> WaterLight {
+    let rgb = |name: &str| {
+        let scale = c.get(&format!("{name}_scale"), hour, 1.);
+        ["r", "g", "b"].map(|ch| c.get(&format!("{name}_{ch}"), hour, 1.) * scale)
+    };
+    WaterLight {
+        extinction: rgb("water_clip_extinction"),
+        scattering: rgb("water_clip_scattering"),
+        phase: ["r", "g", "b"].map(|ch| c.get(&format!("water_clip_phase_{ch}"), hour, 0.).clamp(-0.99, 0.99)),
+        reflection: c.get("water_reflection_color_mult", hour, 0.5),
+        fog_opacity: [
+            c.get("water_surface_fog_opacity_multiplier", hour, 1.),
+            c.get("water_surface_fog_opacity_offset", hour, 0.),
+        ],
     }
 }
 

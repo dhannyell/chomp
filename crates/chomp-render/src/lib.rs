@@ -277,6 +277,38 @@ const WATER_GLOW: f32 = 0.9;
 /// water dimmed over its true distance below the surface and replaced by
 /// the water's own scattered light, then the mirrored sky and sun.
 const WATER_OVER: &str = r#"
+// The game's water phase function: Henyey-Greenstein with the timecycle's
+// asymmetry per channel, summed over three octaves of halving asymmetry
+// and weight (1, 1/2, 1/4) for light scattered more than once.
+fn water_hg(g: vec3<f32>, c: f32) -> vec3<f32> {
+    let gg = g * g;
+    let denom = max(vec3<f32>(1.0) + gg - 2.0 * g * c, vec3<f32>(1e-4));
+    return (vec3<f32>(1.0) - gg) / (12.566371 * denom * sqrt(denom));
+}
+
+fn water_phase(g: vec3<f32>, c: f32) -> vec3<f32> {
+    return water_hg(g, c) + 0.5 * water_hg(g * 0.5, c) + 0.25 * water_hg(g * 0.25, c);
+}
+
+// Light the water scatters up towards the eye per unit albedo, deep water
+// lit by the sun refracted through the surface and by the sky above.
+fn water_inscatter(n: vec3<f32>, v: vec3<f32>, l: vec3<f32>) -> vec3<f32> {
+    let eta = 1.0 / 1.333;
+    let down_v = refract(-v, n, eta);
+    // Sky light from the upper hemisphere: the octave phase integrates to 7/4.
+    var light = u.sky_ambient.rgb * 0.875;
+    if (l.z > 0.0) {
+        let down_l = refract(-l, n, eta);
+        let ndotl = max(dot(n, l), 1e-3);
+        let enter = 1.0 - (0.02 + 0.98 * pow(1.0 - ndotl, 5.0));
+        let mu_v = max(-down_v.z, 1e-3);
+        let mu_l = max(-down_l.z, 1e-3);
+        let phase = water_phase(u.water_phase.rgb, dot(down_l, -down_v));
+        light += u.sun_color.rgb * 3.14159265 * enter * phase / (1.0 + mu_v / mu_l);
+    }
+    return light;
+}
+
 fn water_over(color: vec3<f32>, uv: vec2<f32>, d: f32) -> vec3<f32> {
     let cam = u.camera_position.xyz;
     let level = u.env_params.y;
@@ -300,15 +332,24 @@ fn water_over(color: vec3<f32>, uv: vec2<f32>, d: f32) -> vec3<f32> {
     let refl = reflect(-v, n);
     // Shores, buildings and boats hide part of the sky the water would mirror;
     // the timecycle's water_reflection_color_mult is 0.5.
-    let sky_refl = mix(u.fog_color.rgb * 0.85, u.sky_zenith.rgb * 1.1, smoothstep(0.0, 0.55, max(refl.z, 0.0))) * 0.5;
+    let sky_refl = mix(u.fog_color.rgb * 0.85, u.sky_zenith.rgb * 1.1, smoothstep(0.0, 0.55, max(refl.z, 0.0))) * u.water_surface.x;
     let spec = pow(max(dot(n, normalize(v + l)), 0.0), 180.0) * 1.35 * max(dot(n, l), 0.0);
-    let extinction = max(u.water_extinction.rgb, vec3<f32>(1e-4));
+    // As the game's water fog: extinction never below scattering, and the
+    // water's colour their ratio.
+    let extinction = max(max(u.water_extinction.rgb, u.water_scattering.rgb), vec3<f32>(1e-4));
     let albedo = clamp(u.water_scattering.rgb / extinction, vec3<f32>(0.0), vec3<f32>(1.0));
-    var sky_in = u.sky_zenith.rgb * 0.8;
-    if (u.sun_params.z < 0.0) { sky_in = u.sky_ambient.rgb; }
-    let glow = albedo * (sky_in + u.sun_color.rgb * max(l.z, 0.0)) * u.water_scattering.w;
+    var glow: vec3<f32>;
+    if (u.water_surface.w > 0.5) {
+        glow = albedo * water_inscatter(n, v, l);
+    } else {
+        glow = albedo * (u.sky_zenith.rgb * 0.8 + u.sun_color.rgb * max(l.z, 0.0)) * u.water_scattering.w;
+    }
     let through = exp(-extinction * (scene - t));
-    let below = color * through + glow * (1.0 - through);
+    var opacity = 1.0 - through;
+    if (u.water_surface.w > 0.5) {
+        opacity = clamp(opacity * u.water_surface.y + u.water_surface.z, vec3<f32>(0.0), vec3<f32>(1.0));
+    }
+    let below = color * (1.0 - opacity) + glow * opacity;
     let lit = mix(below, sky_refl, fresnel) + u.sun_color.rgb * spec;
     let far = max(u.sun_color.w, 378.0);
     let water_dist = length(p - cam.xy);
@@ -334,6 +375,23 @@ pub struct Lighting {
     pub ambient: [f32; 3],
     /// The game's filmic tonemap curve (Hable's): A to F, then the white point.
     pub filmic: [f32; 7],
+    /// How the sea's water lights up and mirrors at this hour.
+    pub water: WaterLight,
+}
+
+/// The timecycle's water: how the light it scatters is spread and how much
+/// of the sky its surface mirrors.
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+pub struct WaterLight {
+    /// Per channel scale of the water fog atlas's extinction and scattering.
+    pub extinction: [f32; 3],
+    pub scattering: [f32; 3],
+    /// Henyey-Greenstein asymmetry of its scattering per channel.
+    pub phase: [f32; 3],
+    /// Multiplier of the mirrored light.
+    pub reflection: f32,
+    /// Multiplier and offset of the opacity of the water over what lies below.
+    pub fog_opacity: [f32; 2],
 }
 
 impl Default for View {
@@ -859,6 +917,11 @@ struct Uniforms {
     filmic_a: [f32; 4],
     /// Filmic curve E, F, white point, and 1 when it replaces ACES.
     filmic_b: [f32; 4],
+    /// The water's Henyey-Greenstein asymmetry per channel in RGB.
+    water_phase: [f32; 4],
+    /// Reflection colour multiplier, surface fog opacity multiplier and
+    /// offset, and 1 when the timecycle gives them.
+    water_surface: [f32; 4],
 }
 
 #[repr(C)]
@@ -899,6 +962,8 @@ struct U {
     water_scattering: vec4<f32>,
     filmic_a: vec4<f32>,
     filmic_b: vec4<f32>,
+    water_phase: vec4<f32>,
+    water_surface: vec4<f32>,
 };
 @group(0) @binding(0) var<uniform> u: U;
 @group(1) @binding(0) var<uniform> tint: vec4<f32>;
@@ -1397,6 +1462,8 @@ struct U {
     water_scattering: vec4<f32>,
     filmic_a: vec4<f32>,
     filmic_b: vec4<f32>,
+    water_phase: vec4<f32>,
+    water_surface: vec4<f32>,
 };
 @group(0) @binding(0) var<uniform> u: U;
 struct SkyVertex { @builtin(position) pos: vec4<f32>, @location(0) ndc: vec2<f32> };
@@ -1577,6 +1644,8 @@ struct U {
     water_scattering: vec4<f32>,
     filmic_a: vec4<f32>,
     filmic_b: vec4<f32>,
+    water_phase: vec4<f32>,
+    water_surface: vec4<f32>,
 };
 @group(0) @binding(0) var<uniform> u: U;
 @group(1) @binding(0) var hdr_tex: texture_2d<f32>;
@@ -1758,6 +1827,8 @@ struct U {
     water_scattering: vec4<f32>,
     filmic_a: vec4<f32>,
     filmic_b: vec4<f32>,
+    water_phase: vec4<f32>,
+    water_surface: vec4<f32>,
 };
 struct TaaU {
     prev_vp: mat4x4<f32>,
@@ -4085,10 +4156,20 @@ impl Gpu {
             local_light_colors: v.local_light_colors,
             horizon_clip: [0, 0, 128, 0],
             sky_ambient: lighting.map_or([0.; 4], |l| Vec3::from(l.ambient).extend(0.).to_array()),
-            water_extinction: Vec3::from(v.water_optics.extinction).extend(0.).to_array(),
-            water_scattering: Vec3::from(v.water_optics.scattering).extend(WATER_GLOW).to_array(),
+            water_extinction: (Vec3::from(v.water_optics.extinction)
+                * lighting.map_or(Vec3::ONE, |l| Vec3::from(l.water.extinction)))
+            .extend(0.)
+            .to_array(),
+            water_scattering: (Vec3::from(v.water_optics.scattering)
+                * lighting.map_or(Vec3::ONE, |l| Vec3::from(l.water.scattering)))
+            .extend(WATER_GLOW)
+            .to_array(),
             filmic_a: lighting.map_or([0.; 4], |l| [l.filmic[0], l.filmic[1], l.filmic[2], l.filmic[3]]),
             filmic_b: lighting.map_or([0.; 4], |l| [l.filmic[4], l.filmic[5], l.filmic[6], 1.]),
+            water_phase: lighting.map_or([0.; 4], |l| Vec3::from(l.water.phase).extend(0.).to_array()),
+            water_surface: lighting.map_or([0.5, 1., 0., 0.], |l| {
+                [l.water.reflection, l.water.fog_opacity[0], l.water.fog_opacity[1], 1.]
+            }),
         };
         self.queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&u));
         let mut hu = u;

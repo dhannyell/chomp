@@ -61,8 +61,9 @@ struct Plane {
     rgb: Vec<f32>,
 }
 
-/// The water fog atlas: extinction (`waterfogatlas`) and scattering
-/// (`waterfogatlas2`), both per metre.
+/// The water fog atlas: scattering (`waterfogatlas`) and extinction
+/// (`waterfogatlas2`), both per metre; the weather's timecycle scales each
+/// colour channel of them.
 #[derive(Default)]
 pub(super) struct WaterAtlas {
     grids: Option<[Grid; 2]>,
@@ -141,7 +142,7 @@ impl WaterAtlas {
 
     /// The water around `at`, or None outside the atlas.
     pub fn optics(&self, lib: &Library, at: Vec2) -> Option<WaterOptics> {
-        Some(WaterOptics { extinction: self.mean(lib, 0, at)?, scattering: self.mean(lib, 1, at)? })
+        Some(WaterOptics { scattering: self.mean(lib, 0, at)?, extinction: self.mean(lib, 1, at)? })
     }
 }
 
