@@ -47,19 +47,9 @@ pub(super) struct Cache {
 
 impl Cache {
     pub(super) fn open(path: &Path, metadata: &Metadata, captures: Option<u64>) -> Self {
-        let Some((base, captures, file_stamp)) = std::env::var_os("LOCALAPPDATA")
-            .zip(captures)
-            .zip(stamp(metadata))
-            .map(|((base, captures), file_stamp)| (base, captures, file_stamp))
-        else {
+        let Some(((path, captures), file_stamp)) = file_for(path).zip(captures).zip(stamp(metadata)) else {
             return Self::default();
         };
-        let mut name = DefaultHasher::new();
-        path.hash(&mut name);
-        let path = PathBuf::from(base)
-            .join("chomp")
-            .join("formats")
-            .join(format!("{:016x}.bin", name.finish()));
         let mut fingerprint = DefaultHasher::new();
         (VERSION, captures, file_stamp).hash(&mut fingerprint);
         let key = fingerprint.finish().to_le_bytes();
@@ -112,6 +102,14 @@ impl Cache {
             let _ = file.persist(self.path);
         }
     }
+}
+
+/// Where the formats of the archive at `path` are kept.
+pub(super) fn file_for(path: &Path) -> Option<PathBuf> {
+    let base = std::env::var_os("LOCALAPPDATA")?;
+    let mut name = DefaultHasher::new();
+    path.hash(&mut name);
+    Some(PathBuf::from(base).join("chomp").join("formats").join(format!("{:016x}.bin", name.finish())))
 }
 
 fn writer(path: &Path, prefix: &[u8]) -> Contents {

@@ -205,6 +205,17 @@ impl Layout {
 struct Indexing {
     dir: std::path::PathBuf,
     cancelled: Arc<AtomicBool>,
+    progress: Arc<chomp_vfs::IndexProgress>,
+    /// Set by the worker once the install is opened.
+    totals: Arc<std::sync::OnceLock<IndexTotals>>,
+}
+
+struct IndexTotals {
+    build: String,
+    bytes: u64,
+    /// Of `bytes`, those in archives an earlier index kept the formats of.
+    cached: u64,
+    archives: usize,
 }
 
 pub struct Chomp {
@@ -501,25 +512,53 @@ impl Chomp {
     fn open_folder(&mut self, dir: std::path::PathBuf, remember: bool, cx: &mut Context<Self>) {
         self.cancel_indexing(cx);
         let cancelled = Arc::new(AtomicBool::new(false));
-        self.indexing = Some(Indexing { dir: dir.clone(), cancelled: cancelled.clone() });
+        let progress = Arc::new(chomp_vfs::IndexProgress::default());
+        let totals = Arc::new(std::sync::OnceLock::new());
+        self.indexing = Some(Indexing { dir: dir.clone(), cancelled: cancelled.clone(), progress: progress.clone(), totals: totals.clone() });
         self.folder_error = None;
         cx.notify();
+        // Repaints while indexing runs. The window only draws when something
+        // notifies it, so the Home's progress bar and its sweep get a steady
+        // 60 frames a second here; other screens only need the progress text.
+        let watched = cancelled.clone();
+        cx.spawn(async move |this, cx| {
+            let mut wait = Duration::from_millis(16);
+            loop {
+                cx.background_executor().timer(wait).await;
+                let running = this.update(cx, |this, cx| {
+                    let running = this.indexing.as_ref().is_some_and(|job| Arc::ptr_eq(&job.cancelled, &watched));
+                    if running {
+                        wait = Duration::from_millis(if this.screen == Screen::Home { 16 } else { 250 });
+                        cx.notify();
+                    }
+                    running
+                });
+                if !running.unwrap_or(false) {
+                    break;
+                }
+            }
+        })
+        .detach();
         cx.spawn(async move |this, cx| {
             let cancel_worker = cancelled.clone();
             let lib = cx
                 .background_executor()
                 .spawn(async move {
                     let install = chomp_vfs::open_install(&dir)?;
-                    let caps = chomp_vfs::Captures::load(&chomp_vfs::Captures::default_dirs());
-                    let Some(ix) = chomp_vfs::index_cancellable(&install, &caps, &cancel_worker) else {
+                    let cached = chomp_vfs::cached_bytes(&install);
+                    let _ = totals.set(IndexTotals { build: install.build.label().to_string(), bytes: install.bytes, cached, archives: install.archives.len() });
+                    progress.set_stage(chomp_vfs::Stage::Preparing);
+                    let caps = chomp_vfs::Captures::load_with(&chomp_vfs::Captures::default_dirs(), &progress.captures);
+                    let Some(ix) = chomp_vfs::index_with_progress(&install, &caps, &cancel_worker, &progress) else {
                         return Ok::<_, String>(None);
                     };
+                    progress.set_stage(chomp_vfs::Stage::Catalog);
                     let job = chomp_vfs::refs::Job::new(&ix);
                     let text = chomp_vfs::textindex::Job::new(&ix, &settings::text_langs());
                     if cancel_worker.load(Ordering::Relaxed) {
                         return Ok(None);
                     }
-                    Ok(Some((Library::build(install, ix), job, text)))
+                    Ok(Some((Library::build_with(install, ix, &progress.catalog), job, text)))
                 })
                 .await;
             this.update(cx, |this, cx| {
@@ -2295,106 +2334,377 @@ impl Chomp {
 
 impl Chomp {
     fn home(&self, t: &Theme, l: Layout, cx: &mut Context<Self>) -> Stateful<Div> {
-        let rule = || div().w(px(56.)).h(px(2.)).bg(t.accent).mt(px(12.)).mb(px(22.));
         let roomy = l.w >= 1280.;
-        let (install_title, install_sub, index_line, index_frac): (SharedString, SharedString, SharedString, f32) = match (&self.indexing, &self.lib) {
-            (Some(job), _) => (tr("Indexing game files…").into(), job.dir.display().to_string().into(), "".into(), 0.),
-            (None, Some(lib)) => (
-                lib.install.build.label().into(),
-                format!(
-                    "{} · {} archives · {}",
-                    lib.install.root.display(),
-                    group(lib.install.archives.len()),
-                    human_size(lib.install.bytes)
-                )
-                .into(),
-                trf(
-                    "Index · {} of {} archives readable · {} entries · {} plain indexes",
-                    &[&group(lib.indexed), &group(lib.tree.nodes.len()), &group(lib.assets.len()), &group(lib.captures)],
-                )
-                .into(),
-                lib.indexed as f32 / lib.tree.nodes.len().max(1) as f32,
-            ),
-            (None, None) => (
-                tr("No folder chosen").into(),
-                self.folder_error.clone().unwrap_or_else(|| tr("Choose the folder with common.rpf and levels.rpf").into()),
-                tr("Index · empty").into(),
-                0.,
-            ),
+        let page = |body: Div| {
+            div()
+                .id("home")
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .px(px(if roomy { 56. } else { 28. }))
+                .py(px(if roomy { 40. } else { 28. }))
+                .overflow_y_scroll()
+                .child(body.flex_1().min_w_0().max_w(px(1180.)).flex().flex_col())
         };
-        let has_lib = self.lib.is_some();
+        match self.lib.as_ref().filter(|_| self.assets_ready()) {
+            Some(lib) => page(div().gap(px(18.)).child(self.home_header(t, lib, cx)).child(self.home_body(t, lib, roomy, cx))),
+            None if self.indexing.is_some() => page(div().gap(px(18.)).child(self.home_indexing_header(t, cx)).child(self.home_progress(t)).child(self.home_entries(t, cx, false))),
+            None => page(div().gap(px(18.)).child(self.home_setup(t, cx))),
+        }
+    }
+
+    /// No folder or a folder that failed: what to choose and one way to do it.
+    fn home_setup(&self, t: &Theme, cx: &mut Context<Self>) -> Div {
+        let sub: SharedString = self.folder_error.clone().unwrap_or_else(|| tr("Choose the folder with common.rpf and levels.rpf").into());
         div()
-            .id("home")
-            .flex_1()
-            .min_w_0()
             .flex()
-            .px(px(if roomy { 56. } else { 28. }))
-            .py(px(if roomy { 44. } else { 28. }))
-            .overflow_y_scroll()
+            .items_center()
+            .gap(px(16.))
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
-                    .max_w(px(1100.))
                     .flex()
                     .flex_col()
-                    .child(ui::section(t, tr("Game folder")))
-                    .child(rule())
+                    .gap(px(6.))
+                    .child(ui::display(t, tr("No game folder"), 11.).text_color(t.text_faint))
+                    .child(ui::display(t, tr("Choose the game folder"), 20.))
+                    .child(div().text_size(px(12.)).text_color(t.text_faint).child(sub)),
+            )
+            .child(
+                ui::button(t, "choose", tr("Choose folder…"), Variant::Primary)
+                    .child(ui::key(t, "⏎").bg(t.text_on_light).text_color(t.accent))
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.choose_folder(cx))),
+            )
+    }
+
+    /// Indexing in progress: same header as the ready state, with the way out.
+    fn home_indexing_header(&self, t: &Theme, cx: &mut Context<Self>) -> Div {
+        let job = self.indexing.as_ref();
+        let totals = job.and_then(|j| j.totals.get());
+        let build = totals.map(|x| x.build.clone()).or_else(|| self.lib.as_ref().map(|l| l.install.build.label().to_string()));
+        let title: SharedString = build.map_or_else(|| tr("Indexing game files…").into(), Into::into);
+        let path = job.map(|j| j.dir.display().to_string()).unwrap_or_default();
+        div()
+            .flex()
+            .items_center()
+            .gap(px(16.))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(ui::display(t, tr("Indexing"), 11.).text_color(t.text_faint))
+                    .child(ui::display(t, title, 20.))
+                    .child(ui::mono(t, path).text_color(t.text_faint).overflow_hidden().whitespace_nowrap().text_ellipsis()),
+            )
+            .child(cancel_index_button(t, "home-cancel-indexing", cx))
+            .child(
+                ui::button(t, "change", tr("Change folder"), Variant::Secondary)
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.choose_folder(cx))),
+            )
+    }
+
+    /// Share of the archives read so far, then the catalog being built.
+    fn home_progress(&self, t: &Theme) -> Div {
+        use chomp_vfs::Stage;
+        let card = div().flex().flex_col().gap(px(10.)).p(px(16.)).bg(t.bg_surface).rounded(px(4.)).border_1().border_color(t.border);
+        let Some(job) = &self.indexing else { return card };
+        let p = &job.progress;
+        let stage = p.stage();
+        let Some(totals) = job.totals.get().filter(|_| stage > Stage::Opening) else {
+            return card.child(div().text_size(px(13.)).text_color(t.text_muted).child(tr("Opening the folder…"))).child(loading_track(t, "indexing-progress", None));
+        };
+        let done = p.archives_done.load(Ordering::Relaxed);
+        let bytes = p.bytes_done.load(Ordering::Relaxed);
+        let read = |c: &chomp_vfs::Count| (c.done.load(Ordering::Relaxed), c.total.load(Ordering::Relaxed));
+        let archives = if totals.bytes > 0 { (bytes as f32 / totals.bytes as f32).clamp(0., 1.) } else { done as f32 / totals.archives.max(1) as f32 };
+        let (title, fractions, detail) = match stage {
+            Stage::Opening | Stage::Preparing => {
+                let (tocs, toc_total) = read(&p.captures);
+                let (names, name_total) = read(&p.names);
+                // The name lists are read once the captured indexes are all open.
+                let captured = if name_total > 0 { 1. } else { p.captures.fraction().unwrap_or(0.) };
+                let prepared = (captured + p.names.fraction().unwrap_or(0.)) / 2.;
+                (tr("Preparing"), [prepared, 0., 0.], trf("{} of {} captured indexes · {} of {} of names", &[&group(tocs as usize), &group(toc_total as usize), &human_size(names), &human_size(name_total)]))
+            }
+            Stage::Archives => (tr("Reading the archives"), [1., archives, 0.], trf("{} of {} archives · {} of {} read", &[&group(done), &group(totals.archives), &human_size(bytes), &human_size(totals.bytes)])),
+            Stage::Catalog => {
+                let (got, total) = read(&p.catalog);
+                let detail = if total > 0 { trf("{} of {} of catalogs read", &[&human_size(got), &human_size(total)]) } else { String::new() };
+                (tr("Building the catalog"), [1., 1., p.catalog.fraction().unwrap_or(0.)], detail)
+            }
+        };
+        // One bar for the three steps, each its share of the time they are
+        // expected to take; reading the archives is quick only where an
+        // earlier index kept their formats.
+        let weights = [PREPARE_MS, archive_ms(totals.cached, totals.bytes), CATALOG_MS];
+        let frac = weights.iter().zip(fractions).map(|(w, f)| w * f).sum::<f32>() / weights.iter().sum::<f32>();
+        card.child(
+            div()
+                .flex()
+                .items_baseline()
+                .justify_between()
+                .gap(px(12.))
+                .child(ui::display(t, format!("{:.0}%", (frac * 100.).floor()), 28.))
+                .child(div().text_size(px(13.)).text_color(t.text_muted).child(trf("Step {} of {} · {}", &[&(stage as u8).to_string(), &"3", &title]))),
+        )
+        // Never `Some(0.)`: the track takes that for "unknown" and fills itself.
+        .child(loading_track(t, "indexing-progress", Some(frac.max(0.001))))
+        .child(div().text_size(px(12.)).text_color(t.text_muted).child(detail))
+    }
+
+    /// The installation: a small label, the build, where it is and how big.
+    fn home_header(&self, t: &Theme, lib: &Library, cx: &mut Context<Self>) -> Div {
+        div()
+            .flex()
+            .items_center()
+            .gap(px(16.))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(ui::display(t, tr("Installation detected"), 11.).text_color(t.text_faint))
+                    .child(ui::display(t, lib.install.build.label(), 20.))
+                    .child(
+                        ui::mono(
+                            t,
+                            format!("{} · {} archives · {}", lib.install.root.display(), group(lib.install.archives.len()), human_size(lib.install.bytes)),
+                        )
+                        .text_color(t.text_faint)
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis(),
+                    ),
+            )
+            .child(
+                ui::button(t, "change", tr("Change folder"), Variant::Secondary)
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.choose_folder(cx))),
+            )
+    }
+
+    /// Library and World cards; `ready` false dims them until the index is built.
+    fn home_entries(&self, t: &Theme, cx: &mut Context<Self>, ready: bool) -> Div {
+        let card = || div().flex().flex_col().gap(px(10.)).p(px(16.)).bg(t.bg_surface).rounded(px(4.)).border_1().border_color(t.border);
+        let entry = |icon_path: &'static str, title: &str, text: &str, button: Option<Stateful<Div>>, wait: Div| {
+            card()
+                .flex_1()
+                .min_w_0()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(10.))
+                        .child(div().flex().flex_none().items_center().justify_center().size(px(32.)).rounded(px(16.)).bg(t.icon_disc).child(ui::icon(icon_path, 16., t.text_muted)))
+                        .child(ui::display(t, title, 17.)),
+                )
+                .child(div().flex_1().text_size(px(13.)).text_color(t.text_muted).child(text.to_string()))
+                .child(match button {
+                    Some(button) => div().flex().child(button),
+                    None => wait,
+                })
+        };
+        // Dimmed stand-in for a button while the index is not ready.
+        let waiting = |label: &str| {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(12.))
+                .child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .h(px(34.))
+                        .px(px(16.))
+                        .rounded(px(2.))
+                        .border_1()
+                        .border_color(t.border)
+                        .text_color(t.text_faint)
+                        .child(ui::display(t, label, 15.)),
+                )
+                .child(div().flex_1().min_w_0().text_size(px(12.)).text_color(t.text_faint).child(tr("Available when the index is ready")))
+        };
+        div()
+            .flex()
+            .gap(px(14.))
+            .child(entry(
+                "icons/library.svg",
+                tr("Library"),
+                tr("Search, filter and preview every asset in the archives."),
+                ready.then(|| {
+                    ui::button(t, "open", tr("Open library"), Variant::Primary).child(ui::key(t, "⏎").bg(t.text_on_light).text_color(t.accent)).on_click(cx.listener(
+                        |this, _: &ClickEvent, _, cx| {
+                            this.screen = Screen::Browser;
+                            cx.notify();
+                        },
+                    ))
+                }),
+                waiting(tr("Open library")),
+            ))
+            .child(entry(
+                "icons/map.svg",
+                tr("World"),
+                tr("Walk the game map in 3D with its placed objects."),
+                ready.then(|| {
+                    ui::button(t, "open-world", tr("Open world"), Variant::Secondary).on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.open_world(None, cx);
+                        if let Some(w) = &this.world {
+                            window.focus(&w.focus, cx);
+                        }
+                    }))
+                }),
+                waiting(tr("Open world")),
+            ))
+    }
+
+    /// Entry cards, index status, content by type, reading and known names,
+    /// with the shortcuts beside them when there is room.
+    fn home_body(&self, t: &Theme, lib: &Library, roomy: bool, cx: &mut Context<Self>) -> Div {
+        let card = || div().flex().flex_col().gap(px(10.)).p(px(16.)).bg(t.bg_surface).rounded(px(4.)).border_1().border_color(t.border);
+        let entries = self.home_entries(t, cx, true);
+
+        let status = div()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .child(ui::icon("icons/check.svg", 14., t.green))
+            .child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).child(tr("Index ready")))
+            .child(
+                div().text_size(px(12.)).text_color(t.text_muted).child(trf(
+                    "· {} files · {} of {} archives indexed",
+                    &[&group(lib.first_assembly as usize), &group(lib.indexed), &group(lib.tree.nodes.len())],
+                )),
+            );
+
+        // One card per type present, `per_row` to a row.
+        let per_row = if roomy { 4 } else { 2 };
+        let kinds: Vec<(AssetKind, usize)> = lib.kind_counts.clone();
+        let rows = kinds.chunks(per_row).enumerate().map(|(r, chunk)| {
+            div()
+                .flex()
+                .gap(px(10.))
+                .children(chunk.iter().enumerate().map(|(c, &(kind, n))| {
+                    div()
+                        .id(("home-kind", r * per_row + c))
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(10.))
+                        .h(px(52.))
+                        .px(px(12.))
+                        .bg(t.bg_surface)
+                        .rounded(px(4.))
+                        .border_1()
+                        .border_color(t.border)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(t.bg_raised).border_color(t.border_strong))
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.show_kind(kind, cx)))
+                        .child(div().size(px(10.)).flex_none().rounded(px(2.)).bg(t.kind_color(kind)))
+                        .child(div().flex_1().min_w_0().child(ui::display(t, kind.label(), 13.)))
+                        .child(ui::mono(t, compact(n)).text_color(t.text_muted))
+                }))
+                .children((chunk.len()..per_row).map(|_| div().flex_1().min_w_0()))
+        });
+        let content = div().flex().flex_col().gap(px(10.)).child(ui::section(t, tr("Content"))).child(div().flex().flex_col().gap(px(10.)).children(rows));
+
+        // Reading: what could not be read or told apart.
+        let errors = lib.tree.nodes.iter().filter(|n| n.error.is_some()).count();
+        let unknown = lib.families.iter().find(|f| f.slug == "binary").map_or(0, |f| f.count);
+        let row = || div().flex().items_center().gap(px(12.)).min_h(px(28.));
+        let reading = card()
+            .gap(px(6.))
+            .child(
+                row()
+                    .child(div().flex_1().text_size(px(13.)).child(tr("Archives with errors")))
+                    .children((errors == 0).then(|| ui::icon("icons/check.svg", 14., t.green)))
+                    .child(ui::mono(t, group(errors)).text_color(if errors == 0 { t.green } else { t.danger })),
+            )
+            .children((unknown > 0).then(|| {
+                div()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        row()
+                            .child(div().flex_1().text_size(px(13.)).child(tr("Unidentified format")))
+                            .child(ui::mono(t, group(unknown)).text_color(t.gold)),
+                    )
+                    .child(div().text_size(px(12.)).text_color(t.text_faint).child(tr("These open in the hex viewer.")))
+            }));
+        let reading = div().flex().flex_col().gap(px(10.)).child(ui::section(t, tr("Reading"))).child(reading);
+
+        // Known names: only a share when the index tells named from hash-only.
+        let total = lib.first_assembly as usize;
+        let known = (total > 0).then(|| {
+            let frac = lib.named as f32 / total as f32;
+            let pct = if lib.named < total { (frac * 100.).floor() } else { 100. };
+            div().flex().flex_col().gap(px(10.)).child(ui::section(t, tr("Known names"))).child(
+                card()
+                    .gap(px(8.))
                     .child(
                         div()
                             .flex()
-                            .flex_col()
-                            .gap(px(14.))
-                            .p(px(16.))
-                            .bg(t.bg_surface)
-                            .rounded(px(4.))
-                            .border_1()
-                            .border_color(t.text)
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(12.))
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .child(ui::display(t, install_title, 22.))
-                                            .child(
-                                                ui::mono(t, install_sub)
-                                                    .text_color(t.text_faint)
-                                                    .mt(px(6.))
-                                                    .overflow_hidden()
-                                                    .whitespace_nowrap()
-                                                    .text_ellipsis(),
-                                            ),
-                                    )
-                                    .children(self.indexing.as_ref().map(|_| cancel_index_button(t, "home-cancel-indexing", cx)))
-                                    .children(self.assets_ready().then(|| {
-                                        ui::button(t, "change", tr("Change folder"), Variant::Secondary)
-                                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.choose_folder(cx)))
-                                    }))
-                                    .child(if self.assets_ready() {
-                                        ui::button(t, "open", tr("Open"), Variant::Primary)
-                                            .child(ui::key(t, "⏎").bg(t.text_on_light).text_color(t.accent))
-                                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                                this.screen = Screen::Browser;
-                                                cx.notify();
-                                            }))
-                                    } else {
-                                        let label = if has_lib || self.indexing.is_some() { tr("Change folder") } else { tr("Choose folder…") };
-                                        ui::button(t, "choose", label, Variant::Primary)
-                                            .child(ui::key(t, "⏎").bg(t.text_on_light).text_color(t.accent))
-                                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.choose_folder(cx)))
-                                    }),
-                            )
-                            .when(self.indexing.is_some(), |card| card.child(loading_track(t, "indexing-progress", None)))
-                            .when(self.indexing.is_none(), |card| {
-                                card.child(div().text_size(px(12.)).text_color(t.text_muted).child(index_line))
-                                    .child(ui::meter(t, "icons/search.svg", index_frac, t.accent, &format!("{:.0}%", index_frac * 100.)))
-                            }),
-                    ),
+                            .items_baseline()
+                            .gap(px(10.))
+                            .child(ui::display(t, format!("{pct:.0}%"), 20.))
+                            .child(div().text_size(px(12.)).text_color(t.text_muted).child(trf("{} of {} · the rest shows as hash", &[&group(lib.named), &group(total)]))),
+                    )
+                    .child(div().h(px(6.)).bg(t.text.opacity(0.07)).child(div().h_full().w(gpui::relative(frac.clamp(0., 1.))).bg(t.mint))),
             )
+        });
+
+        // Shortcuts: the search field has its own key.
+        let shortcuts = div().flex().flex_col().gap(px(10.)).child(ui::section(t, tr("Shortcuts"))).child(
+            card().gap(px(4.)).child(
+                div()
+                    .id("home-search")
+                    .flex()
+                    .items_center()
+                    .gap(px(12.))
+                    .min_h(px(32.))
+                    .px(px(8.))
+                    .mx(px(-8.))
+                    .rounded(px(2.))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(t.bg_raised))
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.screen = Screen::Browser;
+                        window.focus(&this.search_focus, cx);
+                        cx.notify();
+                    }))
+                    .child(div().flex_1().min_w_0().text_size(px(13.)).child(tr("Search an asset by name")))
+                    .child(ui::key(t, "Ctrl K")),
+            ),
+        );
+
+        let main = div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap(px(18.))
+            .child(entries)
+            .child(status)
+            .child(content)
+            .child(reading)
+            .children(known);
+        let side = div().flex().flex_col().flex_none().when(roomy, |d| d.w(px(320.))).gap(px(18.)).child(shortcuts);
+        div().flex().gap(px(24.)).when(!roomy, |d| d.flex_col()).child(main).child(side)
+    }
+
+    /// Opens the library showing only `kind`.
+    fn show_kind(&mut self, kind: AssetKind, cx: &mut Context<Self>) {
+        self.tree_sel = None;
+        self.query = format!("{}{}", Word::Type.prefix(), kind_word(kind));
+        self.refilter();
+        self.screen = Screen::Browser;
+        cx.notify();
     }
 
     fn browser(&self, t: &Theme, l: Layout, cx: &mut Context<Self>) -> Div {
@@ -5955,9 +6265,34 @@ impl Chomp {
     }
 }
 
+/// A count short enough for a card: 940, 12.4k, 223k, 1.2M.
+fn compact(n: usize) -> String {
+    let (v, unit) = match n {
+        1_000_000.. => (n as f64 / 1e6, "M"),
+        1_000.. => (n as f64 / 1e3, "k"),
+        _ => return group(n),
+    };
+    let s = if v < 10. { format!("{v:.1}") } else { format!("{v:.0}") };
+    let s = if i18n::lang() == i18n::Lang::Pt { s.replace('.', ",") } else { s };
+    format!("{s}{unit}")
+}
+
 fn cancel_index_button(t: &Theme, id: &'static str, cx: &mut Context<Chomp>) -> Stateful<Div> {
     ui::button(t, id, tr("Cancel indexing"), Variant::Secondary)
         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.cancel_indexing(cx)))
+}
+
+/// About how long the steps of opening an installation take, in
+/// milliseconds: only their ratios matter, for one progress bar over all.
+const PREPARE_MS: f32 = 1500.;
+const CATALOG_MS: f32 = 2000.;
+
+/// Reading `bytes` of archives, `cached` of them with their formats kept: about
+/// 0.65 s for 150 GB kept, 30 s for 150 GB not.
+fn archive_ms(cached: u64, bytes: u64) -> f32 {
+    const MB: f32 = (1u64 << 20) as f32;
+    let fresh = bytes.saturating_sub(cached);
+    cached as f32 / MB * 0.0042 + fresh as f32 / MB * 0.195
 }
 
 fn loading_track(t: &Theme, animation_id: &'static str, progress: Option<f32>) -> Div {
