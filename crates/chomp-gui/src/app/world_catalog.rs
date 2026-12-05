@@ -392,6 +392,7 @@ impl WorldCatalog {
         let text = super::game_data::TextFiles::load(lib);
         let weathers = super::lighting::load_weathers(&text);
         let water = super::water::WaterAtlas::load(lib, &text);
+        super::game_data::ensure_detail_atlas(lib);
         Self {
             cells,
             slod_cells,

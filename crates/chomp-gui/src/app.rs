@@ -4942,7 +4942,18 @@ fn render_model(lib: &Library, mut m: chomp_vfs::mesh::Mesh, asset_name: Option<
     } else {
         (Vec::new(), Vec::new())
     };
-    let model = chomp_render::Model { normal_maps, pbr_maps, tints: m.world_tints, positions: m.positions, normals: m.normals, uvs: m.uvs, indices: m.indices, parts: m.parts.iter().map(|p| (p.start, p.count, p.shader)).collect(), textures };
+    // Detail needs the bump map, so it comes with it.
+    let details = if normal_maps.is_empty() {
+        Vec::new()
+    } else {
+        game_data::ensure_detail_atlas(lib);
+        let masks = preview_maps(&ttdb, &m.materials, &[0x739e_3d0d], false);
+        m.materials.iter().zip(masks).map(|(material, mask)| {
+            let mask = mask.map(|image| Arc::new(chomp_render::WorldTexture::from_image(chomp_render::Image { width: image.width, height: image.height, rgba: image.rgba.clone() })));
+            material.detail().map(|d| game_data::material_detail(&d, mask))
+        }).collect()
+    };
+    let model = chomp_render::Model { normal_maps, pbr_maps, details, tints: m.world_tints, positions: m.positions, normals: m.normals, uvs: m.uvs, indices: m.indices, parts: m.parts.iter().map(|p| (p.start, p.count, p.shader)).collect(), textures };
     (model, used)
 }
 

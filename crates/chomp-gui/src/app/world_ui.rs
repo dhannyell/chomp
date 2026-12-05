@@ -74,6 +74,7 @@ struct WorldMeshBuf {
     textures: Vec<Option<Arc<WorldTexture>>>,
     normal_maps: Vec<Option<Arc<WorldTexture>>>,
     pbr_maps: Vec<Option<Arc<WorldTexture>>>,
+    details: Vec<Option<chomp_render::MaterialDetail>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -296,7 +297,16 @@ impl WorldMaterials<'_> {
         if self.pbr_side == 0 || self.pbr_bytes >= self.pbr_byte_limit {
             return None;
         }
-        let mut hash = descriptor.pbr_map()?;
+        let hash = descriptor.pbr_map()?;
+        self.load_linear_map(hash)
+    }
+
+    /// A data map (not colour) at the PBR maps' size, cached and counted
+    /// against their budget.
+    fn load_linear_map(&mut self, mut hash: u64) -> Option<Arc<WorldTexture>> {
+        if self.pbr_side == 0 || self.pbr_bytes >= self.pbr_byte_limit {
+            return None;
+        }
         if let Some(alias) = self.aliases.and_then(|aliases| aliases.get(&hash)) {
             hash = *alias;
         }
@@ -314,6 +324,13 @@ impl WorldMaterials<'_> {
         })();
         self.pbr_cache.insert(hash, loaded.clone());
         loaded
+    }
+
+    /// The material's detail settings, with its mask when maps are loaded.
+    fn load_detail(&mut self, descriptor: &chomp_vfs::mesh::Material) -> Option<chomp_render::MaterialDetail> {
+        let d = descriptor.detail()?;
+        let mask = descriptor.detail_mask().and_then(|hash| self.load_linear_map(hash));
+        Some(super::game_data::material_detail(&d, mask))
     }
 
     fn load_terrain_normals(
@@ -396,6 +413,7 @@ impl WorldMaterials<'_> {
                             mesh.textures.push(Some(base));
                             mesh.normal_maps.resize(mesh.textures.len(), None);
                             mesh.pbr_maps.resize(mesh.textures.len(), None);
+                            mesh.details.resize(mesh.textures.len(), None);
                             return Some(slot);
                         }
                         let bytes = (side * side * 4) as usize;
@@ -415,6 +433,7 @@ impl WorldMaterials<'_> {
                         mesh.textures.push(Some(Arc::new(WorldTexture::from_image(image))));
                         mesh.normal_maps.resize(mesh.textures.len(), None);
                         mesh.pbr_maps.resize(mesh.textures.len(), None);
+                        mesh.details.resize(mesh.textures.len(), None);
                         Some(slot)
                     })();
                     self.terrain_blend.as_mut().unwrap().insert(hashes, created);
@@ -545,6 +564,7 @@ impl WorldMaterials<'_> {
                             mesh.textures.push(Some(small));
                             mesh.normal_maps.resize(mesh.textures.len(), None);
                             mesh.pbr_maps.resize(mesh.textures.len(), None);
+                            mesh.details.resize(mesh.textures.len(), None);
                             return Some(number);
                         }
                         self.bytes += pic_bytes;
@@ -561,8 +581,10 @@ impl WorldMaterials<'_> {
                         let pbr = self.load_pbr_map(descriptor);
                         mesh.normal_maps.resize(mesh.textures.len(), None);
                         mesh.pbr_maps.resize(mesh.textures.len(), None);
+                        mesh.details.resize(mesh.textures.len(), None);
                         mesh.normal_maps[number as usize] = nm;
                         mesh.pbr_maps[number as usize] = pbr;
+                        mesh.details[number as usize] = self.load_detail(descriptor);
                         Some(number)
                     })();
                     self.textures.insert(source, created);
@@ -1362,6 +1384,7 @@ fn read_world_area(
     let mut mesh = WorldMeshBuf {
         normal_maps: Vec::new(),
         pbr_maps: Vec::new(),
+        details: Vec::new(),
         positions: Vec::new(),
         normals: Vec::new(),
         uvs: Vec::new(),
@@ -1372,6 +1395,7 @@ fn read_world_area(
     mesh.textures.resize(MAP_COLORS, None);
     mesh.normal_maps.resize(MAP_COLORS, None);
     mesh.pbr_maps.resize(MAP_COLORS, None);
+    mesh.details.resize(MAP_COLORS, None);
     let high = fidelity.daylight();
     let low = fidelity == settings::Fidelity::Low;
     let tile_texture_bytes = if complete {
@@ -1959,6 +1983,12 @@ fn read_world_area(
                 {
                     tex_jobs.insert((alias_of(ph), materials.pbr_side, WorldTextureKind::Color));
                 }
+                if materials.pbr_side > 0
+                    && descriptor.detail().is_some()
+                    && let Some(mh) = descriptor.detail_mask()
+                {
+                    tex_jobs.insert((alias_of(mh), materials.pbr_side, WorldTextureKind::Color));
+                }
             }
         }
         let db = &materials.database;
@@ -2440,6 +2470,7 @@ fn read_world_area(
         textures: mesh.textures,
         normal_maps: mesh.normal_maps,
         pbr_maps: mesh.pbr_maps,
+        details: mesh.details,
         terrain_layers: materials.terrain_layers,
         terrain_normals: materials.terrain_normals,
         terrain_vertices,
@@ -3067,10 +3098,12 @@ pub(super) fn read_interior(
         textures: Vec::new(),
         normal_maps: Vec::new(),
         pbr_maps: Vec::new(),
+        details: Vec::new(),
     };
     mesh.textures.resize(MAP_COLORS, None);
     mesh.normal_maps.resize(MAP_COLORS, None);
     mesh.pbr_maps.resize(MAP_COLORS, None);
+    mesh.details.resize(MAP_COLORS, None);
     let mut materials = WorldMaterials {
         aliases: Some(&catalog.aliases),
         base_side: if low { 128 } else if high { 256 } else { 128 },
@@ -3279,6 +3312,7 @@ pub(super) fn read_interior(
         textures: mesh.textures,
         normal_maps: mesh.normal_maps,
         pbr_maps: mesh.pbr_maps,
+        details: mesh.details,
         terrain_layers: HashMap::new(),
         terrain_normals: HashMap::new(),
         terrain_vertices: Vec::new(),
@@ -3497,10 +3531,12 @@ pub(super) fn read_horizon(
         textures: Vec::new(),
         normal_maps: Vec::new(),
         pbr_maps: Vec::new(),
+        details: Vec::new(),
     };
     mesh.textures.resize(MAP_COLORS, None);
     mesh.normal_maps.resize(MAP_COLORS, None);
     mesh.pbr_maps.resize(MAP_COLORS, None);
+    mesh.details.resize(MAP_COLORS, None);
 
     let mut materials = WorldMaterials {
         aliases: Some(&catalog.aliases),
@@ -3718,6 +3754,7 @@ pub(super) fn read_horizon(
         textures: mesh.textures,
         normal_maps: mesh.normal_maps,
         pbr_maps: mesh.pbr_maps,
+        details: mesh.details,
         terrain_layers: HashMap::new(),
         terrain_normals: HashMap::new(),
         terrain_vertices: Vec::new(),

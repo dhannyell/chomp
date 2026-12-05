@@ -105,3 +105,82 @@ mod tests {
         assert_eq!(attribute(xml, "width", "value"), Some(16.));
     }
 }
+
+/// A material's detail settings as the renderer takes them.
+pub(super) fn material_detail(
+    d: &chomp_vfs::mesh::Detail,
+    mask: Option<Arc<chomp_render::WorldTexture>>,
+) -> chomp_render::MaterialDetail {
+    chomp_render::MaterialDetail {
+        bumpiness: d.bumpiness,
+        normal_scale: d.normal_scale,
+        tiling: d.tiling,
+        intensity: d.intensity,
+        index: d.index,
+        rotation: d.rotation,
+        albedo: d.albedo,
+        roughness: d.roughness,
+        vertex_mask: d.vertex_mask,
+        vertex_contrast: d.vertex_contrast,
+        color: d.color,
+        levels: d.levels,
+        mask,
+    }
+}
+
+/// The texture catalog's instance root (a PSO in the game's data).
+const TEXTURE_CATALOG: u32 = 0x5ffc_ec36;
+/// Its entry for the shared detail atlas, which materials leave unbound
+/// (their `0cd27763` slot is empty) and the engine supplies.
+const DETAIL_ATLAS_ENTRY: u64 = 0xd09c_00d6;
+
+/// The detail atlas's texture: the catalog maps entries to up to five
+/// texture hashes (field `76d87206` of the root, then `fe9cffba.13e0df5e`).
+fn detail_atlas_hash(lib: &Library) -> Option<u64> {
+    use chomp_vfs::pso::{Document, Value};
+    use rayon::prelude::*;
+    lib.assets.par_iter().filter(|a| a.format.contains("PSO")).find_map_any(|a| {
+        let data = decoded_resource(lib, a).ok()?;
+        if chomp_vfs::pso::root(&data) != Some(TEXTURE_CATALOG) {
+            return None;
+        }
+        let root = Document::parse(&data)?.root()?;
+        let Value::Map(entries) = root.get(0x76d8_7206)? else { return None };
+        let (_, entry) = entries.iter().find(|(key, _)| key.int() == Some(DETAIL_ATLAS_ENTRY))?;
+        entry.get(0xfe9c_ffba)?.get(0x13e0_df5e)?.list().first()?.int().filter(|&h| h != 0)
+    })
+}
+
+/// Finds and decodes the detail atlas once, and hands it to the renderer.
+pub(super) fn ensure_detail_atlas(lib: &Library) {
+    static DONE: std::sync::Once = std::sync::Once::new();
+    DONE.call_once(|| {
+        if let Some(atlas) = detail_atlas_hash(lib).and_then(|hash| decode_atlas(lib, hash)) {
+            chomp_render::set_detail_atlas(Arc::new(atlas));
+        }
+    });
+}
+
+/// Every layer of a texture array, linear RGBA, with mips halved down to 1×1.
+fn decode_atlas(lib: &Library, hash: u64) -> Option<chomp_render::DetailAtlas> {
+    use chomp_vfs::texture;
+    let (store, index) = lib.ttdb.find(hash)?;
+    let t = store.texture(index);
+    if t.depth < 2 || t.shape != texture::Shape::Flat {
+        return None;
+    }
+    let codec = texture::Codec::of(t.format)?;
+    let pixels = store.pixels(index, 256 << 20).ok()?;
+    let top = texture::mip(&t, 0);
+    let mut layers = (0..t.depth)
+        .map(|l| texture::picture(&pixels, &top, codec, &texture::Layout::tiled(&t, codec).ok()?.layer(l)).ok())
+        .collect::<Option<Vec<_>>>()?;
+    let mut mips = vec![layers.concat()];
+    let (mut w, mut h) = (t.width, t.height);
+    while w > 1 || h > 1 {
+        layers = layers.iter().map(|p| texture::halve(p, w, h).0).collect();
+        (w, h) = ((w / 2).max(1), (h / 2).max(1));
+        mips.push(layers.concat());
+    }
+    Some(chomp_render::DetailAtlas { width: t.width, height: t.height, layers: t.depth, mips })
+}

@@ -92,6 +92,42 @@ pub struct Material {
     /// A colour for it when it has no colour texture (sRGB): a garment's
     /// palette hue, set by whoever assembles it.
     pub tint: Option<[u8; 3]>,
+    /// The shader's numeric parameters: name hash and the raw 32-bit words
+    /// of its value, from the constant buffer the drawable carries.
+    pub constants: Vec<(u32, Vec<u32>)>,
+}
+
+/// How a material layers the game's shared detail atlas over its surface,
+/// and how its mask texture (`speculartex2`) gates the vertex colour. The
+/// parameter names are hashes the standard shader family shares.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Detail {
+    /// Scale of the bump map's slope.
+    pub bumpiness: f32,
+    /// Detail normal strength and UV tiling; tiling (24, 24) turns detail off.
+    pub normal_scale: f32,
+    pub tiling: [f32; 2],
+    /// Intensity and atlas level; negative takes them from the mask (R, G).
+    pub intensity: f32,
+    pub index: f32,
+    /// UV rotation, degrees.
+    pub rotation: f32,
+    /// How the detail's blue channel brightens or darkens the albedo, and
+    /// roughens (below 0.5) or smooths (above) the surface.
+    pub albedo: f32,
+    pub roughness: [f32; 2],
+    /// The mask's alpha weight over the vertex colour, and how sharply it
+    /// cuts toward `color`.
+    pub vertex_mask: f32,
+    pub vertex_contrast: f32,
+    /// Linear-space target colour of that cut (the parameter is sRGB).
+    pub color: [f32; 3],
+    /// Atlas level for each of 16 mask levels: three 2-bit planes.
+    pub levels: [u32; 3],
+}
+
+fn srgb_to_linear(c: f32) -> f32 {
+    if c > 0.04045 { ((c + 0.055) / 1.055).powf(2.4) } else { c / 12.92 }
 }
 
 impl Material {
@@ -140,6 +176,50 @@ impl Material {
                 (hash != 0 && matches!(parameter, 0x1e77_bf4c | 0xd7c3_8241 | 0x84c6_9350))
                     .then_some(hash)
             })
+    }
+
+    /// A numeric parameter's words.
+    pub fn constant(&self, name: u32) -> Option<&[u32]> {
+        self.constants.iter().find(|(n, _)| *n == name).map(|(_, v)| v.as_slice())
+    }
+
+    fn float(&self, name: u32, i: usize) -> Option<f32> {
+        self.constant(name)?.get(i).map(|&w| f32::from_bits(w))
+    }
+
+    /// The mask that drives detail intensity (R), atlas level (G) and the
+    /// vertex colour's weight (A).
+    pub fn detail_mask(&self) -> Option<u64> {
+        let slot = self.texture_parameters.iter().position(|&p| p == 0x739e_3d0d)?;
+        self.textures.get(slot).copied().filter(|&h| h != 0)
+    }
+
+    /// Detail settings, for shaders that sample the detail atlas.
+    pub fn detail(&self) -> Option<Detail> {
+        if !self.texture_parameters.contains(&0x0cd2_7763) {
+            return None;
+        }
+        let v = self.constant(0x6022_028b)?;
+        let at = |i: usize| v.get(i).map_or(0.0, |&w| f32::from_bits(w));
+        let f = |name, default| self.float(name, 0).unwrap_or(default);
+        let color = self.constant(0xb1b1_6aaf).unwrap_or(&[]);
+        let c = |i: usize| srgb_to_linear(color.get(i).map_or(1.0, |&w| f32::from_bits(w)));
+        let levels = self.constant(0xa6b9_e97a).unwrap_or(&[]);
+        let l = |i: usize, identity| levels.get(i).copied().unwrap_or(identity);
+        Some(Detail {
+            bumpiness: f(0xf671_2b81, 1.0),
+            normal_scale: at(1),
+            tiling: [at(2), at(3)],
+            intensity: f(0x8fa9_9d25, -1.0),
+            index: f(0x24ff_d0a6, -1.0),
+            rotation: f(0x5698_ff22, 0.0),
+            albedo: f(0xc21f_39d4, 0.0),
+            roughness: [f(0xc510_1d8d, 0.0), f(0x7068_d742, 0.0)],
+            vertex_mask: f(0x3819_99f3, 0.0),
+            vertex_contrast: f(0x7351_1514, 0.0),
+            color: [c(0), c(1), c(2)],
+            levels: [l(0, 0xe4e4_e4e4), l(1, 0xffaa_5500), l(2, 0)],
+        })
     }
 
     /// PBR material map (`speculartex`): `R` metalness, `G` roughness. The game's deferred
@@ -680,6 +760,25 @@ fn materials(r: &Res, at: usize) -> Vec<Material> {
                 base
             }).unwrap_or_default();
             let render_bucket = r.b.get(s + 0x3c).copied().unwrap_or(1);
+            // Numeric parameters follow the textures in the table: {name,
+            // u8 type 3, u12 offset, u12 size}, into the constant buffer at
+            // shader+0x08 (its data 8 bytes on).
+            let mut constants = Vec::new();
+            if let (Some(params), Some(cb)) = (r.virt(s + 0x20), r.virt(s + 0x08)) {
+                let total = r.u32(params + 4).map_or(0, |w| (w & 0xff) as usize);
+                for i in n..total.min(256) {
+                    let record = params + 8 + i * 8;
+                    let (Some(name), Some(v)) = (r.u32(record), r.u32(record + 4)) else { break };
+                    if v & 0xff != 3 {
+                        continue;
+                    }
+                    let (offset, size) = (((v >> 8) & 0xfff) as usize, (v >> 20) as usize);
+                    let words: Option<Vec<u32>> = (0..size / 4).map(|k| r.u32(cb + 8 + offset + 4 * k)).collect();
+                    if let Some(words) = words {
+                        constants.push((name, words));
+                    }
+                }
+            }
             let map_palette = texture_parameters.iter().position(|&name| name == 0x2c8d_7182)
                 .and_then(|slot| r.virt(slots? + 8 * slot))
                 .and_then(|header| material_palette(r, group, header))
@@ -687,7 +786,7 @@ fn materials(r: &Res, at: usize) -> Vec<Material> {
                     if p[..3] == [255, 187, 255] { [255; 4] } else { [p[0], p[1], p[2], 255] }
                 }).collect())
                 .unwrap_or_default();
-            Material { textures, base_color_slots, render_bucket, shader_hash: r.u32(s).unwrap_or(0), texture_parameters, map_palette, tint: None }
+            Material { textures, base_color_slots, render_bucket, shader_hash: r.u32(s).unwrap_or(0), texture_parameters, map_palette, tint: None, constants }
         })
         .collect()
 }
