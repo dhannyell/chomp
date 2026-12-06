@@ -433,10 +433,12 @@ pub struct View {
     pub taa: bool,
     /// Temporal frame counter incremented by interactive viewers for jitter progression.
     pub taa_frame: u32,
-    /// Up to 4 active local point lights: XYZ world position, W = radius (<= 0 disables).
-    pub local_lights: [[f32; 4]; 4],
-    /// Linear RGB color in XYZ and intensity in W for each local point light.
-    pub local_light_colors: [[f32; 4]; 4],
+    /// Up to [`MAX_LOCAL_LIGHTS`] active local lights: XYZ world position, W = radius (<= 0 stops).
+    pub local_lights: [[f32; 4]; MAX_LOCAL_LIGHTS],
+    /// Linear RGB color in XYZ and intensity in W for each local light.
+    pub local_light_colors: [[f32; 4]; MAX_LOCAL_LIGHTS],
+    /// Normalized direction in XYZ and cos(outer_angle) in W (`< -1.5` = omnidirectional point light).
+    pub local_light_dirs: [[f32; 4]; MAX_LOCAL_LIGHTS],
     /// World-space eye for free flight. None uses the orbit camera.
     pub fly_eye: Option<[f32; 3]>,
     /// Vertical field of view in radians; 0 is the usual 40°.
@@ -718,8 +720,9 @@ impl Default for View {
             msaa: true,
             taa: false,
             taa_frame: 0,
-            local_lights: [[0.; 4]; 4],
-            local_light_colors: [[0.; 4]; 4],
+            local_lights: [[0.; 4]; MAX_LOCAL_LIGHTS],
+            local_light_colors: [[0.; 4]; MAX_LOCAL_LIGHTS],
+            local_light_dirs: [[0., 0., -1., -2.]; MAX_LOCAL_LIGHTS],
             fly_eye: None,
             fov: 0.,
             look_from: None,
@@ -763,6 +766,9 @@ pub trait SurfaceTarget: Send + 'static {
 }
 
 /// Telemetry for the latest frame rendered directly into a [`SurfaceTarget`].
+/// Maximum number of active local point/spot lights evaluated per frame.
+pub const MAX_LOCAL_LIGHTS: usize = 24;
+
 #[derive(Clone, Copy)]
 pub struct SurfaceFrameStats {
     pub model: u64,
@@ -1232,8 +1238,9 @@ struct Uniforms {
     sun_params: [f32; 4],
     /// [weather, water_level, water_enabled, unused]
     env_params: [f32; 4],
-    local_lights: [[f32; 4]; 4],
-    local_light_colors: [[f32; 4]; 4],
+    local_lights: [[f32; 4]; MAX_LOCAL_LIGHTS],
+    local_light_colors: [[f32; 4]; MAX_LOCAL_LIGHTS],
+    local_light_dirs: [[f32; 4]; MAX_LOCAL_LIGHTS],
     /// [center_tx, center_ty, tile_side, 25-bit occupancy mask] for horizon tile clipping.
     horizon_clip: [i32; 4],
     /// Mean sky radiance for timecycle lighting (`sun_params.z` < 0).
@@ -1290,8 +1297,9 @@ struct U {
     sun_clip: array<mat4x4<f32>, 3>,
     sun_params: vec4<f32>,
     env_params: vec4<f32>,
-    local_lights: array<vec4<f32>, 4>,
-    local_light_colors: array<vec4<f32>, 4>,
+    local_lights: array<vec4<f32>, 24>,
+    local_light_colors: array<vec4<f32>, 24>,
+    local_light_dirs: array<vec4<f32>, 24>,
     horizon_clip: vec4<i32>,
     sky_ambient: vec4<f32>,
     water_extinction: vec4<f32>,
@@ -1579,7 +1587,7 @@ fn perturb_normal(
 fn sample_sky_env(dir: vec3<f32>, roughness: f32, skylight: vec3<f32>) -> vec3<f32> {
     let horizon = u.fog_color.rgb * 0.78;
     let zenith = u.sky_zenith.rgb * 1.05;
-    let ground = vec3<f32>(0.09, 0.10, 0.11);
+    let ground = max(hemisphere_skylight(vec3<f32>(0.0, 0.0, -1.0)), vec3<f32>(0.06, 0.07, 0.08));
     let upper = mix(horizon, zenith, smoothstep(0.0, 0.55, dir.z));
     let sharp = mix(upper, ground, smoothstep(0.05, 0.35, -dir.z));
     return mix(sharp, skylight, roughness * roughness);
@@ -1845,24 +1853,39 @@ fn shaded(i: VOut, front: bool, cutout_cutoff: f32) -> vec4<f32> {
             let sss_tint = base_color * vec3<f32>(1.12, 1.10, 0.68);
             sss_light = sss_tint * u.sun_color.rgb * (back * 0.36 + wrap * 0.12) * foliage_sss * foliage_vis * ao;
         }
-        var local_diffuse = vec3<f32>(0.0);
-        for (var li = 0; li < 4; li = li + 1) {
+        var local_light = vec3<f32>(0.0);
+        for (var li = 0; li < 24; li = li + 1) {
             let lp = u.local_lights[li];
-            if (lp.w > 0.0) {
-                let to_light = lp.xyz - i.world;
-                let d2 = dot(to_light, to_light);
-                let r2 = lp.w * lp.w;
-                if (d2 < r2 && d2 > 1e-5) {
-                    let d = sqrt(d2);
-                    let att = pow(1.0 - d / lp.w, 2.0);
-                    let l_dir = to_light / d;
-                    let l_ndotl = max(dot(n, l_dir), 0.0);
+            if (lp.w <= 0.0) {
+                break;
+            }
+            let to_light = lp.xyz - i.world;
+            let d2 = dot(to_light, to_light);
+            let r2 = lp.w * lp.w;
+            if (d2 < r2 && d2 > 1e-5) {
+                let d = sqrt(d2);
+                let norm_d = d / lp.w;
+                let window = pow(max(1.0 - norm_d * norm_d, 0.0), 2.0);
+                let att = window / (1.0 + 0.35 * d2);
+                let l_dir = to_light / d;
+                let ld = u.local_light_dirs[li];
+                var spot = 1.0;
+                if (ld.w > -1.5) {
+                    let cos_theta = dot(-l_dir, ld.xyz);
+                    let cos_inner = mix(ld.w, 1.0, 0.35);
+                    spot = smoothstep(ld.w, cos_inner, cos_theta);
+                }
+                if (spot > 1e-4) {
+                    let l_ndotl = max(dot(shade_n, l_dir), 0.0);
                     let lc = u.local_light_colors[li];
-                    local_diffuse += kd * base_color * l_ndotl * lc.rgb * (lc.w * att);
+                    let radiance = lc.rgb * (lc.w * att * spot);
+                    let l_diff = kd * base_color * l_ndotl;
+                    let l_spec = ggx_specular(n, v, l_dir, roughness, f0) * select(1.0, 0.35, is_foliage);
+                    local_light += (l_diff + l_spec) * radiance;
                 }
             }
         }
-        c = ambient_diff + env_spec + diffuse_direct + spec_direct + sss_light + local_diffuse;
+        c = ambient_diff + env_spec + diffuse_direct + spec_direct + sss_light + local_light;
     } else {
         let key = max(dot(n, u.light.xyz), 0.0);
         let fill = max(dot(n, u.eye.xyz), 0.0);
@@ -1983,8 +2006,9 @@ struct U {
     sun_clip: array<mat4x4<f32>, 3>,
     sun_params: vec4<f32>,
     env_params: vec4<f32>,
-    local_lights: array<vec4<f32>, 4>,
-    local_light_colors: array<vec4<f32>, 4>,
+    local_lights: array<vec4<f32>, 24>,
+    local_light_colors: array<vec4<f32>, 24>,
+    local_light_dirs: array<vec4<f32>, 24>,
     horizon_clip: vec4<i32>,
     sky_ambient: vec4<f32>,
     water_extinction: vec4<f32>,
@@ -2182,8 +2206,9 @@ struct U {
     sun_clip: array<mat4x4<f32>, 3>,
     sun_params: vec4<f32>,
     env_params: vec4<f32>,
-    local_lights: array<vec4<f32>, 4>,
-    local_light_colors: array<vec4<f32>, 4>,
+    local_lights: array<vec4<f32>, 24>,
+    local_light_colors: array<vec4<f32>, 24>,
+    local_light_dirs: array<vec4<f32>, 24>,
     horizon_clip: vec4<i32>,
     sky_ambient: vec4<f32>,
     water_extinction: vec4<f32>,
@@ -2369,8 +2394,9 @@ struct U {
     sun_clip: array<mat4x4<f32>, 3>,
     sun_params: vec4<f32>,
     env_params: vec4<f32>,
-    local_lights: array<vec4<f32>, 4>,
-    local_light_colors: array<vec4<f32>, 4>,
+    local_lights: array<vec4<f32>, 24>,
+    local_light_colors: array<vec4<f32>, 24>,
+    local_light_dirs: array<vec4<f32>, 24>,
     horizon_clip: vec4<i32>,
     sky_ambient: vec4<f32>,
     water_extinction: vec4<f32>,
@@ -2914,6 +2940,8 @@ struct Gpu {
     globals: wgpu::BindGroup,
     horizon_uniform: wgpu::Buffer,
     horizon_globals: wgpu::BindGroup,
+    interior_uniform: wgpu::Buffer,
+    interior_globals: wgpu::BindGroup,
     uploader: MeshUploader,
     target_gen: u64,
     target: Option<Target>,
@@ -4310,6 +4338,17 @@ impl Gpu {
             layout: &global_layout,
             entries: &[wgpu::BindGroupEntry { binding: 0, resource: horizon_uniform.as_entire_binding() }],
         });
+        let interior_uniform = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("interior uniforms"),
+            size: std::mem::size_of::<Uniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let interior_globals = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &global_layout,
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: interior_uniform.as_entire_binding() }],
+        });
         let sun_uniforms: [wgpu::Buffer; 3] = std::array::from_fn(|_| {
             device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("sun cascade uniforms"),
@@ -4361,7 +4400,7 @@ impl Gpu {
             taa_resolve_layout, taa_present_layout, taa_resolve_pipeline, taa_present_pipeline,
             sun_pipeline, sun_cutout_pipeline, sun_depth_layers, sun_map, sun_uniforms, sun_globals,
             sun_cached_clip: [None; 3], sun_cached_shadows: 2, lines: None, wire: None, floor: None,
-            uniform, globals, horizon_uniform, horizon_globals, uploader,
+            uniform, globals, horizon_uniform, horizon_globals, interior_uniform, interior_globals, uploader,
             target_gen: 0, target: None, taa: None,
             taa_prev_vp: None, taa_prev_eye: None, taa_prev_key: None,
             taa_jitter_index: 0, taa_valid_frames: 0,
@@ -4903,6 +4942,7 @@ impl Gpu {
             ],
             local_lights: v.local_lights,
             local_light_colors: v.local_light_colors,
+            local_light_dirs: v.local_light_dirs,
             horizon_clip: [0, 0, 128, 0],
             sky_ambient: lighting.map_or([0.; 4], |l| Vec3::from(l.ambient).extend(0.).to_array()),
             water_extinction: (Vec3::from(v.water_optics.extinction)
@@ -4928,6 +4968,14 @@ impl Gpu {
         let mut hu = u;
         hu.horizon_clip = v.horizon_tile_mask;
         self.queue.write_buffer(&self.horizon_uniform, 0, bytemuck::bytes_of(&hu));
+        // Interior tiles sit under a roof/shell: attenuate unoccluded outdoor sky
+        // and direct sun so warm interior local lights and window bounce read cleanly.
+        let mut iu = u;
+        for ch in 0..3 {
+            iu.sky_ambient[ch] *= 0.42;
+            iu.sun_color[ch] *= 0.35;
+        }
+        self.queue.write_buffer(&self.interior_uniform, 0, bytemuck::bytes_of(&iu));
         let encode_start = std::time::Instant::now();
         let mut stats = FrameProfileStats::default();
         // Reject tiles outside the view or entirely behind the distance fog, then sort
@@ -4941,14 +4989,14 @@ impl Gpu {
                 id & INTERIOR_SCENE_BIT != 0 && v.hidden_scenes & HIDE_INTERIORS != 0
             }
         };
-        let mut visible: Vec<_> = self.tiles.iter().filter(|(id, _)| !hidden(**id)).map(|(_, mesh)| mesh).filter(|mesh| {
+        let mut visible: Vec<_> = self.tiles.iter().filter(|(id, _)| !hidden(**id)).map(|(id, mesh)| (*id & INTERIOR_SCENE_BIT != 0, mesh)).filter(|(_, mesh)| {
             let Some((lo, hi)) = mesh.visibility_bounds else { return true };
             if camera_xy.distance_squared(camera_xy.clamp(lo.truncate(), hi.truncate())) > tile_cull * tile_cull {
                 return false;
             }
             box_in_frustum(&planes, lo, hi)
         }).collect();
-        visible.sort_unstable_by(|a, b| {
+        visible.sort_unstable_by(|(_, a), (_, b)| {
             a.clip_loaded_tiles.cmp(&b.clip_loaded_tiles).then_with(|| {
                 let dist = |m: &Mesh| {
                     if let Some((lo, hi)) = m.visibility_bounds {
@@ -5000,16 +5048,19 @@ impl Gpu {
             pass.set_pipeline(&p.pipeline);
             pass.set_bind_group(0, &self.globals, &[]);
             pass.set_bind_group(2, &self.sun_map, &[]);
-            let mut using_horizon_globals = false;
+            // 0 = outdoor globals, 1 = horizon globals, 2 = interior globals.
+            let mut active_globals: u8 = 0;
             for layer in 0..=2 {
-                for mesh in main.into_iter().chain(visible.iter().copied()) {
-                    if mesh.clip_loaded_tiles != using_horizon_globals {
-                        using_horizon_globals = mesh.clip_loaded_tiles;
-                        pass.set_bind_group(
-                            0,
-                            if using_horizon_globals { &self.horizon_globals } else { &self.globals },
-                            &[],
-                        );
+                for (is_interior, mesh) in main.into_iter().map(|m| (false, m)).chain(visible.iter().copied()) {
+                    let want_globals: u8 = if mesh.clip_loaded_tiles { 1 } else if is_interior { 2 } else { 0 };
+                    if want_globals != active_globals {
+                        active_globals = want_globals;
+                        let bg = match active_globals {
+                            1 => &self.horizon_globals,
+                            2 => &self.interior_globals,
+                            _ => &self.globals,
+                        };
+                        pass.set_bind_group(0, bg, &[]);
                     }
                     self.draw_mesh(&mut pass, p, mesh, &v, layer, &planes, &mut stats);
                 }
@@ -5019,12 +5070,12 @@ impl Gpu {
                     pass.set_pipeline(&p.sky_pipeline);
                     pass.set_bind_group(0, &self.globals, &[]);
                     pass.draw(0..3, 0..1);
-                    using_horizon_globals = false;
+                    active_globals = 0;
                     pass.set_pipeline(&p.pipeline);
                     pass.set_bind_group(2, &self.sun_map, &[]);
                 }
             }
-            if using_horizon_globals {
+            if active_globals != 0 {
                 pass.set_bind_group(0, &self.globals, &[]);
             }
             if let Some((points, n)) = self.wire.as_ref().filter(|_| v.shading == Shading::Wireframe) {
@@ -5920,9 +5971,15 @@ mod tests {
             ..Default::default()
         };
         let unlit = capture(&mut viewer, wall_view).unwrap();
+        let mut local_lights = [[0.; 4]; MAX_LOCAL_LIGHTS];
+        let mut local_light_colors = [[0.; 4]; MAX_LOCAL_LIGHTS];
+        let local_light_dirs = [[0., 0., -1., -2.]; MAX_LOCAL_LIGHTS];
+        local_lights[0] = [0., -2., 0., 12.];
+        local_light_colors[0] = [1.0, 0.85, 0.65, 3.5];
         let lit = capture(&mut viewer, View {
-            local_lights: [[0., -2., 0., 12.], [0.; 4], [0.; 4], [0.; 4]],
-            local_light_colors: [[1.0, 0.85, 0.65, 3.5], [0.; 4], [0.; 4], [0.; 4]],
+            local_lights,
+            local_light_colors,
+            local_light_dirs,
             ..wall_view
         }).unwrap();
         let center = (24 * 64 + 32) * 4;

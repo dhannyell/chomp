@@ -1111,6 +1111,307 @@ pub fn archetype_assets(
         .collect()
 }
 
+/// `CExtensionDefLightEffect` — entity or archetype extension carrying `CLightAttr` emitters.
+const LIGHT_EFFECT_EXT: u32 = 0x2792_2c43;
+/// `CLightAttr` — native RAGE9 light emitter (position, RGB, intensity, falloff, timeFlags, cone).
+const LIGHT_ATTR: u32 = 0xf54b_227b;
+
+/// Native light emitter parsed from `CExtensionDefLightEffect` (`0x27922c43`) /
+/// `CLightAttr` (`0xf54b227b`) in map, interior, or archetype type resources.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LightEmitter {
+    /// World-space position (for placed entities) or entity-local position (for archetypes).
+    pub position: [f32; 3],
+    /// Normalized light direction (used for spot lights).
+    pub direction: [f32; 3],
+    /// Linear RGB color (decoded from sRGB u8 at `+0x288..0x28b`).
+    pub color: [f32; 3],
+    /// Native intensity (`+0x138`).
+    pub intensity: f32,
+    /// Falloff radius in meters (`+0x148`).
+    pub falloff: f32,
+    /// Falloff exponent (`+0x14c`).
+    pub falloff_exponent: f32,
+    /// 24-bit hour bitmask (`+0x144`): bit `h` = active at hour `h` (`0..23`).
+    pub time_flags: u32,
+    /// Light type (`+0x291`): `1` = point, `2` = spot, `4` = capsule/tube.
+    pub light_type: u8,
+    /// Spot cone outer angle in degrees (`+0x1bc`).
+    pub cone_outer_deg: f32,
+}
+
+impl LightEmitter {
+    /// Returns `true` when this emitter is scheduled to be on at `hour` (`0.0..24.0`).
+    pub fn is_active_at_hour(&self, hour: f32) -> bool {
+        if self.time_flags == 0 {
+            return false;
+        }
+        let h = (hour.rem_euclid(24.0) as u32) % 24;
+        (self.time_flags & (1u32 << h)) != 0
+    }
+
+    /// Transforms an entity-local emitter into parent/world space.
+    pub fn transform(&self, pos: [f32; 3], rot: [f32; 4], scale: [f32; 3]) -> Self {
+        let p = Vec3::from_array(pos);
+        let q = Quat::from_array(rot).normalize();
+        let s = Vec3::from_array(scale);
+        let world_pos = p + q * (Vec3::from_array(self.position) * s);
+        let world_dir = (q * Vec3::from_array(self.direction)).normalize_or_zero();
+        let avg_scale = ((s.x.abs() + s.y.abs() + s.z.abs()) / 3.0).clamp(0.25, 8.0);
+        Self {
+            position: world_pos.to_array(),
+            direction: world_dir.to_array(),
+            falloff: self.falloff * avg_scale,
+            ..*self
+        }
+    }
+}
+
+fn srgb_u8_to_linear(v: u8) -> f32 {
+    let s = f32::from(v) / 255.0;
+    if s <= 0.04045 {
+        s / 12.92
+    } else {
+        ((s + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn parse_light_attr(rec: &[u8]) -> Option<LightEmitter> {
+    if rec.len() < 0x292 {
+        return None;
+    }
+    let pos = Vec3::new(f32_at(rec, 0x120)?, f32_at(rec, 0x124)?, f32_at(rec, 0x128)?);
+    let intensity = f32_at(rec, 0x138)?;
+    let time_flags = u32_at(rec, 0x144)?;
+    let falloff = f32_at(rec, 0x148)?;
+    let falloff_exponent = f32_at(rec, 0x14c).unwrap_or(8.0);
+    if !pos.is_finite() || !intensity.is_finite() || !falloff.is_finite()
+        || intensity <= 0.0 || falloff <= 0.05
+    {
+        return None;
+    }
+    let dir = Vec3::new(
+        f32_at(rec, 0x1a0).unwrap_or(0.0),
+        f32_at(rec, 0x1a4).unwrap_or(0.0),
+        f32_at(rec, 0x1a8).unwrap_or(-1.0),
+    )
+    .normalize_or_zero();
+    let cone_outer_deg = f32_at(rec, 0x1bc).unwrap_or(65.0).clamp(5.0, 89.0);
+    let color = [
+        srgb_u8_to_linear(rec[0x288]),
+        srgb_u8_to_linear(rec[0x289]),
+        srgb_u8_to_linear(rec[0x28a]),
+    ];
+    let light_type = rec[0x291];
+    Some(LightEmitter {
+        position: pos.to_array(),
+        direction: dir.to_array(),
+        color,
+        intensity,
+        falloff,
+        falloff_exponent: falloff_exponent.clamp(0.5, 64.0),
+        time_flags,
+        light_type,
+        cone_outer_deg,
+    })
+}
+
+fn parse_extension_lights(doc: &Map, rec: &[u8], ext_offset: usize) -> Vec<LightEmitter> {
+    let Some((_, refs)) = doc.array(rec, ext_offset, 8) else {
+        return Vec::new();
+    };
+    let stride = doc
+        .doc
+        .structures
+        .get(&LIGHT_ATTR)
+        .map(|s| s.size as usize)
+        .filter(|&s| s >= 0x292)
+        .unwrap_or(672);
+    let mut out = Vec::new();
+    for slot in refs.chunks_exact(8) {
+        let Some((class, ext_rec)) = u64_at(slot, 0).and_then(|p| doc.resolve(p)) else {
+            continue;
+        };
+        if class != LIGHT_EFFECT_EXT {
+            continue;
+        }
+        if let Some((_, lbytes)) = doc.array(ext_rec, 0x20, stride) {
+            for lrec in lbytes.chunks_exact(stride) {
+                if let Some(em) = parse_light_attr(lrec) {
+                    out.push(em);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// All native light emitters attached to `CBaseArchetypeDef` (`0x82d6fc83`) records
+/// inside a resident `#typ` resource, keyed by archetype name hash.
+pub fn archetype_lights(data: &[u8], virtual_size: usize) -> Vec<(u32, Vec<LightEmitter>)> {
+    const BASE: u32 = 0x82d6_fc83;
+    let Some(doc) = Map::read_root(data, virtual_size, MAP_TYPES) else {
+        return Vec::new();
+    };
+    let Some(schema) = doc.doc.structures.get(&BASE) else {
+        return Vec::new();
+    };
+    let stride = schema.size as usize;
+    if stride < 0xa0 || !doc.doc.structures.contains_key(&LIGHT_ATTR) {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for &(_, size, start) in doc.doc.blocks.iter().filter(|b| b.0 == BASE) {
+        for rec in data[start..start + size].chunks_exact(stride) {
+            let name = u32_at(rec, 0x78)
+                .filter(|&n| n != 0)
+                .or_else(|| u32_at(rec, 0x74))
+                .unwrap_or(0);
+            if name == 0 {
+                continue;
+            }
+            let lights = parse_extension_lights(&doc, rec, 0x90);
+            if !lights.is_empty() {
+                out.push((name, lights));
+            }
+        }
+    }
+    out
+}
+
+/// Native light emitters inside a placed MLO interior (entity overrides + archetype templates),
+/// transformed into world space and respecting `active_sets` and `room_filter`.
+pub fn interior_lights_filtered(
+    data: &[u8],
+    virtual_size: usize,
+    instance: &MloInstance,
+    active_sets: &std::collections::HashSet<u32>,
+    room_filter: Option<(&std::collections::HashSet<u32>, &std::collections::HashSet<u32>)>,
+    arch_lights: &std::collections::HashMap<u32, Vec<LightEmitter>>,
+) -> Vec<LightEmitter> {
+    let Some(doc) = Map::read_root(data, virtual_size, MAP_TYPES) else {
+        return Vec::new();
+    };
+    let Some(schema) = doc.doc.structures.get(&INTERIOR_TYPE) else {
+        return Vec::new();
+    };
+    let stride = schema.size as usize;
+    if stride < 0xd0 || !doc.field(INTERIOR_TYPE, 0xc0, 0x52) {
+        return Vec::new();
+    }
+    let parent_pos = Vec3::from_array(instance.position);
+    let parent_rot = Quat::from_array(instance.rotation).normalize();
+    let parent_scale = Vec3::from_array(instance.scale);
+    let mut result = Vec::new();
+
+    let mut emit_for_entity = |entity_rec: &[u8], child: &Placement| {
+        let world_pos =
+            (parent_pos + parent_rot * (Vec3::from_array(child.position) * parent_scale)).to_array();
+        let world_rot = (parent_rot * Quat::from_array(child.rotation)).normalize().to_array();
+        let world_scale = (parent_scale * Vec3::from_array(child.scale)).to_array();
+        let own = parse_extension_lights(&doc, entity_rec, 0x28);
+        if !own.is_empty() {
+            for l in own {
+                result.push(l.transform(world_pos, world_rot, world_scale));
+            }
+        } else if let Some(templates) = arch_lights.get(&child.name) {
+            for l in templates {
+                result.push(l.transform(world_pos, world_rot, world_scale));
+            }
+        }
+    };
+
+    for &(_, size, start) in doc.doc.blocks.iter().filter(|block| block.0 == INTERIOR_TYPE) {
+        for record in data[start..start + size].chunks_exact(stride) {
+            let model = u64_at(record, 0x08).unwrap_or(0);
+            let name = u32_at(record, 0x74).unwrap_or(0);
+            let matches = (instance.model != 0 && model == instance.model)
+                || (instance.name != 0 && name == instance.name);
+            if !matches {
+                continue;
+            }
+            if let Some((_, refs)) = doc.array(record, 0xc0, 8) {
+                for (index, slot) in refs.chunks_exact(8).enumerate() {
+                    if let Some((visible, claimed)) = room_filter {
+                        let idx = index as u32;
+                        if claimed.contains(&idx) && !visible.contains(&idx) {
+                            continue;
+                        }
+                    }
+                    if let Some((class, entity_rec)) = u64_at(slot, 0).and_then(|p| doc.resolve(p))
+                        && let Some(child) = doc.entity(class, entity_rec)
+                        && child.kind == PlacementKind::Entity
+                    {
+                        emit_for_entity(entity_rec, &child);
+                    }
+                }
+            }
+            if !active_sets.is_empty() {
+                visit_entity_sets(&doc, record, |set_rec| {
+                    let Some(set_name) = u32_at(set_rec, 0x00) else {
+                        return;
+                    };
+                    if !active_sets.contains(&set_name) {
+                        return;
+                    }
+                    if let Some((_, refs)) = doc.array(set_rec, 0x18, 8) {
+                        for slot in refs.chunks_exact(8) {
+                            if let Some((class, entity_rec)) =
+                                u64_at(slot, 0).and_then(|p| doc.resolve(p))
+                                && let Some(child) = doc.entity(class, entity_rec)
+                                && child.kind == PlacementKind::Entity
+                            {
+                                emit_for_entity(entity_rec, &child);
+                            }
+                        }
+                    }
+                });
+            }
+        }
+    }
+    result
+}
+
+/// Native light emitters placed in an exterior `#map` resource (entity overrides + archetype templates).
+pub fn map_lights(
+    data: &[u8],
+    virtual_size: usize,
+    arch_lights: &std::collections::HashMap<u32, Vec<LightEmitter>>,
+) -> Vec<LightEmitter> {
+    let Some(map) = Map::read(data, virtual_size) else {
+        return Vec::new();
+    };
+    if !map.field(MAP, 0xd0, 0x52) {
+        return Vec::new();
+    }
+    let Some((_, refs)) = map.array(map.root, 0xd0, 8) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for slot in refs.chunks_exact(8) {
+        let Some((class, rec)) = u64_at(slot, 0).and_then(|p| map.resolve(p)) else {
+            continue;
+        };
+        let Some(ent) = map.entity(class, rec) else {
+            continue;
+        };
+        if ent.kind != PlacementKind::Entity || !matches!(ent.lod, 0 | 5) {
+            continue;
+        }
+        let own = parse_extension_lights(&map, rec, 0x28);
+        if !own.is_empty() {
+            for l in own {
+                out.push(l.transform(ent.position, ent.rotation, ent.scale));
+            }
+        } else if let Some(templates) = arch_lights.get(&ent.name) {
+            for l in templates {
+                out.push(l.transform(ent.position, ent.rotation, ent.scale));
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1224,5 +1525,36 @@ mod tests {
     fn slod_helpers_ignore_invalid_and_missing_maps() {
         assert!(slod_placements(&[0; 64], 64).is_none());
         assert!(slod_bounds(&[0; 64], 64).is_none());
+    }
+
+    #[test]
+    fn light_emitter_time_flags_and_transform() {
+        let night_only = LightEmitter {
+            position: [0.0, 0.0, -1.0],
+            direction: [0.0, 0.0, -1.0],
+            color: [1.0, 0.8, 0.5],
+            intensity: 30.0,
+            falloff: 5.0,
+            falloff_exponent: 8.0,
+            time_flags: 0x00e0_007f, // 21:00..06:59
+            light_type: 2,
+            cone_outer_deg: 65.0,
+        };
+        assert!(!night_only.is_active_at_hour(14.0));
+        assert!(!night_only.is_active_at_hour(20.5));
+        assert!(night_only.is_active_at_hour(21.0));
+        assert!(night_only.is_active_at_hour(2.5));
+        assert!(night_only.is_active_at_hour(6.9));
+        assert!(!night_only.is_active_at_hour(7.0));
+
+        let always_on = LightEmitter { time_flags: 0x00ff_ffff, ..night_only };
+        assert!(always_on.is_active_at_hour(14.0));
+        let script_only = LightEmitter { time_flags: 0, ..night_only };
+        assert!(!script_only.is_active_at_hour(0.0));
+
+        let world = night_only.transform([10.0, 20.0, 5.0], [0.0, 0.0, 0.0, 1.0], [1.0, 1.0, 1.0]);
+        assert!((world.position[0] - 10.0).abs() < 1e-4);
+        assert!((world.position[1] - 20.0).abs() < 1e-4);
+        assert!((world.position[2] - 4.0).abs() < 1e-4);
     }
 }

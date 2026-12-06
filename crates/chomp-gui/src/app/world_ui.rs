@@ -2950,6 +2950,7 @@ pub(super) struct ActiveInterior {
     pub(super) active_sets: HashSet<u32>,
     pub(super) rooms: Vec<chomp_vfs::world_map::MloRoomInfo>,
     pub(super) portals: Vec<chomp_vfs::world_map::MloPortalInfo>,
+    pub(super) lights: Vec<chomp_vfs::world_map::LightEmitter>,
     pub(super) current_room: Option<usize>,
     pub(super) region: Option<Arc<Region>>,
     pub(super) dirty: bool,
@@ -2961,6 +2962,7 @@ impl ActiveInterior {
             active_sets,
             rooms: Vec::new(),
             portals: Vec::new(),
+            lights: Vec::new(),
             current_room: None,
             region: None,
             dirty: true,
@@ -2980,17 +2982,71 @@ pub(super) fn interior_local_eye(entry: &CatalogInterior, eye: Vec3) -> [f32; 3]
     (rot.inverse() * (eye - pos) * inv_scale).to_array()
 }
 
-pub(super) fn interior_local_lights(tiled: &TiledWorld, eye: Vec3) -> ([[f32; 4]; 4], [[f32; 4]; 4]) {
-    let mut lights = [[0.; 4]; 4];
-    let mut colors = [[0.; 4]; 4];
+pub(super) fn pack_local_lights(
+    emitters: &[chomp_vfs::world_map::LightEmitter],
+    eye: Vec3,
+    hour: f32,
+) -> (
+    [[f32; 4]; chomp_render::MAX_LOCAL_LIGHTS],
+    [[f32; 4]; chomp_render::MAX_LOCAL_LIGHTS],
+    [[f32; 4]; chomp_render::MAX_LOCAL_LIGHTS],
+) {
+    let mut lights = [[0.; 4]; chomp_render::MAX_LOCAL_LIGHTS];
+    let mut colors = [[0.; 4]; chomp_render::MAX_LOCAL_LIGHTS];
+    let mut dirs = [[0., 0., -1., -2.]; chomp_render::MAX_LOCAL_LIGHTS];
+    let mut cands: Vec<(f32, &chomp_vfs::world_map::LightEmitter)> = emitters
+        .iter()
+        .filter(|em| em.is_active_at_hour(hour))
+        .filter_map(|em| {
+            let p = Vec3::from_array(em.position);
+            let d2 = p.distance_squared(eye);
+            let max_d = em.falloff + 30.0;
+            if d2 > max_d * max_d {
+                return None;
+            }
+            let r2 = (em.falloff * em.falloff).max(1.0);
+            Some((d2 / r2, em))
+        })
+        .collect();
+    cands.sort_by(|a, b| a.0.total_cmp(&b.0));
+    for (slot, (_, em)) in cands.into_iter().take(chomp_render::MAX_LOCAL_LIGHTS).enumerate() {
+        lights[slot] = [em.position[0], em.position[1], em.position[2], em.falloff];
+        let scaled = (em.intensity * 0.14).clamp(0.15, 16.0);
+        colors[slot] = [em.color[0], em.color[1], em.color[2], scaled];
+        if em.light_type == 2 {
+            let d = Vec3::from_array(em.direction);
+            if d.length_squared() > 0.1 {
+                let dn = d.normalize();
+                dirs[slot] = [dn.x, dn.y, dn.z, em.cone_outer_deg.to_radians().cos()];
+            }
+        }
+    }
+    (lights, colors, dirs)
+}
+
+pub(super) fn interior_local_lights(
+    tiled: &TiledWorld,
+    eye: Vec3,
+    hour: f32,
+) -> (
+    [[f32; 4]; chomp_render::MAX_LOCAL_LIGHTS],
+    [[f32; 4]; chomp_render::MAX_LOCAL_LIGHTS],
+    [[f32; 4]; chomp_render::MAX_LOCAL_LIGHTS],
+) {
+    let mut lights = [[0.; 4]; chomp_render::MAX_LOCAL_LIGHTS];
+    let mut colors = [[0.; 4]; chomp_render::MAX_LOCAL_LIGHTS];
+    let dirs = [[0., 0., -1., -2.]; chomp_render::MAX_LOCAL_LIGHTS];
     let Some(idx) = tiled.nearby_interior else {
-        return (lights, colors);
+        return (lights, colors, dirs);
     };
     let Some(active) = tiled.interiors.get(&idx) else {
-        return (lights, colors);
+        return (lights, colors, dirs);
     };
+    if !active.lights.is_empty() {
+        return pack_local_lights(&active.lights, eye, hour);
+    }
     if active.rooms.is_empty() {
-        return (lights, colors);
+        return (lights, colors, dirs);
     }
     let entry = &tiled.catalog.interiors[idx];
     let pos = Vec3::from_array(entry.instance.position);
@@ -3021,9 +3077,9 @@ pub(super) fn interior_local_lights(tiled: &TiledWorld, eye: Vec3) -> ([[f32; 4]
     candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
     for (slot, (_, light)) in candidates.into_iter().take(4).enumerate() {
         lights[slot] = light;
-        colors[slot] = [1.0, 0.90, 0.74, 1.45];
+        colors[slot] = [1.0, 0.78, 0.50, 2.80];
     }
-    (lights, colors)
+    (lights, colors, dirs)
 }
 
 /// Builds a 5x5 occupancy bitmask of currently resident world tiles centered on the camera's
@@ -3053,6 +3109,7 @@ pub(super) struct InteriorLoadResult {
     pub(super) upload: WorldUpload,
     pub(super) rooms: Vec<chomp_vfs::world_map::MloRoomInfo>,
     pub(super) portals: Vec<chomp_vfs::world_map::MloPortalInfo>,
+    pub(super) lights: Vec<chomp_vfs::world_map::LightEmitter>,
     pub(super) current_room: Option<usize>,
 }
 
@@ -3115,6 +3172,14 @@ pub(super) fn read_interior(
         &entry.instance,
         active_sets,
         room_filter.as_ref().map(|(v, c)| (v, c)),
+    );
+    let lights = chomp_vfs::world_map::interior_lights_filtered(
+        &typ_data,
+        typ_asset.size as usize,
+        &entry.instance,
+        active_sets,
+        room_filter.as_ref().map(|(v, c)| (v, c)),
+        &catalog.archetype_lights,
     );
     if poses.is_empty() {
         return Err("Interior has no placements.".into());
@@ -3511,6 +3576,7 @@ pub(super) fn read_interior(
         upload,
         rooms,
         portals,
+        lights,
         current_room,
     })
 }
@@ -4432,10 +4498,14 @@ impl Chomp {
                 self.map_resolution,
             )
         };
-        let (local_lights, local_light_colors) =
+        let (local_lights, local_light_colors, local_light_dirs) =
             match (w.tiled.as_ref(), w.view.fly_eye.map(Vec3::from)) {
-                (Some(tiled), Some(eye)) => interior_local_lights(tiled, eye),
-                _ => ([[0.; 4]; 4], [[0.; 4]; 4]),
+                (Some(tiled), Some(eye)) => interior_local_lights(tiled, eye, self.map_hour),
+                _ => (
+                    [[0.; 4]; chomp_render::MAX_LOCAL_LIGHTS],
+                    [[0.; 4]; chomp_render::MAX_LOCAL_LIGHTS],
+                    [[0., 0., -1., -2.]; chomp_render::MAX_LOCAL_LIGHTS],
+                ),
             };
         let horizon_tile_mask =
             horizon_tile_mask(w.tiled.as_ref(), w.view.fly_eye.map(Vec3::from));
@@ -4498,6 +4568,7 @@ impl Chomp {
             far_horizon: w.tiled.as_ref().is_some_and(|t| t.horizon_ready),
             local_lights,
             local_light_colors,
+            local_light_dirs,
             horizon_tile_mask,
             lighting: game_weather.map(|g| g.lighting(self.map_hour)),
             water_optics: w.tiled.as_ref()
@@ -5025,6 +5096,7 @@ impl Chomp {
                         if let Some(active) = tiled.interiors.get_mut(&idx) {
                             active.rooms = loaded.rooms;
                             active.portals = loaded.portals;
+                            active.lights = loaded.lights;
                             active.current_room = loaded.current_room;
                             let viewer = w.viewer.as_ref().unwrap();
                             viewer.world_tile(w.shown, interior_tile_id(idx), Some(loaded.upload));
@@ -7974,7 +8046,7 @@ fn map_frame_benchmark() {
         }
     }
     let yaw = (270.0f32 - heading).to_radians();
-    let view = View {
+    let mut view = View {
         width: 1920,
         height: 1080,
         yaw,
@@ -8032,6 +8104,64 @@ fn map_frame_benchmark() {
     if let Ok(upload) = horizon {
         viewer.world_tile(scene, HORIZON_TILE_ID, Some(upload));
         wait_upload(HORIZON_TILE_ID);
+    }
+    if std::env::var_os("CHOMP_BENCH_INTERIOR").is_some() {
+        if let Some((idx, entry)) = catalog
+            .interiors
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.center.distance(eye) <= INTERIOR_LOAD_DISTANCE)
+            .min_by(|(_, a), (_, b)| a.center.distance_squared(eye).total_cmp(&b.center.distance_squared(eye)))
+        {
+            let active_sets: HashSet<u32> = entry.instance.default_entity_sets.iter().copied().collect();
+            if let Ok(res) = read_interior(&lib, &catalog, entry, &active_sets, eye, settings::fidelity("map_fidelity")) {
+                let id = interior_tile_id(idx);
+                viewer.world_tile(scene, id, Some(res.upload));
+                wait_upload(id);
+                let active_count = res.lights.iter().filter(|l| l.is_active_at_hour(hour)).count();
+                eprintln!(
+                    "[bench] interior idx={idx}: {} native lights ({active_count} active at {hour:.1}h), {} arch templates",
+                    res.lights.len(),
+                    catalog.archetype_lights.len(),
+                );
+                let (lights, colors, dirs) = if !res.lights.is_empty() {
+                    pack_local_lights(&res.lights, eye, hour)
+                } else {
+                    let mut lights = [[0.0f32; 4]; chomp_render::MAX_LOCAL_LIGHTS];
+                    let mut colors = [[0.0f32; 4]; chomp_render::MAX_LOCAL_LIGHTS];
+                    let dirs = [[0.0f32, 0.0, -1.0, -2.0]; chomp_render::MAX_LOCAL_LIGHTS];
+                    let pos = Vec3::from_array(entry.instance.position);
+                    let rot = Quat::from_array(entry.instance.rotation).normalize();
+                    let scale = Vec3::from_array(entry.instance.scale);
+                    let skip_limbo = res.rooms.len() > 1;
+                    let mut cands: Vec<(f32, [f32; 4])> = res
+                        .rooms
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, _)| !(skip_limbo && *i == 0))
+                        .filter_map(|(_, r)| {
+                            let lo = Vec3::from_array(r.bb_min);
+                            let hi = Vec3::from_array(r.bb_max);
+                            if !lo.is_finite() || !hi.is_finite() || lo.cmpge(hi).any() { return None; }
+                            let local = Vec3::new((lo.x + hi.x) * 0.5, (lo.y + hi.y) * 0.5, (hi.z - 0.5).max(lo.z + (hi.z - lo.z) * 0.75));
+                            let world = pos + rot * (local * scale);
+                            let radius = (((hi - lo) * scale).length() * 0.75).clamp(6.0, 22.0);
+                            Some((world.distance_squared(eye), [world.x, world.y, world.z, radius]))
+                        })
+                        .collect();
+                    cands.sort_by(|a, b| a.0.total_cmp(&b.0));
+                    for (slot, (_, l)) in cands.into_iter().take(4).enumerate() {
+                        lights[slot] = l;
+                        colors[slot] = [1.0, 0.78, 0.50, 2.80];
+                    }
+                    (lights, colors, dirs)
+                };
+                view.local_lights = lights;
+                view.local_light_colors = colors;
+                view.local_light_dirs = dirs;
+                viewer.view(view);
+            }
+        }
     }
 
     let frame = |revision: f32| {
