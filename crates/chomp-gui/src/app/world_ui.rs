@@ -168,6 +168,7 @@ pub(super) struct Region {
     pub(super) ground_count: usize,
     pub(super) distinct: usize,
     pub(super) terrain: bool,
+    pub(super) lights: Vec<chomp_vfs::world_map::LightEmitter>,
 }
 
 pub(super) struct RegionTextures {
@@ -320,12 +321,21 @@ impl WorldMaterials<'_> {
         loaded
     }
 
-    /// The material's detail settings, with its mask when maps are loaded.
+    /// The material's detail and emissive settings, with their maps when loaded.
     fn load_detail(&mut self, descriptor: &chomp_vfs::mesh::Material) -> Option<chomp_render::MaterialDetail> {
-        let d = descriptor.detail()?;
-        let mask = descriptor.detail_mask().and_then(|hash| self.load_linear_map(hash));
-        let dirt = descriptor.dirt().and_then(|dirt| Some((dirt, self.load_linear_map(dirt.texture)?)));
-        Some(super::game_data::material_detail(&d, mask, dirt))
+        let emissive = descriptor
+            .emissive()
+            .and_then(|em| Some((em, self.load_linear_map(em.texture)?)));
+        if let Some(d) = descriptor.detail() {
+            let mask = descriptor.detail_mask().and_then(|hash| self.load_linear_map(hash));
+            let dirt = descriptor.dirt().and_then(|dirt| Some((dirt, self.load_linear_map(dirt.texture)?)));
+            Some(super::game_data::material_detail(&d, mask, dirt, emissive))
+        } else {
+            emissive.map(|(em, tex)| chomp_render::MaterialDetail {
+                emissive: Some(super::game_data::material_emissive(&em, tex)),
+                ..Default::default()
+            })
+        }
     }
 
     fn load_terrain_normals(
@@ -941,7 +951,14 @@ impl LodLinks {
             let position = Vec3::from(p.position);
             if lod_level_entity(p) && p.child_lod_dist > 0. {
                 self.parents.entry(lod_cell(position)).or_default().push((p.entity_index, position, p.child_lod_dist));
-            } else if p.lod == 0 && p.parent_index >= 0 && p.kind == chomp_vfs::world_map::PlacementKind::Entity {
+            } else if p.lod == 0
+                && p.parent_index >= 0
+                && matches!(
+                    p.kind,
+                    chomp_vfs::world_map::PlacementKind::Entity
+                        | chomp_vfs::world_map::PlacementKind::Interior
+                )
+            {
                 self.children.push((p.parent_index as u32, position));
             }
         }
@@ -1196,9 +1213,9 @@ fn read_world_area(
         (usize::MAX, usize::MAX, usize::MAX)
     } else if far {
         if complete {
-            (260_000, 900_000, 12_000)
+            (600_000, 2_100_000, 16_000)
         } else {
-            (160_000, 560_000, 6_000)
+            (380_000, 1_300_000, 8_000)
         }
     } else if tile.is_some() {
         (TILE_VERTICES, TILE_INDICES, TILE_INSTANCES)
@@ -1425,6 +1442,24 @@ fn read_world_area(
     }
     // MLO interior instances are streamed on demand via WorldCatalog::interiors.
     poses.retain(|(_, _, p)| p.kind != chomp_vfs::world_map::PlacementKind::Interior);
+    let tile_lights: Vec<chomp_vfs::world_map::LightEmitter> = if !far
+        && let Some((catalog, _)) = stream
+    {
+        poses
+            .iter()
+            .filter(|(_, _, p)| p.kind == chomp_vfs::world_map::PlacementKind::Entity)
+            .flat_map(|(_, _, p)| {
+                catalog
+                    .archetype_lights
+                    .get(&p.name)
+                    .into_iter()
+                    .flatten()
+                    .map(move |em| em.transform(p.position, p.rotation, p.scale))
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     progress.store(23, Ordering::Relaxed);
     poses.sort_by(|(a, _, _), (b, _, _)| a.total_cmp(b));
     let total = poses.len();
@@ -1912,10 +1947,10 @@ fn read_world_area(
     predecoded.extend(decoded_models.into_iter().filter_map(|(id, lods)| {
         Some((id, pick(&lib.assets[id.entry as usize], &lods)?))
     }));
-    // Near tiles admit what covers a real part of the view right after the
-    // ground, largest first, so a building is not crowded out by the props
-    // around it whatever its name says. The rest keep their order.
-    if let Some(eye) = eye.filter(|_| !far && !complete && !legacy_order) {
+    // Tiles admit what covers a real part of the view right after the ground,
+    // largest first, so a building (in Near or Far tiles) is not crowded out
+    // by the props around it whatever its name says. The rest keep their order.
+    if let Some(eye) = eye.filter(|_| !complete && !legacy_order) {
         let eye = eye - center;
         let prominence = |id: &ModelRef, copies: &[MapCopy]| {
             let asset = &lib.assets[id.entry as usize];
@@ -2085,6 +2120,11 @@ fn read_world_area(
                 {
                     tex_jobs.insert((alias_of(dirt.texture), materials.pbr_side, WorldTextureKind::Color));
                 }
+                if materials.pbr_side > 0
+                    && let Some(em) = descriptor.emissive()
+                {
+                    tex_jobs.insert((alias_of(em.texture), materials.pbr_side, WorldTextureKind::Color));
+                }
             }
         }
         let db = &materials.database;
@@ -2178,6 +2218,25 @@ fn read_world_area(
         );
         let local_center = (min + max) * 0.5;
         let half_size = (max - min) * 0.5;
+        // Instanced prop/grass batches include distance-only LOD/SLOD proxies
+        // and octahedral imposters (64 verts, 32 tris in a 0.1 x 1 x 1 unit card)
+        // placed at the exact same coordinates as the HD props. Skip them when
+        // they have no dedicated imposter vertex shader or when HD props are loaded.
+        let batched_only = copies.iter().all(|c| c.lod == 5);
+        if batched_only && !part.materials.is_empty() {
+            let all_batch_lod = part.materials.iter().all(|m| m.is_batch_lod_or_imposter());
+            let ext = max - min;
+            let min_axis = ext.x.min(ext.y).min(ext.z);
+            let max_axis = ext.x.max(ext.y).max(ext.z);
+            let is_octahedral_imposter = part.positions.len() == 64
+                && part.indices.len() == 96
+                && min_axis <= 0.15
+                && max_axis <= 1.05;
+            if all_batch_lod || is_octahedral_imposter {
+                lod_copies += copies.len();
+                continue;
+            }
+        }
         #[cfg(test)]
         if tracing_materials && grass_accepted > 100 && tile.is_some_and(|(key, _)| key == TileKey::at(Vec2::new(-6466., 3304.))) {
             let sizes = copies.iter().filter(|copy| copy.grass).map(|copy| (max.z - min.z) * copy.transform.scale[2]);
@@ -2320,6 +2379,13 @@ fn read_world_area(
                         WorldSurface::Overlay
                     }
                 } else if bucket & 8 != 0 {
+                    if mesh
+                        .textures
+                        .get(material as usize)
+                        .is_none_or(Option::is_none)
+                    {
+                        return None;
+                    }
                     WorldSurface::Cutout
                 } else if descriptor.is_some_and(|m| m.is_translucent()) {
                     WorldSurface::Translucent
@@ -2628,6 +2694,7 @@ fn read_world_area(
             terrain,
             ground_count,
             distinct,
+            lights: tile_lights,
         },
         upload,
     ))
@@ -2917,6 +2984,7 @@ pub(super) struct ActiveInterior {
     pub(super) active_sets: HashSet<u32>,
     pub(super) rooms: Vec<chomp_vfs::world_map::MloRoomInfo>,
     pub(super) portals: Vec<chomp_vfs::world_map::MloPortalInfo>,
+    pub(super) lights: Vec<chomp_vfs::world_map::LightEmitter>,
     pub(super) current_room: Option<usize>,
     pub(super) region: Option<Arc<Region>>,
     pub(super) dirty: bool,
@@ -2928,6 +2996,7 @@ impl ActiveInterior {
             active_sets,
             rooms: Vec::new(),
             portals: Vec::new(),
+            lights: Vec::new(),
             current_room: None,
             region: None,
             dirty: true,
@@ -2947,17 +3016,109 @@ pub(super) fn interior_local_eye(entry: &CatalogInterior, eye: Vec3) -> [f32; 3]
     (rot.inverse() * (eye - pos) * inv_scale).to_array()
 }
 
-pub(super) fn interior_local_lights(tiled: &TiledWorld, eye: Vec3) -> ([[f32; 4]; 4], [[f32; 4]; 4]) {
-    let mut lights = [[0.; 4]; 4];
-    let mut colors = [[0.; 4]; 4];
+pub(super) fn pack_local_lights(
+    emitters: &[chomp_vfs::world_map::LightEmitter],
+    eye: Vec3,
+    forward: Vec3,
+    hour: f32,
+    in_interior: bool,
+) -> (
+    [[f32; 4]; chomp_render::MAX_LOCAL_LIGHTS],
+    [[f32; 4]; chomp_render::MAX_LOCAL_LIGHTS],
+    [[f32; 4]; chomp_render::MAX_LOCAL_LIGHTS],
+) {
+    let mut lights = [[0.; 4]; chomp_render::MAX_LOCAL_LIGHTS];
+    let mut colors = [[0.; 4]; chomp_render::MAX_LOCAL_LIGHTS];
+    let mut dirs = [[0., 0., -1., -2.]; chomp_render::MAX_LOCAL_LIGHTS];
+    let bright_exterior_day = !in_interior && (8.0..=17.5).contains(&hour);
+    let max_slots = if bright_exterior_day {
+        6
+    } else {
+        chomp_render::MAX_LOCAL_LIGHTS
+    };
+    let reach_pad = if bright_exterior_day { 10.0 } else { 30.0 };
+    let has_fwd = forward.length_squared() > 0.25;
+    let fwd = if has_fwd { forward.normalize() } else { Vec3::Y };
+    let mut cands: Vec<(f32, &chomp_vfs::world_map::LightEmitter)> = emitters
+        .iter()
+        .filter(|em| em.is_active_at_hour(hour))
+        .filter_map(|em| {
+            let delta = Vec3::from_array(em.position) - eye;
+            let d2 = delta.length_squared();
+            let max_d = em.falloff + reach_pad;
+            if d2 > max_d * max_d {
+                return None;
+            }
+            // Frustum sphere culling: drop lights wholly behind or outside the view cone.
+            if has_fwd {
+                let proj = delta.dot(fwd);
+                if proj < -em.falloff {
+                    return None;
+                }
+                if proj > 0.0 {
+                    let cone_r = em.falloff * 1.25 + proj * 1.15;
+                    let perp2 = (d2 - proj * proj).max(0.0);
+                    if perp2 > cone_r * cone_r {
+                        return None;
+                    }
+                }
+            }
+            let r2 = (em.falloff * em.falloff).max(1.0);
+            Some((d2 / r2, em))
+        })
+        .collect();
+    cands.sort_by(|a, b| a.0.total_cmp(&b.0));
+    for (slot, (_, em)) in cands.into_iter().take(max_slots).enumerate() {
+        lights[slot] = [em.position[0], em.position[1], em.position[2], em.falloff];
+        let scaled = (em.intensity * 0.14).clamp(0.15, 16.0);
+        colors[slot] = [em.color[0], em.color[1], em.color[2], scaled];
+        if em.light_type == 2 {
+            let d = Vec3::from_array(em.direction);
+            if d.length_squared() > 0.1 {
+                let dn = d.normalize();
+                dirs[slot] = [dn.x, dn.y, dn.z, em.cone_outer_deg.to_radians().cos()];
+            }
+        }
+    }
+    (lights, colors, dirs)
+}
+
+pub(super) fn interior_local_lights(
+    tiled: &TiledWorld,
+    eye: Vec3,
+    forward: Vec3,
+    hour: f32,
+) -> (
+    [[f32; 4]; chomp_render::MAX_LOCAL_LIGHTS],
+    [[f32; 4]; chomp_render::MAX_LOCAL_LIGHTS],
+    [[f32; 4]; chomp_render::MAX_LOCAL_LIGHTS],
+) {
+    let mut lights = [[0.; 4]; chomp_render::MAX_LOCAL_LIGHTS];
+    let mut colors = [[0.; 4]; chomp_render::MAX_LOCAL_LIGHTS];
+    let dirs = [[0., 0., -1., -2.]; chomp_render::MAX_LOCAL_LIGHTS];
+    let mut combined: Vec<chomp_vfs::world_map::LightEmitter> = Vec::new();
+    let in_interior = tiled.nearby_interior.is_some();
+    if let Some(idx) = tiled.nearby_interior
+        && let Some(active) = tiled.interiors.get(&idx)
+    {
+        combined.extend_from_slice(&active.lights);
+    }
+    for (detail, region) in tiled.regions.values() {
+        if *detail == TileDetail::Near && !region.lights.is_empty() {
+            combined.extend_from_slice(&region.lights);
+        }
+    }
+    if !combined.is_empty() {
+        return pack_local_lights(&combined, eye, forward, hour, in_interior);
+    }
     let Some(idx) = tiled.nearby_interior else {
-        return (lights, colors);
+        return (lights, colors, dirs);
     };
     let Some(active) = tiled.interiors.get(&idx) else {
-        return (lights, colors);
+        return (lights, colors, dirs);
     };
     if active.rooms.is_empty() {
-        return (lights, colors);
+        return (lights, colors, dirs);
     }
     let entry = &tiled.catalog.interiors[idx];
     let pos = Vec3::from_array(entry.instance.position);
@@ -2988,9 +3149,9 @@ pub(super) fn interior_local_lights(tiled: &TiledWorld, eye: Vec3) -> ([[f32; 4]
     candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
     for (slot, (_, light)) in candidates.into_iter().take(4).enumerate() {
         lights[slot] = light;
-        colors[slot] = [1.0, 0.90, 0.74, 1.45];
+        colors[slot] = [1.0, 0.78, 0.50, 2.80];
     }
-    (lights, colors)
+    (lights, colors, dirs)
 }
 
 /// Builds a 5x5 occupancy bitmask of currently resident world tiles centered on the camera's
@@ -3020,6 +3181,7 @@ pub(super) struct InteriorLoadResult {
     pub(super) upload: WorldUpload,
     pub(super) rooms: Vec<chomp_vfs::world_map::MloRoomInfo>,
     pub(super) portals: Vec<chomp_vfs::world_map::MloPortalInfo>,
+    pub(super) lights: Vec<chomp_vfs::world_map::LightEmitter>,
     pub(super) current_room: Option<usize>,
 }
 
@@ -3082,6 +3244,14 @@ pub(super) fn read_interior(
         &entry.instance,
         active_sets,
         room_filter.as_ref().map(|(v, c)| (v, c)),
+    );
+    let lights = chomp_vfs::world_map::interior_lights_filtered(
+        &typ_data,
+        typ_asset.size as usize,
+        &entry.instance,
+        active_sets,
+        room_filter.as_ref().map(|(v, c)| (v, c)),
+        &catalog.archetype_lights,
     );
     if poses.is_empty() {
         return Err("Interior has no placements.".into());
@@ -3327,6 +3497,13 @@ pub(super) fn read_interior(
                     }
                     WorldSurface::Overlay
                 } else if bucket & 8 != 0 {
+                    if mesh
+                        .textures
+                        .get(material as usize)
+                        .is_none_or(Option::is_none)
+                    {
+                        return None;
+                    }
                     WorldSurface::Cutout
                 } else if descriptor.is_some_and(|m| m.is_translucent()) {
                     WorldSurface::Translucent
@@ -3465,12 +3642,14 @@ pub(super) fn read_interior(
         ground_count: 0,
         distinct,
         terrain: false,
+        lights: Vec::new(),
     };
     Ok(InteriorLoadResult {
         region,
         upload,
         rooms,
         portals,
+        lights,
         current_room,
     })
 }
@@ -4392,10 +4571,19 @@ impl Chomp {
                 self.map_resolution,
             )
         };
-        let (local_lights, local_light_colors) =
+        let cam_fwd = Vec3::new(
+            -w.view.yaw.cos() * w.view.pitch.cos(),
+            -w.view.yaw.sin() * w.view.pitch.cos(),
+            -w.view.pitch.sin(),
+        );
+        let (local_lights, local_light_colors, local_light_dirs) =
             match (w.tiled.as_ref(), w.view.fly_eye.map(Vec3::from)) {
-                (Some(tiled), Some(eye)) => interior_local_lights(tiled, eye),
-                _ => ([[0.; 4]; 4], [[0.; 4]; 4]),
+                (Some(tiled), Some(eye)) => interior_local_lights(tiled, eye, cam_fwd, self.map_hour),
+                _ => (
+                    [[0.; 4]; chomp_render::MAX_LOCAL_LIGHTS],
+                    [[0.; 4]; chomp_render::MAX_LOCAL_LIGHTS],
+                    [[0., 0., -1., -2.]; chomp_render::MAX_LOCAL_LIGHTS],
+                ),
             };
         let horizon_tile_mask =
             horizon_tile_mask(w.tiled.as_ref(), w.view.fly_eye.map(Vec3::from));
@@ -4458,6 +4646,7 @@ impl Chomp {
             far_horizon: w.tiled.as_ref().is_some_and(|t| t.horizon_ready),
             local_lights,
             local_light_colors,
+            local_light_dirs,
             horizon_tile_mask,
             lighting: game_weather.map(|g| g.lighting(self.map_hour)),
             water_optics: w.tiled.as_ref()
@@ -4985,6 +5174,7 @@ impl Chomp {
                         if let Some(active) = tiled.interiors.get_mut(&idx) {
                             active.rooms = loaded.rooms;
                             active.portals = loaded.portals;
+                            active.lights = loaded.lights;
                             active.current_room = loaded.current_room;
                             let viewer = w.viewer.as_ref().unwrap();
                             viewer.world_tile(w.shown, interior_tile_id(idx), Some(loaded.upload));
@@ -7934,7 +8124,7 @@ fn map_frame_benchmark() {
         }
     }
     let yaw = (270.0f32 - heading).to_radians();
-    let view = View {
+    let mut view = View {
         width: 1920,
         height: 1080,
         yaw,
@@ -7969,8 +8159,10 @@ fn map_frame_benchmark() {
         }
     };
     let mut loaded = 0;
+    let mut near_lights = Vec::new();
     for key in &near {
-        if let Ok((_, upload)) = read_tile(&lib, &catalog, *key, eye, &AtomicU8::new(0)) {
+        if let Ok((region, upload)) = read_tile(&lib, &catalog, *key, eye, &AtomicU8::new(0)) {
+            near_lights.extend_from_slice(&region.lights);
             viewer.world_tile(scene, key.id(), Some(upload));
             wait_upload(key.id());
             loaded += 1;
@@ -7992,6 +8184,77 @@ fn map_frame_benchmark() {
     if let Ok(upload) = horizon {
         viewer.world_tile(scene, HORIZON_TILE_ID, Some(upload));
         wait_upload(HORIZON_TILE_ID);
+    }
+    if std::env::var_os("CHOMP_BENCH_INTERIOR").is_some() {
+        if let Some((idx, entry)) = catalog
+            .interiors
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.center.distance(eye) <= INTERIOR_LOAD_DISTANCE)
+            .min_by(|(_, a), (_, b)| a.center.distance_squared(eye).total_cmp(&b.center.distance_squared(eye)))
+        {
+            let active_sets: HashSet<u32> = entry.instance.default_entity_sets.iter().copied().collect();
+            if let Ok(res) = read_interior(&lib, &catalog, entry, &active_sets, eye, settings::fidelity("map_fidelity")) {
+                let id = interior_tile_id(idx);
+                viewer.world_tile(scene, id, Some(res.upload));
+                wait_upload(id);
+                let mut all_lights = near_lights.clone();
+                all_lights.extend_from_slice(&res.lights);
+                let active_count = all_lights.iter().filter(|l| l.is_active_at_hour(hour)).count();
+                eprintln!(
+                    "[bench] interior idx={idx}: {} interior + {} exterior lights ({active_count} active at {hour:.1}h), {} arch templates",
+                    res.lights.len(),
+                    near_lights.len(),
+                    catalog.archetype_lights.len(),
+                );
+                let bench_fwd = Vec3::new(-yaw.cos() * pitch.cos(), -yaw.sin() * pitch.cos(), -pitch.sin());
+                let (lights, colors, dirs) = if !all_lights.is_empty() {
+                    pack_local_lights(&all_lights, eye, bench_fwd, hour, true)
+                } else {
+                    let mut lights = [[0.0f32; 4]; chomp_render::MAX_LOCAL_LIGHTS];
+                    let mut colors = [[0.0f32; 4]; chomp_render::MAX_LOCAL_LIGHTS];
+                    let dirs = [[0.0f32, 0.0, -1.0, -2.0]; chomp_render::MAX_LOCAL_LIGHTS];
+                    let pos = Vec3::from_array(entry.instance.position);
+                    let rot = Quat::from_array(entry.instance.rotation).normalize();
+                    let scale = Vec3::from_array(entry.instance.scale);
+                    let skip_limbo = res.rooms.len() > 1;
+                    let mut cands: Vec<(f32, [f32; 4])> = res
+                        .rooms
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, _)| !(skip_limbo && *i == 0))
+                        .filter_map(|(_, r)| {
+                            let lo = Vec3::from_array(r.bb_min);
+                            let hi = Vec3::from_array(r.bb_max);
+                            if !lo.is_finite() || !hi.is_finite() || lo.cmpge(hi).any() { return None; }
+                            let local = Vec3::new((lo.x + hi.x) * 0.5, (lo.y + hi.y) * 0.5, (hi.z - 0.5).max(lo.z + (hi.z - lo.z) * 0.75));
+                            let world = pos + rot * (local * scale);
+                            let radius = (((hi - lo) * scale).length() * 0.75).clamp(6.0, 22.0);
+                            Some((world.distance_squared(eye), [world.x, world.y, world.z, radius]))
+                        })
+                        .collect();
+                    cands.sort_by(|a, b| a.0.total_cmp(&b.0));
+                    for (slot, (_, l)) in cands.into_iter().take(4).enumerate() {
+                        lights[slot] = l;
+                        colors[slot] = [1.0, 0.78, 0.50, 2.80];
+                    }
+                    (lights, colors, dirs)
+                };
+                view.local_lights = lights;
+                view.local_light_colors = colors;
+                view.local_light_dirs = dirs;
+                viewer.view(view);
+            }
+        }
+    } else if !near_lights.is_empty() {
+        let bench_fwd = Vec3::new(-yaw.cos() * pitch.cos(), -yaw.sin() * pitch.cos(), -pitch.sin());
+        let active_count = near_lights.iter().filter(|l| l.is_active_at_hour(hour)).count();
+        eprintln!("[bench] exterior: {} native lights ({active_count} active at {hour:.1}h)", near_lights.len());
+        let (lights, colors, dirs) = pack_local_lights(&near_lights, eye, bench_fwd, hour, false);
+        view.local_lights = lights;
+        view.local_light_colors = colors;
+        view.local_light_dirs = dirs;
+        viewer.view(view);
     }
 
     let frame = |revision: f32| {
@@ -8141,6 +8404,7 @@ fn watkins_material_samples(
                 WorldSurface::Overlay => "overlay",
                 WorldSurface::GroundDecal => "ground decal",
                 WorldSurface::Translucent => "translucent",
+                WorldSurface::ModelTranslucent => "model translucent",
                 WorldSurface::Coverage => "coverage",
             };
             let mut slots = Vec::new();
