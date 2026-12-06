@@ -941,7 +941,14 @@ impl LodLinks {
             let position = Vec3::from(p.position);
             if lod_level_entity(p) && p.child_lod_dist > 0. {
                 self.parents.entry(lod_cell(position)).or_default().push((p.entity_index, position, p.child_lod_dist));
-            } else if p.lod == 0 && p.parent_index >= 0 && p.kind == chomp_vfs::world_map::PlacementKind::Entity {
+            } else if p.lod == 0
+                && p.parent_index >= 0
+                && matches!(
+                    p.kind,
+                    chomp_vfs::world_map::PlacementKind::Entity
+                        | chomp_vfs::world_map::PlacementKind::Interior
+                )
+            {
                 self.children.push((p.parent_index as u32, position));
             }
         }
@@ -1196,9 +1203,9 @@ fn read_world_area(
         (usize::MAX, usize::MAX, usize::MAX)
     } else if far {
         if complete {
-            (260_000, 900_000, 12_000)
+            (600_000, 2_100_000, 16_000)
         } else {
-            (160_000, 560_000, 6_000)
+            (380_000, 1_300_000, 8_000)
         }
     } else if tile.is_some() {
         (TILE_VERTICES, TILE_INDICES, TILE_INSTANCES)
@@ -1912,10 +1919,10 @@ fn read_world_area(
     predecoded.extend(decoded_models.into_iter().filter_map(|(id, lods)| {
         Some((id, pick(&lib.assets[id.entry as usize], &lods)?))
     }));
-    // Near tiles admit what covers a real part of the view right after the
-    // ground, largest first, so a building is not crowded out by the props
-    // around it whatever its name says. The rest keep their order.
-    if let Some(eye) = eye.filter(|_| !far && !complete && !legacy_order) {
+    // Tiles admit what covers a real part of the view right after the ground,
+    // largest first, so a building (in Near or Far tiles) is not crowded out
+    // by the props around it whatever its name says. The rest keep their order.
+    if let Some(eye) = eye.filter(|_| !complete && !legacy_order) {
         let eye = eye - center;
         let prominence = |id: &ModelRef, copies: &[MapCopy]| {
             let asset = &lib.assets[id.entry as usize];
@@ -2178,6 +2185,25 @@ fn read_world_area(
         );
         let local_center = (min + max) * 0.5;
         let half_size = (max - min) * 0.5;
+        // Instanced prop/grass batches include distance-only LOD/SLOD proxies
+        // and octahedral imposters (64 verts, 32 tris in a 0.1 x 1 x 1 unit card)
+        // placed at the exact same coordinates as the HD props. Skip them when
+        // they have no dedicated imposter vertex shader or when HD props are loaded.
+        let batched_only = copies.iter().all(|c| c.lod == 5);
+        if batched_only && !part.materials.is_empty() {
+            let all_batch_lod = part.materials.iter().all(|m| m.is_batch_lod_or_imposter());
+            let ext = max - min;
+            let min_axis = ext.x.min(ext.y).min(ext.z);
+            let max_axis = ext.x.max(ext.y).max(ext.z);
+            let is_octahedral_imposter = part.positions.len() == 64
+                && part.indices.len() == 96
+                && min_axis <= 0.15
+                && max_axis <= 1.05;
+            if all_batch_lod || is_octahedral_imposter {
+                lod_copies += copies.len();
+                continue;
+            }
+        }
         #[cfg(test)]
         if tracing_materials && grass_accepted > 100 && tile.is_some_and(|(key, _)| key == TileKey::at(Vec2::new(-6466., 3304.))) {
             let sizes = copies.iter().filter(|copy| copy.grass).map(|copy| (max.z - min.z) * copy.transform.scale[2]);
@@ -2320,6 +2346,13 @@ fn read_world_area(
                         WorldSurface::Overlay
                     }
                 } else if bucket & 8 != 0 {
+                    if mesh
+                        .textures
+                        .get(material as usize)
+                        .is_none_or(Option::is_none)
+                    {
+                        return None;
+                    }
                     WorldSurface::Cutout
                 } else if descriptor.is_some_and(|m| m.is_translucent()) {
                     WorldSurface::Translucent
@@ -3327,6 +3360,13 @@ pub(super) fn read_interior(
                     }
                     WorldSurface::Overlay
                 } else if bucket & 8 != 0 {
+                    if mesh
+                        .textures
+                        .get(material as usize)
+                        .is_none_or(Option::is_none)
+                    {
+                        return None;
+                    }
                     WorldSurface::Cutout
                 } else if descriptor.is_some_and(|m| m.is_translucent()) {
                     WorldSurface::Translucent

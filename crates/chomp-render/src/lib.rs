@@ -590,6 +590,10 @@ pub struct Lighting {
     pub filmic: [f32; 7],
     /// How the sea's water lights up and mirrors at this hour.
     pub water: WaterLight,
+    /// Continuous cloud cover from the timecycle (`0.0` clear .. `1.0` overcast).
+    pub cloud_cover: f32,
+    /// Atmospheric height fog from the timecycle: `[density, height, falloff]`.
+    pub fog: [f32; 3],
 }
 
 /// The timecycle's water: how the light it scatters is spread and how much
@@ -1167,6 +1171,8 @@ struct Uniforms {
     /// Lower corner of the isolated box, and 1 in W when there is one.
     isolate_min: [f32; 4],
     isolate_max: [f32; 4],
+    /// Timecycle exponential height fog: `[density, height, falloff, enabled]`.
+    fog_params: [f32; 4],
 }
 
 #[repr(C)]
@@ -1212,6 +1218,7 @@ struct U {
     debug: vec4<f32>,
     isolate_min: vec4<f32>,
     isolate_max: vec4<f32>,
+    fog_params: vec4<f32>,
 };
 @group(0) @binding(0) var<uniform> u: U;
 @group(1) @binding(0) var<uniform> tint: vec4<f32>;
@@ -1531,6 +1538,23 @@ fn distance_haze(world: vec3<f32>) -> f32 {
     let distance = length(world.xy - u.camera_position.xy);
     let weather = clamp(u.env_params.x, 0.0, 2.0);
     let far = max(u.sun_color.w, 378.0);
+    if (u.fog_params.w > 0.5 && u.fog_params.x > 0.0) {
+        // Analytical exponential height fog from the timecycle's `local_atmosphere_fog_*`.
+        let dist3 = length(world - u.camera_position.xyz);
+        let h0 = u.fog_params.y;
+        let falloff = max(u.fog_params.z, 1.0);
+        let a0 = max(u.camera_position.z - h0, 0.0) / falloff;
+        let a1 = max(world.z - h0, 0.0) / falloff;
+        let da = a1 - a0;
+        var avg_scale = exp(-0.5 * (a0 + a1));
+        if (abs(da) > 1e-3) {
+            avg_scale = (exp(-a0) - exp(-a1)) / da;
+        }
+        let tau = u.fog_params.x * avg_scale * dist3;
+        let height_fog = 1.0 - exp(-tau);
+        let far_cap = select(smoothstep(far * 0.72, far, distance) * 0.92, smoothstep(far * 0.65, far, distance), far <= 1000.0);
+        return clamp(max(height_fog, far_cap), 0.0, 0.94) * u.fog_color.w;
+    }
     var base = 0.0;
     if (far > 1000.0) {
         // Gentle exponential aerial perspective for long 10+ km horizons so 1-6 km
@@ -1749,7 +1773,10 @@ fn shaded(i: VOut, front: bool, cutout_cutoff: f32) -> vec4<f32> {
     }
 
     let haze = distance_haze(i.world);
-    return vec4<f32>(mix(c, u.fog_color.rgb, haze), alpha);
+    let view_ray = normalize(select(vec3<f32>(0.0, 0.0, 1.0), i.world - u.camera_position.xyz, cam_dist_sq > 1e-6));
+    let sun_scatter = pow(max(dot(view_ray, normalize(u.light.xyz)), 0.0), 8.0) * 0.14 * (1.0 - clamp(u.env_params.x * 0.4, 0.0, 0.8));
+    let fog_rgb = u.fog_color.rgb + u.sun_color.rgb * sun_scatter * f32(u.eye.w > 0.5);
+    return vec4<f32>(mix(c, fog_rgb, haze), alpha);
 }
 
 @fragment fn fs(i: VOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
@@ -1915,37 +1942,37 @@ fn cloud_fbm3(p_in: vec3<f32>, octaves: i32) -> f32 {
     }
     return acc / max(norm, 1e-4);
 }
-fn cloud_density(world_p: vec3<f32>, h_frac: f32, weather: f32, detail_aa: f32) -> f32 {
-    // Classic cumulus vertical profile: soft flat base, rounded dome top.
-    let height_profile = smoothstep(0.0, 0.24, h_frac) * smoothstep(1.0, 0.26, h_frac);
+fn cloud_ign(p: vec2<f32>) -> f32 {
+    return fract(52.9829189 * fract(dot(p, vec2<f32>(0.06711056, 0.00583715))));
+}
+fn cloud_density(world_p: vec3<f32>, h_frac: f32, cover: f32, detail_aa: f32) -> f32 {
+    // Cumulus vertical profile: flat-ish base, rounded dome top.
+    let height_profile = smoothstep(0.0, 0.20, h_frac) * smoothstep(1.0, 0.22, h_frac);
     if (height_profile <= 0.001) { return 0.0; }
-    let base_p = vec3<f32>(world_p.x * 0.00044, world_p.y * 0.00044, world_p.z * 0.00050);
-    let n0 = cloud_noise3(base_p + vec3<f32>(3.1, -1.7, 0.4));
-    let n1 = cloud_noise3(base_p * 2.08 + vec3<f32>(19.7, -13.1, 7.3));
-    let raw = n0 * 0.68 + n1 * 0.32;
-    let shape = raw * raw * (3.0 - 2.0 * raw);
-    // Clear sky = open blue sky with distinct fair-weather cumulus (~25%),
-    // Cloudy = broken cumulus deck (~55%), Overcast = dense blanket (~85%).
-    let w01 = clamp(weather * 0.5, 0.0, 1.0);
-    let coverage = mix(0.60, 0.32, w01);
-    let softness = mix(0.20, 0.24, w01);
+    let base_p = vec3<f32>(world_p.x * 0.00038, world_p.y * 0.00038, world_p.z * 0.00055);
+    let shape = cloud_fbm3(base_p + vec3<f32>(3.1, -1.7, 0.4), 3);
+    // Respect continuous cloud_cover: clear (0.0) stays cloudless, sunny (~0.2)
+    // shows sparse high fair-weather cumulus, overcast (0.7+) forms a dense deck.
+    let coverage = mix(0.78, 0.30, pow(cover, 0.75));
+    let softness = mix(0.14, 0.24, cover);
     var d = smoothstep(coverage, coverage + softness, shape) * height_profile;
-    if (detail_aa > 0.01 && d > 0.005) {
-        let e1 = cloud_noise3(base_p * 3.2 + vec3<f32>(11.3, 5.9, -4.1));
-        let erode_strength = mix(0.16, 0.22, w01) * detail_aa;
-        let edge_factor = clamp(1.0 - d * 0.72, 0.24, 1.0);
-        d = clamp((d - (1.0 - e1) * erode_strength * edge_factor) * (1.0 + 0.20 * detail_aa), 0.0, 1.0);
+    if (detail_aa > 0.01 && d > 0.004) {
+        let e1 = cloud_noise3(base_p * 3.8 + vec3<f32>(11.3, 5.9, -4.1));
+        let e2 = cloud_noise3(base_p * 7.6 + vec3<f32>(-6.7, 14.2, 3.3));
+        let erode = e1 * 0.65 + e2 * 0.35;
+        let erode_strength = mix(0.24, 0.30, cover) * detail_aa;
+        let edge_factor = clamp(1.0 - d * 0.65, 0.22, 1.0);
+        d = clamp((d - (1.0 - erode) * erode_strength * edge_factor) * (1.0 + 0.28 * detail_aa), 0.0, 1.0);
     }
     return d;
 }
-fn cloud_shadow_sample(world_p: vec3<f32>, h_frac: f32, weather: f32) -> f32 {
-    let height_profile = smoothstep(0.0, 0.24, h_frac) * smoothstep(1.0, 0.26, h_frac);
+fn cloud_shadow_sample(world_p: vec3<f32>, h_frac: f32, cover: f32) -> f32 {
+    let height_profile = smoothstep(0.0, 0.20, h_frac) * smoothstep(1.0, 0.22, h_frac);
     if (height_profile <= 0.001) { return 0.0; }
-    let base_p = vec3<f32>(world_p.x * 0.00044, world_p.y * 0.00044, world_p.z * 0.00050);
-    let raw = cloud_noise3(base_p + vec3<f32>(3.1, -1.7, 0.4));
-    let w01 = clamp(weather * 0.5, 0.0, 1.0);
-    let coverage = mix(0.56, 0.30, w01);
-    return smoothstep(coverage, coverage + 0.24, raw) * height_profile;
+    let base_p = vec3<f32>(world_p.x * 0.00038, world_p.y * 0.00038, world_p.z * 0.00055);
+    let raw = cloud_fbm3(base_p + vec3<f32>(3.1, -1.7, 0.4), 2);
+    let coverage = mix(0.74, 0.28, pow(cover, 0.75));
+    return smoothstep(coverage, coverage + 0.20, raw) * height_profile;
 }
 fn hg_phase(cos_theta: f32, g: f32) -> f32 {
     let g2 = g * g;
@@ -1965,57 +1992,74 @@ fn hg_phase(cos_theta: f32, g: f32) -> f32 {
     let mie = pow(sun_cos, 14.0) * 0.18 + pow(sun_cos, 96.0) * 0.45;
     let disc = smoothstep(0.9994, 0.9998, sun_cos) * 3.5 * (1.0 - smoothstep(1.0, 2.0, weather));
     sky += u.sun_color.rgb * (mie * sun_att + disc) * smoothstep(-0.08, 0.12, ray.z);
-    if (u.sun_params.x > 0.5 && ray.z > 0.025) {
-        // Raymarch a curved 3D volumetric cumulus slab (1.2 km .. 2.7 km altitude).
-        let planet_r = 95000.0;
-        let cloud_lo = 1200.0;
-        let cloud_hi = 2700.0;
-        let cam_alt = max(u.camera_position.z, 0.0);
-        let r0 = planet_r + cam_alt;
-        let b = r0 * ray.z;
-        let r_lo = planet_r + cloud_lo;
-        let r_hi = planet_r + cloud_hi;
-        let t_enter = max(0.0, -b + sqrt(max(b * b + (r_lo * r_lo - r0 * r0), 0.0)));
-        let t_exit_raw = -b + sqrt(max(b * b + (r_hi * r_hi - r0 * r0), 0.0));
-        // Lightweight 20-step deterministic midpoint march with Nyquist detail attenuation:
-        // zero dithering, zero slicing bands, and ~10x fewer noise evaluations per pixel.
-        let t_exit = min(t_exit_raw, min(t_enter + 4400.0, 22000.0));
-        if (t_exit > t_enter + 20.0) {
-            let steps = 20;
-            let dt = (t_exit - t_enter) / f32(steps);
-            let detail_aa = 1.0 - smoothstep(95.0, 210.0, dt);
-            let phase = mix(hg_phase(dot(ray, sun_dir), 0.65), hg_phase(dot(ray, sun_dir), -0.22), 0.30);
-            let phase_boost = 0.75 + clamp(phase * 3.4, 0.0, 2.6);
-            let sigma = mix(0.0052, 0.0066, weather * 0.5);
-            let amb_bot = zenith * 0.25 + horizon * 0.30;
-            let amb_top = zenith * 0.90 + horizon * 0.52;
-            var trans = 1.0;
-            var light_acc = vec3<f32>(0.0);
-            for (var s = 0; s < 20; s = s + 1) {
-                if (trans < 0.02) { break; }
-                let t = t_enter + (f32(s) + 0.5) * dt;
-                let wp = u.camera_position.xyz + ray * t;
-                let alt = length(vec3<f32>(wp.x - u.camera_position.x, wp.y - u.camera_position.y, r0 + ray.z * t)) - planet_r;
-                let h_frac = clamp((alt - cloud_lo) / (cloud_hi - cloud_lo), 0.0, 1.0);
-                let d = cloud_density(wp, h_frac, weather, detail_aa);
-                if (d > 0.003) {
-                    // Single-tap directional sun self-shadowing + vertical height shading.
-                    let sp = wp + sun_dir * 340.0;
-                    let hs = clamp(h_frac + sun_dir.z * (340.0 / (cloud_hi - cloud_lo)), 0.0, 1.0);
-                    let sun_od = (cloud_shadow_sample(sp, hs, weather) * 520.0 + d * 180.0 * (1.0 - h_frac)) * sigma * 1.4;
-                    let direct_att = max(exp(-sun_od * 1.35), exp(-sun_od * 0.25) * 0.34);
-                    let powder = mix(0.66, 1.0, 1.0 - exp(-d * dt * sigma * 3.4));
-                    let sun_lit = u.sun_color.rgb * direct_att * powder * phase_boost * (0.95 - weather * 0.14);
-                    let ambient = mix(amb_bot, amb_top, smoothstep(0.05, 0.85, h_frac));
-                    let step_trans = exp(-d * dt * sigma);
-                    light_acc += trans * (sun_lit + ambient) * (1.0 - step_trans);
-                    trans *= step_trans;
+    if (u.sun_params.x > 0.5 && ray.z > 0.015) {
+        let cover = clamp(weather * 0.5, 0.0, 1.0);
+        // Subtle high-altitude cirrus wisps (~8 km) via single-plane projection.
+        if (cover > 0.04 && cover < 0.90) {
+            let t_cirrus = 8000.0 / max(ray.z, 0.08);
+            let cp = (u.camera_position.xy + ray.xy * t_cirrus) * vec2<f32>(0.000032, 0.000052);
+            let c0 = cloud_noise3(vec3<f32>(cp, 1.7));
+            let c1 = cloud_noise3(vec3<f32>(cp * 1.9 + vec2<f32>(5.3, -3.1), 4.2));
+            let hi_fade = smoothstep(0.20, 0.45, ray.z);
+            let wisp = smoothstep(0.60, 0.88, c0 * (1.0 - 0.25 * hi_fade) + c1 * (0.25 * hi_fade));
+            let cirrus_alpha = wisp * 0.14 * smoothstep(0.08, 0.28, ray.z) * exp(-t_cirrus * 0.000025) * (1.0 - smoothstep(0.55, 0.90, cover));
+            let cirrus_col = u.sun_color.rgb * 0.30 + zenith * 0.55 + horizon * 0.35;
+            sky = mix(sky, cirrus_col, cirrus_alpha);
+        }
+        if (cover > 0.24) {
+            // Remap cumulus coverage smoothly above fair-weather sunny (0.20) so
+            // sunny skies stay crisp with cirrus wisps instead of grazing dithered slices.
+            let c_cover = clamp((cover - 0.24) / 0.76, 0.0, 1.0);
+            // Raymarch a curved 3D volumetric cumulus slab (1.6 km .. 3.2 km altitude)
+            // with per-pixel IGN jitter to eliminate slicing bands.
+            let planet_r = 95000.0;
+            let cloud_lo = 1600.0;
+            let cloud_hi = 3200.0;
+            let cam_alt = max(u.camera_position.z, 0.0);
+            let r0 = planet_r + cam_alt;
+            let b = r0 * ray.z;
+            let r_lo = planet_r + cloud_lo;
+            let r_hi = planet_r + cloud_hi;
+            let t_enter = max(0.0, -b + sqrt(max(b * b + (r_lo * r_lo - r0 * r0), 0.0)));
+            let t_exit_raw = -b + sqrt(max(b * b + (r_hi * r_hi - r0 * r0), 0.0));
+            let t_exit = min(t_exit_raw, min(t_enter + 7500.0, 32000.0));
+            if (t_exit > t_enter + 20.0) {
+                let steps = 32;
+                let dt = (t_exit - t_enter) / f32(steps);
+                let jitter = cloud_ign(v.pos.xy);
+                let detail_aa = 1.0 - smoothstep(180.0, 650.0, dt);
+                let phase = mix(hg_phase(dot(ray, sun_dir), 0.65), hg_phase(dot(ray, sun_dir), -0.22), 0.30);
+                let phase_boost = 0.75 + clamp(phase * 3.4, 0.0, 2.6);
+                let sigma = mix(0.0042, 0.0062, c_cover);
+                let amb_bot = zenith * 0.25 + horizon * 0.32;
+                let amb_top = zenith * 0.88 + horizon * 0.52;
+                var trans = 1.0;
+                var light_acc = vec3<f32>(0.0);
+                for (var s = 0; s < 32; s = s + 1) {
+                    if (trans < 0.02) { break; }
+                    let t = t_enter + (f32(s) + jitter) * dt;
+                    let wp = u.camera_position.xyz + ray * t;
+                    let alt = length(vec3<f32>(wp.x - u.camera_position.x, wp.y - u.camera_position.y, r0 + ray.z * t)) - planet_r;
+                    let h_frac = clamp((alt - cloud_lo) / (cloud_hi - cloud_lo), 0.0, 1.0);
+                    let d = cloud_density(wp, h_frac, c_cover, detail_aa);
+                    if (d > 0.003) {
+                        let sp = wp + sun_dir * 340.0;
+                        let hs = clamp(h_frac + sun_dir.z * (340.0 / (cloud_hi - cloud_lo)), 0.0, 1.0);
+                        let sun_od = (cloud_shadow_sample(sp, hs, c_cover) * 520.0 + d * 180.0 * (1.0 - h_frac)) * sigma * 1.4;
+                        let direct_att = max(exp(-sun_od * 1.35), exp(-sun_od * 0.25) * 0.34);
+                        let powder = mix(0.68, 1.0, 1.0 - exp(-d * dt * sigma * 3.2));
+                        let sun_lit = u.sun_color.rgb * direct_att * powder * phase_boost * (0.95 - weather * 0.14);
+                        let ambient = mix(amb_bot, amb_top, smoothstep(0.05, 0.85, h_frac));
+                        let step_trans = exp(-d * dt * sigma);
+                        light_acc += trans * (sun_lit + ambient) * (1.0 - step_trans);
+                        trans *= step_trans;
+                    }
                 }
+                let cloud_alpha = (1.0 - trans) * smoothstep(0.015, 0.14, ray.z);
+                let aerial = exp(-t_enter * 0.000045);
+                let cloud_rgb = mix(horizon * cloud_alpha, light_acc, aerial);
+                sky = sky * (1.0 - cloud_alpha) + cloud_rgb;
             }
-            let cloud_alpha = (1.0 - trans) * smoothstep(0.025, 0.18, ray.z);
-            let aerial = exp(-t_enter * 0.000058);
-            let cloud_rgb = mix(horizon * cloud_alpha, light_acc, aerial);
-            sky = sky * (1.0 - cloud_alpha) + cloud_rgb;
         }
     }
     let ground = vec3<f32>(0.10, 0.12, 0.13);
@@ -4739,7 +4783,12 @@ impl Gpu {
             sky_zenith: Vec3::from(zenith_rgb).extend(exposure).to_array(),
             sun_clip: active_sun_clip.map(|m| m.to_cols_array_2d()),
             sun_params: [f32::from(v.clouds), v.shadows as f32, if lighting.is_some() { -1. } else { v.time_of_day as f32 }, 1. / SUN_MAP_SIZE as f32],
-            env_params: [v.weather as f32, 0.0, f32::from(v.water), f32::from(v.gtao)],
+            env_params: [
+                lighting.map_or(v.weather as f32, |l| l.cloud_cover.clamp(0., 1.) * 2.),
+                0.0,
+                f32::from(v.water),
+                f32::from(v.gtao),
+            ],
             local_lights: v.local_lights,
             local_light_colors: v.local_light_colors,
             horizon_clip: [0, 0, 128, 0],
@@ -4761,6 +4810,7 @@ impl Gpu {
             debug: [v.shading.debug_code(), 0., 0., 0.],
             isolate_min: v.isolate.map_or([0.; 4], |(lo, _)| [lo[0], lo[1], lo[2], 1.]),
             isolate_max: v.isolate.map_or([0.; 4], |(_, hi)| [hi[0], hi[1], hi[2], 0.]),
+            fog_params: lighting.map_or([0.; 4], |l| [l.fog[0], l.fog[1], l.fog[2], 1.]),
         };
         self.queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&u));
         let mut hu = u;

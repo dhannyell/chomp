@@ -261,14 +261,14 @@ impl<'a> Map<'a> {
     }
 
     fn batches(&self, center: Vec3, radius: f32, grass: bool, out: &mut Vec<Placement>) {
-        self.batch_records(|record, array, stride, kind| {
+        self.batch_records(|class, record, array, stride, kind| {
             if grass || kind != PlacementKind::Grass {
-                self.batch(record, array, stride, kind, center, radius, out)
+                self.batch(class, record, array, stride, kind, center, radius, out)
             }
         });
     }
 
-    fn batch_records(&self, mut visit: impl FnMut(&[u8], usize, usize, PlacementKind)) {
+    fn batch_records(&self, mut visit: impl FnMut(u32, &[u8], usize, usize, PlacementKind)) {
         if !self.doc.structures.get(&MAP).is_some_and(|s| {
             s.fields
                 .iter()
@@ -289,7 +289,7 @@ impl<'a> Map<'a> {
                     && c == class
                 {
                     for record in records.chunks_exact(record_size) {
-                        visit(record, array, item_size, kind);
+                        visit(class, record, array, item_size, kind);
                     }
                 } else if let Some((_, records)) = self.array(batches, slot, 8) {
                     for reference in records.chunks_exact(8) {
@@ -300,7 +300,7 @@ impl<'a> Map<'a> {
                         if c == class
                             && let Some(record) = record.get(..record_size)
                         {
-                            visit(record, array, item_size, kind);
+                            visit(class, record, array, item_size, kind);
                         }
                     }
                 }
@@ -310,6 +310,7 @@ impl<'a> Map<'a> {
 
     fn batch(
         &self,
+        class: u32,
         record: &[u8],
         array: usize,
         item_size: usize,
@@ -322,6 +323,23 @@ impl<'a> Map<'a> {
             return;
         };
         let model = u64_at(record, 8).unwrap_or(0);
+        // Both prop and grass batch records inherit from CEntityDef (0x00..0x80),
+        // carrying their native lod level (0x7e) and draw/child LOD distances (0x60, 0x64).
+        let lod = if self.field(class, 0x7e, 0x60) {
+            record.get(0x7e).copied().unwrap_or(5)
+        } else {
+            5
+        };
+        let distance = |offset| {
+            if self.field(class, offset, 0x21) {
+                f32_at(record, offset as usize)
+                    .filter(|&d| d > 0.0 && d <= 50_000.0)
+                    .unwrap_or(0.0)
+            } else {
+                0.0
+            }
+        };
+        let (lod_dist, child_lod_dist) = (distance(0x60), distance(0x64));
         let Some((_, items)) = self.array(record, array, item_size) else {
             return;
         };
@@ -358,9 +376,9 @@ impl<'a> Map<'a> {
                     position: pos.to_array(),
                     rotation: rotation.to_array(),
                     scale: scale.to_array(),
-                    lod: 5,
-                    lod_dist: 0.0,
-                    child_lod_dist: 0.0,
+                    lod,
+                    lod_dist,
+                    child_lod_dist,
                     parent_index: -1,
                     entity_index: u32::MAX,
                     kind,
@@ -550,7 +568,7 @@ pub fn placement_bounds(data: &[u8], virtual_size: usize) -> Option<([f32; 3], [
     {
         include(Vec3::from(entity.position));
     }
-    map.batch_records(|record, array, stride, kind| {
+    map.batch_records(|_class, record, array, stride, kind| {
         if kind == PlacementKind::Grass {
             if let (Some(min), Some(max)) = (vec3_at(record, 0x80), vec3_at(record, 0x90)) {
                 include(min);
