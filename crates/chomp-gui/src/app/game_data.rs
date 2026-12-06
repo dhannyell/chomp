@@ -153,6 +153,7 @@ pub(super) fn material_detail(
             blend: dirt.blend,
         }),
         emissive: emissive.map(|(em, tex)| material_emissive(&em, tex)),
+        translucent: false,
         layers: None,
     }
 }

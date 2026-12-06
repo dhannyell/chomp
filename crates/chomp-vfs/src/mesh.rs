@@ -55,8 +55,9 @@ pub const UV_SLOTS: [usize; 4] = [3, 4, 14, 15];
 /// the vehicle shaders.
 pub const VEHICLE_PALETTE: u32 = 0x19df_25d7;
 
-/// Texture parameters whose sRGB textures are not a surface's colour.
-pub const NOT_COLOUR: [u32; 1] = [VEHICLE_PALETTE];
+/// Texture parameters whose sRGB textures are not a surface's base colour
+/// (`VEHICLE_PALETTE` and `0xcc155f4b` livery/damage overlay on vehicle shaders).
+pub const NOT_COLOUR: [u32; 2] = [VEHICLE_PALETTE, 0xcc15_5f4b];
 
 const VIRTUAL: u64 = 0x5000_0000;
 const PHYSICAL: u64 = 0x6000_0000;
@@ -258,6 +259,17 @@ impl Material {
     pub fn detail_mask(&self) -> Option<u64> {
         let slot = self.texture_parameters.iter().position(|&p| p == 0x739e_3d0d)?;
         self.textures.get(slot).copied().filter(|&h| h != 0)
+    }
+
+    /// True for vehicle body/paint shaders that read their colour from `vehicle_slots`.
+    pub fn is_vehicle_paint(&self) -> bool {
+        self.texture_parameters.contains(&VEHICLE_PALETTE)
+    }
+
+    /// True for windscreen wiper / rain-mask helper geometry (`0xbd71bdbf`),
+    /// which is invisible on dry glass.
+    pub fn is_wiper_mask(&self) -> bool {
+        self.shader_hash == 0xbd71_bdbf
     }
 
     /// The emissive layer (`emissivetex` `0x8e0d63ee`), for self-illuminated signs,

@@ -68,6 +68,8 @@ pub struct MaterialDetail {
     pub dirt: Option<MaterialDirt>,
     /// Optional HDR emissive layer (`emissivetex` + tint + strength).
     pub emissive: Option<MaterialEmissive>,
+    /// True for glass/headlight lenses drawn in the translucent pass in model preview.
+    pub translucent: bool,
     /// A 4-layer material's height blend.
     pub layers: Option<LayerBlend>,
 }
@@ -214,6 +216,8 @@ pub enum WorldSurface {
     Overlay,
     GroundDecal,
     Translucent,
+    /// Translucent glass/lenses in standalone Model Preview (Standard-Z `LessEqual`).
+    ModelTranslucent,
     Coverage,
 }
 
@@ -1905,10 +1909,39 @@ fn shaded(i: VOut, front: bool, cutout_cutoff: f32) -> vec4<f32> {
         }
         c = ambient_diff + env_spec + diffuse_direct + spec_direct + sss_light + local_light;
     } else {
-        let key = max(dot(n, u.light.xyz), 0.0);
-        let fill = max(dot(n, u.eye.xyz), 0.0);
-        let hemi = mix(vec3<f32>(0.10, 0.09, 0.08), vec3<f32>(0.20, 0.22, 0.26), n.z * 0.5 + 0.5);
-        c = base_color * (hemi * ao + key * 0.75 + fill * 0.25);
+        // Studio PBR lighting for Model Preview (key + fill + studio IBL + automotive clearcoat).
+        let to_cam = u.camera_position.xyz - i.world;
+        let v = normalize(select(vec3<f32>(0.0, 0.0, 1.0), to_cam, dot(to_cam, to_cam) > 1e-6));
+        let l_key = normalize(u.light.xyz);
+        let l_fill = normalize(u.eye.xyz);
+        let ndotv = max(dot(n, v), 0.001);
+        let f0 = mix(vec3<f32>(spec_f0), base_color, metalness);
+        let kd = (vec3<f32>(1.0) - f0) * (1.0 - metalness);
+        let key_ndotl = max(dot(n, l_key), 0.0);
+        let fill_ndotl = max(dot(n, l_fill), 0.0);
+        let hemi = mix(vec3<f32>(0.11, 0.11, 0.12), vec3<f32>(0.32, 0.34, 0.38), n.z * 0.5 + 0.5);
+        let refl = reflect(-v, n);
+        let studio_up = smoothstep(-0.15, 0.85, refl.z);
+        let studio_band = exp(-abs(refl.z - 0.18) * 6.0) * 0.55;
+        let studio_env = mix(
+            mix(vec3<f32>(0.08, 0.08, 0.09), vec3<f32>(0.42, 0.44, 0.48), studio_up) + vec3<f32>(studio_band),
+            hemi,
+            roughness * roughness,
+        );
+        let fresnel_env = f0 + (max(vec3<f32>(1.0 - roughness), f0) - f0) * pow(1.0 - ndotv, 5.0);
+        let diff = kd * base_color * (hemi * ao + key_ndotl * vec3<f32>(1.05, 1.02, 0.98) + fill_ndotl * vec3<f32>(0.36, 0.40, 0.46));
+        let spec_key = ggx_specular(n, v, l_key, roughness, f0) * vec3<f32>(1.45, 1.40, 1.32);
+        let spec_fill = ggx_specular(n, v, l_fill, max(roughness, 0.22), f0) * vec3<f32>(0.45, 0.50, 0.58);
+        var env_spec = studio_env * fresnel_env * ao;
+        // Clearcoat sheen on smooth/glossy surfaces (car paint, lacquered trim).
+        let coat_w = smoothstep(0.38, 0.10, roughness) * 0.65;
+        if (coat_w > 0.01) {
+            let coat_f = 0.04 + 0.96 * pow(1.0 - ndotv, 5.0);
+            let coat_spec = ggx_specular(n, v, l_key, 0.08, vec3<f32>(0.04)) * 1.4;
+            let coat_env = (mix(vec3<f32>(0.06), vec3<f32>(0.55, 0.58, 0.64), studio_up) + vec3<f32>(studio_band * 1.3)) * coat_f;
+            env_spec += (coat_spec + coat_env) * coat_w * ao;
+        }
+        c = diff + spec_key + spec_fill + env_spec;
     }
     if (detail.emissive.w > 0.0 && tint.w != 2.0 && tint.w != 5.0) {
         let em_tex = textureSampleGrad(tnorm0, smp, i.uv, tx, ty).rgb;
@@ -2003,11 +2036,13 @@ fn shaded(i: VOut, front: bool, cutout_cutoff: f32) -> vec4<f32> {
     let ndotv = max(dot(n, v), 0.001);
     let fresnel = 0.06 + 0.94 * pow(1.0 - ndotv, 5.0);
     let ao = mix(0.35, 1.0, clamp(i.ao, 0.0, 1.0));
-    let skylight = hemisphere_skylight(n);
+    let skylight = select(vec3<f32>(0.24, 0.26, 0.30), hemisphere_skylight(n), u.eye.w > 0.5);
     let refl = reflect(-v, n);
-    let env_sky = sample_sky_env(refl, roughness, skylight);
+    let studio_refl = mix(vec3<f32>(0.08, 0.09, 0.10), vec3<f32>(0.55, 0.58, 0.64), smoothstep(-0.1, 0.8, refl.z));
+    let env_sky = select(studio_refl, sample_sky_env(refl, roughness, skylight), u.eye.w > 0.5);
     let sun_vis = select(1.0, sun_visibility(i.world, normalize(i.n), i.pos.xy), u.eye.w > 0.5);
-    let sun_spec = ggx_specular(n, v, l, roughness, vec3<f32>(0.08)) * u.sun_color.rgb * sun_vis;
+    let light_rgb = select(vec3<f32>(1.15, 1.12, 1.08), u.sun_color.rgb, u.eye.w > 0.5);
+    let sun_spec = ggx_specular(n, v, l, roughness, vec3<f32>(0.08)) * light_rgb * sun_vis;
     let glass_tint = albedo * i.tint * (skylight * ao + max(dot(n, l), 0.0) * 0.5 * u.sun_color.rgb * sun_vis);
     let rgb = mix(glass_tint, env_sky * 1.15, clamp(fresnel * 1.15, 0.10, 0.88)) + sun_spec;
     let alpha = clamp(max(tex_alpha, fresnel * 0.80), 0.14, 0.94);
@@ -2885,6 +2920,7 @@ struct SampledPipelines {
     overlay_pipeline: wgpu::RenderPipeline,
     ground_decal_pipeline: wgpu::RenderPipeline,
     translucent_pipeline: wgpu::RenderPipeline,
+    model_translucent_pipeline: wgpu::RenderPipeline,
     coverage_pipeline: wgpu::RenderPipeline,
     line_pipeline: wgpu::RenderPipeline,
     wire_pipeline: wgpu::RenderPipeline,
@@ -3293,19 +3329,31 @@ impl MeshUploader {
                 contents: bytemuck::cast_slice(&[WorldTransform::IDENTITY]),
                 usage: wgpu::BufferUsages::VERTEX,
             });
-            let parts: Vec<DrawPart> = m.parts.iter().map(|&(start, count, mat)| {
+            let mut solid_parts = Vec::with_capacity(m.parts.len());
+            let mut trans_parts = Vec::new();
+            for &(start, count, mat) in m.parts {
                 let (tint, textured) = &appearances[&mat];
-                DrawPart {
+                let is_trans = m.details.get(mat as usize).and_then(Option::as_ref).is_some_and(|d| d.translucent);
+                let part = DrawPart {
                     start, count, material: mat, tint: tint.clone(), textured: textured.clone(),
-                    layered_terrain: false, instances: 0..1, surface: None, visibility: None,
-                    bounds: None, page: 0, baked_solid: false,
+                    layered_terrain: false, instances: 0..1,
+                    surface: is_trans.then_some(WorldSurface::ModelTranslucent),
+                    visibility: None, bounds: None, page: 0, baked_solid: false,
+                };
+                if is_trans {
+                    trans_parts.push(part);
+                } else {
+                    solid_parts.push(part);
                 }
-            }).collect();
-            let n_parts = parts.len();
+            }
+            let solid_end = solid_parts.len();
+            solid_parts.extend(trans_parts);
+            let n_parts = solid_parts.len();
+            let parts = solid_parts;
             let plain = self.tint(CLAY, None);
             return Mesh {
                 vertices: vec![(0, vbuf, None)], ibuf, instance_buffer, parts,
-                layer_ranges: [0..n_parts, n_parts..n_parts, n_parts..n_parts],
+                layer_ranges: [0..solid_end, solid_end..solid_end, solid_end..n_parts],
                 world_textures: Default::default(), part_normals, part_pbrs, part_details,
                 _texture_refs: texture_refs, plain, sphere: m.sphere,
                 visibility_bounds: None, cast_shadows: true, clip_loaded_tiles: false,
@@ -4001,12 +4049,12 @@ impl Gpu {
                 let coverage = surface == Some(WorldSurface::Coverage);
                 let cable = surface == Some(WorldSurface::Cable);
                 let overlay = matches!(surface, Some(WorldSurface::Overlay | WorldSurface::GroundDecal));
-                let translucent = surface == Some(WorldSurface::Translucent);
+                let translucent = matches!(surface, Some(WorldSurface::Translucent | WorldSurface::ModelTranslucent));
                 let blended = overlay || translucent;
                 let fragment = match surface {
                     Some(WorldSurface::Overlay) => "overlay",
                     Some(WorldSurface::GroundDecal) => "ground_decal",
-                    Some(WorldSurface::Translucent) => "translucent",
+                    Some(WorldSurface::Translucent | WorldSurface::ModelTranslucent) => "translucent",
                     Some(WorldSurface::Solid) if horizon_clip => "solid_horizon",
                     Some(WorldSurface::Solid | WorldSurface::Coverage) => "solid",
                     Some(WorldSurface::Cable) => "cable_fs",
@@ -4056,6 +4104,7 @@ impl Gpu {
                     depth_compare: Some(match surface {
                         Some(WorldSurface::Coverage) => wgpu::CompareFunction::Equal,
                         Some(WorldSurface::Overlay | WorldSurface::GroundDecal | WorldSurface::Translucent) => wgpu::CompareFunction::GreaterEqual,
+                        Some(WorldSurface::ModelTranslucent) => wgpu::CompareFunction::LessEqual,
                         Some(_) => wgpu::CompareFunction::Greater,
                         None => wgpu::CompareFunction::Less,
                     }),
@@ -4082,6 +4131,7 @@ impl Gpu {
             let overlay_pipeline = make_pipeline(Some(WorldSurface::Overlay), false, false);
             let ground_decal_pipeline = make_pipeline(Some(WorldSurface::GroundDecal), false, false);
             let translucent_pipeline = make_pipeline(Some(WorldSurface::Translucent), false, false);
+            let model_translucent_pipeline = make_pipeline(Some(WorldSurface::ModelTranslucent), false, false);
             let coverage_pipeline = make_pipeline(Some(WorldSurface::Coverage), false, false);
             let make_lines = |vertex: &str, fragment: &str| device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("lines"),
@@ -4230,7 +4280,7 @@ impl Gpu {
             let post_pipeline = make_post_pipeline("aces gtao post", "post_fs", output_format.into());
             SampledPipelines {
                 pipeline, solid_pipeline, horizon_solid_pipeline, terrain_pipeline, cutout_pipeline, cable_pipeline,
-                overlay_pipeline, ground_decal_pipeline, translucent_pipeline, coverage_pipeline,
+                overlay_pipeline, ground_decal_pipeline, translucent_pipeline, model_translucent_pipeline, coverage_pipeline,
                 line_pipeline, wire_pipeline, grid_pipeline, sky_pipeline,
                 bloom_extract_pipeline, bloom_blur_pipeline, post_pipeline, post_layout,
             }
@@ -4709,6 +4759,7 @@ impl Gpu {
                     Some(WorldSurface::Overlay) => &p.overlay_pipeline,
                     Some(WorldSurface::GroundDecal) => &p.ground_decal_pipeline,
                     Some(WorldSurface::Translucent) => &p.translucent_pipeline,
+                    Some(WorldSurface::ModelTranslucent) => &p.model_translucent_pipeline,
                     Some(WorldSurface::Coverage) => &p.coverage_pipeline,
                     _ => &p.pipeline,
                 } });
