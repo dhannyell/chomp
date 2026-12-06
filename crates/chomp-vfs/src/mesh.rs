@@ -146,6 +146,17 @@ pub struct Detail {
     pub levels: [u32; 3],
 }
 
+/// An emissive layer (`standard_emissive_layer` and variants): `emissivetex`
+/// (`0x8e0d63ee`) tinted by `0x7ab0fd74` and scaled by `0x5eebed48` (nits).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Emissive {
+    pub texture: u64,
+    /// Linear RGB tint (defaults to `[1.0, 1.0, 1.0]`).
+    pub color: [f32; 3],
+    /// Native luminance in nits/cd/m² (e.g. 5000–15000 for neon signs).
+    pub intensity: f32,
+}
+
 /// A dirt layer (`standard_dirt`): a colour texture on the second UV set,
 /// blended in by its alpha and the material's dirt level.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -247,6 +258,29 @@ impl Material {
     pub fn detail_mask(&self) -> Option<u64> {
         let slot = self.texture_parameters.iter().position(|&p| p == 0x739e_3d0d)?;
         self.textures.get(slot).copied().filter(|&h| h != 0)
+    }
+
+    /// The emissive layer (`emissivetex` `0x8e0d63ee`), for self-illuminated signs,
+    /// screens, and glowing lamps.
+    pub fn emissive(&self) -> Option<Emissive> {
+        let slot = self.texture_parameters.iter().position(|&p| p == 0x8e0d_63ee)?;
+        let texture = self.textures.get(slot).copied().filter(|&h| h != 0)?;
+        let intensity = self.float(0x5eeb_ed48, 0).unwrap_or(5000.0);
+        if !intensity.is_finite() || intensity <= 0.0 {
+            return None;
+        }
+        let color = if let Some(c) = self.constant(0x7ab0_fd74)
+            && c.len() >= 3
+        {
+            [
+                f32::from_bits(c[0]).clamp(0.0, 4.0),
+                f32::from_bits(c[1]).clamp(0.0, 4.0),
+                f32::from_bits(c[2]).clamp(0.0, 4.0),
+            ]
+        } else {
+            [1.0, 1.0, 1.0]
+        };
+        Some(Emissive { texture, color, intensity })
     }
 
     /// The dirt layer, for shaders that carry one.
@@ -1916,5 +1950,26 @@ mod tests {
                 assert!((0..3).all(|k| (d[k] - p[k]).abs() < 1e-3), "{p:?} -> {d:?}");
             }
         }
+    }
+
+    #[test]
+    fn emissive_extracts_texture_color_and_intensity() {
+        let mat = Material {
+            textures: vec![0x1111, 0x77ef_2b3d_b816_c966],
+            texture_parameters: vec![0xc8e8_c282, 0x8e0d_63ee],
+            constants: vec![
+                (0x5eeb_ed48, vec![15000.0f32.to_bits()]),
+                (0x7ab0_fd74, vec![0.42f32.to_bits(), 0.85f32.to_bits(), 1.0f32.to_bits()]),
+            ],
+            base_color_slots: vec![0],
+            render_bucket: 1,
+            shader_hash: 0xf119_f925,
+            map_palette: Vec::new(),
+            tint: None,
+        };
+        let em = mat.emissive().expect("emissive layer");
+        assert_eq!(em.texture, 0x77ef_2b3d_b816_c966);
+        assert!((em.intensity - 15000.0).abs() < 1e-3);
+        assert!((em.color[0] - 0.42).abs() < 1e-3 && (em.color[2] - 1.0).abs() < 1e-3);
     }
 }

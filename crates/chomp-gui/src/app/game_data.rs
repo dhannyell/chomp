@@ -106,11 +106,25 @@ mod tests {
     }
 }
 
+/// Converts a VFS emissive descriptor and decoded texture into the renderer's HDR emissive layer.
+pub(super) fn material_emissive(
+    em: &chomp_vfs::mesh::Emissive,
+    texture: Arc<chomp_render::WorldTexture>,
+) -> chomp_render::MaterialEmissive {
+    chomp_render::MaterialEmissive {
+        texture,
+        color: em.color,
+        // Native luminance is in nits (e.g. 5000–15000 for neon signs); scale to HDR scene units.
+        strength: (em.intensity / 2500.0).clamp(0.6, 8.0),
+    }
+}
+
 /// A material's detail settings as the renderer takes them.
 pub(super) fn material_detail(
     d: &chomp_vfs::mesh::Detail,
     mask: Option<Arc<chomp_render::WorldTexture>>,
     dirt: Option<(chomp_vfs::mesh::Dirt, Arc<chomp_render::WorldTexture>)>,
+    emissive: Option<(chomp_vfs::mesh::Emissive, Arc<chomp_render::WorldTexture>)>,
 ) -> chomp_render::MaterialDetail {
     chomp_render::MaterialDetail {
         bumpiness: d.bumpiness,
@@ -138,6 +152,7 @@ pub(super) fn material_detail(
             overlay: dirt.overlay,
             blend: dirt.blend,
         }),
+        emissive: emissive.map(|(em, tex)| material_emissive(&em, tex)),
         layers: None,
     }
 }

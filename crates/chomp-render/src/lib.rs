@@ -66,8 +66,21 @@ pub struct MaterialDetail {
     /// Linear RGBA; none reads as (0, 0, 0.5, 1).
     pub mask: Option<Arc<WorldTexture>>,
     pub dirt: Option<MaterialDirt>,
+    /// Optional HDR emissive layer (`emissivetex` + tint + strength).
+    pub emissive: Option<MaterialEmissive>,
     /// A 4-layer material's height blend.
     pub layers: Option<LayerBlend>,
+}
+
+/// Self-illuminated surface layer (`standard_emissive_layer` and variants).
+#[derive(Clone)]
+pub struct MaterialEmissive {
+    /// sRGB emissive texture.
+    pub texture: Arc<WorldTexture>,
+    /// Linear RGB tint.
+    pub color: [f32; 3],
+    /// Calibrated HDR radiance multiplier.
+    pub strength: f32,
 }
 
 /// How a 4-layer material weighs its layers by height: the layers' masks
@@ -132,13 +145,16 @@ struct DetailU {
     i: [f32; 4],
     j: [f32; 4],
     k: [f32; 4],
+    /// Emissive: linear RGB tint in XYZ, calibrated HDR strength in W (`> 0` enables).
+    emissive: [f32; 4],
 }
 
 impl DetailU {
     fn of(m: &MaterialDetail) -> Self {
+        let has_detail = m.bumpiness != 0.0 || m.normal_scale != 0.0 || m.tiling != [0.0, 0.0];
         Self {
             a: [m.normal_scale, m.tiling[0], m.tiling[1], m.intensity],
-            b: [m.index, m.rotation, m.albedo, 1.0],
+            b: [m.index, m.rotation, m.albedo, f32::from(u8::from(has_detail))],
             c: [m.roughness[0], m.roughness[1], m.vertex_mask, m.vertex_contrast],
             d: [m.color[0], m.color[1], m.color[2], m.bumpiness],
             levels: [m.levels[0], m.levels[1], m.levels[2], 0],
@@ -150,6 +166,7 @@ impl DetailU {
             // The game's exponent: 20 at sharpness 0.2 and below, 1 at 0.77.
             j: m.layers.as_ref().map_or([1.; 4], |l| l.sharpness.map(|s| 20. - 19. * ((s - 0.2) * 1.7544).clamp(0., 1.))),
             k: [f32::from(u8::from(m.layers.is_some())), 0., 0., 0.],
+            emissive: m.emissive.as_ref().map_or([0.; 4], |e| [e.color[0], e.color[1], e.color[2], e.strength]),
         }
     }
 }
@@ -1349,6 +1366,7 @@ struct DetailU {
     i: vec4<f32>,
     j: vec4<f32>,
     k: vec4<f32>,
+    emissive: vec4<f32>,
 }
 @group(1) @binding(11) var detail_atlas: texture_2d_array<f32>;
 @group(1) @binding(12) var<uniform> detail: DetailU;
@@ -1891,6 +1909,10 @@ fn shaded(i: VOut, front: bool, cutout_cutoff: f32) -> vec4<f32> {
         let fill = max(dot(n, u.eye.xyz), 0.0);
         let hemi = mix(vec3<f32>(0.10, 0.09, 0.08), vec3<f32>(0.20, 0.22, 0.26), n.z * 0.5 + 0.5);
         c = base_color * (hemi * ao + key * 0.75 + fill * 0.25);
+    }
+    if (detail.emissive.w > 0.0 && tint.w != 2.0 && tint.w != 5.0) {
+        let em_tex = textureSampleGrad(tnorm0, smp, i.uv, tx, ty).rgb;
+        c += em_tex * detail.emissive.rgb * detail.emissive.w;
     }
 
     let haze = distance_haze(i.world);
@@ -2756,7 +2778,7 @@ struct Mesh {
     world_textures: std::collections::HashMap<u16, (wgpu::BindGroup, Arc<wgpu::TextureView>)>,
     part_normals: std::collections::HashMap<u16, Arc<wgpu::TextureView>>,
     part_pbrs: std::collections::HashMap<u16, Arc<wgpu::TextureView>>,
-    part_details: std::collections::HashMap<u16, (DetailU, Option<Arc<wgpu::TextureView>>, Option<Arc<wgpu::TextureView>>)>,
+    part_details: std::collections::HashMap<u16, (DetailU, Option<Arc<wgpu::TextureView>>, Option<Arc<wgpu::TextureView>>, Option<Arc<wgpu::TextureView>>)>,
     /// Strong references keeping globally cached TextureViews alive while this mesh is resident.
     _texture_refs: Vec<Arc<wgpu::TextureView>>,
     plain: wgpu::BindGroup,
@@ -3022,18 +3044,19 @@ impl MeshUploader {
         terrain_normals: Option<&[Arc<wgpu::TextureView>; 4]>,
         normal_map: Option<&wgpu::TextureView>,
         pbr_map: Option<&wgpu::TextureView>,
-        detail: Option<(&DetailU, Option<&wgpu::TextureView>, Option<&wgpu::TextureView>)>,
+        detail: Option<(&DetailU, Option<&wgpu::TextureView>, Option<&wgpu::TextureView>, Option<&wgpu::TextureView>)>,
         layer_masks: Option<&wgpu::TextureView>,
     ) -> wgpu::BindGroup {
         use wgpu::util::DeviceExt;
         let detail_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("detail"),
-            contents: bytemuck::bytes_of(&detail.map_or(DetailU::default(), |(d, _, _)| *d)),
+            contents: bytemuck::bytes_of(&detail.map_or(DetailU::default(), |(d, _, _, _)| *d)),
             usage: wgpu::BufferUsages::UNIFORM,
         });
         let atlas = self.atlas_view();
-        let mask = detail.and_then(|(_, m, _)| m).unwrap_or(&self.neutral_mask);
-        let dirt = detail.and_then(|(_, _, d)| d).unwrap_or(&self.white);
+        let mask = detail.and_then(|(_, m, _, _)| m).unwrap_or(&self.neutral_mask);
+        let dirt = detail.and_then(|(_, _, d, _)| d).unwrap_or(&self.white);
+        let emissive = detail.and_then(|(_, _, _, e)| e);
         let mode = if layers.is_some() {
             if terrain_normals.is_some() { 5. } else { 2. }
         } else if pbr_map.is_some() {
@@ -3064,7 +3087,7 @@ impl MeshUploader {
                 wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(layers.map_or(pbr_map.unwrap_or(&self.neutral_pbr), |views| &views[1])) },
                 wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(layers.map_or(mask, |views| &views[2])) },
                 wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(layers.map_or(dirt, |views| &views[3])) },
-                wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(tn(0)) },
+                wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(layers.map_or(emissive.unwrap_or(&self.flat_normal), |_| tn(0))) },
                 wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(tn(1)) },
                 wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::TextureView(tn(2)) },
                 wgpu::BindGroupEntry { binding: 10, resource: wgpu::BindingResource::TextureView(tn(3)) },
@@ -3103,7 +3126,7 @@ impl MeshUploader {
         let mut texture_refs: Vec<Arc<wgpu::TextureView>> = Vec::new();
         let mut part_normals: std::collections::HashMap<u16, Arc<wgpu::TextureView>> = std::collections::HashMap::new();
         let mut part_pbrs: std::collections::HashMap<u16, Arc<wgpu::TextureView>> = std::collections::HashMap::new();
-        let mut part_details: std::collections::HashMap<u16, (DetailU, Option<Arc<wgpu::TextureView>>, Option<Arc<wgpu::TextureView>>)> = std::collections::HashMap::new();
+        let mut part_details: std::collections::HashMap<u16, (DetailU, Option<Arc<wgpu::TextureView>>, Option<Arc<wgpu::TextureView>>, Option<Arc<wgpu::TextureView>>)> = std::collections::HashMap::new();
         let batch_bytes = std::cell::Cell::new(0usize);
         let mut view_of_img = |img: &Arc<Image>, srgb: bool| -> Arc<wgpu::TextureView> {
             uploaded_img.entry((Arc::as_ptr(img), srgb))
@@ -3211,7 +3234,7 @@ impl MeshUploader {
                     let detail = if layers.is_some() {
                         m.details.get(mat as usize).and_then(Option::as_ref)
                             .filter(|d| d.layers.is_some())
-                            .map(|d| (DetailU::of(d), None, None))
+                            .map(|d| (DetailU::of(d), None, None, None))
                     } else {
                         m.details.get(mat as usize).and_then(Option::as_ref).map(|d| {
                             let mask = d.mask.as_ref()
@@ -3220,7 +3243,10 @@ impl MeshUploader {
                             let dirt = d.dirt.as_ref()
                                 .filter(|dirt| dirt.texture.width > 0 && dirt.texture.height > 0)
                                 .map(|dirt| view_of_world(&dirt.texture, true));
-                            (DetailU::of(d), mask, dirt)
+                            let emissive = d.emissive.as_ref()
+                                .filter(|e| e.texture.width > 0 && e.texture.height > 0)
+                                .map(|e| view_of_world(&e.texture, true));
+                            (DetailU::of(d), mask, dirt, emissive)
                         })
                     };
                     if let Some(d) = &detail && layers.is_none() {
@@ -3233,7 +3259,7 @@ impl MeshUploader {
                         terrain_normals.as_ref(),
                         normal_map.as_deref(),
                         pbr_map.as_deref(),
-                        detail.as_ref().map(|(d, m, dirt)| (d, m.as_deref(), dirt.as_deref())),
+                        detail.as_ref().map(|(d, m, dirt, em)| (d, m.as_deref(), dirt.as_deref(), em.as_deref())),
                         layer_masks.as_deref(),
                     )
                 });
@@ -4432,7 +4458,7 @@ impl Gpu {
             let (view, _) = self.uploader.upload_cached_world_texture(tex, true);
             let normal_map = mesh.part_normals.get(&material).map(|v| v.as_ref());
             let pbr_map = mesh.part_pbrs.get(&material).map(|v| v.as_ref());
-            let detail = mesh.part_details.get(&material).map(|(d, m, dirt)| (d, m.as_deref(), dirt.as_deref()));
+            let detail = mesh.part_details.get(&material).map(|(d, m, dirt, em)| (d, m.as_deref(), dirt.as_deref(), em.as_deref()));
             let bg = self.uploader.material([1., 1., 1.], Some(&view), None, None, normal_map, pbr_map, detail, None);
             mesh.world_textures.insert(material, (bg, view));
         } else {

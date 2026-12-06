@@ -5033,9 +5033,25 @@ fn render_model(lib: &Library, mut m: chomp_vfs::mesh::Mesh, asset_name: Option<
     } else {
         game_data::ensure_detail_atlas(lib);
         let masks = preview_maps(&ttdb, &m.materials, &[0x739e_3d0d], false);
-        m.materials.iter().zip(masks).map(|(material, mask)| {
-            let mask = mask.map(|image| Arc::new(chomp_render::WorldTexture::from_image(chomp_render::Image { width: image.width, height: image.height, rgba: image.rgba.clone() })));
-            material.detail().map(|d| game_data::material_detail(&d, mask, None))
+        let emissives = preview_maps(&ttdb, &m.materials, &[0x8e0d_63ee], false);
+        m.materials.iter().zip(masks).zip(emissives).map(|((material, mask), em_img)| {
+            let to_wtex = |image: Arc<chomp_render::Image>| {
+                Arc::new(chomp_render::WorldTexture::from_image(chomp_render::Image {
+                    width: image.width,
+                    height: image.height,
+                    rgba: image.rgba.clone(),
+                }))
+            };
+            let mask = mask.map(&to_wtex);
+            let emissive = material.emissive().zip(em_img.map(&to_wtex));
+            if let Some(d) = material.detail() {
+                Some(game_data::material_detail(&d, mask, None, emissive))
+            } else {
+                emissive.map(|(em, tex)| chomp_render::MaterialDetail {
+                    emissive: Some(game_data::material_emissive(&em, tex)),
+                    ..Default::default()
+                })
+            }
         }).collect()
     };
     if let Some(name) = asset_name {
