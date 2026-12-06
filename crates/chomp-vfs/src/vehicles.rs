@@ -58,7 +58,7 @@ fn value_f32(v: &Value) -> Option<f32> {
         Value::Int(u) => f32::from_bits(u as u32),
         _ => return None,
     };
-    (f.is_finite() && f > 0.05 && f < 4.0).then_some(f)
+    (f.is_finite() && f > 0.01 && f < 4.0).then_some(f)
 }
 
 /// The models a PSO's root lists: (name hash, levels of detail), and the

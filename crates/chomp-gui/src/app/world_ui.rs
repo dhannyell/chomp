@@ -8404,6 +8404,7 @@ fn watkins_material_samples(
                 WorldSurface::Overlay => "overlay",
                 WorldSurface::GroundDecal => "ground decal",
                 WorldSurface::Translucent => "translucent",
+                WorldSurface::ModelTranslucent => "model translucent",
                 WorldSurface::Coverage => "coverage",
             };
             let mut slots = Vec::new();

@@ -364,7 +364,7 @@ static PT: &[(&str, &str)] = &[
     ("Compositions", "Composições"),
     ("No part could be read", "Nenhuma parte pôde ser lida"),
     ("Vehicle not found", "Veículo não encontrado"),
-    ("A vehicle's body, from its category's catalog. Relations lists both; Export GLB saves the body. Wheels and parts are not placed yet.", "A carroceria de um veículo, pelo catálogo da sua categoria. Relações lista os dois; Exportar GLB salva a carroceria. Rodas e peças ainda não são montadas."),
+    ("A vehicle's body and wheels, from its category's catalog. Relations lists both; Export GLB saves the vehicle with wheels.", "A carroceria e as rodas de um veículo, pelo catálogo da sua categoria. Relações lista os dois; Exportar GLB salva o veículo com as rodas."),
     ("{} parts · {} compositions. Relations lists them; Export GLB puts them together, as the default outfit wears them.", "{} partes · {} composições. Relações lista cada uma; Exportar GLB monta o conjunto, com a roupa padrão."),
     ("Export as", "Exportar como"),
     ("{} file", "Arquivo {}"),

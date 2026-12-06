@@ -89,8 +89,15 @@ pub fn assemble(pieces: Vec<Mesh>) -> Result<Mesh, String> {
         occupied.extend(added);
         out.regions.resize(out.positions.len(), 0);
         out.regions.extend(piece.regions);
+        if !out.world_tints.is_empty() || !piece.world_tints.is_empty() {
+            out.world_tints.resize(out.positions.len(), [255; 4]);
+            out.world_tints.extend(piece.world_tints);
+        }
         out.positions.extend(piece.positions);
         out.regions.resize(out.positions.len(), 0);
+        if !out.world_tints.is_empty() {
+            out.world_tints.resize(out.positions.len(), [255; 4]);
+        }
         out.normals.extend(piece.normals);
         out.uvs.extend(piece.uvs);
         for (out, input) in out.uv_sets.iter_mut().zip(piece.uv_sets) {
@@ -309,6 +316,18 @@ pub fn glb_scene(objects: &[Object], skeleton: Option<&[crate::animation::Bone]>
             let a = add(&mut bin, &buf, format!("\"componentType\":5126,\"count\":{n},\"type\":\"VEC2\""));
             let _ = write!(attrs, ",\"TEXCOORD_{k}\":{a}");
         }
+        // Per-vertex colour (e.g. vehicle paint / wheel tints) in linear space per glTF 2.0.
+        if mesh.world_tints.len() == n && mesh.world_tints.iter().any(|&c| c != [255; 4]) {
+            buf.clear();
+            for &[r, g, b, a] in &mesh.world_tints {
+                f32s(&mut buf, srgb_to_linear(r));
+                f32s(&mut buf, srgb_to_linear(g));
+                f32s(&mut buf, srgb_to_linear(b));
+                f32s(&mut buf, f32::from(a) / 255.0);
+            }
+            let a = add(&mut bin, &buf, format!("\"componentType\":5126,\"count\":{n},\"type\":\"VEC4\""));
+            let _ = write!(attrs, ",\"COLOR_0\":{a}");
+        }
         // Skin: two sets of four joints and weights.
         if let Some((joints, weights)) = skin {
             for set in 0..2 {
@@ -334,14 +353,39 @@ pub fn glb_scene(objects: &[Object], skeleton: Option<&[crate::animation::Bone]>
                         pictures.len() - 1
                     })
                 });
-                let tint = object.mesh.materials.get(part.shader as usize).and_then(|m| m.tint);
+                let mat = object.mesh.materials.get(part.shader as usize);
+                let tint = mat.and_then(|m| m.tint);
+                let translucent = mat.is_some_and(|m| m.render_bucket == 2);
+                let vehicle_paint = mat.is_some_and(|m| m.is_vehicle_paint());
+                let (metallic, roughness) = if vehicle_paint {
+                    (0.35f32, 0.22f32)
+                } else if translucent {
+                    (0.0f32, 0.1f32)
+                } else {
+                    (0.0f32, 0.85f32)
+                };
+                let alpha_mode = if translucent { ",\"alphaMode\":\"BLEND\"" } else { "" };
                 let color = match (index, tint) {
-                    (Some(i), _) => format!(",\"pbrMetallicRoughness\":{{\"baseColorTexture\":{{\"index\":{i}}},\"metallicFactor\":0}}"),
+                    (Some(i), _) if translucent => format!(
+                        ",\"pbrMetallicRoughness\":{{\"baseColorTexture\":{{\"index\":{i}}},\"baseColorFactor\":[1,1,1,0.5],\"metallicFactor\":{metallic},\"roughnessFactor\":{roughness}}}{alpha_mode}"
+                    ),
+                    (Some(i), _) => format!(
+                        ",\"pbrMetallicRoughness\":{{\"baseColorTexture\":{{\"index\":{i}}},\"metallicFactor\":{metallic},\"roughnessFactor\":{roughness}}}"
+                    ),
                     // glTF factors are linear; the tint is sRGB.
                     (None, Some(rgb)) => {
                         let [r, g, b] = rgb.map(srgb_to_linear);
-                        format!(",\"pbrMetallicRoughness\":{{\"baseColorFactor\":[{r:.4},{g:.4},{b:.4},1],\"metallicFactor\":0}}")
+                        let alpha = if translucent { 0.35f32 } else { 1.0f32 };
+                        format!(
+                            ",\"pbrMetallicRoughness\":{{\"baseColorFactor\":[{r:.4},{g:.4},{b:.4},{alpha}],\"metallicFactor\":{metallic},\"roughnessFactor\":{roughness}}}{alpha_mode}"
+                        )
                     }
+                    (None, None) if translucent => format!(
+                        ",\"pbrMetallicRoughness\":{{\"baseColorFactor\":[0.16,0.20,0.24,0.35],\"metallicFactor\":{metallic},\"roughnessFactor\":{roughness}}}{alpha_mode}"
+                    ),
+                    (None, None) if vehicle_paint => format!(
+                        ",\"pbrMetallicRoughness\":{{\"baseColorFactor\":[1,1,1,1],\"metallicFactor\":{metallic},\"roughnessFactor\":{roughness}}}"
+                    ),
                     (None, None) => String::new(),
                 };
                 materials.push(format!("{{\"name\":\"shader{}\"{color}}}", part.shader));

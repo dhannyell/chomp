@@ -3662,7 +3662,7 @@ impl Chomp {
                 return self.model_view(t, m, cx);
             }
             if matches!(asm.source, chomp_vfs::assembly::Source::Vehicle(_)) {
-                return note(tr("A vehicle's body, from its category's catalog. Relations lists both; Export GLB saves the body. Wheels and parts are not placed yet.").into(), t.text_muted);
+                return note(tr("A vehicle's body and wheels, from its category's catalog. Relations lists both; Export GLB saves the vehicle with wheels.").into(), t.text_muted);
             }
             return note(trf("{} parts · {} compositions. Relations lists them; Export GLB puts them together, as the default outfit wears them.", &[&asm.parts.len(), &asm.plans.len()]).into(), t.text_muted);
         }
@@ -4265,12 +4265,12 @@ fn encode_glb(lib: &Library, name: &str, pieces: &[Asset], skeleton_id: Option<u
         let fragment = a.format.contains("fragment");
         let first = meshes.len();
         for drawable in glb_drawables(&data, a)? {
-            let Some(mesh) = shown_mesh(&data, size, drawable, &looks.get(piece).cloned().unwrap_or_default(), pieces.len() > 1)? else { continue };
+            let Some(mut mesh) = shown_mesh(&data, size, drawable, &looks.get(piece).cloned().unwrap_or_default(), pieces.len() > 1)? else { continue };
             // A dictionary may point at the same model more than once.
             if meshes[first..].iter().any(|m| m.positions == mesh.positions && m.indices == mesh.indices) {
                 continue;
             }
-            let joints = if mesh.weights.iter().any(|w| w.iter().any(|&x| x != 0)) {
+            let mut joints = if mesh.weights.iter().any(|w| w.iter().any(|&x| x != 0)) {
                 if reference.is_none() {
                     if let Some(id) = skeleton_id {
                         let asset = lib.assets.get(id as usize).ok_or("Skeleton not found")?;
@@ -4279,8 +4279,8 @@ fn encode_glb(lib: &Library, name: &str, pieces: &[Asset], skeleton_id: Option<u
                 }
                 let layouts = chomp_vfs::mesh::layout_in(&data, size, drawable)?;
                 let own = layouts
-                    .first()
-                    .and_then(|l| l.skeleton.checked_sub(0x5000_0000))
+                    .iter()
+                    .find_map(|l| l.skeleton.checked_sub(0x5000_0000))
                     .and_then(|at| chomp_vfs::animation::skeleton_at(&data, at as usize).ok())
                     .or_else(|| fragment.then(|| crate::animation_playback::skeleton(&data).ok()).flatten());
                 let kinds: Vec<Joints> = layouts
@@ -4295,6 +4295,25 @@ fn encode_glb(lib: &Library, name: &str, pieces: &[Asset], skeleton_id: Option<u
             } else {
                 None
             };
+            // Vehicle paint colours, wiper-mask filtering and catalog wheels (skinned to wheel bones).
+            vehicle_tints(lib, name, &mut mesh);
+            mesh.parts.retain(|p| !mesh.materials.get(p.shader as usize).is_some_and(|mat| mat.is_wiper_mask()));
+            if piece == 0 && meshes.len() == first {
+                let wheel_ranges = attach_vehicle_wheels(lib, name, &mut mesh);
+                if !wheel_ranges.is_empty() {
+                    if let Some(ref mut mapped_joints) = joints {
+                        mapped_joints.resize(mesh.positions.len(), [0; 8]);
+                        for (bone_name, start, end) in wheel_ranges {
+                            if let Some(bi) = skeleton.bones.iter().position(|b| b.name == bone_name) {
+                                let j = [bi as u16, 0, 0, 0, 0, 0, 0, 0];
+                                for slot in &mut mapped_joints[start..end] {
+                                    *slot = j;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             meshes.push(mesh);
             mapped.push(joints);
             owner.push(piece);
@@ -4321,7 +4340,7 @@ fn encode_glb(lib: &Library, name: &str, pieces: &[Asset], skeleton_id: Option<u
             mesh.materials
                 .iter()
                 .map(|mat| {
-                    let image = color_texture(lib, &ttdb, &mat.textures, &mut decoded)?;
+                    let image = preview_color_texture(lib, &ttdb, mat, &mut decoded, MODEL_TEXTURE_SIDE)?;
                     // The same picture is shared: made into PNG once.
                     encoded
                         .entry(Arc::as_ptr(&image) as usize)
@@ -4970,21 +4989,24 @@ fn vehicle_tints(lib: &Library, name: &str, m: &mut chomp_vfs::mesh::Mesh) {
 /// Attaches default rim + tyre wheel meshes to a vehicle body's skeleton wheel bones
 /// (`wheel_lf`, `wheel_rf`, `wheel_lr`, `wheel_rr`, etc.) using the native per-wheel
 /// width, tyre radius and rim radius from the vehicle catalog PSO.
-fn attach_vehicle_wheels(lib: &Library, name: &str, m: &mut chomp_vfs::mesh::Mesh) {
+/// Returns `(bone_name, start_vertex, end_vertex)` ranges for every attached wheel piece
+/// so GLB export can skin each wheel to its native wheel bone.
+fn attach_vehicle_wheels(lib: &Library, name: &str, m: &mut chomp_vfs::mesh::Mesh) -> Vec<(String, usize, usize)> {
+    let mut attached = Vec::new();
     let Some(vehicle) = lib.vehicles.iter().find(|v| {
         v.name == name
             || v.lods.iter().any(|&k| lib.assets.get(k as usize).is_some_and(|a| a.name.as_ref() == name))
     }) else {
-        return;
+        return attached;
     };
     if vehicle.wheel_specs.is_empty() || vehicle.lods.is_empty() {
-        return;
+        return attached;
     }
-    let Some(body_asset) = lib.assets.get(vehicle.lods[0] as usize) else { return };
-    let Ok(body_bytes) = decoded_resource(lib, body_asset) else { return };
+    let Some(body_asset) = lib.assets.get(vehicle.lods[0] as usize) else { return attached };
+    let Ok(body_bytes) = decoded_resource(lib, body_asset) else { return attached };
     let layout = chomp_vfs::mesh::layout(&body_bytes, body_asset.size as usize, true).unwrap_or_default();
-    let Some(skel_ptr) = layout.iter().find_map(|l| (l.skeleton != 0).then_some(l.skeleton)) else { return };
-    let Ok(bones) = chomp_vfs::animation::skeleton_at(&body_bytes, (skel_ptr & 0x0fff_ffff) as usize) else { return };
+    let Some(skel_ptr) = layout.iter().find_map(|l| (l.skeleton != 0).then_some(l.skeleton)) else { return attached };
+    let Ok(bones) = chomp_vfs::animation::skeleton_at(&body_bytes, (skel_ptr & 0x0fff_ffff) as usize) else { return attached };
 
     // Accumulate bind-pose world matrices for every bone.
     let mut world = vec![glam::Mat4::IDENTITY; bones.len()];
@@ -5000,26 +5022,43 @@ fn attach_vehicle_wheels(lib: &Library, name: &str, m: &mut chomp_vfs::mesh::Mes
         };
     }
 
-    // Pick a rim and tyre drawable from the game's wheel catalog assets (preferring _hi and matching category).
+    // Pick a rim and tyre drawable from the game's wheel catalog assets (preferring _hi and matching category + width).
     let cat_hint = lib
         .assets
         .get(vehicle.catalog as usize)
         .map(|a| a.name.to_ascii_lowercase())
         .unwrap_or_default();
-    let preferred_tag = if cat_hint.contains("suv") {
-        "suv"
-    } else if cat_hint.contains("sport") || cat_hint.contains("super") || cat_hint.contains("hyper") {
-        "highend"
-    } else if cat_hint.contains("muscle") {
-        "muscle"
-    } else if cat_hint.contains("off-road") || cat_hint.contains("pickup") {
-        "offroad"
-    } else if cat_hint.contains("truck") || cat_hint.contains("industrial") {
-        "truck"
+    let vname = vehicle.name.to_ascii_lowercase();
+    let avg_width = vehicle.wheel_specs.iter().map(|w| w.width).sum::<f32>()
+        / vehicle.wheel_specs.len().max(1) as f32;
+    let (rim_tag, tyre_tag) = if vname.contains("wheelchair") {
+        ("wheelchair", "bicycle_road")
+    } else if vname.contains("bmx") {
+        ("bicycle", "bicycle_bmx")
+    } else if avg_width <= 0.075 {
+        ("bicycle", "bicycle_road")
+    } else if cat_hint.contains("bicycle") || cat_hint.contains("scooter") || cat_hint.contains("mobility") {
+        ("scooter", "motorbike")
+    } else if cat_hint.contains("flyer") || cat_hint.contains("plane") || cat_hint.contains("heli") {
+        ("steel", "aircraft")
     } else if cat_hint.contains("motorbike") {
-        "motorbike"
+        ("motorbike_street", "motorbike")
+    } else if cat_hint.contains("quad") || cat_hint.contains("atv") {
+        ("quad", "quad")
+    } else if cat_hint.contains("train") {
+        ("train", "train")
+    } else if cat_hint.contains("suv") {
+        ("suv", "car")
+    } else if cat_hint.contains("sport") || cat_hint.contains("super") || cat_hint.contains("hyper") {
+        ("highend", "lowpro")
+    } else if cat_hint.contains("muscle") {
+        ("muscle", "muscle")
+    } else if cat_hint.contains("off-road") || cat_hint.contains("pickup") {
+        ("offroad", "offroad")
+    } else if cat_hint.contains("truck") || cat_hint.contains("industrial") || cat_hint.contains("commercial") || cat_hint.contains("utility") {
+        ("industrial", "truck")
     } else {
-        "street"
+        ("street", "car")
     };
 
     let pick_wheel_part = |prefix: &str, tag: &str| -> Option<chomp_vfs::mesh::Mesh> {
@@ -5034,7 +5073,7 @@ fn attach_vehicle_wheels(lib: &Library, name: &str, m: &mut chomp_vfs::mesh::Mes
             }
             let score = u8::from(l.ends_with("_hi")) * 4
                 + u8::from(l.contains(tag)) * 2
-                + u8::from(!l.ends_with("_mid"));
+                + u8::from(!l.ends_with("_mid") && !l.ends_with("_lo"));
             if best.is_none_or(|(bs, _)| score > bs) {
                 best = Some((score, idx));
                 if score == 7 {
@@ -5048,10 +5087,10 @@ fn attach_vehicle_wheels(lib: &Library, name: &str, m: &mut chomp_vfs::mesh::Mes
         chomp_vfs::mesh::drawable(&data, asset.size as usize).ok()
     };
 
-    let rim = pick_wheel_part("rim_", preferred_tag);
-    let tyre = pick_wheel_part("tyre_", preferred_tag);
+    let rim = pick_wheel_part("rim_", rim_tag);
+    let tyre = if tyre_tag == "train" { None } else { pick_wheel_part("tyre_", tyre_tag) };
     if rim.is_none() && tyre.is_none() {
-        return;
+        return attached;
     }
 
     let bounds_half = |mesh: &chomp_vfs::mesh::Mesh| -> (f32, f32) {
@@ -5060,7 +5099,7 @@ fn attach_vehicle_wheels(lib: &Library, name: &str, m: &mut chomp_vfs::mesh::Mes
             hx = hx.max(p[0].abs());
             hyz = hyz.max(p[1].abs()).max(p[2].abs());
         }
-        (hx.max(0.05), hyz.max(0.05))
+        (hx.max(0.005), hyz.max(0.005))
     };
 
     let mut append_piece = |piece: &chomp_vfs::mesh::Mesh,
@@ -5068,7 +5107,8 @@ fn attach_vehicle_wheels(lib: &Library, name: &str, m: &mut chomp_vfs::mesh::Mes
                             right_side: bool,
                             scale_x: f32,
                             scale_yz: f32,
-                            tint: [u8; 4]| {
+                            tint: [u8; 4],
+                            bone_name: &str| {
         if piece.positions.is_empty() || piece.indices.is_empty() {
             return;
         }
@@ -5101,6 +5141,15 @@ fn attach_vehicle_wheels(lib: &Library, name: &str, m: &mut chomp_vfs::mesh::Mes
         if !m.vehicle_slots.is_empty() {
             m.vehicle_slots.resize(m.positions.len(), chomp_vfs::mesh::NO_VEHICLE_SLOT);
         }
+        if !m.joints.is_empty() {
+            m.joints.resize(m.positions.len(), [0; 8]);
+        }
+        if !m.weights.is_empty() {
+            m.weights.resize(m.positions.len(), [255, 0, 0, 0, 0, 0, 0, 0]);
+        }
+        if !m.regions.is_empty() {
+            m.regions.resize(m.positions.len(), 0);
+        }
         let idx_base = m.indices.len() as u32;
         m.indices.extend(piece.indices.iter().map(|&idx| idx + v_base));
         m.materials.extend(piece.materials.iter().cloned());
@@ -5112,6 +5161,7 @@ fn attach_vehicle_wheels(lib: &Library, name: &str, m: &mut chomp_vfs::mesh::Mes
                 bones: 0,
             });
         }
+        attached.push((bone_name.to_string(), v_base as usize, m.positions.len()));
     };
 
     let rim_half = rim.as_ref().map(&bounds_half);
@@ -5123,13 +5173,15 @@ fn attach_vehicle_wheels(lib: &Library, name: &str, m: &mut chomp_vfs::mesh::Mes
         };
         let pos = world[bi].w_axis.truncate();
         let right_side = pos.x > 0.0;
+        let bname = bones[bi].name.as_str();
         if let (Some(t), Some((hx, hyz))) = (&tyre, tyre_half) {
-            append_piece(t, pos, right_side, (spec.width * 0.5) / hx, spec.radius / hyz, [26, 28, 32, 255]);
+            append_piece(t, pos, right_side, (spec.width * 0.5) / hx, spec.radius / hyz, [26, 28, 32, 255], bname);
         }
         if let (Some(r), Some((hx, hyz))) = (&rim, rim_half) {
-            append_piece(r, pos, right_side, (spec.width * 0.48) / hx, spec.rim_radius / hyz, [95, 100, 108, 255]);
+            append_piece(r, pos, right_side, (spec.width * 0.48) / hx, spec.rim_radius / hyz, [95, 100, 108, 255], bname);
         }
     }
+    attached
 }
 
 /// A mesh as the viewer draws it, and the textures it uses.
