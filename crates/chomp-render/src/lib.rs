@@ -72,6 +72,12 @@ pub struct MaterialDetail {
     pub translucent: bool,
     /// A 4-layer material's height blend.
     pub layers: Option<LayerBlend>,
+    /// Ped subsurface scattering strength (e.g. `0.55` from ped skin shaders).
+    pub subsurface: f32,
+    /// Disables automotive studio clearcoat and softens specular for organic/cloth character materials.
+    pub no_clearcoat: bool,
+    /// Strand-hair shading (root-to-tip darkening along `uv.y` and soft matte specular).
+    pub is_hair: bool,
 }
 
 /// Self-illuminated surface layer (`standard_emissive_layer` and variants).
@@ -153,7 +159,7 @@ struct DetailU {
 
 impl DetailU {
     fn of(m: &MaterialDetail) -> Self {
-        let has_detail = m.bumpiness != 0.0 || m.normal_scale != 0.0 || m.tiling != [0.0, 0.0];
+        let has_detail = m.bumpiness != 0.0 || m.normal_scale != 0.0 || (m.tiling != [0.0, 0.0] && m.albedo >= 0.0);
         Self {
             a: [m.normal_scale, m.tiling[0], m.tiling[1], m.intensity],
             b: [m.index, m.rotation, m.albedo, f32::from(u8::from(has_detail))],
@@ -167,7 +173,12 @@ impl DetailU {
             i: m.layers.as_ref().map_or([1.; 4], |l| l.height_scale),
             // The game's exponent: 20 at sharpness 0.2 and below, 1 at 0.77.
             j: m.layers.as_ref().map_or([1.; 4], |l| l.sharpness.map(|s| 20. - 19. * ((s - 0.2) * 1.7544).clamp(0., 1.))),
-            k: [f32::from(u8::from(m.layers.is_some())), 0., 0., 0.],
+            k: [
+                f32::from(u8::from(m.layers.is_some())),
+                m.subsurface,
+                f32::from(u8::from(m.no_clearcoat)),
+                f32::from(u8::from(m.is_hair)),
+            ],
             emissive: m.emissive.as_ref().map_or([0.; 4], |e| [e.color[0], e.color[1], e.color[2], e.strength]),
         }
     }
@@ -1910,13 +1921,36 @@ fn shaded(i: VOut, front: bool, cutout_cutoff: f32) -> vec4<f32> {
         c = ambient_diff + env_spec + diffuse_direct + spec_direct + sss_light + local_light;
     } else {
         // Studio PBR lighting for Model Preview (key + fill + studio IBL + automotive clearcoat).
+        let is_character = detail.k.z > 0.5;
+        let is_hair = detail.k.w > 0.5;
+        let skin_sss = clamp(detail.k.y, 0.0, 1.0);
+        let is_skin = is_character && skin_sss > 0.1;
+        let eff_metalness = select(metalness, select(metalness, 0.0, metalness < 0.45), is_character);
+        // Cloth/fabric stays matte (~0.88), skin keeps soft pore sheen (~0.58+), hair stays soft (~0.88).
+        let char_min_rough = select(select(0.88, 0.58, is_skin), 0.88, is_hair);
+        let eff_roughness = select(roughness, max(roughness, char_min_rough), is_character);
+        let eff_f0 = select(spec_f0, select(0.024, 0.028, is_skin), is_character);
+        // Strand hair gets root-to-tip shading along uv.y so dense strands show depth instead of a flat shell.
+        var strand_base = select(base_color, base_color * mix(0.42, 1.25, clamp(i.uv.y, 0.0, 1.0)), is_hair);
+        // Ped cloth (`0xd5ed50f4`) carries its palette preset's tileable fabric weave (`0xd2b598e5`, R channel) in `layer3`.
+        let is_cloth_weave = is_character && !is_skin && !is_hair && detail.b.w < 0.5 && detail.a.y > 0.5;
+        if (is_cloth_weave) {
+            let wuv = i.uv * detail.a.yz;
+            let weave = textureSampleGrad(layer3, smp, wuv, tx * detail.a.y, ty * detail.a.z);
+            let h = weave.r;
+            // Thread/rib contrast on albedo + micro-bump from weave height derivatives.
+            strand_base *= clamp(0.82 + h * 0.34, 0.76, 1.18);
+            let gx = dpdx(h) * 2.4;
+            let gy = dpdy(h) * 2.4;
+            n = perturb_normal(n, clamp(vec2<f32>(gx, gy), vec2<f32>(-0.45), vec2<f32>(0.45)), px, py, tx, ty);
+        }
         let to_cam = u.camera_position.xyz - i.world;
         let v = normalize(select(vec3<f32>(0.0, 0.0, 1.0), to_cam, dot(to_cam, to_cam) > 1e-6));
         let l_key = normalize(u.light.xyz);
         let l_fill = normalize(u.eye.xyz);
         let ndotv = max(dot(n, v), 0.001);
-        let f0 = mix(vec3<f32>(spec_f0), base_color, metalness);
-        let kd = (vec3<f32>(1.0) - f0) * (1.0 - metalness);
+        let f0 = mix(vec3<f32>(eff_f0), strand_base, eff_metalness);
+        let kd = (vec3<f32>(1.0) - f0) * (1.0 - eff_metalness);
         let key_ndotl = max(dot(n, l_key), 0.0);
         let fill_ndotl = max(dot(n, l_fill), 0.0);
         let hemi = mix(vec3<f32>(0.11, 0.11, 0.12), vec3<f32>(0.32, 0.34, 0.38), n.z * 0.5 + 0.5);
@@ -1926,22 +1960,45 @@ fn shaded(i: VOut, front: bool, cutout_cutoff: f32) -> vec4<f32> {
         let studio_env = mix(
             mix(vec3<f32>(0.08, 0.08, 0.09), vec3<f32>(0.42, 0.44, 0.48), studio_up) + vec3<f32>(studio_band),
             hemi,
-            roughness * roughness,
+            eff_roughness * eff_roughness,
         );
-        let fresnel_env = f0 + (max(vec3<f32>(1.0 - roughness), f0) - f0) * pow(1.0 - ndotv, 5.0);
-        let diff = kd * base_color * (hemi * ao + key_ndotl * vec3<f32>(1.05, 1.02, 0.98) + fill_ndotl * vec3<f32>(0.36, 0.40, 0.46));
-        let spec_key = ggx_specular(n, v, l_key, roughness, f0) * vec3<f32>(1.45, 1.40, 1.32);
-        let spec_fill = ggx_specular(n, v, l_fill, max(roughness, 0.22), f0) * vec3<f32>(0.45, 0.50, 0.58);
-        var env_spec = studio_env * fresnel_env * ao;
-        // Clearcoat sheen on smooth/glossy surfaces (car paint, lacquered trim).
-        let coat_w = smoothstep(0.38, 0.10, roughness) * 0.65;
+        let fresnel_env = f0 + (max(vec3<f32>(1.0 - eff_roughness), f0) - f0) * pow(1.0 - ndotv, 5.0);
+        let diff = kd * strand_base * (hemi * ao + key_ndotl * vec3<f32>(1.05, 1.02, 0.98) + fill_ndotl * vec3<f32>(0.36, 0.40, 0.46));
+        var sss_scatter = vec3<f32>(0.0);
+        if (skin_sss > 0.05) {
+            let wrap = skin_sss * 0.48;
+            let wrap_key = clamp((dot(n, l_key) + wrap) / (1.0 + wrap), 0.0, 1.0);
+            let sss_band = max(wrap_key - key_ndotl, 0.0);
+            sss_scatter = strand_base * vec3<f32>(1.0, 0.36, 0.22) * (sss_band * skin_sss * 0.55);
+        }
+        let spec_scale = select(1.0, select(select(0.18, 0.28, is_skin), 0.14, is_hair), is_character);
+        let env_scale = select(1.0, select(select(0.18, 0.28, is_skin), 0.10, is_hair), is_character);
+        let spec_key = ggx_specular(n, v, l_key, eff_roughness, f0) * vec3<f32>(1.45, 1.40, 1.32) * spec_scale;
+        let spec_fill = ggx_specular(n, v, l_fill, max(eff_roughness, 0.22), f0) * vec3<f32>(0.45, 0.50, 0.58) * spec_scale;
+        // Soft warm sheen band on strand hair so waves catch light naturally instead of looking flat.
+        var hair_sheen = vec3<f32>(0.0);
+        if (is_hair) {
+            let h_vec = normalize(v + l_key);
+            let ndoth = max(dot(n, h_vec), 0.0);
+            let band = pow(ndoth, 18.0) * key_ndotl * mix(0.35, 1.0, clamp(i.uv.y, 0.0, 1.0));
+            hair_sheen = (strand_base * 0.8 + vec3<f32>(0.035, 0.025, 0.018)) * band * 0.45;
+        }
+        var env_spec = studio_env * fresnel_env * ao * env_scale;
+        // Clearcoat sheen on smooth/glossy surfaces (car paint, lacquered trim), disabled on characters.
+        let coat_w = select(smoothstep(0.38, 0.10, eff_roughness) * 0.65, 0.0, is_character);
         if (coat_w > 0.01) {
             let coat_f = 0.04 + 0.96 * pow(1.0 - ndotv, 5.0);
             let coat_spec = ggx_specular(n, v, l_key, 0.08, vec3<f32>(0.04)) * 1.4;
             let coat_env = (mix(vec3<f32>(0.06), vec3<f32>(0.55, 0.58, 0.64), studio_up) + vec3<f32>(studio_band * 1.3)) * coat_f;
             env_spec += (coat_spec + coat_env) * coat_w * ao;
         }
-        c = diff + spec_key + spec_fill + env_spec;
+        // Soft Charlie/velvet sheen at grazing angles on cloth/fabric (matches Xbox ped cloth shader).
+        var cloth_sheen = vec3<f32>(0.0);
+        if (is_cloth_weave) {
+            let grazing = pow(1.0 - ndotv, 3.0);
+            cloth_sheen = (strand_base * 0.65 + vec3<f32>(0.08)) * grazing * (0.12 + 0.20 * key_ndotl) * ao;
+        }
+        c = diff + sss_scatter + hair_sheen + cloth_sheen + spec_key + spec_fill + env_spec;
     }
     if (detail.emissive.w > 0.0 && tint.w != 2.0 && tint.w != 5.0) {
         let em_tex = textureSampleGrad(tnorm0, smp, i.uv, tx, ty).rgb;

@@ -1914,7 +1914,7 @@ impl Chomp {
             lib.assets
                 .get(comp as usize)
                 .and_then(|a| decoded_resource(&lib, a).ok())
-                .map(|data| worn_parts(&lib, chomp_vfs::characters::outfit_by_id(&data, outfit)))
+                .map(|data| worn_parts(&lib, chomp_vfs::characters::outfit_with_decorations(&data, Some(outfit))))
                 .filter(|p| !p.is_empty())
                 .unwrap_or_else(|| character_parts(&lib, c))
         } else {
@@ -4347,9 +4347,41 @@ fn shown_mesh(data: &[u8], size: usize, drawable: usize, look: &Look, among_othe
         mesh.hide_regions(&h);
     }
     // The outfit's textures come first: a colour one among them wins.
+    if !look.textures.is_empty() {
+        let k = look.textures.len();
+        for m in &mut mesh.materials {
+            m.textures.splice(0..0, look.textures.iter().copied());
+            // Keep `base_color_slots` and `texture_parameters` aligned with the
+            // prepended outfit textures so normal/specular/detail lookups still
+            // read their own slots instead of shifted neighbour textures.
+            for slot in &mut m.base_color_slots {
+                *slot += k;
+            }
+            m.base_color_slots.splice(0..0, 0..k);
+            if !m.texture_parameters.is_empty() {
+                // Slot 0 of `look.textures` is the outfit's diffuse texture; slot 1 (when present)
+                // is the outfit's BC5 normal map (`0x1e77_bf4c`), which `preview_maps` validates by
+                // format so non-normal or missing hashes cleanly fall back to the drawable's own slot.
+                let prefix = (0..k).map(|i| match i {
+                    0 => 0xc8e8_c282,
+                    1 => 0x1e77_bf4c,
+                    _ => 0u32,
+                });
+                m.texture_parameters.splice(0..0, prefix);
+            }
+        }
+    }
     for m in &mut mesh.materials {
-        m.textures.splice(0..0, look.textures.iter().copied());
         m.tint = m.tint.or(look.tint);
+        // Decoration presets also include clothing dirt and prints. This bake is for skin.
+        if matches!(m.shader_hash,
+            0x379e_fcef | // ped_standard_head
+            0x210f_bc6a | // ped_standard_skin
+            0x8d69_edab | // ped_standard_lod_skin
+            0x5ab0_b830   // ped_standard_skin_tattoo_bake
+        ) {
+            m.decoration_atlases.clone_from(&look.decorations);
+        }
     }
     mesh.repair_normals();
     Ok((!(among_others && mesh.indices.len() <= 3)).then_some(mesh))
@@ -4436,7 +4468,7 @@ fn load_assembly_outfit(
     let parts = if let Some((comp, outfit)) = selected {
         let asset = lib.assets.get(comp as usize).ok_or_else(|| tr("Outfit reference unavailable").to_string())?;
         let data = decoded_resource(lib, asset)?;
-        let worn = worn_parts(lib, chomp_vfs::characters::outfit_by_id(&data, outfit));
+        let worn = worn_parts(lib, chomp_vfs::characters::outfit_with_decorations(&data, Some(outfit)));
         if worn.is_empty() { character_parts(lib, c) } else { worn }
     } else {
         character_parts(lib, c)
@@ -4445,12 +4477,15 @@ fn load_assembly_outfit(
     let groups: Vec<usize> = parts.iter().map(|p| p.0.iter().filter(|&&l| (l as usize) < lib.assets.len()).count()).collect();
     let pieces = finest(lib, &all, &groups);
     let mut meshes: Vec<chomp_vfs::mesh::Mesh> = Vec::new();
+    let mut mesh_fabrics: Vec<Option<chomp_vfs::palettes::Fabric>> = Vec::new();
     for (piece, a) in pieces.iter().enumerate() {
         let Ok(data) = decoded_resource(lib, a) else { continue };
         let first = meshes.len();
+        let look = parts.get(piece).map_or_else(Look::default, |p| p.1.clone());
         for drawable in glb_drawables(&data, a).unwrap_or_default() {
-            let Ok(Some(mesh)) = shown_mesh(&data, a.size as usize, drawable, &parts.get(piece).map_or_else(Look::default, |p| p.1.clone()), pieces.len() > 1) else { continue };
+            let Ok(Some(mesh)) = shown_mesh(&data, a.size as usize, drawable, &look, pieces.len() > 1) else { continue };
             if !meshes[first..].iter().any(|m| m.positions == mesh.positions && m.indices == mesh.indices) {
+                mesh_fabrics.extend(std::iter::repeat(look.fabric).take(mesh.materials.len()));
                 meshes.push(mesh);
             }
         }
@@ -4460,13 +4495,88 @@ fn load_assembly_outfit(
     }
     let mut m = chomp_vfs::gltf::assemble(meshes)?;
     // Hair shares no surface with anything: put after, not assembled.
+    let hair_mat_start = m.materials.len();
     if let Some(hair) = hair_mesh(lib, &character_grooms(lib, &parts)) {
         append(&mut m, hair);
     }
+    // Read per-material subsurface scattering strength and shader classification
+    // before `render_model` consumes `m`:
+    // - `0x89a1_cf72` is the ped eye shader (alpha = iris mask, NOT cutout; keep sclera opaque & white).
+    const EYE_SHADER: u32 = 0x89a1_cf72;
+    let ped_meta: Vec<(f32, bool)> = m.materials.iter()
+        .map(|mat| {
+            let is_eye = mat.shader_hash == EYE_SHADER;
+            let sss = if is_eye {
+                0.0
+            } else {
+                mat.constants.iter()
+                    .find(|&&(h, _)| h == 0x48a8_92c5)
+                    .and_then(|(_, w)| w.first().copied())
+                    .map(f32::from_bits)
+                    .unwrap_or(0.0)
+                    .clamp(0.0, 1.0)
+            };
+            (sss, is_eye)
+        })
+        .collect();
     let (mut model, used) = render_model(lib, m, None);
-    // Ped shaders pack specular intensity / SSS in `speculartex` rather than R=metalness, G=roughness;
-    // feeding it into the metallic PBR slot turns cloth and skin into chrome/latex.
-    model.pbr_maps.clear();
+    // Decode preset fabric weave textures (`0xd2b5_98e5` from the Palettes PSO) once per hash.
+    let ttdb_cloth = lib.ttdb.unopened();
+    let mut weave_cache: HashMap<u64, Option<Arc<chomp_render::WorldTexture>>> = HashMap::new();
+    let mut decode_weave = |hash: u64| -> Option<Arc<chomp_render::WorldTexture>> {
+        weave_cache.entry(hash).or_insert_with(|| {
+            let (store, i) = ttdb_cloth.find(hash)?;
+            let img = decode_model_texture(store, i, 256)?;
+            Some(Arc::new(chomp_render::WorldTexture::from_image(img)))
+        }).clone()
+    };
+    // Keep ped `pbr_maps` (`speculartex`, now properly aligned after `shown_mesh`) for natural
+    // roughness variation and skin micro-pore normal detail, while disabling automotive clearcoat
+    // and world-atlas albedo/contrast tinting on character surfaces.
+    model.details.resize(ped_meta.len(), None);
+    for (mi, (detail, (sss, is_eye))) in model.details.iter_mut().zip(ped_meta).enumerate() {
+        let is_hair = mi >= hair_mat_start;
+        // Eye textures pack an iris mask in Alpha (sclera has A=0); force opaque so the
+        // white sclera is not discarded by the fragment shader's alpha cutout.
+        if is_eye {
+            if let Some(Some(img)) = model.textures.get_mut(mi) {
+                let mut rgba = img.rgba.clone();
+                for px in rgba.chunks_exact_mut(4) {
+                    px[3] = 255;
+                }
+                *img = Arc::new(chomp_render::Image { width: img.width, height: img.height, rgba });
+            }
+        }
+        let fabric = mesh_fabrics.get(mi).copied().flatten();
+        let weave_tex = fabric.and_then(|f| decode_weave(f.weave_tex));
+        match detail {
+            Some(d) => {
+                d.normal_scale = d.normal_scale.min(0.45);
+                d.albedo = 0.0;
+                d.vertex_mask = 0.0;
+                d.vertex_contrast = 0.0;
+                d.dirt = None;
+                d.subsurface = sss;
+                d.no_clearcoat = !is_eye;
+                d.is_hair = is_hair;
+            }
+            None => {
+                let (tiling, albedo, mask) = match (fabric, weave_tex) {
+                    (Some(fab), Some(tex)) => ([fab.tiling, fab.tiling], -1.0, Some(tex)),
+                    _ => ([0.0, 0.0], 0.0, None),
+                };
+                *detail = Some(chomp_render::MaterialDetail {
+                    tiling,
+                    albedo,
+                    mask,
+                    subsurface: sss,
+                    no_clearcoat: !is_eye,
+                    is_hair,
+                    ..Default::default()
+                });
+            }
+        }
+    }
     Ok((model, used))
 }
 
@@ -4565,7 +4675,7 @@ fn encode_glb_with_variant(lib: &Library, name: &str, pieces: &[Asset], skeleton
     }
     let ttdb = lib.ttdb.unopened();
     let mut decoded = HashMap::new();
-    let mut encoded: HashMap<usize, Option<Vec<u8>>> = HashMap::new();
+    let mut encoded = HashMap::new();
     let textures: Vec<Vec<Option<Vec<u8>>>> = meshes
         .iter()
         .map(|mesh| {
@@ -4577,15 +4687,71 @@ fn encode_glb_with_variant(lib: &Library, name: &str, pieces: &[Asset], skeleton
                     encoded
                         .entry(Arc::as_ptr(&image) as usize)
                         .or_insert_with(|| {
-                            let mut png = std::io::Cursor::new(Vec::new());
-                            image::DynamicImage::ImageRgba8(image::RgbaImage::from_raw(image.width, image.height, image.rgba.clone())?).write_to(&mut png, image::ImageFormat::Png).ok()?;
-                            Some(png.into_inner())
+                            let png = (|| {
+                                let mut png = std::io::Cursor::new(Vec::new());
+                                image::DynamicImage::ImageRgba8(image::RgbaImage::from_raw(image.width, image.height, image.rgba.clone())?)
+                                    .write_to(&mut png, image::ImageFormat::Png).ok()?;
+                                Some(png.into_inner())
+                            })();
+                            (image.clone(), png)
                         })
-                        .clone()
+                        .1.clone()
                 })
                 .collect()
         })
         .collect();
+    let mut normals = HashMap::new();
+    let normal_maps: Vec<Vec<Option<Vec<u8>>>> = meshes.iter().map(|mesh| {
+        mesh.materials.iter().map(|material| {
+            material.normal_map_candidates().find_map(|hash| {
+                normals.entry(hash).or_insert_with(|| {
+                    let (store, index) = ttdb.find(hash)?;
+                    if !matches!(store.texture(index).format, 71 | 83 | 98) {
+                        return None;
+                    }
+                    let image = decode_model_texture(store, index, MODEL_TEXTURE_SIDE)?;
+                    let mut rgba = image.rgba;
+                    // The preview reconstructs tangent-space Z from the packed RG slopes.
+                    for pixel in rgba.chunks_exact_mut(4) {
+                        let x = f32::from(pixel[0]) / 127.5 - 1.0;
+                        let y = f32::from(pixel[1]) / 127.5 - 1.0;
+                        let z = (1.0 - x * x - y * y).max(0.0).sqrt();
+                        pixel[2] = ((z + 1.0) * 127.5).round() as u8;
+                        pixel[3] = 255;
+                    }
+                    let rgba = image::RgbaImage::from_raw(image.width, image.height, rgba)?;
+                    let mut png = std::io::Cursor::new(Vec::new());
+                    image::DynamicImage::ImageRgba8(rgba).write_to(&mut png, image::ImageFormat::Png).ok()?;
+                    Some(png.into_inner())
+                }).clone()
+            })
+        }).collect()
+    }).collect();
+    let mut roughness = HashMap::new();
+    let roughness_maps: Vec<Vec<Option<Vec<u8>>>> = meshes.iter().map(|mesh| {
+        mesh.materials.iter().map(|material| {
+            if !matches!(material.shader_hash, 0xd5ed_50f4) || material.is_translucent() {
+                return None;
+            }
+            let hash = material.pbr_map()?;
+            roughness.entry(hash).or_insert_with(|| {
+                let (store, index) = ttdb.find(hash)?;
+                let image = decode_model_texture(store, index, MODEL_TEXTURE_SIDE)?;
+                let mut rgba = image.rgba;
+                // The cloth shader's specular map carries roughness in green.
+                // glTF reads that channel directly and cloth has no metalness.
+                for pixel in rgba.chunks_exact_mut(4) {
+                    pixel[0] = 0;
+                    pixel[2] = 0;
+                    pixel[3] = 255;
+                }
+                let rgba = image::RgbaImage::from_raw(image.width, image.height, rgba)?;
+                let mut png = std::io::Cursor::new(Vec::new());
+                image::DynamicImage::ImageRgba8(rgba).write_to(&mut png, image::ImageFormat::Png).ok()?;
+                Some(png.into_inner())
+            }).clone()
+        }).collect()
+    }).collect();
     let names: Vec<String> = if separate {
         (0..meshes.len())
             .map(|i| {
@@ -4604,7 +4770,7 @@ fn encode_glb_with_variant(lib: &Library, name: &str, pieces: &[Asset], skeleton
     let bound: Vec<(&chomp_vfs::mesh::Mesh, &[[u16; 8]])> = meshes.iter().zip(&mapped).filter_map(|(m, j)| Some((m, j.as_deref()?))).collect();
     skeleton.adopt_stand_ins(&bound);
     let bones = (!skeleton.bones.is_empty()).then_some(skeleton.bones.as_slice());
-    Ok((chomp_vfs::gltf::glb_scene(&objects, bones), skeleton.missing))
+    Ok((chomp_vfs::gltf::glb_scene_with_material_maps(&objects, bones, &normal_maps, &roughness_maps), skeleton.missing))
 }
 
 #[cfg(test)]
@@ -4791,15 +4957,17 @@ fn export_found_characters_from_install() {
 struct Look {
     hidden: Option<[u8; 32]>,
     textures: Vec<u64>,
+    decorations: Vec<u64>,
     tint: Option<[u8; 3]>,
+    fabric: Option<chomp_vfs::palettes::Fabric>,
 }
 
 /// A character's parts, each as its drawables and how it looks: its
 /// default outfit when it has a composition, else every part its catalogs
 /// name.
 fn character_parts(lib: &Library, c: &chomp_vfs::characters::Character) -> Vec<(Vec<u32>, Look)> {
-    use chomp_vfs::characters::outfit;
-    let worn = c.compositions.iter().filter_map(|&k| lib.assets.get(k as usize)).filter_map(|a| decoded_resource(lib, a).ok()).map(|d| outfit(&d)).find(|o| !o.is_empty()).unwrap_or_default();
+    use chomp_vfs::characters::outfit_with_decorations;
+    let worn = c.compositions.iter().filter_map(|&k| lib.assets.get(k as usize)).filter_map(|a| decoded_resource(lib, a).ok()).map(|d| outfit_with_decorations(&d, None)).find(|o| !o.0.is_empty()).unwrap_or_default();
     let parts = worn_parts(lib, worn);
     if parts.is_empty() {
         return c.parts.iter().map(|p| (p.lods.clone(), Look::default())).collect();
@@ -4807,7 +4975,9 @@ fn character_parts(lib: &Library, c: &chomp_vfs::characters::Character) -> Vec<(
     parts
 }
 
-fn worn_parts(lib: &Library, worn: Vec<chomp_vfs::characters::Worn>) -> Vec<(Vec<u32>, Look)> {
+fn worn_parts(lib: &Library, (worn, presets): (Vec<chomp_vfs::characters::Worn>, Vec<u32>)) -> Vec<(Vec<u32>, Look)> {
+    let decorations: Vec<_> = (!presets.is_empty()).then(|| lib.decoration_atlases()).flatten()
+        .into_iter().flat_map(|catalog| presets.iter().filter_map(|id| catalog.get(id))).collect();
     // The first-person body stands in for the full one; it is not worn too.
     let worn: Vec<_> = worn.into_iter().filter(|w| !w.first_person).collect();
     let hides = chomp_vfs::characters::hidden(&worn);
@@ -4815,44 +4985,84 @@ fn worn_parts(lib: &Library, worn: Vec<chomp_vfs::characters::Worn>) -> Vec<(Vec
     let parts: Vec<(Vec<u32>, Look)> = worn
         .iter()
         .filter_map(|w| {
-            let look = Look { hidden: hides.get(&w.group).copied().filter(|_| w.group != 0), textures: w.textures.clone(), tint: palettes.and_then(|p| p.tint(w.palette)) };
-            Some((lib.characters.entry(w.key)?.1.to_vec(), look))
+            let lods = lib.characters.entry(w.key)?.1.to_vec();
+            // Skip tear-meniscus `eyecaps` (bucket=4, opaque over eyes) and `lashes` grooms
+            // (whose interpolation mesh bridges across the eyeball and occludes the iris).
+            let is_hidden_shell = lods.first().and_then(|&k| lib.assets.get(k as usize)).is_some_and(|a| {
+                let l = a.name.to_ascii_lowercase();
+                l.contains("eyecaps") || l.contains("lashes")
+            });
+            if is_hidden_shell {
+                return None;
+            }
+            // Hair, brow, lash and beard cards that only carry the 16x16 neutral grey placeholder
+            // (0x1ae2616f99a5e7ae) expect melanin tint from the hair shader; tint them with HAIR_COLOUR.
+            const HAIR_PLACEHOLDER: u64 = 0x1ae2_616f_99a5_e7ae;
+            let uses_hair_placeholder = w.textures.first().copied() == Some(HAIR_PLACEHOLDER);
+            let mut tint = palettes.and_then(|p| p.tint(w.palette));
+            let textures = if uses_hair_placeholder {
+                if tint.is_none() {
+                    tint = Some(HAIR_COLOUR);
+                }
+                Vec::new()
+            } else {
+                w.textures.clone()
+            };
+            let decorations = decorations.iter().filter(|(category, _)| *category == w.category)
+                .flat_map(|(_, textures)| textures.iter().copied()).collect();
+            let fabric = palettes.and_then(|p| p.fabric(w.palette));
+            let look = Look { hidden: hides.get(&w.group).copied().filter(|_| w.group != 0), textures, decorations, tint, fabric };
+            Some((lods, look))
         })
         .collect();
     skin_fallback(lib, parts)
 }
 
-/// Gives a part whose colour texture cannot be read (stored with BCPack)
+/// Gives a part whose colour texture cannot be read (missing from TTDB or unreadable BCPack)
 /// the average colour of the biggest colour texture that can, among the
-/// parts without a palette: the face's, for a body whose skin is BCPack.
+/// parts without a palette: the face's, for a body whose skin texture is missing.
 fn skin_fallback(lib: &Library, mut parts: Vec<(Vec<u32>, Look)>) -> Vec<(Vec<u32>, Look)> {
     let ttdb = lib.ttdb.unopened();
     let mut decoded = HashMap::new();
-    let primary_unreadable = |textures: &[u64]| {
-        textures
-            .iter()
-            .filter(|&&h| h != 0)
-            .filter_map(|&h| ttdb.find(h))
-            .find(|&(s, i)| is_srgb(s.texture(i).format))
-            .is_some_and(|(s, i)| !s.readable(i))
+    let primary_missing_or_unreadable = |textures: &[u64]| {
+        let Some(&first) = textures.iter().find(|&&h| h != 0) else { return false };
+        match ttdb.find(first) {
+            None => true,
+            Some((s, i)) => is_srgb(s.texture(i).format) && !s.readable(i),
+        }
     };
-    let mut best: Option<Arc<chomp_render::Image>> = None;
-    for (_, look) in parts.iter().filter(|p| p.1.tint.is_none() && !p.1.textures.is_empty()) {
-        if primary_unreadable(&look.textures) {
+    // Prefer the `head_*` face skin texture (skipping teeth/eyes/eyecaps/nails, which
+    // can be larger than a 256x256 NPC head texture and would tint the body pink/grey).
+    let mut best_head: Option<Arc<chomp_render::Image>> = None;
+    let mut best_any: Option<Arc<chomp_render::Image>> = None;
+    for (lods, look) in parts.iter().filter(|p| p.1.tint.is_none() && !p.1.textures.is_empty()) {
+        if primary_missing_or_unreadable(&look.textures) {
+            continue;
+        }
+        let name = lods.first()
+            .and_then(|&k| lib.assets.get(k as usize))
+            .map(|a| a.name.to_ascii_lowercase())
+            .unwrap_or_default();
+        if name.contains("teeth") || name.contains("eye") || name.contains("nail") {
             continue;
         }
         if let Some(image) = color_texture(lib, &ttdb, &look.textures, &mut decoded) {
-            if best.as_ref().is_none_or(|b| image.width * image.height > b.width * b.height) {
-                best = Some(image);
+            if name.starts_with("head_")
+                && best_head.as_ref().is_none_or(|b| image.width * image.height > b.width * b.height)
+            {
+                best_head = Some(image.clone());
+            }
+            if best_any.as_ref().is_none_or(|b| image.width * image.height > b.width * b.height) {
+                best_any = Some(image);
             }
         }
     }
-    let Some(image) = best else { return parts };
+    let Some(image) = best_head.or(best_any) else { return parts };
     let n = (image.rgba.len() / 4).max(1) as u64;
     let mean = |k: usize| (image.rgba.iter().skip(k).step_by(4).map(|&x| u64::from(x)).sum::<u64>() / n) as u8;
     let skin = [mean(0), mean(1), mean(2)];
     for (_, look) in &mut parts {
-        if look.tint.is_none() && primary_unreadable(&look.textures) {
+        if look.tint.is_none() && primary_missing_or_unreadable(&look.textures) {
             look.tint = Some(skin);
         }
     }
@@ -4862,11 +5072,11 @@ fn skin_fallback(lib: &Library, mut parts: Vec<(Vec<u32>, Look)>) -> Vec<(Vec<u3
 /// About how many hair strands a character is drawn with, all its grooms
 /// together, how wide one is and the colour hair is given (the game's
 /// own is not known yet).
-const HAIR_STRANDS: usize = 25_000;
-const HAIR_WIDTH: f32 = 0.0016;
+const HAIR_STRANDS: usize = 65_000;
+const HAIR_WIDTH: f32 = 0.00075;
 /// Segments a strand is drawn with, at most.
-const HAIR_SEGMENTS: usize = 12;
-const HAIR_COLOUR: [u8; 3] = [0x3a, 0x2a, 0x1f];
+const HAIR_SEGMENTS: usize = 28;
+const HAIR_COLOUR: [u8; 3] = [0x26, 0x1b, 0x14];
 
 /// The strand hair (grooms) of a character's parts: for each part, that of
 /// the first of its levels of detail that has some.
@@ -4892,11 +5102,38 @@ fn hair_mesh(lib: &Library, grooms: &[u32]) -> Option<chomp_vfs::mesh::Mesh> {
     if guides == 0 {
         return None;
     }
-    let groups: Vec<groom::Grown> = read
+    // Compute each groom's local centre from all grooms within 0.25 m of its
+    // root mean (so head hair + brows + lashes + beard share the skull centre,
+    // while chest/leg body-hair grooms keep their own torso/limb centre).
+    let means: Vec<[f32; 3]> = read
         .iter()
         .map(|g| {
             let roots: Vec<[f32; 3]> = g.strands.iter().filter_map(|s| s.points.first().copied()).collect();
-            let centre = [0, 1, 2].map(|c| roots.iter().map(|p| p[c]).sum::<f32>() / roots.len().max(1) as f32);
+            let n = roots.len().max(1) as f32;
+            [0, 1, 2].map(|c| roots.iter().map(|p| p[c]).sum::<f32>() / n)
+        })
+        .collect();
+    let groups: Vec<groom::Grown> = read
+        .iter()
+        .enumerate()
+        .map(|(gi, g)| {
+            let mut bmin = [f32::INFINITY; 3];
+            let mut bmax = [f32::NEG_INFINITY; 3];
+            let me = means[gi];
+            for (oj, og) in read.iter().enumerate() {
+                let d2: f32 = (0..3).map(|c| (means[oj][c] - me[c]).powi(2)).sum();
+                if d2 <= 0.28 * 0.28 {
+                    for s in &og.strands {
+                        if let Some(&r) = s.points.first() {
+                            for c in 0..3 {
+                                bmin[c] = bmin[c].min(r[c]);
+                                bmax[c] = bmax[c].max(r[c]);
+                            }
+                        }
+                    }
+                }
+            }
+            let centre = [0, 1, 2].map(|c| 0.5 * (bmin[c] + bmax[c]));
             // The budget shared by the grooms' guides.
             groom::Grown { strands: groom::grow(g, HAIR_STRANDS * g.strands.len() / guides, HAIR_SEGMENTS), centre, triangles: g.triangles.clone() }
         })
@@ -5975,6 +6212,72 @@ pub(crate) fn preview_color_texture(
     decoded: &mut HashMap<u64, Option<Arc<chomp_render::Image>>>,
     side: u32,
 ) -> Option<Arc<chomp_render::Image>> {
+    let base = undecorated_color_texture(lib, ttdb, material, decoded, side);
+    if material.decoration_atlases.is_empty() {
+        return base;
+    }
+    let mut layers = material.decoration_atlases.iter().filter_map(|&hash| {
+        let (store, index) = ttdb.find(hash)?;
+        model_color_image(lib, hash, store, index, decoded, side)
+    }).peekable();
+    let Some(first) = layers.peek() else { return base };
+    let (mut width, mut height) = (first.width, first.height);
+    if let Some(base) = &base {
+        width = width.max(base.width);
+        height = height.max(base.height);
+    }
+    let resize = |image: &chomp_render::Image| {
+        let image = image::RgbaImage::from_raw(image.width, image.height, image.rgba.clone())?;
+        Some(if image.dimensions() == (width, height) {
+            image
+        } else {
+            image::imageops::resize(&image, width, height, image::imageops::FilterType::Triangle)
+        })
+    };
+    let mut color = match base {
+        Some(base) => resize(&base)?,
+        None => {
+            let [r, g, b] = material.tint?;
+            image::RgbaImage::from_pixel(width, height, image::Rgba([r, g, b, 255]))
+        }
+    };
+    // The Xbox bake samples sRGB color views and composites premultiplied
+    // linear RGB. Write straight sRGB again for the exported base-color PNG.
+    let linear: [f32; 256] = std::array::from_fn(|value| {
+        let srgb = value as f32 / 255.0;
+        if srgb <= 0.04045 { srgb / 12.92 } else { ((srgb + 0.055) / 1.055).powf(2.4) }
+    });
+    for layer in layers {
+        for (dst, src) in color.pixels_mut().zip(resize(&layer)?.pixels()) {
+            if src[3] == 0 {
+                continue;
+            }
+            let src_alpha = f32::from(src[3]) / 255.0;
+            let dst_weight = (1.0 - src_alpha) * f32::from(dst[3]) / 255.0;
+            let alpha = src_alpha + dst_weight;
+            for channel in 0..3 {
+                let value = (linear[usize::from(src[channel])] * src_alpha
+                    + linear[usize::from(dst[channel])] * dst_weight) / alpha;
+                let srgb = if value <= 0.0031308 {
+                    value * 12.92
+                } else {
+                    1.055 * value.powf(1.0 / 2.4) - 0.055
+                };
+                dst[channel] = (255.0 * srgb).round() as u8;
+            }
+            dst[3] = (255.0 * alpha).round() as u8;
+        }
+    }
+    Some(Arc::new(chomp_render::Image { width, height, rgba: color.into_raw() }))
+}
+
+fn undecorated_color_texture(
+    lib: &Library,
+    ttdb: &chomp_vfs::ttdb::Database,
+    material: &chomp_vfs::mesh::Material,
+    decoded: &mut HashMap<u64, Option<Arc<chomp_render::Image>>>,
+    side: u32,
+) -> Option<Arc<chomp_render::Image>> {
     // Vehicle paint shaders (`VEHICLE_PALETTE`) get their colour from per-vertex
     // `vehicle_slots`; falling back to auxiliary textures (livery/damage masks) darkens the paint.
     if material.is_vehicle_paint() {
@@ -5983,20 +6286,26 @@ pub(crate) fn preview_color_texture(
             .find_map(|hash| color_texture_at_size(lib, ttdb, std::slice::from_ref(hash), decoded, side));
     }
     // Walk explicit base_color_slots in priority order: if the primary sRGB base-color texture
-    // exists in TTDB but is unreadable (BCPack), stop immediately and return None so `mat.tint`
-    // (skin_fallback) is used instead of falling through to secondary overlay/tattoo/hair masks.
+    // is missing from TTDB (when `material.tint` provides a skin fallback) or unreadable (BCPack),
+    // stop immediately so `mat.tint` is used instead of falling through to secondary masks.
+    const HAIR_PLACEHOLDER: u64 = 0x1ae2_616f_99a5_e7ae;
     for &slot in &material.base_color_slots {
         let Some(&hash) = material.textures.get(slot) else { continue };
         if hash == 0 {
             continue;
         }
-        if let Some((store, i)) = ttdb.find(hash) {
-            if is_srgb(store.texture(i).format) {
+        if hash == HAIR_PLACEHOLDER && material.tint.is_some() {
+            return None;
+        }
+        match ttdb.find(hash) {
+            Some((store, i)) if is_srgb(store.texture(i).format) => {
                 if !store.readable(i) {
                     return None;
                 }
                 return model_color_image(lib, hash, store, i, decoded, side);
             }
+            None if material.tint.is_some() => return None,
+            _ => {}
         }
     }
     // Failing those, any colour texture but the ones the shader reads

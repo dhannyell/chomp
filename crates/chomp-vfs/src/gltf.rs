@@ -225,7 +225,26 @@ fn keep_moving_bones(bones: &[crate::animation::Bone], skins: &mut [Option<(Vec<
 /// The .glb bytes of several meshes sharing a skeleton. Without one, joints
 /// named by number are placed where the vertices they move are.
 pub fn glb_scene(objects: &[Object], skeleton: Option<&[crate::animation::Bone]>) -> Vec<u8> {
-    let objects: Vec<&Object> = objects.iter().filter(|o| !o.mesh.parts.is_empty()).collect();
+    glb_scene_with_normals(objects, skeleton, &[])
+}
+
+/// Export tangent-space PNG normal maps, indexed by object and shader.
+pub fn glb_scene_with_normals(
+    objects: &[Object],
+    skeleton: Option<&[crate::animation::Bone]>,
+    normal_maps: &[Vec<Option<Vec<u8>>>],
+) -> Vec<u8> {
+    glb_scene_with_material_maps(objects, skeleton, normal_maps, &[])
+}
+
+/// PNG normal and metallic-roughness maps, indexed by object and shader.
+pub fn glb_scene_with_material_maps(
+    objects: &[Object],
+    skeleton: Option<&[crate::animation::Bone]>,
+    normal_maps: &[Vec<Option<Vec<u8>>>],
+    roughness_maps: &[Vec<Option<Vec<u8>>>],
+) -> Vec<u8> {
+    let objects: Vec<_> = objects.iter().enumerate().filter(|(_, o)| !o.mesh.parts.is_empty()).collect();
     let mut bin: Vec<u8> = Vec::new();
     let mut views = String::new();
     let mut accessors = String::new();
@@ -246,7 +265,7 @@ pub fn glb_scene(objects: &[Object], skeleton: Option<&[crate::animation::Bone]>
     // The skinned objects' joints and weights.
     let skins: Vec<Option<(Vec<[u16; 8]>, Vec<[u8; 8]>)>> = objects
         .iter()
-        .map(|o| {
+        .map(|(_, o)| {
             is_skinned(o.mesh).then(|| {
                 let mut weights = o.mesh.weights.clone();
                 let mut joints: Vec<[u16; 8]> = o.joints.map_or_else(|| o.mesh.joints.iter().map(|j| j.map(u16::from)).collect(), |j| j.to_vec());
@@ -266,15 +285,16 @@ pub fn glb_scene(objects: &[Object], skeleton: Option<&[crate::animation::Bone]>
         Some(bones) => bones.len(),
         None => {
             let weighted = skins.iter().flatten().flat_map(|(j, w)| j.iter().zip(w)).flat_map(|(j, w)| j.iter().zip(w).filter(|x| *x.1 > 0).map(|x| *x.0 as usize + 1)).max().unwrap_or(1);
-            weighted.max(objects.iter().flat_map(|o| &o.mesh.parts).map(|p| p.bones as usize).max().unwrap_or(0))
+            weighted.max(objects.iter().flat_map(|(_, o)| &o.mesh.parts).map(|p| p.bones as usize).max().unwrap_or(0))
         }
     };
 
     let mut meshes = Vec::new();
     let mut materials: Vec<String> = Vec::new();
+    let mut uses_clearcoat = false;
     // Each image once, however many materials use it; materials name them.
     let mut pictures: Vec<&Vec<u8>> = Vec::new();
-    for (object, skin) in objects.iter().zip(&skins) {
+    for ((object_index, object), skin) in objects.iter().zip(&skins) {
         let mesh = object.mesh;
         let n = mesh.positions.len();
         // Positions, with bounds (glTF needs them).
@@ -307,6 +327,7 @@ pub fn glb_scene(objects: &[Object], skeleton: Option<&[crate::animation::Bone]>
         // the mesh has them, so that they come back from Blender in order;
         // else the one set.
         let sets: Vec<&Vec<[f32; 2]>> = if mesh.uv_sets.iter().all(|s| s.len() == n) && n > 0 { mesh.uv_sets.iter().collect() } else if mesh.uvs.len() == n { vec![&mesh.uvs] } else { Vec::new() };
+        let has_uvs = !sets.is_empty();
         for (k, set) in sets.into_iter().enumerate() {
             buf.clear();
             for &[u, v] in set {
@@ -347,12 +368,27 @@ pub fn glb_scene(objects: &[Object], skeleton: Option<&[crate::animation::Bone]>
             let a = add(&mut bin, &ib, format!("\"componentType\":5125,\"count\":{},\"type\":\"SCALAR\"", part.count));
             let m = shaders.iter().find(|s| s.0 == part.shader).map(|s| s.1).unwrap_or_else(|| {
                 let texture = object.textures.get(part.shader as usize).and_then(|x| x.as_ref());
-                let index = texture.map(|png| {
+                let mut picture_index = |png| {
                     pictures.iter().position(|&p| p == png).unwrap_or_else(|| {
                         pictures.push(png);
                         pictures.len() - 1
                     })
+                };
+                let index = texture.map(&mut picture_index);
+                let normal = normal_maps.get(*object_index)
+                    .and_then(|maps| maps.get(part.shader as usize))
+                    .and_then(Option::as_ref)
+                    .filter(|_| has_uvs && mesh.normals.len() == n)
+                    .map(&mut picture_index);
+                let roughness_index = roughness_maps.get(*object_index)
+                    .and_then(|maps| maps.get(part.shader as usize))
+                    .and_then(Option::as_ref)
+                    .filter(|_| has_uvs)
+                    .map(picture_index);
+                let roughness_map = roughness_index.map_or_else(String::new, |i| {
+                    format!(",\"metallicRoughnessTexture\":{{\"index\":{i}}}")
                 });
+                let normal = normal.map_or_else(String::new, |i| format!(",\"normalTexture\":{{\"index\":{i}}}"));
                 let mat = object.mesh.materials.get(part.shader as usize);
                 let tint = mat.and_then(|m| m.tint);
                 let translucent = mat.is_some_and(|m| m.render_bucket == 2);
@@ -361,34 +397,47 @@ pub fn glb_scene(objects: &[Object], skeleton: Option<&[crate::animation::Bone]>
                     (0.35f32, 0.22f32)
                 } else if translucent {
                     (0.0f32, 0.1f32)
+                } else if roughness_index.is_some() {
+                    (0.0f32, 1.0f32)
                 } else {
                     (0.0f32, 0.85f32)
                 };
                 let alpha_mode = if translucent { ",\"alphaMode\":\"BLEND\"" } else { "" };
                 let color = match (index, tint) {
                     (Some(i), _) if translucent => format!(
-                        ",\"pbrMetallicRoughness\":{{\"baseColorTexture\":{{\"index\":{i}}},\"baseColorFactor\":[1,1,1,0.5],\"metallicFactor\":{metallic},\"roughnessFactor\":{roughness}}}{alpha_mode}"
+                        ",\"pbrMetallicRoughness\":{{\"baseColorTexture\":{{\"index\":{i}}},\"baseColorFactor\":[1,1,1,0.5],\"metallicFactor\":{metallic},\"roughnessFactor\":{roughness}{roughness_map}}}{alpha_mode}"
                     ),
                     (Some(i), _) => format!(
-                        ",\"pbrMetallicRoughness\":{{\"baseColorTexture\":{{\"index\":{i}}},\"metallicFactor\":{metallic},\"roughnessFactor\":{roughness}}}"
+                        ",\"pbrMetallicRoughness\":{{\"baseColorTexture\":{{\"index\":{i}}},\"metallicFactor\":{metallic},\"roughnessFactor\":{roughness}{roughness_map}}}"
                     ),
                     // glTF factors are linear; the tint is sRGB.
                     (None, Some(rgb)) => {
                         let [r, g, b] = rgb.map(srgb_to_linear);
                         let alpha = if translucent { 0.35f32 } else { 1.0f32 };
                         format!(
-                            ",\"pbrMetallicRoughness\":{{\"baseColorFactor\":[{r:.4},{g:.4},{b:.4},{alpha}],\"metallicFactor\":{metallic},\"roughnessFactor\":{roughness}}}{alpha_mode}"
+                            ",\"pbrMetallicRoughness\":{{\"baseColorFactor\":[{r:.4},{g:.4},{b:.4},{alpha}],\"metallicFactor\":{metallic},\"roughnessFactor\":{roughness}{roughness_map}}}{alpha_mode}"
                         )
                     }
                     (None, None) if translucent => format!(
-                        ",\"pbrMetallicRoughness\":{{\"baseColorFactor\":[0.16,0.20,0.24,0.35],\"metallicFactor\":{metallic},\"roughnessFactor\":{roughness}}}{alpha_mode}"
+                        ",\"pbrMetallicRoughness\":{{\"baseColorFactor\":[0.16,0.20,0.24,0.35],\"metallicFactor\":{metallic},\"roughnessFactor\":{roughness}{roughness_map}}}{alpha_mode}"
                     ),
                     (None, None) if vehicle_paint => format!(
-                        ",\"pbrMetallicRoughness\":{{\"baseColorFactor\":[1,1,1,1],\"metallicFactor\":{metallic},\"roughnessFactor\":{roughness}}}"
+                        ",\"pbrMetallicRoughness\":{{\"baseColorFactor\":[1,1,1,1],\"metallicFactor\":{metallic},\"roughnessFactor\":{roughness}{roughness_map}}}"
+                    ),
+                    (None, None) if roughness_index.is_some() => format!(
+                        ",\"pbrMetallicRoughness\":{{\"metallicFactor\":0,\"roughnessFactor\":1{roughness_map}}}"
                     ),
                     (None, None) => String::new(),
                 };
-                materials.push(format!("{{\"name\":\"shader{}\"{color}}}", part.shader));
+                let sides = if mat.is_some_and(|m| m.double_sided) { ",\"doubleSided\":true" } else { "" };
+                let coat = if vehicle_paint && !translucent {
+                    uses_clearcoat = true;
+                    // Studio preview coat weight at the exported base roughness (0.22).
+                    r#","extensions":{"KHR_materials_clearcoat":{"clearcoatFactor":0.394,"clearcoatRoughnessFactor":0.08}}"#
+                } else {
+                    ""
+                };
+                materials.push(format!("{{\"name\":\"shader{}\"{color}{normal}{sides}{coat}}}", part.shader));
                 shaders.push((part.shader, materials.len() - 1));
                 materials.len() - 1
             });
@@ -429,7 +478,7 @@ pub fn glb_scene(objects: &[Object], skeleton: Option<&[crate::animation::Bone]>
         } else {
             // Joint positions: the weighted mean of the vertices each one moves.
             let mut sum = vec![([0f64; 3], 0f64); joints_used];
-            for (object, skin) in objects.iter().zip(&skins) {
+            for ((_, object), skin) in objects.iter().zip(&skins) {
                 let Some((joints, weights)) = skin else { continue };
                 for ((p, j), w) in object.mesh.positions.iter().zip(joints).zip(weights) {
                     let p = y_up(*p);
@@ -479,7 +528,7 @@ pub fn glb_scene(objects: &[Object], skeleton: Option<&[crate::animation::Bone]>
         .zip(&skins)
         .enumerate()
         .map(|(i, (o, skin))| {
-            let name = o.name.replace(['"', '\\'], "_");
+            let name = o.1.name.replace(['"', '\\'], "_");
             let skin = if skin.is_some() { ",\"skin\":0" } else { "" };
             format!("{{\"name\":\"{name}\",\"mesh\":{i}{skin}}}")
         })
@@ -494,8 +543,9 @@ pub fn glb_scene(objects: &[Object], skeleton: Option<&[crate::animation::Bone]>
         bin.push(0);
     }
     let materials = if materials.is_empty() { String::new() } else { format!(",\"materials\":[{}]", materials.join(",")) };
+    let extensions = if uses_clearcoat { r#","extensionsUsed":["KHR_materials_clearcoat"]"# } else { "" };
     let json = format!(
-        "{{\"asset\":{{\"version\":\"2.0\",\"generator\":\"Chomp\"}},\"scene\":0,\"scenes\":[{{\"nodes\":[{}]}}],\"nodes\":[{}],\"meshes\":[{}]{materials}{skin_json}{texture_json},\"buffers\":[{{\"byteLength\":{}}}],\"bufferViews\":[{views}],\"accessors\":[{accessors}]}}",
+        "{{\"asset\":{{\"version\":\"2.0\",\"generator\":\"Chomp\"}},\"scene\":0,\"scenes\":[{{\"nodes\":[{}]}}],\"nodes\":[{}],\"meshes\":[{}]{materials}{skin_json}{texture_json}{extensions},\"buffers\":[{{\"byteLength\":{}}}],\"bufferViews\":[{views}],\"accessors\":[{accessors}]}}",
         roots.join(","),
         nodes.join(","),
         meshes.join(","),
@@ -1101,6 +1151,32 @@ mod tests {
         tidy_weights(&mut j, &mut w);
         assert_eq!(w.iter().map(|&x| u32::from(x)).sum::<u32>(), 255);
         assert_eq!((&j[..3], w[3]), (&[7u16, 9, 3][..], 0));
+    }
+
+    #[test]
+    fn exports_normal_maps_for_the_original_object_index() {
+        let mesh = Mesh {
+            positions: vec![[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]],
+            normals: vec![[0., 0., 1.]; 3],
+            uvs: vec![[0., 0.], [1., 0.], [0., 1.]],
+            indices: vec![0, 1, 2],
+            parts: vec![Part { start: 0, count: 3, shader: 0, bones: 0 }],
+            materials: vec![crate::mesh::Material { double_sided: true, ..Default::default() }],
+            ..Default::default()
+        };
+        let empty = Mesh::default();
+        let color = [Some(vec![1, 2, 3])];
+        let objects = [
+            Object { name: "empty", mesh: &empty, textures: &[], joints: None },
+            Object { name: "triangle", mesh: &mesh, textures: &color, joints: None },
+        ];
+        let normals = [vec![], vec![Some(vec![4, 5, 6])]];
+        let glb = glb_scene_with_normals(&objects, None, &normals);
+        let len = u32::from_le_bytes(glb[12..16].try_into().unwrap()) as usize;
+        let json = std::str::from_utf8(&glb[20..20 + len]).unwrap();
+        assert!(json.contains(r#""baseColorTexture":{"index":0}"#));
+        assert!(json.contains(r#""normalTexture":{"index":1}"#));
+        assert!(json.contains(r#""doubleSided":true"#));
     }
 
     #[test]

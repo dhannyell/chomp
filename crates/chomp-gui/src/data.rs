@@ -120,6 +120,7 @@ pub struct Library {
     /// when a character is first exported.
     /// The clothing palettes, found when a character is first shown.
     palettes: std::sync::OnceLock<Option<chomp_vfs::palettes::Palettes>>,
+    decoration_atlases: std::sync::OnceLock<Option<HashMap<u32, (u32, Vec<u64>)>>>,
     /// The vehicles' colours, found when a vehicle is first shown.
     recipe_tints: std::sync::OnceLock<Option<chomp_vfs::recipe_tints::RecipeTints>>,
     pub rigs: std::sync::OnceLock<Vec<(u32, std::collections::HashSet<u32>)>>,
@@ -157,6 +158,21 @@ impl Library {
                 })
             })
             .as_ref()
+    }
+
+    /// Finds the decoration catalog by its metadata schema.
+    pub fn decoration_atlases(&self) -> Option<&HashMap<u32, (u32, Vec<u64>)>> {
+        self.decoration_atlases.get_or_init(|| {
+            let mut candidates: Vec<_> = self.assets.iter()
+                .filter(|asset| asset.kind == AssetKind::Data && asset.format.contains("PSO"))
+                .collect();
+            candidates.sort_by_key(|asset| std::cmp::Reverse(asset.size));
+            candidates.into_iter().find_map(|asset| {
+                let raw = chomp_vfs::read_stored(&self.file_path(asset), asset.offset, asset.stored).ok()?;
+                let data = chomp_vfs::decode(&raw, asset.size).ok()?;
+                chomp_vfs::characters::decoration_atlases(&data)
+            })
+        }).as_ref()
     }
 
     /// The vehicles' colours: the XML document that is theirs. It is among
@@ -358,7 +374,7 @@ impl Library {
         }
         by_kind.sort_by_key(|&(_, n)| std::cmp::Reverse(n));
         let named = assets[..first_assembly as usize].iter().filter(|a| !is_hash_name(a)).count();
-        Self { install, assets, tree, bvh, characters, vehicles, grooms, assemblies, first_assembly, population_models, palettes: Default::default(), recipe_tints: Default::default(), rigs: Default::default(), subtitle_files, text_tables, movie_subtitles: Default::default(), index_ms: ix.millis, indexed, families, kind_counts: by_kind, named, archive_search, format_search, ttdb, mod_pictures: Default::default() }
+        Self { install, assets, tree, bvh, characters, vehicles, grooms, assemblies, first_assembly, population_models, palettes: Default::default(), decoration_atlases: Default::default(), recipe_tints: Default::default(), rigs: Default::default(), subtitle_files, text_tables, movie_subtitles: Default::default(), index_ms: ix.millis, indexed, families, kind_counts: by_kind, named, archive_search, format_search, ttdb, mod_pictures: Default::default() }
     }
 }
 

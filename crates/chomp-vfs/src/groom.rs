@@ -272,59 +272,74 @@ pub struct Grown {
     pub triangles: Vec<[u16; 3]>,
 }
 
-/// How far above the skin the root triangles are drawn.
-const LIFT: f32 = 0.0006;
-
 /// Strands as flat ribbons `width` wide, each lying across the direction
-/// away from its group's centre, facing out; under them, the root triangles
-/// as a surface just off the skin, where the hair is thickest. One material
-/// with the colour `tint`.
+/// away from its group's centre, facing out. Root triangles (`g.triangles`)
+/// are the invisible guide-interpolation mesh and are used only to orient
+/// guide strand normals, never emitted as solid geometry. One material with
+/// the colour `tint`.
 pub fn ribbons(groups: &[Grown], width: f32, tint: [u8; 3]) -> mesh::Mesh {
     let mut m = mesh::Mesh::default();
+    let mut strand_id = 0u32;
     for g in groups {
+        // Compute smooth outward normals on the guide roots from g.triangles
+        // (without emitting the interpolation triangles as solid geometry).
         let roots: Vec<[f32; 3]> = g.strands.iter().map(|s| s.points[0]).collect();
-        let first = m.positions.len() as u32;
-        let mut used = false;
+        let mut root_normals = vec![[0.0f32; 3]; roots.len()];
         for t in &g.triangles {
             let Some(c) = t.iter().map(|&i| roots.get(i as usize).copied()).collect::<Option<Vec<_>>>() else { continue };
-            used = true;
             let out = normalize(sub(c[0], g.centre));
-            let n = cross(sub(c[1], c[0]), sub(c[2], c[0]));
-            let order = if n[0] * out[0] + n[1] * out[1] + n[2] * out[2] >= 0.0 { [0, 1, 2] } else { [0, 2, 1] };
-            m.indices.extend(order.map(|k| first + t[k] as u32));
-        }
-        if used {
-            for r in &roots {
-                let out = normalize(sub(*r, g.centre));
-                m.positions.push([0, 1, 2].map(|c| r[c] + LIFT * out[c]));
-                m.normals.push(out);
-                m.uvs.push([0.5, 0.0]);
+            let mut n = cross(sub(c[1], c[0]), sub(c[2], c[0]));
+            if n[0] * out[0] + n[1] * out[1] + n[2] * out[2] < 0.0 {
+                n = n.map(|x| -x);
+            }
+            for &vi in t {
+                if let Some(acc) = root_normals.get_mut(vi as usize) {
+                    acc[0] += n[0];
+                    acc[1] += n[1];
+                    acc[2] += n[2];
+                }
             }
         }
-    }
-    for (s, centre) in groups.iter().flat_map(|g| g.strands.iter().map(move |s| (s, g.centre))) {
-        let n = s.points.len();
-        if n < 2 {
-            continue;
-        }
-        let first = m.positions.len() as u32;
-        for p in 0..n {
-            let here = s.points[p];
-            let along = sub(s.points[(p + 1).min(n - 1)], s.points[p.saturating_sub(1)]);
-            let out = normalize(sub(here, centre));
-            let side = normalize(cross(along, out));
-            // Thinner toward the tip.
-            let half = width * 0.5 * (1.0 - 0.7 * p as f32 / (n - 1) as f32);
-            for sign in [-1.0, 1.0] {
-                m.positions.push([0, 1, 2].map(|c| here[c] + sign * half * side[c]));
-                m.normals.push(out);
-                m.uvs.push([(sign + 1.0) * 0.5, p as f32 / (n - 1) as f32]);
+        // Short facial grooms (eyebrows/stubble, <= 6 points) can sit slightly
+        // inside the unmorphed base head mesh; lift them 0.9 mm outward along
+        // the surface normal so outer eyebrow strands stay visible.
+        let max_pts = g.strands.iter().map(|s| s.points.len()).max().unwrap_or(0);
+        let lift = if max_pts <= 6 { 0.0009 } else { 0.0 };
+        for (si, s) in g.strands.iter().enumerate() {
+            let n = s.points.len();
+            if n < 2 {
+                continue;
             }
-        }
-        for p in 0..n as u32 - 1 {
-            let a = first + 2 * p;
-            // Wound to face out.
-            m.indices.extend_from_slice(&[a, a + 1, a + 2, a + 1, a + 3, a + 2]);
+            strand_id = strand_id.wrapping_add(1);
+            // Deterministic per-strand brightness jitter (0.76..1.24) so packed
+            // strands separate visually instead of merging into a flat sheet.
+            let h = strand_id.wrapping_mul(0x9e37_79b9);
+            let jitter = 0.76 + ((h >> 24) as f32 / 255.0) * 0.48;
+            let shade = (jitter * 215.0).round().clamp(140.0, 255.0) as u8;
+            let guide_n = root_normals.get(si).copied().and_then(|acc| {
+                let len = (acc[0] * acc[0] + acc[1] * acc[1] + acc[2] * acc[2]).sqrt();
+                (len > 1e-9).then(|| acc.map(|x| x / len))
+            });
+            let first = m.positions.len() as u32;
+            for p in 0..n {
+                let here = s.points[p];
+                let along = sub(s.points[(p + 1).min(n - 1)], s.points[p.saturating_sub(1)]);
+                let out = guide_n.unwrap_or_else(|| normalize(sub(here, g.centre)));
+                let side = normalize(cross(along, out));
+                // Thinner toward the tip.
+                let half = width * 0.5 * (1.0 - 0.7 * p as f32 / (n - 1) as f32);
+                for sign in [-1.0, 1.0] {
+                    m.positions.push([0, 1, 2].map(|c| here[c] + lift * out[c] + sign * half * side[c]));
+                    m.normals.push(out);
+                    m.uvs.push([(sign + 1.0) * 0.5, p as f32 / (n - 1) as f32]);
+                    m.world_tints.push([shade, shade, shade, 255]);
+                }
+            }
+            for p in 0..n as u32 - 1 {
+                let a = first + 2 * p;
+                // Wound to face out.
+                m.indices.extend_from_slice(&[a, a + 1, a + 2, a + 1, a + 3, a + 2]);
+            }
         }
     }
     let count = m.positions.len();
@@ -333,7 +348,7 @@ pub fn ribbons(groups: &[Grown], width: f32, tint: [u8; 3]) -> mesh::Mesh {
     m.weights = vec![[0; 8]; count];
     m.regions = vec![0; count];
     m.parts = vec![mesh::Part { start: 0, count: m.indices.len() as u32, shader: 0, bones: 0 }];
-    m.materials = vec![mesh::Material { tint: Some(tint), ..Default::default() }];
+    m.materials = vec![mesh::Material { tint: Some(tint), double_sided: true, ..Default::default() }];
     m
 }
 

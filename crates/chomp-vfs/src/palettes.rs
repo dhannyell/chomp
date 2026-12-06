@@ -15,12 +15,20 @@ use std::collections::HashMap;
 // The layout the palette PSO describes.
 const PRESETS: u32 = 0x4a1e_bc36;
 const COLOURS: u32 = 0xfc24_d9c5;
+const FLOATS: u32 = 0x1652_fce8;
+const TEXTURES: u32 = 0x0f20_8402;
 const NAME: u32 = 0xacec_22be;
 const VALUE: u32 = 0xf4e5_3011;
 const LAYER: u32 = 0x3dbc_f2f4;
 const VARIANT: u32 = 0xaade_b53e;
 /// The garment's main colours, by layer (0-3).
 const MAIN: u32 = 0xf574_261b;
+/// Tileable fabric weave/knit/rib texture per layer (0-2).
+const WEAVE_TEX: u32 = 0xd2b5_98e5;
+/// Fabric pattern UV scale multiplier per layer.
+const WEAVE_SCALE: u32 = 0x3c72_fd1c;
+/// Fabric base roughness per layer.
+const FABRIC_ROUGHNESS: u32 = 0x2830_b00c;
 const ALL: u8 = 0xff;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -31,12 +39,42 @@ pub struct Colour {
     pub variant: u8,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FloatParam {
+    pub name: u32,
+    pub value: f32,
+    pub layer: u8,
+    pub variant: u8,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TexParam {
+    pub name: u32,
+    pub hash: u64,
+    pub layer: u8,
+    pub variant: u8,
+}
+
+/// Fabric weave texture and shading parameters resolved from a garment's palette/preset.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Fabric {
+    pub weave_tex: u64,
+    pub tiling: f32,
+    pub roughness: f32,
+}
+
 #[derive(Debug, Default)]
 pub struct Palettes {
     /// Each palette's presets (by variant) and own colours.
     palettes: HashMap<u32, (Vec<u32>, Vec<Colour>)>,
     /// Each preset's colours.
     presets: HashMap<u32, Vec<Colour>>,
+    /// Per-palette and per-preset float parameters (scale, roughness, etc.).
+    palette_floats: HashMap<u32, Vec<FloatParam>>,
+    preset_floats: HashMap<u32, Vec<FloatParam>>,
+    /// Per-palette and per-preset texture parameters (fabric weave/knit/rib).
+    palette_textures: HashMap<u32, Vec<TexParam>>,
+    preset_textures: HashMap<u32, Vec<TexParam>>,
 }
 
 impl Palettes {
@@ -54,13 +92,27 @@ impl Palettes {
             for (key, v) in map.map() {
                 let Some(key) = key.int() else { continue };
                 let colours = v.get(COLOURS).map(Value::list).unwrap_or_default().iter().filter_map(colour).collect();
+                let floats: Vec<FloatParam> = v.get(FLOATS).map(Value::list).unwrap_or_default().iter().filter_map(float_param).collect();
+                let textures: Vec<TexParam> = v.get(TEXTURES).map(Value::list).unwrap_or_default().iter().filter_map(tex_param).collect();
                 match v.get(PRESETS) {
                     Some(p) => {
                         let presets = p.list().iter().map(|x| x.int().unwrap_or(0) as u32).collect();
                         out.palettes.insert(key as u32, (presets, colours));
+                        if !floats.is_empty() {
+                            out.palette_floats.insert(key as u32, floats);
+                        }
+                        if !textures.is_empty() {
+                            out.palette_textures.insert(key as u32, textures);
+                        }
                     }
                     None => {
                         out.presets.insert(key as u32, colours);
+                        if !floats.is_empty() {
+                            out.preset_floats.insert(key as u32, floats);
+                        }
+                        if !textures.is_empty() {
+                            out.preset_textures.insert(key as u32, textures);
+                        }
                     }
                 }
             }
@@ -93,6 +145,54 @@ impl Palettes {
     pub fn tint(&self, palette: u32) -> Option<[u8; 3]> {
         self.colour(palette, 0, 0)
     }
+
+    /// The fabric weave texture and shading parameters of variant 0, layer 0.
+    pub fn fabric(&self, palette: u32) -> Option<Fabric> {
+        let (presets, _) = self.palettes.get(&palette)?;
+        let preset_id = presets.first().copied();
+        let pick_tex = |list: &[TexParam], v: u8| {
+            list.iter()
+                .find(|t| t.name == WEAVE_TEX && t.layer == 0 && t.variant == v && t.hash != 0)
+                .map(|t| t.hash)
+        };
+        let own_t = self.palette_textures.get(&palette).map(Vec::as_slice).unwrap_or(&[]);
+        let pre_t = preset_id.and_then(|p| self.preset_textures.get(&p)).map(Vec::as_slice).unwrap_or(&[]);
+        let weave_tex = pick_tex(own_t, 0)
+            .or_else(|| pick_tex(own_t, ALL))
+            .or_else(|| pick_tex(pre_t, 0))
+            .or_else(|| pick_tex(pre_t, ALL))?;
+        let pick_f = |name: u32| {
+            let find = |list: &[FloatParam], v: u8| {
+                list.iter()
+                    .find(|f| f.name == name && (f.layer == 0 || f.layer == ALL) && f.variant == v)
+                    .map(|f| f.value)
+            };
+            let own_f = self.palette_floats.get(&palette).map(Vec::as_slice).unwrap_or(&[]);
+            let pre_f = preset_id.and_then(|p| self.preset_floats.get(&p)).map(Vec::as_slice).unwrap_or(&[]);
+            find(own_f, 0)
+                .or_else(|| find(own_f, ALL))
+                .or_else(|| find(pre_f, 0))
+                .or_else(|| find(pre_f, ALL))
+        };
+        let scale = pick_f(WEAVE_SCALE).filter(|v| v.is_finite() && *v > 0.0).unwrap_or(2.0);
+        let tiling = (scale * 6.0).clamp(6.0, 28.0);
+        let roughness = pick_f(FABRIC_ROUGHNESS).filter(|v| v.is_finite() && *v > 0.0).unwrap_or(0.88).clamp(0.72, 0.98);
+        Some(Fabric { weave_tex, tiling, roughness })
+    }
+}
+
+fn float_param(v: &Value) -> Option<FloatParam> {
+    let value = match v.get(VALUE)? {
+        Value::Float(x) => *x,
+        Value::Int(i) => f32::from_bits(*i as u32),
+        _ => return None,
+    };
+    Some(FloatParam { name: v.get(NAME)?.int()? as u32, value, layer: v.get(LAYER)?.int()? as u8, variant: v.get(VARIANT)?.int()? as u8 })
+}
+
+fn tex_param(v: &Value) -> Option<TexParam> {
+    let hash = v.get(VALUE)?.int()?;
+    Some(TexParam { name: v.get(NAME)?.int()? as u32, hash, layer: v.get(LAYER)?.int()? as u8, variant: v.get(VARIANT)?.int()? as u8 })
 }
 
 fn colour(v: &Value) -> Option<Colour> {
