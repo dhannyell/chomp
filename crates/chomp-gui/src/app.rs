@@ -378,6 +378,8 @@ pub struct Chomp {
     /// With a `text:` search: each result's first matching line.
     text_hits: HashMap<u32, u32>,
     counts: Counts,
+    /// Active vehicle family subfilters (empty = all families).
+    vehicle_families: Vec<chomp_vfs::vehicles::VehicleFamily>,
     /// Placements per entry in the world, once counted.
     world_pos: Option<Arc<chomp_vfs::worldpos::WorldCounts>>,
     world_pos_busy: bool,
@@ -525,6 +527,7 @@ impl Chomp {
             text_busy: false,
             text_hits: HashMap::new(),
             counts: Counts::default(),
+            vehicle_families: Vec::new(),
             world_pos: None,
             world_pos_busy: false,
             favorites: settings::favorites(),
@@ -851,15 +854,20 @@ impl Chomp {
             let kind_ok = kinds.is_empty() || kinds.contains(&a.kind);
             let family_ok = families.as_ref().is_none_or(|f| f.contains(&a.family));
             let in_scope = range.contains(&a.archive);
+            let veh_fam = self.lib.as_ref().and_then(|lib| lib.vehicle_family(i as u32));
+            let veh_fam_ok = self.vehicle_families.is_empty() || veh_fam.is_some_and(|vf| self.vehicle_families.contains(&vf));
             if in_scope && family_ok {
                 counts.kinds[a.kind as usize] += 1;
+                if let Some(vf) = veh_fam {
+                    counts.vehicle_families[vf.index()] += 1;
+                }
             }
-            if in_scope && kind_ok {
+            if in_scope && kind_ok && veh_fam_ok {
                 if let Some(c) = counts.families.get_mut(a.family as usize) {
                     *c += 1;
                 }
             }
-            if kind_ok && family_ok {
+            if kind_ok && family_ok && veh_fam_ok {
                 if let Some(c) = per_node.get_mut(a.archive as usize) {
                     *c += 1;
                 }
@@ -868,7 +876,7 @@ impl Chomp {
                 }
             }
         }
-        if !kinds.is_empty() || families.is_some() || names.is_some() || !words.is_empty() || text_on || only_world || only_fav {
+        if !kinds.is_empty() || families.is_some() || !self.vehicle_families.is_empty() || names.is_some() || !words.is_empty() || text_on || only_world || only_fav {
             let mut run = Vec::with_capacity(n_nodes + 1);
             run.push(0u32);
             for c in per_node {
@@ -1271,6 +1279,8 @@ fn name_filter_of(w: &str) -> Option<NameFilter> {
 struct Counts {
     /// Per type, in the scope, with the other filters.
     kinds: [u32; 8],
+    /// Per vehicle family, in the scope, with the other filters.
+    vehicle_families: [u32; 11],
     /// Per format family, in the scope, with the other filters.
     families: Vec<u32>,
     /// Running totals over the archive tree (an archive's subtree is a
@@ -1847,7 +1857,8 @@ impl Chomp {
         let suffix = if assembled { "-assembled" } else { "" };
         let file = format!("{}{suffix}.glb", a.name.rsplit('/').next().unwrap_or(&a.name));
         let asset = a.clone();
-        self.save_as(&asset, file, cx, move |_, dest, cx| Self::write_glb(lib, a, pieces, skeleton_id, None, None, dest, cx));
+        let variant = self.active_vehicle_variant(id);
+        self.save_as(&asset, file, cx, move |_, dest, cx| Self::write_glb(lib, a, pieces, skeleton_id, None, None, variant, dest, cx));
     }
 
     /// Saves every part of the character the current entry belongs to, each
@@ -1861,7 +1872,8 @@ impl Chomp {
             named.name = asm.name.clone().into();
             let a = lib.assets[id as usize].clone();
             let file = format!("{}.glb", asm.name);
-            self.save_as(&a, file, cx, move |_, dest, cx| Self::write_glb(lib, named, pieces, None, None, None, dest, cx));
+            let variant = self.active_vehicle_variant(id);
+            self.save_as(&a, file, cx, move |_, dest, cx| Self::write_glb(lib, named, pieces, None, None, None, variant, dest, cx));
             return;
         }
         let Some(c) = lib.character_of(id) else { return };
@@ -1877,13 +1889,27 @@ impl Chomp {
         let a = lib.assets[id as usize].clone();
         let mut named = a.clone();
         named.name = c.name.clone().into();
-        self.save_as(&a, file, cx, move |_, dest, cx| Self::write_glb(lib, named, pieces, skeleton_id, Some((groups, looks)), Some(grooms), dest, cx));
+        self.save_as(&a, file, cx, move |_, dest, cx| Self::write_glb(lib, named, pieces, skeleton_id, Some((groups, looks)), Some(grooms), VehicleVariantChoice::default(), dest, cx));
+    }
+
+    fn active_vehicle_variant(&self, id: u32) -> VehicleVariantChoice {
+        self.model
+            .as_ref()
+            .filter(|m| m.id == id)
+            .and_then(|m| m.vehicle_variants.as_ref())
+            .map(|vv| VehicleVariantChoice {
+                paint: vv.paints.get(vv.paint_idx).map(|p| p.combo_idx),
+                wheel_style: vv.wheel_idx,
+                livery: vv.livery_idx,
+                wear: vv.wear_idx,
+            })
+            .unwrap_or_default()
     }
 
     /// With `groups` (a whole character), `pieces` holds each part's levels
     /// of detail, `groups` how many each and how each looks (the body
     /// regions hidden in it, its hue); the finest of each is written, as its own object.
-    fn write_glb(lib: Arc<Library>, a: Asset, pieces: Vec<Asset>, skeleton_id: Option<u32>, groups: Option<(Vec<usize>, Vec<Look>)>, grooms: Option<Vec<u32>>, dest: std::path::PathBuf, cx: &mut Context<Self>) {
+    fn write_glb(lib: Arc<Library>, a: Asset, pieces: Vec<Asset>, skeleton_id: Option<u32>, groups: Option<(Vec<usize>, Vec<Look>)>, grooms: Option<Vec<u32>>, variant: VehicleVariantChoice, dest: std::path::PathBuf, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
             let out = dest.clone();
             let result = cx.background_executor().spawn(async move {
@@ -1894,7 +1920,7 @@ impl Chomp {
                 };
                 let looks = groups.map(|g| g.1).unwrap_or_default();
                 let skeleton_id = if separate { character_skeleton(&lib, &a.name, &pieces).or(skeleton_id) } else { skeleton_id };
-                let (bytes, missing) = encode_glb(&lib, &a.name, &pieces, skeleton_id, separate, &looks, grooms.and_then(|g| hair_mesh(&lib, &g)))?;
+                let (bytes, missing) = encode_glb_with_variant(&lib, &a.name, &pieces, skeleton_id, separate, &looks, grooms.and_then(|g| hair_mesh(&lib, &g)), variant)?;
                 if let Some(d) = out.parent() {
                     std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
                 }
@@ -3123,6 +3149,7 @@ impl Chomp {
                     .child(self.view_controls(t, l, cx)),
             )
             .child(self.filter_bar(t, l, cx))
+            .children(self.vehicle_subfilter_bar(t, cx))
             .children(self.filter_tokens(t, cx))
             .when(!self.grid, |d| {
                 d.child(
@@ -4094,6 +4121,63 @@ struct Video {
 
 /// A model shown in 3D: decoded off the UI thread, drawn by the renderer's
 /// thread whenever the view changes.
+#[derive(Default, Clone, Copy)]
+pub(super) struct VehicleVariantChoice {
+    /// Selected combo index in `RecipeTints::combos`, or `None` for automatic `.even()`.
+    pub paint: Option<usize>,
+    /// Selected index into `WHEEL_STYLES` (`0` = catalog default).
+    pub wheel_style: usize,
+    /// Selected livery (`*_sign_mesh_*`) index (`0` = none, `1..` = group index + 1).
+    pub livery: usize,
+    /// Selected wear/rust overlay (`*_overlay`) index (`0` = none, `1..` = group index + 1).
+    pub wear: usize,
+}
+
+#[derive(Clone)]
+pub(super) struct VehiclePaintOption {
+    /// Original index into `RecipeTints::combos(vehicle_name)`.
+    pub combo_idx: usize,
+    pub label: String,
+    pub swatches: Vec<[u8; 3]>,
+}
+
+#[derive(Clone)]
+pub(super) struct VehicleOverlayGroup {
+    pub label: String,
+    pub assets: Vec<u32>,
+}
+
+pub(super) struct VehicleVariants {
+    pub body_asset: u32,
+    pub paints: Vec<VehiclePaintOption>,
+    pub paint_idx: usize,
+    pub has_wheels: bool,
+    pub wheel_idx: usize,
+    pub liveries: Vec<VehicleOverlayGroup>,
+    pub livery_idx: usize,
+    pub wears: Vec<VehicleOverlayGroup>,
+    pub wear_idx: usize,
+    pub busy: bool,
+}
+
+/// Selectable wheel styles for the vehicle inspector (`None` = auto by catalog/width;
+/// `Some(None)` = no wheels / body only; `Some(Some((rim_tag, tyre_tag)))` = explicit style).
+pub(super) const WHEEL_STYLES: &[(&str, Option<Option<(&str, &str)>>)] = &[
+    ("Catalog default", None),
+    ("Street", Some(Some(("street", "car")))),
+    ("Sport", Some(Some(("highend", "lowpro")))),
+    ("SUV", Some(Some(("suv", "car")))),
+    ("Muscle", Some(Some(("muscle", "muscle")))),
+    ("Off-road", Some(Some(("offroad", "offroad")))),
+    ("Classic", Some(Some(("classic", "vintage")))),
+    ("Race", Some(Some(("race", "track")))),
+    ("Truck / Industrial", Some(Some(("industrial", "truck")))),
+    ("Motorbike", Some(Some(("motorbike_street", "motorbike")))),
+    ("Bicycle", Some(Some(("bicycle", "bicycle_road")))),
+    ("Aircraft", Some(Some(("steel", "aircraft")))),
+    ("None (body only)", Some(None)),
+];
+
 struct ModelView {
     /// Where the animation's position bar is drawn.
     seek: Rc<Cell<Bounds<Pixels>>>,
@@ -4132,6 +4216,8 @@ struct ModelView {
     source: u32,
     /// Render modes, detail levels and the texture carousel.
     viewer: model_viewer_ui::State,
+    /// Vehicle paint & wheel variation state when previewing a vehicle.
+    vehicle_variants: Option<VehicleVariants>,
 }
 
 enum TextureInspection {
@@ -4251,7 +4337,12 @@ fn load_assembly(lib: &Library, asm: &chomp_vfs::assembly::Assembly) -> Result<(
 /// character: the user picks which parts to show). `looks` holds, per
 /// piece, the body regions its clothes hide and its hue (none past its end).
 /// `hair`, when given, is its own object, "hair", on no bones.
+#[cfg(test)]
 fn encode_glb(lib: &Library, name: &str, pieces: &[Asset], skeleton_id: Option<u32>, separate: bool, looks: &[Look], hair: Option<chomp_vfs::mesh::Mesh>) -> Result<(Vec<u8>, usize), String> {
+    encode_glb_with_variant(lib, name, pieces, skeleton_id, separate, looks, hair, VehicleVariantChoice::default())
+}
+
+fn encode_glb_with_variant(lib: &Library, name: &str, pieces: &[Asset], skeleton_id: Option<u32>, separate: bool, looks: &[Look], hair: Option<chomp_vfs::mesh::Mesh>, variant: VehicleVariantChoice) -> Result<(Vec<u8>, usize), String> {
     use chomp_vfs::skin::{Joints, Skeleton};
     let mut skeleton = Skeleton::default();
     let mut reference = None;
@@ -4296,14 +4387,15 @@ fn encode_glb(lib: &Library, name: &str, pieces: &[Asset], skeleton_id: Option<u
                 None
             };
             // Vehicle paint colours, wiper-mask filtering and catalog wheels (skinned to wheel bones).
-            vehicle_tints(lib, name, &mut mesh);
+            vehicle_tints_with(lib, name, &mut mesh, variant.paint);
             mesh.parts.retain(|p| !mesh.materials.get(p.shader as usize).is_some_and(|mat| mat.is_wiper_mask()));
             if piece == 0 && meshes.len() == first {
-                let wheel_ranges = attach_vehicle_wheels(lib, name, &mut mesh);
-                if !wheel_ranges.is_empty() {
+                let mut attached_ranges = attach_vehicle_wheels_with(lib, name, &mut mesh, variant.wheel_style);
+                attached_ranges.extend(attach_selected_vehicle_overlays(lib, name, &mut mesh, variant));
+                if !attached_ranges.is_empty() {
                     if let Some(ref mut mapped_joints) = joints {
                         mapped_joints.resize(mesh.positions.len(), [0; 8]);
-                        for (bone_name, start, end) in wheel_ranges {
+                        for (bone_name, start, end) in attached_ranges {
                             if let Some(bi) = skeleton.bones.iter().position(|b| b.name == bone_name) {
                                 let j = [bi as u16, 0, 0, 0, 0, 0, 0, 0];
                                 for slot in &mut mapped_joints[start..end] {
@@ -4791,13 +4883,23 @@ fn load_model(lib: &Library, a: &Asset) -> Result<(chomp_render::Model, Vec<Mode
 /// One detail level of a model, the textures its materials use, and the
 /// levels the drawable has.
 fn load_model_level(lib: &Library, a: &Asset, level: usize) -> Result<(chomp_render::Model, Vec<ModelTex>, Vec<usize>), String> {
+    load_model_level_with(lib, a, level, VehicleVariantChoice::default()).map(|(m, u, l, _)| (m, u, l))
+}
+
+fn load_model_level_with(
+    lib: &Library,
+    a: &Asset,
+    level: usize,
+    choice: VehicleVariantChoice,
+) -> Result<(chomp_render::Model, Vec<ModelTex>, Vec<usize>, Option<VehicleVariants>), String> {
     let raw = chomp_vfs::read_stored(&lib.file_path(a), a.offset, a.stored).map_err(|e| e.to_string())?;
     let b = chomp_vfs::decode(&raw, a.size).map_err(|e| tr_error(&e.0))?;
     let fragment = a.format.contains("fragment");
     let levels = chomp_vfs::mesh::drawable_levels(&b, a.size as usize, fragment);
     let m = chomp_vfs::mesh::drawable_level(&b, a.size as usize, fragment, level).map_err(|e| tr_error(&e))?;
-    let (model, used) = render_model(lib, m, Some(&a.name));
-    Ok((model, used, levels))
+    let variants = build_vehicle_variants(lib, &a.name, &m, choice);
+    let (model, used) = render_model_with_variant(lib, m, Some(&a.name), choice);
+    Ok((model, used, levels, variants))
 }
 
 fn billboard_view_yaw(model: &chomp_render::Model) -> Option<f32> {
@@ -4964,20 +5066,406 @@ fn vehicles_in_model_preview() {
     }
 }
 
-/// Colours a vehicle's vertices with its most even look (see
-/// [`chomp_vfs::recipe_tints::RecipeTints::even`]). `name` is the model's:
-/// the vehicle is the one with that name or level of detail.
-fn vehicle_tints(lib: &Library, name: &str, m: &mut chomp_vfs::mesh::Mesh) {
-    if m.vehicle_slots.iter().all(|&s| s == chomp_vfs::mesh::NO_VEHICLE_SLOT) {
-        return;
+/// Formats an underscore-separated token like `"police_sport"` into `"Police Sport"`.
+fn title_words(s: &str) -> String {
+    s.split('_')
+        .filter(|w| !w.is_empty())
+        .map(|w| {
+            let mut chars = w.chars();
+            match chars.next() {
+                Some(c) => format!("{}{}", c.to_ascii_uppercase(), chars.as_str()),
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Discovers livery (`*_sign_mesh_*`) and wear/rust (`*_overlay`) mesh groups belonging to `vehicle`
+/// in the vehicle's archive, preferring `_hi` drawables/fragments and deduplicating LODs.
+fn discover_vehicle_overlays(
+    lib: &Library,
+    vehicle: &chomp_vfs::vehicles::Vehicle,
+) -> (Vec<VehicleOverlayGroup>, Vec<VehicleOverlayGroup>) {
+    let Some(&lod0) = vehicle.lods.first() else { return (Vec::new(), Vec::new()) };
+    let Some(body_asset) = lib.assets.get(lod0 as usize) else { return (Vec::new(), Vec::new()) };
+    let arch = body_asset.archive;
+    let prefix = format!("{}_", vehicle.name.to_ascii_lowercase());
+
+    // Deduplicate base name -> (is_hi, asset_id) so `_hi` always wins over base LOD.
+    let mut best: HashMap<String, (bool, u32)> = HashMap::new();
+    for (idx, a) in lib.assets.iter().enumerate() {
+        if a.archive != arch || (!a.format.contains("fragment") && !a.format.contains("drawable")) {
+            continue;
+        }
+        let l = a.name.to_ascii_lowercase();
+        if !l.starts_with(&prefix) || l.ends_with("_mid") || l.ends_with("_lo") {
+            continue;
+        }
+        if !l.contains("_sign_mesh_") && !l.contains("_overlay") {
+            continue;
+        }
+        let (base, is_hi) = match l.strip_suffix("_hi") {
+            Some(b) => (b.to_string(), true),
+            None => (l, false),
+        };
+        let entry = best.entry(base).or_insert((is_hi, idx as u32));
+        if is_hi && !entry.0 {
+            *entry = (true, idx as u32);
+        }
     }
-    let vehicle = lib.vehicles.iter().find(|v| v.name == name || v.lods.iter().any(|&k| lib.assets.get(k as usize).is_some_and(|a| a.name.as_ref() == name)));
+
+    let mut livery_map: std::collections::BTreeMap<String, Vec<u32>> = std::collections::BTreeMap::new();
+    let mut wear_map: std::collections::BTreeMap<(String, u8, String), Vec<u32>> = std::collections::BTreeMap::new();
+
+    const PART_STOPS: &[&str] = &[
+        "body", "bodyshell", "wing", "door", "bumper", "bumf", "bumr", "roof", "boot", "bonnet",
+        "fender", "trunk", "side", "front", "rear", "left", "right", "tailgate", "cab", "bed", "int",
+    ];
+
+    for (base, (_, asset_id)) in best {
+        if let Some(after) = base.split_once("_sign_mesh_").map(|(_, a)| a) {
+            let tokens: Vec<&str> = after.split('_').collect();
+            let mut group_tokens = Vec::new();
+            for &tok in &tokens {
+                if PART_STOPS.contains(&tok) || tok.chars().all(|c| c.is_ascii_digit()) {
+                    break;
+                }
+                group_tokens.push(tok);
+            }
+            let key = if group_tokens.is_empty() {
+                tokens.first().copied().unwrap_or("livery").to_string()
+            } else {
+                group_tokens.join("_")
+            };
+            livery_map.entry(key).or_default().push(asset_id);
+        } else if base.contains("_overlay") {
+            let tokens: Vec<&str> = base.split('_').collect();
+            let style = ["rusty", "worn", "tarnished", "dirty", "mud", "scratched", "weathered"]
+                .into_iter()
+                .find(|s| tokens.contains(s))
+                .unwrap_or("overlay");
+            let (level_rank, level_name) = if tokens.contains(&"light") {
+                (0u8, Some("Light"))
+            } else if tokens.contains(&"medium") {
+                (1u8, Some("Medium"))
+            } else if tokens.contains(&"heavy") {
+                (2u8, Some("Heavy"))
+            } else {
+                (3u8, None)
+            };
+            let label = match level_name {
+                Some(lv) => format!("{} · {}", title_words(style), lv),
+                None => title_words(style),
+            };
+            wear_map.entry((style.to_string(), level_rank, label)).or_default().push(asset_id);
+        }
+    }
+
+    let ttdb = lib.ttdb.unopened();
+    let has_real_color_tex = |asset_id: u32| -> bool {
+        let Some(asset) = lib.assets.get(asset_id as usize) else { return false };
+        let Ok(data) = decoded_resource(lib, asset) else { return false };
+        let frag = asset.format.contains("fragment");
+        let Ok(piece) = chomp_vfs::mesh::drawable_level(&data, asset.size as usize, frag, 0) else { return false };
+        piece.materials.iter().any(|mat| {
+            mat.base_color_slots
+                .iter()
+                .filter_map(|&slot| mat.textures.get(slot))
+                .any(|&h| h != 0 && ttdb.find(h).is_some())
+        })
+    };
+
+    let liveries = livery_map
+        .into_iter()
+        .filter_map(|(k, mut assets)| {
+            assets.sort_unstable();
+            // Skip runtime-injected decal placeholders whose base color texture does not exist in TTDB
+            // (otherwise they render as blank white rectangles on the vehicle body).
+            assets.first().copied().is_some_and(has_real_color_tex).then(|| VehicleOverlayGroup {
+                label: title_words(&k),
+                assets,
+            })
+        })
+        .collect();
+    let wears = wear_map
+        .into_iter()
+        .filter_map(|((_, _, label), mut assets)| {
+            assets.sort_unstable();
+            assets.first().copied().is_some_and(has_real_color_tex).then(|| VehicleOverlayGroup {
+                label,
+                assets,
+            })
+        })
+        .collect();
+    (liveries, wears)
+}
+
+/// Attaches the selected livery (`*_sign_mesh_*`) and/or wear (`*_overlay`) meshes to `m`,
+/// transforming each piece by the matching vehicle skeleton bone (`door_pside_f`, `wing_lf`,
+/// `bumper_r`, `bodyshell`, etc.) and returning `(bone_name, start_vert, end_vert)` ranges for GLB skinning.
+fn attach_selected_vehicle_overlays(
+    lib: &Library,
+    name: &str,
+    m: &mut chomp_vfs::mesh::Mesh,
+    choice: VehicleVariantChoice,
+) -> Vec<(String, usize, usize)> {
+    let mut attached = Vec::new();
+    if choice.livery == 0 && choice.wear == 0 {
+        return attached;
+    }
+    let Some(vehicle) = lib.vehicles.iter().find(|v| {
+        v.name == name
+            || v.lods.iter().any(|&k| lib.assets.get(k as usize).is_some_and(|a| a.name.as_ref() == name))
+    }) else {
+        return attached;
+    };
+    let (liveries, wears) = discover_vehicle_overlays(lib, vehicle);
+    let mut asset_ids: Vec<u32> = Vec::new();
+    if let Some(g) = choice.livery.checked_sub(1).and_then(|i| liveries.get(i)) {
+        asset_ids.extend_from_slice(&g.assets);
+    }
+    if let Some(g) = choice.wear.checked_sub(1).and_then(|i| wears.get(i)) {
+        asset_ids.extend_from_slice(&g.assets);
+    }
+    if asset_ids.is_empty() {
+        return attached;
+    }
+
+    // Load vehicle skeleton bind-pose transforms so door/wing/bumper decals sit on their bone.
+    let mut bones: Vec<chomp_vfs::animation::Bone> = Vec::new();
+    let mut world: Vec<glam::Mat4> = Vec::new();
+    if let Some(body_asset) = vehicle.lods.first().and_then(|&k| lib.assets.get(k as usize)) {
+        if let Ok(body_bytes) = decoded_resource(lib, body_asset) {
+            let layout = chomp_vfs::mesh::layout(&body_bytes, body_asset.size as usize, true).unwrap_or_default();
+            if let Some(skel_ptr) = layout.iter().find_map(|l| (l.skeleton != 0).then_some(l.skeleton)) {
+                if let Ok(b) = chomp_vfs::animation::skeleton_at(&body_bytes, (skel_ptr & 0x0fff_ffff) as usize) {
+                    world = vec![glam::Mat4::IDENTITY; b.len()];
+                    for (i, bone) in b.iter().enumerate() {
+                        let local = glam::Mat4::from_scale_rotation_translation(
+                            glam::Vec3::from(bone.scale),
+                            glam::Quat::from_array(bone.rotation).normalize(),
+                            glam::Vec3::from(bone.translation),
+                        );
+                        world[i] = match bone.parent {
+                            Some(p) if (p as usize) < i => world[p as usize] * local,
+                            _ => local,
+                        };
+                    }
+                    bones = b;
+                }
+            }
+        }
+    }
+
+    let bone_for_piece = |piece_name: &str| -> (glam::Mat4, String) {
+        let lower = format!("_{}_", piece_name.to_ascii_lowercase());
+        let mut best: Option<(usize, usize)> = None;
+        for (i, b) in bones.iter().enumerate() {
+            let bn = b.name.to_ascii_lowercase();
+            if bn.len() < 3 || bn == "chassis" || bn == "bodyshell" {
+                continue;
+            }
+            if lower.contains(&format!("_{bn}_")) {
+                if best.is_none_or(|(len, _)| bn.len() > len) {
+                    best = Some((bn.len(), i));
+                }
+            }
+        }
+        if let Some((_, bi)) = best {
+            return (world[bi], bones[bi].name.clone());
+        }
+        let root_name = bones.first().map(|b| b.name.clone()).unwrap_or_else(|| "chassis".to_string());
+        (glam::Mat4::IDENTITY, root_name)
+    };
+
+    for asset_id in asset_ids {
+        let Some(asset) = lib.assets.get(asset_id as usize) else { continue };
+        let Ok(data) = decoded_resource(lib, asset) else { continue };
+        let frag = asset.format.contains("fragment");
+        let Ok(piece) = chomp_vfs::mesh::drawable_level(&data, asset.size as usize, frag, 0) else { continue };
+        if piece.positions.is_empty() || piece.indices.is_empty() {
+            continue;
+        }
+        let (xform, bone_name) = bone_for_piece(&asset.name);
+        let (_, rot, _) = xform.to_scale_rotation_translation();
+        let v_base = m.positions.len() as u32;
+        let mat_base = m.materials.len() as u16;
+        m.positions.reserve(piece.positions.len());
+        m.normals.reserve(piece.positions.len());
+        m.uvs.reserve(piece.positions.len());
+        m.world_tints.resize(v_base as usize, [255; 4]);
+        m.world_tints.reserve(piece.positions.len());
+        for i in 0..piece.positions.len() {
+            let p = xform.transform_point3(glam::Vec3::from(piece.positions[i]));
+            m.positions.push(p.to_array());
+            let n = glam::Vec3::from(piece.normals.get(i).copied().unwrap_or([0., 0., 1.]));
+            m.normals.push((rot * n).normalize_or_zero().to_array());
+            m.uvs.push(piece.uvs.get(i).copied().unwrap_or([0., 0.]));
+            m.world_tints.push([255; 4]);
+        }
+        for set in &mut m.uv_sets {
+            if !set.is_empty() {
+                set.resize(m.positions.len(), [0., 0.]);
+            }
+        }
+        if !m.vehicle_slots.is_empty() {
+            m.vehicle_slots.resize(m.positions.len(), chomp_vfs::mesh::NO_VEHICLE_SLOT);
+        }
+        if !m.joints.is_empty() {
+            m.joints.resize(m.positions.len(), [0; 8]);
+        }
+        if !m.weights.is_empty() {
+            m.weights.resize(m.positions.len(), [255, 0, 0, 0, 0, 0, 0, 0]);
+        }
+        if !m.regions.is_empty() {
+            m.regions.resize(m.positions.len(), 0);
+        }
+        let idx_base = m.indices.len() as u32;
+        m.indices.extend(piece.indices.iter().map(|&idx| idx + v_base));
+        m.materials.extend(piece.materials.iter().cloned());
+        for part in &piece.parts {
+            m.parts.push(chomp_vfs::mesh::Part {
+                start: part.start + idx_base,
+                count: part.count,
+                shader: part.shader + mat_base,
+                bones: 0,
+            });
+        }
+        attached.push((bone_name, v_base as usize, m.positions.len()));
+    }
+    attached
+}
+
+/// Builds the paint & wheel variation list for a vehicle body mesh from `RecipeTints` and `wheel_specs`.
+fn build_vehicle_variants(
+    lib: &Library,
+    name: &str,
+    m: &chomp_vfs::mesh::Mesh,
+    choice: VehicleVariantChoice,
+) -> Option<VehicleVariants> {
+    let vehicle = lib.vehicles.iter().find(|v| {
+        v.name == name
+            || v.lods.iter().any(|&k| lib.assets.get(k as usize).is_some_and(|a| a.name.as_ref() == name))
+    })?;
+    let body_asset = *vehicle.lods.first()?;
     let mut used: HashMap<u16, usize> = HashMap::new();
     for &s in m.vehicle_slots.iter().filter(|&&s| s != chomp_vfs::mesh::NO_VEHICLE_SLOT) {
         *used.entry(s).or_default() += 1;
     }
-    let used: Vec<(u16, usize)> = used.into_iter().collect();
-    let Some(combo) = lib.recipe_tints().and_then(|t| t.even(vehicle.map_or(name, |v| v.name.as_str()), &used)) else { return };
+    let mut used_vec: Vec<(u16, usize)> = used.into_iter().collect();
+    used_vec.sort_by(|a, b| b.1.cmp(&a.1));
+
+    let mut paints = Vec::new();
+    let mut default_combo_idx = 0usize;
+    let total_verts: usize = used_vec.iter().map(|&(_, n)| n).sum();
+    if let Some(rt) = lib.recipe_tints() {
+        let combos = rt.combos(&vehicle.name);
+        let even = rt.even(&vehicle.name, &used_vec);
+        let mut fallback: Option<VehiclePaintOption> = None;
+        for (i, combo) in combos.iter().enumerate() {
+            let is_even = even.is_some_and(|e| std::ptr::eq(e, combo));
+            if is_even {
+                default_combo_idx = i;
+            }
+            // Measure how cohesive this combo's body colours are: generic ambient recipes
+            // pack 25-50 random per-slot choices that look like patchwork if applied verbatim.
+            let mut by_colour: HashMap<[u8; 3], usize> = HashMap::new();
+            for &(slot, n) in &used_vec {
+                if let Some(rgb) = combo.colour(slot) {
+                    let q = [rgb[0] & !15, rgb[1] & !15, rgb[2] & !15];
+                    *by_colour.entry(q).or_default() += n;
+                }
+            }
+            let top = by_colour.values().copied().max().unwrap_or(0);
+            let coherent = total_verts == 0 || by_colour.len() <= 8 || top * 100 >= total_verts * 35;
+
+            let label = if combo.recipes.is_empty() {
+                tr("Default").to_string()
+            } else {
+                combo.recipes.join(" · ")
+            };
+            // Pick up to 2 dominant distinct colours from the vehicle's slots for the UI swatch.
+            let mut swatches: Vec<[u8; 3]> = Vec::new();
+            for &(slot, _) in &used_vec {
+                if let Some(rgb) = combo.colour(slot) {
+                    let near = swatches.iter().any(|&s| {
+                        let dr = (i16::from(s[0]) - i16::from(rgb[0])).abs();
+                        let dg = (i16::from(s[1]) - i16::from(rgb[1])).abs();
+                        let db = (i16::from(s[2]) - i16::from(rgb[2])).abs();
+                        dr + dg + db < 42
+                    });
+                    if !near {
+                        swatches.push(rgb);
+                        if swatches.len() == 2 {
+                            break;
+                        }
+                    }
+                }
+            }
+            if swatches.is_empty() {
+                swatches.push([128, 130, 136]);
+            }
+            let opt = VehiclePaintOption { combo_idx: i, label, swatches };
+            if coherent || is_even {
+                paints.push(opt);
+            } else if fallback.is_none() {
+                fallback = Some(opt);
+            }
+        }
+        if paints.is_empty() {
+            if let Some(fb) = fallback {
+                paints.push(fb);
+            }
+        }
+    }
+    let has_wheels = !vehicle.wheel_specs.is_empty();
+    let (liveries, wears) = discover_vehicle_overlays(lib, vehicle);
+    if paints.is_empty() && !has_wheels && liveries.is_empty() && wears.is_empty() {
+        return None;
+    }
+    let target_combo = choice.paint.unwrap_or(default_combo_idx);
+    let paint_idx = paints
+        .iter()
+        .position(|p| p.combo_idx == target_combo)
+        .unwrap_or(0);
+    let livery_idx = choice.livery.min(liveries.len());
+    let wear_idx = choice.wear.min(wears.len());
+    Some(VehicleVariants {
+        body_asset,
+        paints,
+        paint_idx,
+        has_wheels,
+        wheel_idx: choice.wheel_style.min(WHEEL_STYLES.len() - 1),
+        liveries,
+        livery_idx,
+        wears,
+        wear_idx,
+        busy: false,
+    })
+}
+
+/// Colours a vehicle's vertices with its chosen combo or most even look (see
+/// [`chomp_vfs::recipe_tints::RecipeTints::even`]). `name` is the model's:
+/// the vehicle is the one with that name or level of detail.
+fn vehicle_tints_with(lib: &Library, name: &str, m: &mut chomp_vfs::mesh::Mesh, paint: Option<usize>) {
+    if m.vehicle_slots.iter().all(|&s| s == chomp_vfs::mesh::NO_VEHICLE_SLOT) {
+        return;
+    }
+    let vehicle = lib.vehicles.iter().find(|v| v.name == name || v.lods.iter().any(|&k| lib.assets.get(k as usize).is_some_and(|a| a.name.as_ref() == name)));
+    let vname = vehicle.map_or(name, |v| v.name.as_str());
+    let Some(rt) = lib.recipe_tints() else { return };
+    let combo = if let Some(idx) = paint {
+        rt.combos(vname).get(idx)
+    } else {
+        let mut used: HashMap<u16, usize> = HashMap::new();
+        for &s in m.vehicle_slots.iter().filter(|&&s| s != chomp_vfs::mesh::NO_VEHICLE_SLOT) {
+            *used.entry(s).or_default() += 1;
+        }
+        let used: Vec<(u16, usize)> = used.into_iter().collect();
+        rt.even(vname, &used)
+    };
+    let Some(combo) = combo else { return };
     m.world_tints.resize(m.positions.len(), [255; 4]);
     for (tint, &slot) in m.world_tints.iter_mut().zip(&m.vehicle_slots) {
         if let Some([r, g, b]) = combo.colour(slot) {
@@ -4986,13 +5474,17 @@ fn vehicle_tints(lib: &Library, name: &str, m: &mut chomp_vfs::mesh::Mesh) {
     }
 }
 
-/// Attaches default rim + tyre wheel meshes to a vehicle body's skeleton wheel bones
+/// Attaches default (or user-selected) rim + tyre wheel meshes to a vehicle body's skeleton wheel bones
 /// (`wheel_lf`, `wheel_rf`, `wheel_lr`, `wheel_rr`, etc.) using the native per-wheel
 /// width, tyre radius and rim radius from the vehicle catalog PSO.
 /// Returns `(bone_name, start_vertex, end_vertex)` ranges for every attached wheel piece
 /// so GLB export can skin each wheel to its native wheel bone.
-fn attach_vehicle_wheels(lib: &Library, name: &str, m: &mut chomp_vfs::mesh::Mesh) -> Vec<(String, usize, usize)> {
+fn attach_vehicle_wheels_with(lib: &Library, name: &str, m: &mut chomp_vfs::mesh::Mesh, wheel_style: usize) -> Vec<(String, usize, usize)> {
     let mut attached = Vec::new();
+    let style_override = WHEEL_STYLES.get(wheel_style).and_then(|(_, tags)| *tags);
+    if matches!(style_override, Some(None)) {
+        return attached;
+    }
     let Some(vehicle) = lib.vehicles.iter().find(|v| {
         v.name == name
             || v.lods.iter().any(|&k| lib.assets.get(k as usize).is_some_and(|a| a.name.as_ref() == name))
@@ -5023,42 +5515,46 @@ fn attach_vehicle_wheels(lib: &Library, name: &str, m: &mut chomp_vfs::mesh::Mes
     }
 
     // Pick a rim and tyre drawable from the game's wheel catalog assets (preferring _hi and matching category + width).
-    let cat_hint = lib
-        .assets
-        .get(vehicle.catalog as usize)
-        .map(|a| a.name.to_ascii_lowercase())
-        .unwrap_or_default();
-    let vname = vehicle.name.to_ascii_lowercase();
-    let avg_width = vehicle.wheel_specs.iter().map(|w| w.width).sum::<f32>()
-        / vehicle.wheel_specs.len().max(1) as f32;
-    let (rim_tag, tyre_tag) = if vname.contains("wheelchair") {
-        ("wheelchair", "bicycle_road")
-    } else if vname.contains("bmx") {
-        ("bicycle", "bicycle_bmx")
-    } else if avg_width <= 0.075 {
-        ("bicycle", "bicycle_road")
-    } else if cat_hint.contains("bicycle") || cat_hint.contains("scooter") || cat_hint.contains("mobility") {
-        ("scooter", "motorbike")
-    } else if cat_hint.contains("flyer") || cat_hint.contains("plane") || cat_hint.contains("heli") {
-        ("steel", "aircraft")
-    } else if cat_hint.contains("motorbike") {
-        ("motorbike_street", "motorbike")
-    } else if cat_hint.contains("quad") || cat_hint.contains("atv") {
-        ("quad", "quad")
-    } else if cat_hint.contains("train") {
-        ("train", "train")
-    } else if cat_hint.contains("suv") {
-        ("suv", "car")
-    } else if cat_hint.contains("sport") || cat_hint.contains("super") || cat_hint.contains("hyper") {
-        ("highend", "lowpro")
-    } else if cat_hint.contains("muscle") {
-        ("muscle", "muscle")
-    } else if cat_hint.contains("off-road") || cat_hint.contains("pickup") {
-        ("offroad", "offroad")
-    } else if cat_hint.contains("truck") || cat_hint.contains("industrial") || cat_hint.contains("commercial") || cat_hint.contains("utility") {
-        ("industrial", "truck")
+    let (rim_tag, tyre_tag) = if let Some(Some(explicit)) = style_override {
+        explicit
     } else {
-        ("street", "car")
+        let cat_hint = lib
+            .assets
+            .get(vehicle.catalog as usize)
+            .map(|a| a.name.to_ascii_lowercase())
+            .unwrap_or_default();
+        let vname = vehicle.name.to_ascii_lowercase();
+        let avg_width = vehicle.wheel_specs.iter().map(|w| w.width).sum::<f32>()
+            / vehicle.wheel_specs.len().max(1) as f32;
+        if vname.contains("wheelchair") {
+            ("wheelchair", "bicycle_road")
+        } else if vname.contains("bmx") {
+            ("bicycle", "bicycle_bmx")
+        } else if avg_width <= 0.075 {
+            ("bicycle", "bicycle_road")
+        } else if cat_hint.contains("bicycle") || cat_hint.contains("scooter") || cat_hint.contains("mobility") {
+            ("scooter", "motorbike")
+        } else if cat_hint.contains("flyer") || cat_hint.contains("plane") || cat_hint.contains("heli") {
+            ("steel", "aircraft")
+        } else if cat_hint.contains("motorbike") {
+            ("motorbike_street", "motorbike")
+        } else if cat_hint.contains("quad") || cat_hint.contains("atv") {
+            ("quad", "quad")
+        } else if cat_hint.contains("train") {
+            ("train", "train")
+        } else if cat_hint.contains("suv") {
+            ("suv", "car")
+        } else if cat_hint.contains("sport") || cat_hint.contains("super") || cat_hint.contains("hyper") {
+            ("highend", "lowpro")
+        } else if cat_hint.contains("muscle") {
+            ("muscle", "muscle")
+        } else if cat_hint.contains("off-road") || cat_hint.contains("pickup") {
+            ("offroad", "offroad")
+        } else if cat_hint.contains("truck") || cat_hint.contains("industrial") || cat_hint.contains("commercial") || cat_hint.contains("utility") {
+            ("industrial", "truck")
+        } else {
+            ("street", "car")
+        }
     };
 
     let pick_wheel_part = |prefix: &str, tag: &str| -> Option<chomp_vfs::mesh::Mesh> {
@@ -5185,10 +5681,15 @@ fn attach_vehicle_wheels(lib: &Library, name: &str, m: &mut chomp_vfs::mesh::Mes
 }
 
 /// A mesh as the viewer draws it, and the textures it uses.
-fn render_model(lib: &Library, mut m: chomp_vfs::mesh::Mesh, asset_name: Option<&str>) -> (chomp_render::Model, Vec<ModelTex>) {
+fn render_model(lib: &Library, m: chomp_vfs::mesh::Mesh, asset_name: Option<&str>) -> (chomp_render::Model, Vec<ModelTex>) {
+    render_model_with_variant(lib, m, asset_name, VehicleVariantChoice::default())
+}
+
+fn render_model_with_variant(lib: &Library, mut m: chomp_vfs::mesh::Mesh, asset_name: Option<&str>, choice: VehicleVariantChoice) -> (chomp_render::Model, Vec<ModelTex>) {
     if let Some(name) = asset_name {
-        vehicle_tints(lib, name, &mut m);
-        attach_vehicle_wheels(lib, name, &mut m);
+        vehicle_tints_with(lib, name, &mut m, choice.paint);
+        attach_vehicle_wheels_with(lib, name, &mut m, choice.wheel_style);
+        attach_selected_vehicle_overlays(lib, name, &mut m, choice);
     }
     // Drop windscreen wiper rain-mask helper geometry (invisible on dry glass).
     m.parts.retain(|p| !m.materials.get(p.shader as usize).is_some_and(|mat| mat.is_wiper_mask()));
@@ -5498,6 +5999,7 @@ impl Chomp {
             bvh,
             source,
             viewer: Default::default(),
+            vehicle_variants: None,
             id,
             info: None,
             shown: 0,
@@ -5521,8 +6023,16 @@ impl Chomp {
             let billboard = a.name.contains("_bbd_");
             let decoded = cx.background_executor().spawn(async move {
                 match lib.assembly(source) {
-                    Some(asm) => load_assembly(&lib, asm).map(|(model, used)| (model, used, Vec::new())),
-                    None => load_model_level(&lib, &a, 0),
+                    Some(asm) => match asm.source {
+                        chomp_vfs::assembly::Source::Vehicle(v) => {
+                            let body = lib.vehicles.get(v as usize).and_then(|v| v.lods.first()).and_then(|&k| lib.assets.get(k as usize)).ok_or_else(|| "Vehicle not found".to_string())?;
+                            load_model_level_with(&lib, body, 0, VehicleVariantChoice::default())
+                        }
+                        chomp_vfs::assembly::Source::Character(_) => {
+                            load_assembly(&lib, asm).map(|(model, used)| (model, used, Vec::new(), None))
+                        }
+                    },
+                    None => load_model_level_with(&lib, &a, 0, VehicleVariantChoice::default()),
                 }
             }).await;
             let ok = this
@@ -5530,9 +6040,10 @@ impl Chomp {
                     let Some(m) = this.model.as_mut().filter(|m| Rc::ptr_eq(&m.area, &area)) else { return false };
                     let ok = decoded.is_ok();
                     match decoded {
-                        Ok((model, used, levels)) => {
+                        Ok((model, used, levels, variants)) => {
                             // A reference model's textures are not for replacing from here.
                             m.textures = if reference { Vec::new() } else { used };
+                            m.vehicle_variants = if reference { None } else { variants };
                             m.info = Some(Ok((model.positions.len(), model.indices.len() / 3, model.parts.len())));
                             m.viewer.set_model(&model, levels, 0);
                             if billboard && let Some(yaw) = billboard_view_yaw(&model) {
@@ -5579,7 +6090,7 @@ impl Chomp {
             billboard_yaw: None,
             view: chomp_render::View { zoom: 1.5, ..Default::default() },
             sent: None, image: None, ms: 0., playback: None, playback_error: None,
-            error: None, area: area.clone(), drag: None, textures: Vec::new(), tex_sel: 0, tex_inspection: None, tex_previews: Default::default(), tex_previews_busy: false, tex_override: Vec::new(), tex_request: 0, mesh: None, bvh: None, source: id, viewer: Default::default(),
+            error: None, area: area.clone(), drag: None, textures: Vec::new(), tex_sel: 0, tex_inspection: None, tex_previews: Default::default(), tex_previews_busy: false, tex_override: Vec::new(), tex_request: 0, mesh: None, bvh: None, source: id, viewer: Default::default(), vehicle_variants: None,
             seek: Default::default(),
         });
         let chosen = self.anim_ref;

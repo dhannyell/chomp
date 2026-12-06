@@ -39,6 +39,102 @@ pub struct WheelSpec {
     pub rim_radius: f32,
 }
 
+/// High-level vehicle family derived from the catalog PSO name (`vehicles_*`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum VehicleFamily {
+    Cars,
+    Boats,
+    Trailers,
+    Flyers,
+    Motorbikes,
+    Bicycles,
+    Trains,
+    Emergency,
+    Bus,
+    Military,
+    Quads,
+}
+
+impl VehicleFamily {
+    pub const ALL: [Self; 11] = [
+        Self::Cars,
+        Self::Boats,
+        Self::Trailers,
+        Self::Flyers,
+        Self::Motorbikes,
+        Self::Bicycles,
+        Self::Trains,
+        Self::Emergency,
+        Self::Bus,
+        Self::Military,
+        Self::Quads,
+    ];
+
+    /// Classifies a vehicle by its catalog PSO name (never by hardcoded model names).
+    pub fn from_catalog(catalog: &str) -> Self {
+        let l = catalog.to_ascii_lowercase();
+        if l.contains("boat") {
+            Self::Boats
+        } else if l.contains("trailer") {
+            Self::Trailers
+        } else if l.contains("flyer") || l.contains("plane") || l.contains("heli") {
+            Self::Flyers
+        } else if l.contains("motorbike") {
+            Self::Motorbikes
+        } else if l.contains("bicycle") || l.contains("scooter") || l.contains("mobility") {
+            Self::Bicycles
+        } else if l.contains("train") {
+            Self::Trains
+        } else if l.contains("police") || l.contains("ambulance") || l.contains("fire") || l.contains("coastguard") {
+            Self::Emergency
+        } else if l.contains("bus") {
+            Self::Bus
+        } else if l.contains("military") {
+            Self::Military
+        } else if l.contains("quad") {
+            Self::Quads
+        } else {
+            Self::Cars
+        }
+    }
+
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+
+    pub const fn slug(self) -> &'static str {
+        match self {
+            Self::Cars => "cars",
+            Self::Boats => "boats",
+            Self::Trailers => "trailers",
+            Self::Flyers => "flyers",
+            Self::Motorbikes => "motorbikes",
+            Self::Bicycles => "bicycles",
+            Self::Trains => "trains",
+            Self::Emergency => "emergency",
+            Self::Bus => "bus",
+            Self::Military => "military",
+            Self::Quads => "quads",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Cars => "Cars",
+            Self::Boats => "Boats",
+            Self::Trailers => "Trailers",
+            Self::Flyers => "Flyers",
+            Self::Motorbikes => "Motorbikes",
+            Self::Bicycles => "Bicycles & scooters",
+            Self::Trains => "Trains",
+            Self::Emergency => "Emergency",
+            Self::Bus => "Bus",
+            Self::Military => "Military",
+            Self::Quads => "Quads",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Vehicle {
     pub name: String,
@@ -166,5 +262,17 @@ mod tests {
         assert_eq!(models, vec![(10, vec![11, 10]), (20, vec![21, 20])]);
         assert_eq!(wheeled.get(&10).map(|s| s.iter().map(|w| w.bone).collect::<Vec<_>>()), Some(vec![0xc563_2281]));
         assert!(!wheeled.contains_key(&20));
+    }
+
+    #[test]
+    fn family_comes_from_catalog_name() {
+        assert_eq!(VehicleFamily::from_catalog("vehicles_cars_suv"), VehicleFamily::Cars);
+        assert_eq!(VehicleFamily::from_catalog("vehicles_boats_speed"), VehicleFamily::Boats);
+        assert_eq!(VehicleFamily::from_catalog("vehicles_bicycles-scooters-mobility"), VehicleFamily::Bicycles);
+        assert_eq!(VehicleFamily::from_catalog("vehicles_police"), VehicleFamily::Emergency);
+        assert_eq!(VehicleFamily::from_catalog("vehicles_coastguard"), VehicleFamily::Emergency);
+        assert_eq!(VehicleFamily::from_catalog("vehicles_flyers"), VehicleFamily::Flyers);
+        assert_eq!(VehicleFamily::from_catalog("vehicles_trains"), VehicleFamily::Trains);
+        assert_eq!(VehicleFamily::from_catalog("vehicles_quads"), VehicleFamily::Quads);
     }
 }

@@ -154,6 +154,437 @@ impl Chomp {
         .detach();
     }
 
+    /// Switches the active vehicle paint (`RecipeTints`), wheel style, livery or wear overlay in place, keeping the camera.
+    fn set_vehicle_variant(&mut self, paint_idx: usize, wheel_idx: usize, livery_idx: usize, wear_idx: usize, cx: &mut Context<Self>) {
+        let Some(lib) = self.lib.clone() else { return };
+        let Some(m) = self.model.as_mut() else { return };
+        let Some(vv) = m.vehicle_variants.as_mut() else { return };
+        if vv.busy {
+            return;
+        }
+        let paint_idx = if vv.paints.is_empty() { 0 } else { paint_idx % vv.paints.len() };
+        let wheel_idx = wheel_idx % WHEEL_STYLES.len();
+        let livery_idx = livery_idx % (vv.liveries.len() + 1);
+        let wear_idx = wear_idx % (vv.wears.len() + 1);
+        if vv.paint_idx == paint_idx && vv.wheel_idx == wheel_idx && vv.livery_idx == livery_idx && vv.wear_idx == wear_idx {
+            return;
+        }
+        vv.paint_idx = paint_idx;
+        vv.wheel_idx = wheel_idx;
+        vv.livery_idx = livery_idx;
+        vv.wear_idx = wear_idx;
+        vv.busy = true;
+        let choice = VehicleVariantChoice {
+            paint: vv.paints.get(paint_idx).map(|p| p.combo_idx),
+            wheel_style: wheel_idx,
+            livery: livery_idx,
+            wear: wear_idx,
+        };
+        let (body_asset, lod, area, model_id) = (vv.body_asset, m.viewer.lod, m.area.clone(), m.id);
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let decoded = cx
+                .background_executor()
+                .spawn(async move {
+                    let a = lib.assets[body_asset as usize].clone();
+                    load_model_level_with(&lib, &a, lod, choice)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                let Some(m) = this.model.as_mut().filter(|m| Rc::ptr_eq(&m.area, &area)) else { return };
+                if let Some(vv) = m.vehicle_variants.as_mut() {
+                    vv.busy = false;
+                }
+                match decoded {
+                    Ok((model, used, levels, _)) => {
+                        m.textures = used;
+                        m.info = Some(Ok((model.positions.len(), model.indices.len() / 3, model.parts.len())));
+                        m.viewer.set_model(&model, levels, lod);
+                        let model = Arc::new(model);
+                        m.mesh = m.bvh.is_some().then(|| model.clone());
+                        m.tex_override.clear();
+                        m.shown = this.renderer.get_or_insert_with(chomp_render::Viewer::new).show(model);
+                        m.sent = None;
+                        this.poll_model(model_id, cx);
+                        cx.notify();
+                    }
+                    Err(e) => {
+                        this.say(tr_error(&e), cx);
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Vehicle paint (`RecipeTints`), wheel style, livery (`*_sign_mesh_*`) and wear (`*_overlay`) steppers.
+    fn vehicle_variant_panel(&self, t: &Theme, m: &ModelView, cx: &mut Context<Self>) -> Option<Div> {
+        let vv = m.vehicle_variants.as_ref()?;
+        let n_paints = vv.paints.len();
+        let n_wheels = if vv.has_wheels { WHEEL_STYLES.len() } else { 0 };
+        let n_liveries = if vv.liveries.is_empty() { 0 } else { vv.liveries.len() + 1 };
+        let n_wears = if vv.wears.is_empty() { 0 } else { vv.wears.len() + 1 };
+        if n_paints == 0 && n_wheels == 0 && n_liveries == 0 && n_wears == 0 {
+            return None;
+        }
+        let combos = n_paints.max(1) * n_wheels.max(1) * n_liveries.max(1) * n_wears.max(1);
+        let paint_idx = vv.paint_idx;
+        let wheel_idx = vv.wheel_idx;
+        let livery_idx = vv.livery_idx;
+        let wear_idx = vv.wear_idx;
+        let busy = vv.busy;
+        let mut row_count = 0usize;
+
+        let step_btn = |id: (&'static str, usize), arrow: &'static str, enabled: bool| {
+            div()
+                .id(id)
+                .size(px(24.))
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .rounded(px(2.))
+                .text_size(px(13.))
+                .text_color(if enabled { t.text_muted } else { t.text_faint })
+                .when(enabled, |d| d.cursor_pointer().hover(|s| s.bg(t.bg_raised).text_color(t.text)))
+                .child(arrow)
+        };
+
+        let mut rows = div()
+            .flex()
+            .flex_col()
+            .rounded(px(2.))
+            .border_1()
+            .border_color(t.border);
+
+        if n_paints > 0 {
+            // Show a sliding window of up to 8 swatches around the active paint so the row stays crisp.
+            let max_swatches = 8usize;
+            let start = if n_paints <= max_swatches {
+                0
+            } else {
+                paint_idx.saturating_sub(max_swatches / 2).min(n_paints - max_swatches)
+            };
+            let end = (start + max_swatches).min(n_paints);
+            let cur_label = vv.paints[paint_idx].label.clone();
+
+            let swatches = (start..end).map(|j| {
+                let opt = &vv.paints[j];
+                let selected = j == paint_idx;
+                let c0 = opt.swatches.first().copied().unwrap_or([128, 130, 136]);
+                let c1 = opt.swatches.get(1).copied();
+                let rgb0 = gpui::rgb(((c0[0] as u32) << 16) | ((c0[1] as u32) << 8) | (c0[2] as u32));
+                let inner = if let Some(s1) = c1 {
+                    let rgb1 = gpui::rgb(((s1[0] as u32) << 16) | ((s1[1] as u32) << 8) | (s1[2] as u32));
+                    div()
+                        .size(px(16.))
+                        .rounded(px(2.))
+                        .overflow_hidden()
+                        .flex()
+                        .child(div().flex_1().h_full().bg(rgb0))
+                        .child(div().flex_1().h_full().bg(rgb1))
+                } else {
+                    div().size(px(16.)).rounded(px(2.)).bg(rgb0)
+                };
+                div()
+                    .id(("veh-paint", j))
+                    .size(px(22.))
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(3.))
+                    .border_1()
+                    .border_color(if selected { t.accent } else { t.border_strong })
+                    .when(!busy, |d| d.cursor_pointer().hover(|s| s.border_color(t.text)))
+                    .child(inner)
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.set_vehicle_variant(j, wheel_idx, livery_idx, wear_idx, cx);
+                    }))
+            });
+
+            let prev_p = (paint_idx + n_paints - 1) % n_paints;
+            let next_p = (paint_idx + 1) % n_paints;
+            rows = rows.child(
+                div()
+                    .h(px(34.))
+                    .px(px(8.))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        ui::display(t, tr("Paint"), 11.)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t.text_muted)
+                            .w(px(64.))
+                            .flex_none(),
+                    )
+                    .child(div().flex().items_center().gap(px(4.)).flex_none().children(swatches))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .text_size(px(11.))
+                            .text_color(t.text_muted)
+                            .child(cur_label),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .gap(px(2.))
+                            .child(
+                                step_btn(("veh-paint-step", 0), "‹", !busy && n_paints > 1)
+                                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                        this.set_vehicle_variant(prev_p, wheel_idx, livery_idx, wear_idx, cx);
+                                    })),
+                            )
+                            .child(
+                                ui::mono(t, format!("{} / {}", paint_idx + 1, n_paints))
+                                    .text_size(px(11.))
+                                    .text_color(t.text_faint)
+                                    .min_w(px(50.))
+                                    .whitespace_nowrap()
+                                    .text_center(),
+                            )
+                            .child(
+                                step_btn(("veh-paint-step", 1), "›", !busy && n_paints > 1)
+                                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                        this.set_vehicle_variant(next_p, wheel_idx, livery_idx, wear_idx, cx);
+                                    })),
+                            ),
+                    ),
+            );
+            row_count += 1;
+        }
+
+        if n_wheels > 0 {
+            let prev_w = (wheel_idx + n_wheels - 1) % n_wheels;
+            let next_w = (wheel_idx + 1) % n_wheels;
+            let wheel_label = tr(WHEEL_STYLES[wheel_idx].0);
+            let mut row = div()
+                .h(px(32.))
+                .px(px(8.))
+                .flex()
+                .items_center()
+                .gap(px(8.));
+            if row_count > 0 {
+                row = row.border_t_1().border_color(t.border);
+            }
+            rows = rows.child(
+                row.child(
+                    ui::display(t, tr("Wheels"), 11.)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(t.text_muted)
+                        .w(px(64.))
+                        .flex_none(),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .text_size(px(12.))
+                        .text_color(t.text)
+                        .child(wheel_label),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .gap(px(2.))
+                        .child(
+                            step_btn(("veh-wheel-step", 0), "‹", !busy && n_wheels > 1)
+                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                    this.set_vehicle_variant(paint_idx, prev_w, livery_idx, wear_idx, cx);
+                                })),
+                        )
+                        .child(
+                            ui::mono(t, format!("{} / {}", wheel_idx + 1, n_wheels))
+                                .text_size(px(11.))
+                                .text_color(t.text_faint)
+                                .min_w(px(50.))
+                                .whitespace_nowrap()
+                                .text_center(),
+                        )
+                        .child(
+                            step_btn(("veh-wheel-step", 1), "›", !busy && n_wheels > 1)
+                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                    this.set_vehicle_variant(paint_idx, next_w, livery_idx, wear_idx, cx);
+                                })),
+                        ),
+                ),
+            );
+            row_count += 1;
+        }
+
+        if n_liveries > 0 {
+            let prev_l = (livery_idx + n_liveries - 1) % n_liveries;
+            let next_l = (livery_idx + 1) % n_liveries;
+            let livery_label: SharedString = match livery_idx.checked_sub(1).and_then(|i| vv.liveries.get(i)) {
+                Some(g) => g.label.clone().into(),
+                None => tr("None").into(),
+            };
+            let mut row = div()
+                .h(px(32.))
+                .px(px(8.))
+                .flex()
+                .items_center()
+                .gap(px(8.));
+            if row_count > 0 {
+                row = row.border_t_1().border_color(t.border);
+            }
+            rows = rows.child(
+                row.child(
+                    ui::display(t, tr("Livery"), 11.)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(t.text_muted)
+                        .w(px(64.))
+                        .flex_none(),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .text_size(px(12.))
+                        .text_color(t.text)
+                        .child(livery_label),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .gap(px(2.))
+                        .child(
+                            step_btn(("veh-livery-step", 0), "‹", !busy && n_liveries > 1)
+                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                    this.set_vehicle_variant(paint_idx, wheel_idx, prev_l, wear_idx, cx);
+                                })),
+                        )
+                        .child(
+                            ui::mono(t, format!("{} / {}", livery_idx + 1, n_liveries))
+                                .text_size(px(11.))
+                                .text_color(t.text_faint)
+                                .min_w(px(50.))
+                                .whitespace_nowrap()
+                                .text_center(),
+                        )
+                        .child(
+                            step_btn(("veh-livery-step", 1), "›", !busy && n_liveries > 1)
+                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                    this.set_vehicle_variant(paint_idx, wheel_idx, next_l, wear_idx, cx);
+                                })),
+                        ),
+                ),
+            );
+            row_count += 1;
+        }
+
+        if n_wears > 0 {
+            let prev_r = (wear_idx + n_wears - 1) % n_wears;
+            let next_r = (wear_idx + 1) % n_wears;
+            let wear_label: SharedString = match wear_idx.checked_sub(1).and_then(|i| vv.wears.get(i)) {
+                Some(g) => g.label.clone().into(),
+                None => tr("None").into(),
+            };
+            let mut row = div()
+                .h(px(32.))
+                .px(px(8.))
+                .flex()
+                .items_center()
+                .gap(px(8.));
+            if row_count > 0 {
+                row = row.border_t_1().border_color(t.border);
+            }
+            rows = rows.child(
+                row.child(
+                    ui::display(t, tr("Wear"), 11.)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(t.text_muted)
+                        .w(px(64.))
+                        .flex_none(),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .text_size(px(12.))
+                        .text_color(t.text)
+                        .child(wear_label),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .gap(px(2.))
+                        .child(
+                            step_btn(("veh-wear-step", 0), "‹", !busy && n_wears > 1)
+                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                    this.set_vehicle_variant(paint_idx, wheel_idx, livery_idx, prev_r, cx);
+                                })),
+                        )
+                        .child(
+                            ui::mono(t, format!("{} / {}", wear_idx + 1, n_wears))
+                                .text_size(px(11.))
+                                .text_color(t.text_faint)
+                                .min_w(px(50.))
+                                .whitespace_nowrap()
+                                .text_center(),
+                        )
+                        .child(
+                            step_btn(("veh-wear-step", 1), "›", !busy && n_wears > 1)
+                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                    this.set_vehicle_variant(paint_idx, wheel_idx, livery_idx, next_r, cx);
+                                })),
+                        ),
+                ),
+            );
+        }
+
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .flex_none()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(ui::field_label(t, tr("Variations")))
+                        .child(
+                            ui::mono(t, trf("{} combinations", &[&group(combos)]))
+                                .text_size(px(11.))
+                                .text_color(t.text_faint),
+                        ),
+                )
+                .child(rows)
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(t.text_faint)
+                        .child(tr("Paint comes from the game's RecipeTints; GLB export uses the active variation.")),
+                ),
+        )
+    }
+
     /// Saves the shown picture as a PNG, at the viewport's size.
     fn capture_model(&mut self, cx: &mut Context<Self>) {
         let Some(m) = self.model.as_ref() else { return };
@@ -415,6 +846,7 @@ impl Chomp {
             .children(reference)
             .children(has_options.then_some(options))
             .children(bvh_note)
+            .children(self.vehicle_variant_panel(t, m, cx))
             .children(m.playback.as_ref().map(|player| self.transport(t, m, player, cx)))
             .children(self.model_textures(t, m, cx))
             .into_any_element()

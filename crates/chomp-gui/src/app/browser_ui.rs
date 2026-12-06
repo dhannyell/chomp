@@ -11,6 +11,7 @@ use std::path::PathBuf;
 enum Token {
     Kind(AssetKind),
     Family(usize),
+    VehicleFamily(chomp_vfs::vehicles::VehicleFamily),
     Name,
     Scope(browser_extras::Scope),
 }
@@ -104,6 +105,18 @@ impl Chomp {
             for i in stray {
                 self.query = self.query_without(Word::Format, |v| self.family_of(v) == Some(i));
             }
+            if !kinds.contains(&AssetKind::Assembly) {
+                self.vehicle_families.clear();
+            }
+        }
+        self.refilter();
+    }
+
+    pub(super) fn toggle_vehicle_family(&mut self, vf: chomp_vfs::vehicles::VehicleFamily) {
+        if let Some(pos) = self.vehicle_families.iter().position(|&x| x == vf) {
+            self.vehicle_families.remove(pos);
+        } else {
+            self.vehicle_families.push(vf);
         }
         self.refilter();
     }
@@ -128,6 +141,7 @@ impl Chomp {
 
     fn clear_filters(&mut self) {
         self.clear_filter_words();
+        self.vehicle_families.clear();
         self.refilter();
     }
 
@@ -224,6 +238,7 @@ impl Chomp {
                             .child(ui::mono(t, short_count(total as usize)).text_size(px(11.)).text_color(if on { t.text_muted } else { t.text_faint }))
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                 this.query = this.query_without(Word::Type, |_| true);
+                                this.vehicle_families.clear();
                                 this.refilter();
                                 cx.notify();
                             }))
@@ -391,11 +406,84 @@ impl Chomp {
             )
     }
 
+    /// Secondary subfilter bar for vehicle families (from catalog PSO names), shown when Assembly is selected.
+    pub(super) fn vehicle_subfilter_bar(&self, t: &Theme, cx: &mut Context<Self>) -> Option<Div> {
+        let active_kinds = self.active_kinds();
+        let show = active_kinds == [AssetKind::Assembly];
+        if !show {
+            return None;
+        }
+        let total_vehicles: u32 = self.counts.vehicle_families.iter().sum();
+        if total_vehicles == 0 && self.vehicle_families.is_empty() {
+            return None;
+        }
+        let chips: Vec<Stateful<Div>> = chomp_vfs::vehicles::VehicleFamily::ALL
+            .into_iter()
+            .filter(|&vf| self.counts.vehicle_families[vf.index()] > 0 || self.vehicle_families.contains(&vf))
+            .map(|vf| {
+                let on = self.vehicle_families.contains(&vf);
+                let n = self.counts.vehicle_families[vf.index()];
+                div()
+                    .id(("veh-family", vf.index()))
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(5.))
+                    .h(px(24.))
+                    .px(px(8.))
+                    .rounded(px(2.))
+                    .border_1()
+                    .border_color(if on { t.text } else { t.border })
+                    .cursor_pointer()
+                    .text_size(px(12.))
+                    .when(on, |d| d.bg(t.text).text_color(t.text_on_light))
+                    .when(!on, |d| d.text_color(t.text_muted).hover(|s| s.bg(t.bg_raised).text_color(t.text)))
+                    .child(tr(vf.label()))
+                    .child(
+                        ui::mono(t, short_count(n as usize))
+                            .text_size(px(11.))
+                            .text_color(if on { t.text_muted } else { t.text_faint }),
+                    )
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.toggle_vehicle_family(vf);
+                        cx.notify();
+                    }))
+            })
+            .collect();
+        Some(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(4.))
+                .px(px(12.))
+                .py(px(6.))
+                .bg(t.bg_surface)
+                .border_b_1()
+                .border_color(t.border)
+                .child(
+                    ui::display(t, tr("Family"), 11.)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(t.text_faint)
+                        .mr(px(4.)),
+                )
+                .children(chips)
+                .child(
+                    div()
+                        .ml_auto()
+                        .text_size(px(11.))
+                        .text_color(t.text_faint)
+                        .child(tr("Paint and wheels are in the inspector")),
+                ),
+        )
+    }
+
     /// The filters in force, each to take off, and "Clear".
     pub(super) fn filter_tokens(&self, t: &Theme, cx: &mut Context<Self>) -> Option<Div> {
         let lib = self.lib.as_ref()?;
         let mut tokens: Vec<(String, Token)> = Vec::new();
         tokens.extend(self.active_kinds().into_iter().map(|k| (format!("{}{}", Word::Type.prefix(), kind_word(k)), Token::Kind(k))));
+        tokens.extend(self.vehicle_families.iter().copied().map(|vf| (format!("{}{}", tr("group:"), tr(vf.label()).to_lowercase()), Token::VehicleFamily(vf))));
         tokens.extend(self.active_families().into_iter().map(|i| (format!("{}{}", Word::Format.prefix(), slug(&tr_label(&lib.families[i].name))), Token::Family(i))));
         tokens.extend(self.name_filter().map(|n| (format!("{}{}", Word::Name.prefix(), n.word()), Token::Name)));
         tokens.extend(self.active_scopes().into_iter().map(|s| (format!("{}{}", Word::In.prefix(), browser_extras::scope_word(s)), Token::Scope(s))));
@@ -440,6 +528,7 @@ impl Chomp {
                                     match token {
                                         Token::Kind(k) => this.toggle_kind(k),
                                         Token::Family(f) => this.toggle_family(f),
+                                        Token::VehicleFamily(vf) => this.toggle_vehicle_family(vf),
                                         Token::Name => this.set_name_filter(None),
                                         Token::Scope(s) => this.toggle_scope(s),
                                     }

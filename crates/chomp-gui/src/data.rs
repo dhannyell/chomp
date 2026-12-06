@@ -178,6 +178,21 @@ impl Library {
         self.assemblies.get(id.checked_sub(self.first_assembly)? as usize)
     }
 
+    /// The vehicle an assembly entry stands for.
+    pub fn vehicle_of(&self, id: u32) -> Option<&chomp_vfs::vehicles::Vehicle> {
+        match self.assembly(id).map(|a| a.source) {
+            Some(chomp_vfs::assembly::Source::Vehicle(v)) => self.vehicles.get(v as usize),
+            _ => None,
+        }
+    }
+
+    /// The high-level family of a vehicle assembly, derived from its catalog PSO name.
+    pub fn vehicle_family(&self, id: u32) -> Option<chomp_vfs::vehicles::VehicleFamily> {
+        let v = self.vehicle_of(id)?;
+        let cat = self.assets.get(v.catalog as usize).map(|a| a.name.as_ref()).unwrap_or_default();
+        Some(chomp_vfs::vehicles::VehicleFamily::from_catalog(cat))
+    }
+
     /// The character an entry is a part, a composition or the assembly of.
     pub fn character_of(&self, id: u32) -> Option<&chomp_vfs::characters::Character> {
         match self.assembly(id).map(|a| a.source) {
