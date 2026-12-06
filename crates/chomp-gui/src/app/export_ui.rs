@@ -215,7 +215,7 @@ impl Chomp {
         let choices = self.export_choices();
         let id = self.current_id();
         let hover = t.accent_hover;
-        let assembly = self.current().is_some_and(|a| a.kind == AssetKind::Assembly);
+        let assembly = self.current().is_some_and(|a| a.kind.is_assembly());
         let choices = if assembly { Vec::new() } else { choices };
         let open = !choices.is_empty() && id.is_some() && self.export_menu == id;
         let mut button = div()

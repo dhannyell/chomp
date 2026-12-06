@@ -83,7 +83,8 @@ impl Theme {
             AssetKind::Video => rgb(0xff9a76).into(),
             AssetKind::Data => rgb(0x8ea2ff).into(),
             AssetKind::Archive => self.text_muted,
-            AssetKind::Assembly => rgb(0x7fd4e8).into(),
+            AssetKind::Vehicle => rgb(0x7fd4e8).into(),
+            AssetKind::Character => rgb(0x9be29a).into(),
         }
     }
 }
@@ -97,11 +98,17 @@ pub enum AssetKind {
     Data,
     Archive,
     Animation,
-    /// Several entries the game puts together (a character).
-    Assembly,
+    /// A catalogued vehicle (chassis + wheels).
+    Vehicle,
+    /// A catalogued character or ped composition.
+    Character,
 }
 
 impl AssetKind {
+    pub fn is_assembly(self) -> bool {
+        matches!(self, AssetKind::Vehicle | AssetKind::Character)
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             AssetKind::Model => tr("MODEL"),
@@ -111,7 +118,8 @@ impl AssetKind {
             AssetKind::Video => tr("VIDEO"),
             AssetKind::Data => tr("DATA"),
             AssetKind::Archive => "ARCHIVE",
-            AssetKind::Assembly => tr("ASSEMBLY"),
+            AssetKind::Vehicle => tr("VEHICLE"),
+            AssetKind::Character => tr("CHARACTER"),
         }
     }
 
@@ -124,7 +132,8 @@ impl AssetKind {
             AssetKind::Video => "icons/film.svg",
             AssetKind::Data => "icons/doc.svg",
             AssetKind::Archive => "icons/rpf.svg",
-            AssetKind::Assembly => "icons/layers.svg",
+            AssetKind::Vehicle => "icons/layers.svg",
+            AssetKind::Character => "icons/layers.svg",
         }
     }
 }

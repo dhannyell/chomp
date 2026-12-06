@@ -585,6 +585,164 @@ impl Chomp {
         )
     }
 
+    /// Switches the active character population outfit in place, keeping the camera.
+    fn set_character_outfit(&mut self, idx: usize, cx: &mut Context<Self>) {
+        let Some(lib) = self.lib.clone() else { return };
+        let Some(m) = self.model.as_mut() else { return };
+        let Some(cv) = m.character_variants.as_mut() else { return };
+        if cv.busy || cv.options.is_empty() {
+            return;
+        }
+        let idx = idx % cv.options.len();
+        if cv.idx == idx {
+            return;
+        }
+        cv.idx = idx;
+        cv.busy = true;
+        let selected = cv.selected_outfit();
+        let (source, area, model_id) = (m.source, m.area.clone(), m.id);
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let decoded = cx
+                .background_executor()
+                .spawn(async move {
+                    let asm = lib.assembly(source).ok_or_else(|| "Character not found".to_string())?;
+                    load_assembly_outfit(&lib, asm, selected)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                let Some(m) = this.model.as_mut().filter(|m| Rc::ptr_eq(&m.area, &area)) else { return };
+                if let Some(cv) = m.character_variants.as_mut() {
+                    cv.busy = false;
+                }
+                match decoded {
+                    Ok((model, used)) => {
+                        m.textures = used;
+                        m.info = Some(Ok((model.positions.len(), model.indices.len() / 3, model.parts.len())));
+                        m.viewer.set_model(&model, Vec::new(), 0);
+                        let model = Arc::new(model);
+                        m.mesh = m.bvh.is_some().then(|| model.clone());
+                        m.tex_override.clear();
+                        m.shown = this.renderer.get_or_insert_with(chomp_render::Viewer::new).show(model);
+                        m.sent = None;
+                        this.poll_model(model_id, cx);
+                        cx.notify();
+                    }
+                    Err(e) => {
+                        this.say(tr_error(&e), cx);
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Character profile / outfit variation stepper, matching the v5 mockup.
+    fn character_variant_panel(&self, t: &Theme, m: &ModelView, cx: &mut Context<Self>) -> Option<Div> {
+        let cv = m.character_variants.as_ref()?;
+        let n = cv.options.len();
+        if n <= 1 {
+            return None;
+        }
+        let idx = cv.idx;
+        let busy = cv.busy;
+        let prev = (idx + n - 1) % n;
+        let next = (idx + 1) % n;
+        let cur_label = cv.options[idx].label.clone();
+
+        let step_btn = |id: (&'static str, usize), arrow: &'static str, enabled: bool| {
+            div()
+                .id(id)
+                .size(px(24.))
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .rounded(px(2.))
+                .text_size(px(13.))
+                .text_color(if enabled { t.text_muted } else { t.text_faint })
+                .when(enabled, |d| d.cursor_pointer().hover(|s| s.bg(t.bg_raised).text_color(t.text)))
+                .child(arrow)
+        };
+
+        let row = div()
+            .h(px(32.))
+            .px(px(8.))
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .rounded(px(2.))
+            .border_1()
+            .border_color(t.border)
+            .child(
+                ui::display(t, tr("Profile"), 11.)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(t.text_muted)
+                    .w(px(64.))
+                    .flex_none(),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .text_size(px(12.))
+                    .text_color(t.text)
+                    .child(cur_label),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(2.))
+                    .child(
+                        step_btn(("char-outfit-step", 0), "‹", !busy)
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                this.set_character_outfit(prev, cx);
+                            })),
+                    )
+                    .child(
+                        ui::mono(t, format!("{} / {}", idx + 1, n))
+                            .text_size(px(11.))
+                            .text_color(t.text_faint)
+                            .min_w(px(50.))
+                            .whitespace_nowrap()
+                            .text_center(),
+                    )
+                    .child(
+                        step_btn(("char-outfit-step", 1), "›", !busy)
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                this.set_character_outfit(next, cx);
+                            })),
+                    ),
+            );
+
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .flex_none()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(ui::field_label(t, tr("Variations")))
+                        .child(
+                            ui::mono(t, trf("{} outfits", &[&group(n)]))
+                                .text_size(px(11.))
+                                .text_color(t.text_faint),
+                        ),
+                )
+                .child(row),
+        )
+    }
+
     /// Saves the shown picture as a PNG, at the viewport's size.
     fn capture_model(&mut self, cx: &mut Context<Self>) {
         let Some(m) = self.model.as_ref() else { return };
@@ -847,6 +1005,7 @@ impl Chomp {
             .children(has_options.then_some(options))
             .children(bvh_note)
             .children(self.vehicle_variant_panel(t, m, cx))
+            .children(self.character_variant_panel(t, m, cx))
             .children(m.playback.as_ref().map(|player| self.transport(t, m, player, cx)))
             .children(self.model_textures(t, m, cx))
             .into_any_element()

@@ -380,6 +380,10 @@ pub struct Chomp {
     counts: Counts,
     /// Active vehicle family subfilters (empty = all families).
     vehicle_families: Vec<chomp_vfs::vehicles::VehicleFamily>,
+    /// Active character group subfilters (empty = all groups).
+    character_groups: Vec<chomp_vfs::characters::CharacterGroup>,
+    /// Active animal class subfilters when filtering Animals (empty = all classes).
+    animal_classes: Vec<chomp_vfs::characters::AnimalClass>,
     /// Placements per entry in the world, once counted.
     world_pos: Option<Arc<chomp_vfs::worldpos::WorldCounts>>,
     world_pos_busy: bool,
@@ -528,6 +532,8 @@ impl Chomp {
             text_hits: HashMap::new(),
             counts: Counts::default(),
             vehicle_families: Vec::new(),
+            character_groups: Vec::new(),
+            animal_classes: Vec::new(),
             world_pos: None,
             world_pos_busy: false,
             favorites: settings::favorites(),
@@ -835,7 +841,7 @@ impl Chomp {
             }
         }
         for (i, a) in self.assets().iter().enumerate() {
-            if !words.is_empty() && self.lib.as_ref().is_some_and(|lib| !lib.matches_words(a, &words)) {
+            if !words.is_empty() && self.lib.as_ref().is_some_and(|lib| !lib.matches_words(i as u32, a, &words)) {
                 continue;
             }
             if text_on && !self.text_hits.contains_key(&(i as u32)) {
@@ -856,18 +862,30 @@ impl Chomp {
             let in_scope = range.contains(&a.archive);
             let veh_fam = self.lib.as_ref().and_then(|lib| lib.vehicle_family(i as u32));
             let veh_fam_ok = self.vehicle_families.is_empty() || veh_fam.is_some_and(|vf| self.vehicle_families.contains(&vf));
+            let char_cls = self.lib.as_ref().and_then(|lib| lib.character_group(i as u32));
+            let char_grp_ok = self.character_groups.is_empty()
+                || char_cls.is_some_and(|(cg, _)| self.character_groups.contains(&cg));
+            let animal_ok = self.animal_classes.is_empty()
+                || char_cls.and_then(|(_, ac)| ac).is_some_and(|ac| self.animal_classes.contains(&ac));
+            let sub_ok = veh_fam_ok && char_grp_ok && animal_ok;
             if in_scope && family_ok {
                 counts.kinds[a.kind as usize] += 1;
                 if let Some(vf) = veh_fam {
                     counts.vehicle_families[vf.index()] += 1;
                 }
+                if let Some((cg, ac)) = char_cls {
+                    counts.character_groups[cg.index()] += 1;
+                    if let Some(ac) = ac {
+                        counts.animal_classes[ac.index()] += 1;
+                    }
+                }
             }
-            if in_scope && kind_ok && veh_fam_ok {
+            if in_scope && kind_ok && sub_ok {
                 if let Some(c) = counts.families.get_mut(a.family as usize) {
                     *c += 1;
                 }
             }
-            if kind_ok && family_ok && veh_fam_ok {
+            if kind_ok && family_ok && sub_ok {
                 if let Some(c) = per_node.get_mut(a.archive as usize) {
                     *c += 1;
                 }
@@ -876,7 +894,7 @@ impl Chomp {
                 }
             }
         }
-        if !kinds.is_empty() || families.is_some() || !self.vehicle_families.is_empty() || names.is_some() || !words.is_empty() || text_on || only_world || only_fav {
+        if !kinds.is_empty() || families.is_some() || !self.vehicle_families.is_empty() || !self.character_groups.is_empty() || !self.animal_classes.is_empty() || names.is_some() || !words.is_empty() || text_on || only_world || only_fav {
             let mut run = Vec::with_capacity(n_nodes + 1);
             run.push(0u32);
             for c in per_node {
@@ -1179,7 +1197,7 @@ struct Preview {
     textures: Option<Arc<Vec<chomp_vfs::texture::Texture>>>,
 }
 
-const KINDS: [AssetKind; 8] = [AssetKind::Texture, AssetKind::Model, AssetKind::Assembly, AssetKind::Animation, AssetKind::Audio, AssetKind::Video, AssetKind::Data, AssetKind::Archive];
+const KINDS: [AssetKind; 9] = [AssetKind::Texture, AssetKind::Model, AssetKind::Vehicle, AssetKind::Character, AssetKind::Animation, AssetKind::Audio, AssetKind::Video, AssetKind::Data, AssetKind::Archive];
 
 /// The query's filter words, "type:texture" and "format:clip-dictionary",
 /// read in either language and written in the interface's.
@@ -1225,7 +1243,8 @@ fn kind_word(k: AssetKind) -> &'static str {
         AssetKind::Video => tr("video"),
         AssetKind::Data => tr("data"),
         AssetKind::Archive => "archive",
-        AssetKind::Assembly => tr("assembly"),
+        AssetKind::Vehicle => tr("vehicle"),
+        AssetKind::Character => tr("character"),
     }
 }
 
@@ -1238,7 +1257,8 @@ fn kind_of_word(w: &str) -> Option<AssetKind> {
         "video" | "vídeo" => AssetKind::Video,
         "data" | "dados" => AssetKind::Data,
         "archive" | "rpf" => AssetKind::Archive,
-        "assembly" | "conjunto" => AssetKind::Assembly,
+        "vehicle" | "veiculo" | "veículo" => AssetKind::Vehicle,
+        "character" | "personagem" => AssetKind::Character,
         _ => return None,
     })
 }
@@ -1278,9 +1298,13 @@ fn name_filter_of(w: &str) -> Option<NameFilter> {
 #[derive(Default)]
 struct Counts {
     /// Per type, in the scope, with the other filters.
-    kinds: [u32; 8],
+    kinds: [u32; 9],
     /// Per vehicle family, in the scope, with the other filters.
     vehicle_families: [u32; 11],
+    /// Per character group, in the scope, with the other filters.
+    character_groups: [u32; 6],
+    /// Per animal class, in the scope, with the other filters.
+    animal_classes: [u32; 7],
     /// Per format family, in the scope, with the other filters.
     families: Vec<u32>,
     /// Running totals over the archive tree (an archive's subtree is a
@@ -1879,8 +1903,23 @@ impl Chomp {
         let Some(c) = lib.character_of(id) else { return };
         // The character's rig is looked for when writing (see write_glb).
         let skeleton_id = self.anim_ref[0].or_else(|| crate::animation_playback::human_reference(&lib).map(|x| x.0));
-        // Each part's finest drawable is picked when writing.
-        let parts = character_parts(&lib, c);
+        // Each part's finest drawable is picked when writing (using the active outfit variation when selected).
+        let selected_outfit = self
+            .model
+            .as_ref()
+            .filter(|m| m.id == id)
+            .and_then(|m| m.character_variants.as_ref())
+            .and_then(|cv| cv.selected_outfit());
+        let parts = if let Some((comp, outfit)) = selected_outfit {
+            lib.assets
+                .get(comp as usize)
+                .and_then(|a| decoded_resource(&lib, a).ok())
+                .map(|data| worn_parts(&lib, chomp_vfs::characters::outfit_by_id(&data, outfit)))
+                .filter(|p| !p.is_empty())
+                .unwrap_or_else(|| character_parts(&lib, c))
+        } else {
+            character_parts(&lib, c)
+        };
         let pieces: Vec<Asset> = parts.iter().flat_map(|p| p.0.iter().filter_map(|&l| lib.assets.get(l as usize).cloned())).collect();
         let groups: Vec<usize> = parts.iter().map(|p| p.0.iter().filter(|&&l| (l as usize) < lib.assets.len()).count()).collect();
         let looks: Vec<Look> = parts.iter().map(|p| p.1.clone()).collect();
@@ -3150,6 +3189,8 @@ impl Chomp {
             )
             .child(self.filter_bar(t, l, cx))
             .children(self.vehicle_subfilter_bar(t, cx))
+            .children(self.character_subfilter_bar(t, cx))
+            .children(self.animal_class_subfilter_bar(t, cx))
             .children(self.filter_tokens(t, cx))
             .when(!self.grid, |d| {
                 d.child(
@@ -4178,6 +4219,25 @@ pub(super) const WHEEL_STYLES: &[(&str, Option<Option<(&str, &str)>>)] = &[
     ("None (body only)", Some(None)),
 ];
 
+#[derive(Clone)]
+pub(super) struct CharacterOutfitOption {
+    pub label: String,
+    /// `None` = default outfit; `Some((composition_asset_id, outfit_hash))` = explicit population outfit.
+    pub outfit: Option<(u32, u32)>,
+}
+
+pub(super) struct CharacterVariants {
+    pub options: Vec<CharacterOutfitOption>,
+    pub idx: usize,
+    pub busy: bool,
+}
+
+impl CharacterVariants {
+    pub fn selected_outfit(&self) -> Option<(u32, u32)> {
+        self.options.get(self.idx).and_then(|o| o.outfit)
+    }
+}
+
 struct ModelView {
     /// Where the animation's position bar is drawn.
     seek: Rc<Cell<Bounds<Pixels>>>,
@@ -4218,6 +4278,8 @@ struct ModelView {
     viewer: model_viewer_ui::State,
     /// Vehicle paint & wheel variation state when previewing a vehicle.
     vehicle_variants: Option<VehicleVariants>,
+    /// Character profile / outfit variation state when previewing a character.
+    character_variants: Option<CharacterVariants>,
 }
 
 enum TextureInspection {
@@ -4295,7 +4357,74 @@ fn shown_mesh(data: &[u8], size: usize, drawable: usize, look: &Look, among_othe
 
 /// An assembly put together as one model, in its parts' shared space: a
 /// character in its default outfit, a vehicle's body.
+fn build_character_variants(lib: &Library, id: u32) -> Option<CharacterVariants> {
+    let mut options = Vec::new();
+    let mut seen: std::collections::HashSet<(u32, u32)> = std::collections::HashSet::new();
+    // 1. Named profiles & outfits from poppedprofiles.
+    for model in lib.population_models(id) {
+        for profile in &model.profiles {
+            for &outfit in &profile.outfits {
+                if !seen.insert((model.composition, outfit)) {
+                    continue;
+                }
+                let label = match &profile.name {
+                    Some(name) if profile.outfits.len() == 1 => name.clone(),
+                    Some(name) => format!("{name} · 0x{outfit:08x}"),
+                    None => format!("0x{:08x} · 0x{outfit:08x}", profile.hash),
+                };
+                options.push(CharacterOutfitOption {
+                    label,
+                    outfit: Some((model.composition, outfit)),
+                });
+            }
+        }
+    }
+    // 2. Native outfits declared directly inside the character's 0x71 composition(s).
+    if let Some(c) = lib.character_of(id) {
+        let mut comp_outfit_num = 0usize;
+        for &comp_id in &c.compositions {
+            let Some(asset) = lib.assets.get(comp_id as usize) else { continue };
+            if !asset.format.starts_with("resource 0x71 ") {
+                continue;
+            }
+            let Ok(data) = decoded_resource(lib, asset) else { continue };
+            for oid in chomp_vfs::characters::outfit_ids(&data) {
+                if !seen.insert((comp_id, oid)) {
+                    continue;
+                }
+                if chomp_vfs::characters::outfit_by_id(&data, oid).is_empty() {
+                    continue;
+                }
+                comp_outfit_num += 1;
+                options.push(CharacterOutfitOption {
+                    label: format!("Outfit {comp_outfit_num} · 0x{oid:08x}"),
+                    outfit: Some((comp_id, oid)),
+                });
+            }
+        }
+    }
+    if options.len() <= 1 {
+        return None;
+    }
+    options.insert(
+        0,
+        CharacterOutfitOption {
+            label: tr("Default outfit").to_string(),
+            outfit: None,
+        },
+    );
+    Some(CharacterVariants { options, idx: 0, busy: false })
+}
+
 fn load_assembly(lib: &Library, asm: &chomp_vfs::assembly::Assembly) -> Result<(chomp_render::Model, Vec<ModelTex>), String> {
+    load_assembly_outfit(lib, asm, None)
+}
+
+fn load_assembly_outfit(
+    lib: &Library,
+    asm: &chomp_vfs::assembly::Assembly,
+    selected: Option<(u32, u32)>,
+) -> Result<(chomp_render::Model, Vec<ModelTex>), String> {
     let c = match asm.source {
         chomp_vfs::assembly::Source::Character(c) => c,
         chomp_vfs::assembly::Source::Vehicle(v) => {
@@ -4304,7 +4433,14 @@ fn load_assembly(lib: &Library, asm: &chomp_vfs::assembly::Assembly) -> Result<(
         }
     };
     let c = lib.characters.list.get(c as usize).ok_or("Character not found")?;
-    let parts = character_parts(lib, c);
+    let parts = if let Some((comp, outfit)) = selected {
+        let asset = lib.assets.get(comp as usize).ok_or_else(|| tr("Outfit reference unavailable").to_string())?;
+        let data = decoded_resource(lib, asset)?;
+        let worn = worn_parts(lib, chomp_vfs::characters::outfit_by_id(&data, outfit));
+        if worn.is_empty() { character_parts(lib, c) } else { worn }
+    } else {
+        character_parts(lib, c)
+    };
     let all: Vec<Asset> = parts.iter().flat_map(|p| p.0.iter().filter_map(|&l| lib.assets.get(l as usize).cloned())).collect();
     let groups: Vec<usize> = parts.iter().map(|p| p.0.iter().filter(|&&l| (l as usize) < lib.assets.len()).count()).collect();
     let pieces = finest(lib, &all, &groups);
@@ -4327,7 +4463,11 @@ fn load_assembly(lib: &Library, asm: &chomp_vfs::assembly::Assembly) -> Result<(
     if let Some(hair) = hair_mesh(lib, &character_grooms(lib, &parts)) {
         append(&mut m, hair);
     }
-    Ok(render_model(lib, m, None))
+    let (mut model, used) = render_model(lib, m, None);
+    // Ped shaders pack specular intensity / SSS in `speculartex` rather than R=metalness, G=roughness;
+    // feeding it into the metallic PBR slot turns cloth and skin into chrome/latex.
+    model.pbr_maps.clear();
+    Ok((model, used))
 }
 
 /// The .glb of `pieces` (one asset, or those picked for an assembly) and how
@@ -4565,7 +4705,7 @@ fn export_found_characters_from_install() {
         assert!(!c.pool);
         // Its own row in the search, as an assembly, standing for it.
         let row = (lib.first_assembly as usize..lib.assets.len()).find(|&k| lib.assets[k].name.as_ref() == name).unwrap_or_else(|| panic!("no assembly {name}")) as u32;
-        assert_eq!(lib.assets[row as usize].kind, AssetKind::Assembly);
+        assert_eq!(lib.assets[row as usize].kind, AssetKind::Character);
         assert_eq!(lib.character_of(row).map(|x| x.name.as_str()), Some(name));
         println!("{name}: assembly row {} · {}", lib.assets[row as usize].format, lib.assets[row as usize].dir);
         let (model, _) = load_assembly(&lib, lib.assembly(row).unwrap()).unwrap();
@@ -4658,11 +4798,19 @@ struct Look {
 /// default outfit when it has a composition, else every part its catalogs
 /// name.
 fn character_parts(lib: &Library, c: &chomp_vfs::characters::Character) -> Vec<(Vec<u32>, Look)> {
-    use chomp_vfs::characters::{hidden, outfit};
+    use chomp_vfs::characters::outfit;
     let worn = c.compositions.iter().filter_map(|&k| lib.assets.get(k as usize)).filter_map(|a| decoded_resource(lib, a).ok()).map(|d| outfit(&d)).find(|o| !o.is_empty()).unwrap_or_default();
+    let parts = worn_parts(lib, worn);
+    if parts.is_empty() {
+        return c.parts.iter().map(|p| (p.lods.clone(), Look::default())).collect();
+    }
+    parts
+}
+
+fn worn_parts(lib: &Library, worn: Vec<chomp_vfs::characters::Worn>) -> Vec<(Vec<u32>, Look)> {
     // The first-person body stands in for the full one; it is not worn too.
     let worn: Vec<_> = worn.into_iter().filter(|w| !w.first_person).collect();
-    let hides = hidden(&worn);
+    let hides = chomp_vfs::characters::hidden(&worn);
     let palettes = worn.iter().any(|w| w.palette != 0).then(|| lib.palettes()).flatten();
     let parts: Vec<(Vec<u32>, Look)> = worn
         .iter()
@@ -4671,9 +4819,6 @@ fn character_parts(lib: &Library, c: &chomp_vfs::characters::Character) -> Vec<(
             Some((lib.characters.entry(w.key)?.1.to_vec(), look))
         })
         .collect();
-    if parts.is_empty() {
-        return c.parts.iter().map(|p| (p.lods.clone(), Look::default())).collect();
-    }
     skin_fallback(lib, parts)
 }
 
@@ -4683,11 +4828,19 @@ fn character_parts(lib: &Library, c: &chomp_vfs::characters::Character) -> Vec<(
 fn skin_fallback(lib: &Library, mut parts: Vec<(Vec<u32>, Look)>) -> Vec<(Vec<u32>, Look)> {
     let ttdb = lib.ttdb.unopened();
     let mut decoded = HashMap::new();
-    let unreadable_colour = |textures: &[u64]| {
-        textures.iter().filter_map(|&h| ttdb.find(h)).any(|(s, i)| is_srgb(s.texture(i).format) && !s.readable(i))
+    let primary_unreadable = |textures: &[u64]| {
+        textures
+            .iter()
+            .filter(|&&h| h != 0)
+            .filter_map(|&h| ttdb.find(h))
+            .find(|&(s, i)| is_srgb(s.texture(i).format))
+            .is_some_and(|(s, i)| !s.readable(i))
     };
     let mut best: Option<Arc<chomp_render::Image>> = None;
     for (_, look) in parts.iter().filter(|p| p.1.tint.is_none() && !p.1.textures.is_empty()) {
+        if primary_unreadable(&look.textures) {
+            continue;
+        }
         if let Some(image) = color_texture(lib, &ttdb, &look.textures, &mut decoded) {
             if best.as_ref().is_none_or(|b| image.width * image.height > b.width * b.height) {
                 best = Some(image);
@@ -4699,7 +4852,7 @@ fn skin_fallback(lib: &Library, mut parts: Vec<(Vec<u32>, Look)>) -> Vec<(Vec<u3
     let mean = |k: usize| (image.rgba.iter().skip(k).step_by(4).map(|&x| u64::from(x)).sum::<u64>() / n) as u8;
     let skin = [mean(0), mean(1), mean(2)];
     for (_, look) in &mut parts {
-        if look.tint.is_none() && color_texture(lib, &ttdb, &look.textures, &mut decoded).is_none() && unreadable_colour(&look.textures) {
+        if look.tint.is_none() && primary_unreadable(&look.textures) {
             look.tint = Some(skin);
         }
     }
@@ -5829,16 +5982,30 @@ pub(crate) fn preview_color_texture(
             .filter_map(|&slot| material.textures.get(slot))
             .find_map(|hash| color_texture_at_size(lib, ttdb, std::slice::from_ref(hash), decoded, side));
     }
+    // Walk explicit base_color_slots in priority order: if the primary sRGB base-color texture
+    // exists in TTDB but is unreadable (BCPack), stop immediately and return None so `mat.tint`
+    // (skin_fallback) is used instead of falling through to secondary overlay/tattoo/hair masks.
+    for &slot in &material.base_color_slots {
+        let Some(&hash) = material.textures.get(slot) else { continue };
+        if hash == 0 {
+            continue;
+        }
+        if let Some((store, i)) = ttdb.find(hash) {
+            if is_srgb(store.texture(i).format) {
+                if !store.readable(i) {
+                    return None;
+                }
+                return model_color_image(lib, hash, store, i, decoded, side);
+            }
+        }
+    }
     // Failing those, any colour texture but the ones the shader reads
     // otherwise than as the surface's colour.
     let others: Vec<u64> = material.textures.iter().enumerate()
         .filter(|&(slot, _)| !material.texture_parameters.get(slot).is_some_and(|p| chomp_vfs::mesh::NOT_COLOUR.contains(p)))
         .map(|(_, &hash)| hash)
         .collect();
-    material.base_color_slots.iter()
-        .filter_map(|&slot| material.textures.get(slot))
-        .find_map(|hash| color_texture_at_size(lib, ttdb, std::slice::from_ref(hash), decoded, side))
-        .or_else(|| color_texture_at_size(lib, ttdb, &others, decoded, side))
+    color_texture_at_size(lib, ttdb, &others, decoded, side)
 }
 
 /// A material's color texture: the first of its textures stored in sRGB.
@@ -6000,6 +6167,7 @@ impl Chomp {
             source,
             viewer: Default::default(),
             vehicle_variants: None,
+            character_variants: None,
             id,
             info: None,
             shown: 0,
@@ -6026,13 +6194,14 @@ impl Chomp {
                     Some(asm) => match asm.source {
                         chomp_vfs::assembly::Source::Vehicle(v) => {
                             let body = lib.vehicles.get(v as usize).and_then(|v| v.lods.first()).and_then(|&k| lib.assets.get(k as usize)).ok_or_else(|| "Vehicle not found".to_string())?;
-                            load_model_level_with(&lib, body, 0, VehicleVariantChoice::default())
+                            load_model_level_with(&lib, body, 0, VehicleVariantChoice::default()).map(|(m, u, l, vv)| (m, u, l, vv, None))
                         }
                         chomp_vfs::assembly::Source::Character(_) => {
-                            load_assembly(&lib, asm).map(|(model, used)| (model, used, Vec::new(), None))
+                            let cv = build_character_variants(&lib, source);
+                            load_assembly(&lib, asm).map(|(model, used)| (model, used, Vec::new(), None, cv))
                         }
                     },
-                    None => load_model_level_with(&lib, &a, 0, VehicleVariantChoice::default()),
+                    None => load_model_level_with(&lib, &a, 0, VehicleVariantChoice::default()).map(|(m, u, l, vv)| (m, u, l, vv, None)),
                 }
             }).await;
             let ok = this
@@ -6040,10 +6209,11 @@ impl Chomp {
                     let Some(m) = this.model.as_mut().filter(|m| Rc::ptr_eq(&m.area, &area)) else { return false };
                     let ok = decoded.is_ok();
                     match decoded {
-                        Ok((model, used, levels, variants)) => {
+                        Ok((model, used, levels, variants, char_variants)) => {
                             // A reference model's textures are not for replacing from here.
                             m.textures = if reference { Vec::new() } else { used };
                             m.vehicle_variants = if reference { None } else { variants };
+                            m.character_variants = if reference { None } else { char_variants };
                             m.info = Some(Ok((model.positions.len(), model.indices.len() / 3, model.parts.len())));
                             m.viewer.set_model(&model, levels, 0);
                             if billboard && let Some(yaw) = billboard_view_yaw(&model) {
@@ -6090,7 +6260,7 @@ impl Chomp {
             billboard_yaw: None,
             view: chomp_render::View { zoom: 1.5, ..Default::default() },
             sent: None, image: None, ms: 0., playback: None, playback_error: None,
-            error: None, area: area.clone(), drag: None, textures: Vec::new(), tex_sel: 0, tex_inspection: None, tex_previews: Default::default(), tex_previews_busy: false, tex_override: Vec::new(), tex_request: 0, mesh: None, bvh: None, source: id, viewer: Default::default(), vehicle_variants: None,
+            error: None, area: area.clone(), drag: None, textures: Vec::new(), tex_sel: 0, tex_inspection: None, tex_previews: Default::default(), tex_previews_busy: false, tex_override: Vec::new(), tex_request: 0, mesh: None, bvh: None, source: id, viewer: Default::default(), vehicle_variants: None, character_variants: None,
             seek: Default::default(),
         });
         let chosen = self.anim_ref;

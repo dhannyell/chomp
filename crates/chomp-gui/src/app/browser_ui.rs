@@ -12,6 +12,8 @@ enum Token {
     Kind(AssetKind),
     Family(usize),
     VehicleFamily(chomp_vfs::vehicles::VehicleFamily),
+    CharacterGroup(chomp_vfs::characters::CharacterGroup),
+    AnimalClass(chomp_vfs::characters::AnimalClass),
     Name,
     Scope(browser_extras::Scope),
 }
@@ -105,8 +107,12 @@ impl Chomp {
             for i in stray {
                 self.query = self.query_without(Word::Format, |v| self.family_of(v) == Some(i));
             }
-            if !kinds.contains(&AssetKind::Assembly) {
+            if !kinds.contains(&AssetKind::Vehicle) {
                 self.vehicle_families.clear();
+            }
+            if !kinds.contains(&AssetKind::Character) {
+                self.character_groups.clear();
+                self.animal_classes.clear();
             }
         }
         self.refilter();
@@ -117,6 +123,27 @@ impl Chomp {
             self.vehicle_families.remove(pos);
         } else {
             self.vehicle_families.push(vf);
+        }
+        self.refilter();
+    }
+
+    pub(super) fn toggle_character_group(&mut self, cg: chomp_vfs::characters::CharacterGroup) {
+        if let Some(pos) = self.character_groups.iter().position(|&x| x == cg) {
+            self.character_groups.remove(pos);
+        } else {
+            self.character_groups.push(cg);
+        }
+        if self.character_groups != [chomp_vfs::characters::CharacterGroup::Animals] {
+            self.animal_classes.clear();
+        }
+        self.refilter();
+    }
+
+    pub(super) fn toggle_animal_class(&mut self, ac: chomp_vfs::characters::AnimalClass) {
+        if let Some(pos) = self.animal_classes.iter().position(|&x| x == ac) {
+            self.animal_classes.remove(pos);
+        } else {
+            self.animal_classes.push(ac);
         }
         self.refilter();
     }
@@ -142,6 +169,8 @@ impl Chomp {
     fn clear_filters(&mut self) {
         self.clear_filter_words();
         self.vehicle_families.clear();
+        self.character_groups.clear();
+        self.animal_classes.clear();
         self.refilter();
     }
 
@@ -239,6 +268,8 @@ impl Chomp {
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                 this.query = this.query_without(Word::Type, |_| true);
                                 this.vehicle_families.clear();
+                                this.character_groups.clear();
+                                this.animal_classes.clear();
                                 this.refilter();
                                 cx.notify();
                             }))
@@ -406,10 +437,10 @@ impl Chomp {
             )
     }
 
-    /// Secondary subfilter bar for vehicle families (from catalog PSO names), shown when Assembly is selected.
+    /// Secondary subfilter bar for vehicle families (from catalog PSO names), shown when Vehicle is selected.
     pub(super) fn vehicle_subfilter_bar(&self, t: &Theme, cx: &mut Context<Self>) -> Option<Div> {
         let active_kinds = self.active_kinds();
-        let show = active_kinds == [AssetKind::Assembly];
+        let show = active_kinds == [AssetKind::Vehicle];
         if !show {
             return None;
         }
@@ -478,12 +509,154 @@ impl Chomp {
         )
     }
 
+    /// Secondary subfilter bar for character groups, shown when Character is selected.
+    pub(super) fn character_subfilter_bar(&self, t: &Theme, cx: &mut Context<Self>) -> Option<Div> {
+        if self.active_kinds() != [AssetKind::Character] {
+            return None;
+        }
+        let total: u32 = self.counts.character_groups.iter().sum();
+        if total == 0 && self.character_groups.is_empty() {
+            return None;
+        }
+        let chips: Vec<Stateful<Div>> = chomp_vfs::characters::CharacterGroup::ALL
+            .into_iter()
+            .filter(|&cg| self.counts.character_groups[cg.index()] > 0 || self.character_groups.contains(&cg))
+            .map(|cg| {
+                let on = self.character_groups.contains(&cg);
+                let n = self.counts.character_groups[cg.index()];
+                div()
+                    .id(("char-group", cg.index()))
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(5.))
+                    .h(px(24.))
+                    .px(px(8.))
+                    .rounded(px(2.))
+                    .border_1()
+                    .border_color(if on { t.text } else { t.border })
+                    .cursor_pointer()
+                    .text_size(px(12.))
+                    .when(on, |d| d.bg(t.text).text_color(t.text_on_light))
+                    .when(!on, |d| d.text_color(t.text_muted).hover(|s| s.bg(t.bg_raised).text_color(t.text)))
+                    .child(tr(cg.label()))
+                    .child(
+                        ui::mono(t, short_count(n as usize))
+                            .text_size(px(11.))
+                            .text_color(if on { t.text_muted } else { t.text_faint }),
+                    )
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.toggle_character_group(cg);
+                        cx.notify();
+                    }))
+            })
+            .collect();
+        Some(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(4.))
+                .px(px(12.))
+                .py(px(6.))
+                .bg(t.bg_surface)
+                .border_b_1()
+                .border_color(t.border)
+                .child(
+                    ui::display(t, tr("Type"), 11.)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(t.text_faint)
+                        .mr(px(4.)),
+                )
+                .children(chips)
+                .child(
+                    div()
+                        .ml_auto()
+                        .text_size(px(11.))
+                        .text_color(t.text_faint)
+                        .child(tr("Profiles and outfits are in the inspector")),
+                ),
+        )
+    }
+
+    /// Second-level subfilter bar for animal biological classes when only Animals is active.
+    pub(super) fn animal_class_subfilter_bar(&self, t: &Theme, cx: &mut Context<Self>) -> Option<Div> {
+        if self.active_kinds() != [AssetKind::Character]
+            || self.character_groups != [chomp_vfs::characters::CharacterGroup::Animals]
+        {
+            return None;
+        }
+        let chips: Vec<Stateful<Div>> = chomp_vfs::characters::AnimalClass::ALL
+            .into_iter()
+            .filter(|&ac| self.counts.animal_classes[ac.index()] > 0 || self.animal_classes.contains(&ac))
+            .map(|ac| {
+                let on = self.animal_classes.contains(&ac);
+                let n = self.counts.animal_classes[ac.index()];
+                div()
+                    .id(("animal-class", ac.index()))
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(5.))
+                    .h(px(24.))
+                    .px(px(8.))
+                    .rounded(px(2.))
+                    .border_1()
+                    .border_color(if on { t.text } else { t.border })
+                    .cursor_pointer()
+                    .text_size(px(12.))
+                    .when(on, |d| d.bg(t.text).text_color(t.text_on_light))
+                    .when(!on, |d| d.text_color(t.text_muted).hover(|s| s.bg(t.bg_raised).text_color(t.text)))
+                    .child(tr(ac.label()))
+                    .child(
+                        ui::mono(t, short_count(n as usize))
+                            .text_size(px(11.))
+                            .text_color(if on { t.text_muted } else { t.text_faint }),
+                    )
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.toggle_animal_class(ac);
+                        cx.notify();
+                    }))
+            })
+            .collect();
+        if chips.is_empty() {
+            return None;
+        }
+        Some(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(4.))
+                .px(px(12.))
+                .py(px(6.))
+                .bg(t.bg_surface)
+                .border_b_1()
+                .border_color(t.border)
+                .child(
+                    div()
+                        .pl(px(10.))
+                        .border_l_1()
+                        .border_color(t.border_strong)
+                        .mr(px(4.))
+                        .child(
+                            ui::display(t, tr("Class"), 11.)
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(t.text_faint),
+                        ),
+                )
+                .children(chips),
+        )
+    }
+
     /// The filters in force, each to take off, and "Clear".
     pub(super) fn filter_tokens(&self, t: &Theme, cx: &mut Context<Self>) -> Option<Div> {
         let lib = self.lib.as_ref()?;
         let mut tokens: Vec<(String, Token)> = Vec::new();
         tokens.extend(self.active_kinds().into_iter().map(|k| (format!("{}{}", Word::Type.prefix(), kind_word(k)), Token::Kind(k))));
         tokens.extend(self.vehicle_families.iter().copied().map(|vf| (format!("{}{}", tr("group:"), tr(vf.label()).to_lowercase()), Token::VehicleFamily(vf))));
+        tokens.extend(self.character_groups.iter().copied().map(|cg| (format!("{}{}", tr("group:"), tr(cg.label()).to_lowercase()), Token::CharacterGroup(cg))));
+        tokens.extend(self.animal_classes.iter().copied().map(|ac| (format!("{}{}", tr("class:"), tr(ac.label()).to_lowercase()), Token::AnimalClass(ac))));
         tokens.extend(self.active_families().into_iter().map(|i| (format!("{}{}", Word::Format.prefix(), slug(&tr_label(&lib.families[i].name))), Token::Family(i))));
         tokens.extend(self.name_filter().map(|n| (format!("{}{}", Word::Name.prefix(), n.word()), Token::Name)));
         tokens.extend(self.active_scopes().into_iter().map(|s| (format!("{}{}", Word::In.prefix(), browser_extras::scope_word(s)), Token::Scope(s))));
@@ -529,6 +702,8 @@ impl Chomp {
                                         Token::Kind(k) => this.toggle_kind(k),
                                         Token::Family(f) => this.toggle_family(f),
                                         Token::VehicleFamily(vf) => this.toggle_vehicle_family(vf),
+                                        Token::CharacterGroup(cg) => this.toggle_character_group(cg),
+                                        Token::AnimalClass(ac) => this.toggle_animal_class(ac),
                                         Token::Name => this.set_name_filter(None),
                                         Token::Scope(s) => this.toggle_scope(s),
                                     }
@@ -1050,7 +1225,7 @@ impl Chomp {
             item: Box::new(move |i| {
                 let a = &items[i];
                 // A put-together entry has no bytes in any archive.
-                if a.kind == AssetKind::Assembly {
+                if a.kind.is_assembly() {
                     return Err(tr("an assembly has no bytes of its own; export it from the detail panel").to_string());
                 }
                 let stored = chomp_vfs::read_stored(&files[i], a.offset, a.stored).map_err(|e| tr_error(&e.to_string()))?;

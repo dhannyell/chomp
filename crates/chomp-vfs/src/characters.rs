@@ -40,6 +40,133 @@ use crate::pso::{Document, Value};
 use crate::{Index, Kind};
 use std::collections::{HashMap, HashSet};
 
+const PED_CATALOG: u32 = 0x0160_bc2b;
+const PED_CATALOG_ROOT: u32 = 0xdd77_771e;
+const PED_LIST: u32 = 0x5a24_736f;
+const PED_ID: u32 = 0xacec_22be;
+const PED_MODEL: u32 = 0xe91f_a78e;
+const PED_FRAGMENT: u32 = 0x9312_4ebd;
+const PED_SUPER_LOD_TYPE: u32 = 0x33c6_0b50;
+
+/// High-level character group derived from the game's naming conventions and `poppedprofiles`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CharacterGroup {
+    Player,
+    Story,
+    Animals,
+    Population,
+    Parts,
+    Other,
+}
+
+impl CharacterGroup {
+    pub const ALL: [Self; 6] = [
+        Self::Player,
+        Self::Story,
+        Self::Animals,
+        Self::Population,
+        Self::Parts,
+        Self::Other,
+    ];
+
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Player => "Playable",
+            Self::Story => "Story & missions",
+            Self::Animals => "Animals",
+            Self::Population => "Population",
+            Self::Parts => "Parts & heads",
+            Self::Other => "Uncategorized",
+        }
+    }
+}
+
+/// Biological class of an animal character, derived from the `cr<x>_` prefix.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AnimalClass {
+    Birds,
+    Mammals,
+    Fish,
+    Reptiles,
+    Amphibians,
+    Crustaceans,
+    Insects,
+}
+
+impl AnimalClass {
+    pub const ALL: [Self; 7] = [
+        Self::Birds,
+        Self::Mammals,
+        Self::Fish,
+        Self::Reptiles,
+        Self::Amphibians,
+        Self::Crustaceans,
+        Self::Insects,
+    ];
+
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Birds => "Birds",
+            Self::Mammals => "Mammals",
+            Self::Fish => "Fish",
+            Self::Reptiles => "Reptiles",
+            Self::Amphibians => "Amphibians",
+            Self::Crustaceans => "Crustaceans",
+            Self::Insects => "Insects",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        let l = name.to_ascii_lowercase();
+        if l.starts_with("crb_") {
+            Some(Self::Birds)
+        } else if l.starts_with("crm_") {
+            Some(Self::Mammals)
+        } else if l.starts_with("crf_") {
+            Some(Self::Fish)
+        } else if l.starts_with("crr_") {
+            Some(Self::Reptiles)
+        } else if l.starts_with("cra_") {
+            Some(Self::Amphibians)
+        } else if l.starts_with("crc_") {
+            Some(Self::Crustaceans)
+        } else if l.starts_with("cri_") {
+            Some(Self::Insects)
+        } else {
+            None
+        }
+    }
+}
+
+/// Classifies a character assembly by naming convention and presence in `poppedprofiles`.
+pub fn classify(name: &str, in_population: bool) -> (CharacterGroup, Option<AnimalClass>) {
+    let l = name.to_ascii_lowercase();
+    if l.starts_with("player_") {
+        return (CharacterGroup::Player, None);
+    }
+    if let Some(cls) = AnimalClass::from_name(&l) {
+        return (CharacterGroup::Animals, Some(cls));
+    }
+    if l.starts_with("cs_") || l.starts_with("ex_") || l.starts_with("u_m_") || l.starts_with("u_f_") {
+        return (CharacterGroup::Story, None);
+    }
+    if l.starts_with("head_") || matches!(l.as_str(), "head" | "eyes" | "teeth" | "gore" | "gorehinv" | "canvas") {
+        return (CharacterGroup::Parts, None);
+    }
+    if in_population || l.starts_with("a_m_") || l.starts_with("a_f_") || l.starts_with("g_m_") || l.starts_with("g_f_") || l.starts_with("ag_") || l.starts_with("s_m_") || l.starts_with("s_f_") {
+        return (CharacterGroup::Population, None);
+    }
+    (CharacterGroup::Other, None)
+}
+
 /// A part of a character: one drawable per level of detail.
 #[derive(Debug, Clone)]
 pub struct Part {
@@ -61,6 +188,14 @@ pub struct Character {
     /// Resources named as it is (index items), one of which may be its
     /// composition.
     pub compositions: Vec<u32>,
+    pub ped: Option<PedRecord>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct PedRecord {
+    pub hash: u32,
+    pub catalog: u32,
+    pub human: bool,
 }
 
 #[derive(Debug, Default)]
@@ -89,6 +224,129 @@ impl Characters {
 
     pub fn is_empty(&self) -> bool {
         self.list.is_empty()
+    }
+
+    /// Indexes the ped catalog independently of references from population profiles.
+    pub fn add_ped_catalog(&mut self, ix: &Index) {
+        let human_lod = crate::rpf9::joaat("slod_human") as u64;
+        let Some((catalog, rows)) = ix.items.iter().enumerate()
+            .filter(|(_, item)| item.hash == Some(PED_CATALOG) && item.format.contains("PSO"))
+            .find_map(|(index, item)| {
+                let file = ix.root.join(&ix.files[item.file as usize]);
+                let raw = crate::read_stored(&file, item.offset, item.stored).ok()?;
+                let data = crate::decode(&raw, item.size).ok()?;
+                let root = Document::parse(&data)?.root()?;
+                (root.type_name() == Some(PED_CATALOG_ROOT)).then_some(())?;
+                let rows = root.get(PED_LIST)?.list().iter().filter_map(|row| {
+                    let id = u32::try_from(row.get(PED_ID)?.int()?).ok()?;
+                    let model = row.get(PED_MODEL).and_then(Value::int).filter(|&hash| hash != 0);
+                    let fragment = row.get(PED_FRAGMENT).and_then(Value::int).filter(|&hash| hash != 0);
+                    let human = row.get(PED_SUPER_LOD_TYPE).and_then(Value::int) == Some(human_lod);
+                    Some((id, model, fragment, human))
+                }).collect::<Vec<_>>();
+                (!rows.is_empty()).then_some((index as u32, rows))
+            }) else { return };
+
+        let models: HashSet<_> = rows.iter().filter_map(|&(_, model, _, _)| model).collect();
+        let mut plans = HashMap::new();
+        let mut fragments = HashMap::new();
+        for (id, item) in ix.items.iter().enumerate() {
+            let Some(hash) = item.hash64.filter(|hash| models.contains(hash)) else { continue };
+            if item.format.starts_with("resource 0x71 ") {
+                plans.entry(hash).or_insert(id as u32);
+            } else if item.format.starts_with("resource · fragment ") {
+                fragments.entry(hash).or_insert(id as u32);
+            }
+        }
+        let mut by_name: HashMap<_, _> = self.list.iter().enumerate().filter(|(_, c)| !c.pool)
+            .map(|(index, c)| (crate::rpf9::joaat(&c.name), index)).collect();
+        let catalog_ids: HashSet<_> = rows.iter().map(|&(hash, _, _, _)| hash).collect();
+        let mut seen = HashSet::new();
+        for (hash, model, fragment, human) in rows {
+            if !seen.insert(hash) {
+                continue;
+            }
+            let plan = model.and_then(|id| plans.get(&id).copied());
+            // A human ped can reference the shared body rig in this field.
+            // Only use the fragment as geometry when it is the ped's own model.
+            let own_fragment = model.filter(|&id| Some(id) == fragment)
+                .and_then(|id| fragments.get(&id).copied());
+            let named_entry = plan.into_iter().chain(own_fragment)
+                .map(|id| &ix.items[id as usize].name)
+                .find(|name| !name.bytes().all(|c| c.is_ascii_hexdigit()));
+            let existing = by_name.remove(&hash).or_else(|| {
+                let name_hash = crate::rpf9::joaat(named_entry?);
+                (!catalog_ids.contains(&name_hash)).then(|| by_name.remove(&name_hash)).flatten()
+            });
+            let index = existing.unwrap_or_else(|| {
+                let name = named_entry.cloned().unwrap_or_else(|| format!("ped_{hash:08x}"));
+                self.list.push(Character { name, parts: Vec::new(), pool: false, compositions: Vec::new(), ped: None });
+                self.list.len() - 1
+            });
+            let composed_parts = if let Some(plan) = plan.filter(|_| !human) {
+                let item = &ix.items[plan as usize];
+                let file = ix.root.join(&ix.files[item.file as usize]);
+                crate::read_stored(&file, item.offset, item.stored).ok()
+                    .and_then(|raw| crate::decode(&raw, item.size).ok())
+                    .map_or_else(Vec::new, |data| self.outfit_parts(&data))
+            } else {
+                Vec::new()
+            };
+            let character = &mut self.list[index];
+            character.ped = Some(PedRecord { hash, catalog, human });
+            if let Some(plan) = plan {
+                character.compositions.retain(|&id| id != plan);
+                character.compositions.insert(0, plan);
+                self.by_item.entry(plan).or_insert(index as u32);
+            }
+            if !composed_parts.is_empty() {
+                for &lod in composed_parts.iter().flat_map(|part| &part.lods) {
+                    self.by_item.entry(lod).or_insert(index as u32);
+                }
+                character.parts = composed_parts;
+            } else if let Some(fragment) = own_fragment.filter(|_| character.parts.is_empty()) {
+                character.parts.push(Part { lods: vec![fragment], kind: String::new(), shared: false });
+                self.by_item.entry(fragment).or_insert(index as u32);
+            }
+        }
+    }
+
+    fn outfit_parts(&self, data: &[u8]) -> Vec<Part> {
+        outfit(data).into_iter().filter(|part| !part.first_person).filter_map(|part| {
+            let (_, lods) = self.entry(part.key)?;
+            Some(Part { lods: lods.to_vec(), kind: String::new(), shared: false })
+        }).collect()
+    }
+
+    /// Gives profile-backed human compositions their own assembly when the
+    /// part catalogs did not identify them by name.
+    pub fn add_population_models(&mut self, ix: &Index, models: &HashMap<u32, crate::population::ModelProfiles>) {
+        let mut ids: Vec<_> = models.keys().copied().collect();
+        ids.sort_unstable();
+        for id in ids {
+            if self.by_item.contains_key(&id) {
+                continue;
+            }
+            let item = &ix.items[id as usize];
+            let file = ix.root.join(&ix.files[item.file as usize]);
+            let Some(data) = crate::read_stored(&file, item.offset, item.stored).ok()
+                .and_then(|raw| crate::decode(&raw, item.size).ok()) else { continue };
+            if Document::resident(&data).and_then(|doc| doc.root()).and_then(|root| root.type_name()) != Some(0x8dcb_4cf5) {
+                continue;
+            }
+            let parts = self.outfit_parts(&data);
+            if parts.is_empty() {
+                continue;
+            }
+            let model = &models[&id];
+            let name = if item.name.bytes().all(|c| c.is_ascii_hexdigit()) {
+                model.hash32.map_or_else(|| format!("ped_{:016x}", model.hash64), |h| format!("ped_{h:08x}"))
+            } else {
+                item.name.clone()
+            };
+            self.by_item.insert(id, self.list.len() as u32);
+            self.list.push(Character { name, parts, pool: false, compositions: vec![id], ped: None });
+        }
     }
 }
 
@@ -240,11 +498,72 @@ struct Record {
 
 /// The parts of a composition's default outfit, each once, in order.
 pub fn outfit(data: &[u8]) -> Vec<Worn> {
+    outfit_in(data, None)
+}
+
+/// Resolves the exact outfit in this composition. An unknown ID has no parts.
+pub fn outfit_by_id(data: &[u8], id: u32) -> Vec<Worn> {
+    outfit_in(data, Some(id))
+}
+
+/// Lists every top-level outfit ID declared inside a `0x71` composition.
+pub fn outfit_ids(data: &[u8]) -> Vec<u32> {
     use crate::pso::{Field, Structure};
     let Some(mut doc) = Document::resident(data) else { return Vec::new() };
     let field = |name, offset, kind, aux, reference| Field { name, offset, kind, sub: 0, aux, reference };
     doc.structures.entry(OUTFIT).or_insert(Structure { size: 0x50, fields: vec![field(ID, 0, 0x4a, 0, 0), field(crate::pso::ELEMENT, 0, 0x05, 0, MEMBER), field(MEMBERS, 0x38, 0x5c, 1, 0)] });
     doc.structures.entry(MEMBER).or_insert(Structure { size: 8, fields: vec![field(ID, 0, 0x4a, 0, 0), field(STATE, 4, 0x4a, 0, 0)] });
+    add_implicit_outfit_layout(&mut doc);
+    let Some(root) = doc.root() else { return Vec::new() };
+    let mut outfits: Vec<(u32, Vec<u32>)> = Vec::new();
+    fn walk<'v>(v: &'v Value, out: &mut Vec<&'v Value>) {
+        match v {
+            Value::Struct(..) => out.push(v),
+            Value::List(l) => l.iter().for_each(|x| walk(x, out)),
+            _ => {}
+        }
+        if let Value::Struct(_, fields) = v {
+            fields.iter().for_each(|(_, x)| if !matches!(x, Value::Struct(..)) { walk(x, out) });
+        }
+    }
+    let mut all = Vec::new();
+    walk(&root, &mut all);
+    let int = |v: &Value, k: u32| v.get(k).and_then(Value::int).unwrap_or(0);
+    for v in all {
+        if v.type_name() == Some(OUTFIT) {
+            let id = int(v, ID) as u32;
+            let members: Vec<u32> = v.get(MEMBERS).map(Value::list).unwrap_or_default().iter().map(|m| int(m, ID) as u32).collect();
+            if id != 0 && !members.is_empty() {
+                outfits.push((id, members));
+            }
+        }
+    }
+    let included: HashSet<u32> = outfits.iter().flat_map(|o| o.1.iter().copied()).collect();
+    let mut seen = HashSet::new();
+    let mut top: Vec<u32> = outfits
+        .iter()
+        .filter(|o| !included.contains(&o.0))
+        .map(|o| o.0)
+        .filter(|&id| seen.insert(id))
+        .collect();
+    // If all outfits reference each other, fall back to listing every distinct outfit ID.
+    if top.is_empty() {
+        for (id, _) in outfits {
+            if seen.insert(id) {
+                top.push(id);
+            }
+        }
+    }
+    top
+}
+
+fn outfit_in(data: &[u8], requested: Option<u32>) -> Vec<Worn> {
+    use crate::pso::{Field, Structure};
+    let Some(mut doc) = Document::resident(data) else { return Vec::new() };
+    let field = |name, offset, kind, aux, reference| Field { name, offset, kind, sub: 0, aux, reference };
+    doc.structures.entry(OUTFIT).or_insert(Structure { size: 0x50, fields: vec![field(ID, 0, 0x4a, 0, 0), field(crate::pso::ELEMENT, 0, 0x05, 0, MEMBER), field(MEMBERS, 0x38, 0x5c, 1, 0)] });
+    doc.structures.entry(MEMBER).or_insert(Structure { size: 8, fields: vec![field(ID, 0, 0x4a, 0, 0), field(STATE, 4, 0x4a, 0, 0)] });
+    add_implicit_outfit_layout(&mut doc);
     let Some(root) = doc.root() else { return Vec::new() };
     // Lists of lists of structures of one type, wherever the root keeps them.
     let mut slots: HashMap<u32, (u32, Vec<Record>, bool, u32)> = HashMap::new();
@@ -273,7 +592,11 @@ pub fn outfit(data: &[u8]) -> Vec<Worn> {
                     .map(|r| Record {
                         state: int(r, RECORD_STATE) as u32,
                         key: r.get(USE).map_or(0, |u| int(u, KEY)),
-                        textures: r.get(USE).map_or_else(Vec::new, |u| TEXTURES.iter().map(|&f| int(u, f)).filter(|&t| t != 0).collect()),
+                        textures: r.get(USE).map_or_else(Vec::new, |u| {
+                            let slots = TEXTURES.map(|field| int(u, field));
+                            let count = slots.iter().rposition(|&hash| hash != 0).map_or(0, |index| index + 1);
+                            slots[..count].to_vec()
+                        }),
                         group: int(r, GROUP) as u32,
                         hides: r
                             .get(HIDES)
@@ -297,12 +620,17 @@ pub fn outfit(data: &[u8]) -> Vec<Worn> {
             _ => {}
         }
     }
-    let included: HashSet<u32> = outfits.iter().flat_map(|o| o.1.iter().map(|m| m.0)).collect();
-    let Some(default) = outfits.iter().find(|o| !included.contains(&o.0)) else { return Vec::new() };
+    let selected = if let Some(id) = requested {
+        outfits.iter().find(|o| o.0 == id)
+    } else {
+        let included: HashSet<u32> = outfits.iter().flat_map(|o| o.1.iter().map(|m| m.0)).collect();
+        outfits.iter().find(|o| !included.contains(&o.0))
+    };
+    let Some(selected) = selected else { return Vec::new() };
     let by_id: HashMap<u32, &[(u32, u32)]> = outfits.iter().map(|o| (o.0, o.1.as_slice())).collect();
     let mut worn: Vec<Worn> = Vec::new();
     let mut seen = HashSet::new();
-    let mut stack: Vec<(u32, u32)> = default.1.iter().rev().copied().collect();
+    let mut stack: Vec<(u32, u32)> = selected.1.iter().rev().copied().collect();
     while let Some((id, state)) = stack.pop() {
         if !seen.insert((id, state)) {
             continue;
@@ -344,6 +672,61 @@ pub fn outfit(data: &[u8]) -> Vec<Worn> {
         }
     }
     worn
+}
+
+/// Some compositions only describe the two lists that wrap their slots and outfits.
+/// Their other layouts match the ones embedded in fully described compositions.
+fn add_implicit_outfit_layout(doc: &mut Document<'_>) {
+    use crate::pso::{ELEMENT, Field, Structure};
+    const ROOT: u32 = 0x8dcb_4cf5;
+    const SLOT_LIST: u32 = 0x60bc_b6f3;
+    const OUTFIT_LIST: u32 = 0x4c70_a132;
+    const RECORD: u32 = 0x37e5_2277;
+    const DRAWABLE_USE: u32 = 0x147f_dab5;
+    if doc.structures.contains_key(&ROOT)
+        || !doc.structures.contains_key(&SLOT_LIST)
+        || !doc.structures.contains_key(&OUTFIT_LIST)
+        || !doc.blocks.iter().any(|&(kind, size, _)| kind == ROOT && size == 0xc0)
+    {
+        return;
+    }
+
+    let field = |name, offset, kind, aux, reference| Field { name, offset, kind, sub: 0, aux, reference };
+    for (name, size, fields) in [
+        (ROOT, 0xc0, vec![
+            field(ELEMENT, 0, 0x05, 0, SLOT_LIST),
+            field(0x0526_9a03, 0, 0x50, 0, 2),
+            field(ELEMENT, 0, 0x05, 0, OUTFIT_LIST),
+            field(0x9bcf_5f90, 0x60, 0x50, 2, 2),
+        ]),
+        (SLOT, 0x58, vec![
+            field(SLOT_ID, 0, 0x4a, 0, 0),
+            field(OVERRIDES, 4, 0x4a, 0, 0),
+            field(ELEMENT, 0, 0x05, 0, RECORD),
+            field(RECORDS, 8, 0x5c, 2, 0),
+            field(PALETTE, 0x24, 0x4a, 0, 0),
+            field(ELEMENT, 0, 0x4a, 0, 0),
+            field(ELEMENT, 0, 0x4a, 0, 0),
+            field(ELEMENT, 0, 0x5c, 6, 0),
+            field(ATTRIBUTES, 0x28, 0x71, 0, 0x0007_0005),
+        ]),
+        (RECORD, 0xb8, vec![
+            field(RECORD_STATE, 0, 0x4a, 0, 0),
+            field(USE, 8, 0x05, 0, DRAWABLE_USE),
+            field(GROUP, 0x40, 0x4a, 0, 0),
+            field(ELEMENT, 0, 0x4a, 0, 0),
+            field(ELEMENT, 0, 0x65, 256, 0),
+            field(HIDES, 0x58, 0x71, 0, 0x0004_0003),
+        ]),
+        (DRAWABLE_USE, 0x38, vec![
+            field(KEY, 0, 0x4f, 0, 0),
+            field(TEXTURES[0], 8, 0x4f, 0, 0),
+            field(TEXTURES[1], 0x10, 0x4f, 0, 0),
+            field(TEXTURES[2], 0x18, 0x4f, 0, 0),
+        ]),
+    ] {
+        doc.structures.entry(name).or_insert(Structure { size, fields });
+    }
 }
 
 /// The regions hidden in each group by everything worn.
@@ -420,7 +803,7 @@ fn group(mut named: Vec<(String, Entry)>) -> Characters {
         let name = words[..end].join("_");
         let kind = words.get(end).copied().unwrap_or_default().to_string();
         let c = *by_name.entry(name.clone()).or_insert_with(|| {
-            out.list.push(Character { name, parts: Vec::new(), pool: false, compositions: Vec::new() });
+            out.list.push(Character { name, parts: Vec::new(), pool: false, compositions: Vec::new(), ped: None });
             out.list.len() - 1
         });
         for &l in &e.lods {
