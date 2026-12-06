@@ -449,14 +449,13 @@ fn grass_pose(
     let tint = if r == 0 && g == 0 && b == 0 {
         [255, 255, 255, 255]
     } else {
-        // RAGE grass instances store raw ground albedo RGB; lift luminance and blend gently
-        // toward white so multiplying onto an already-colored foliage texture matches the
-        // ground hue without crushing grass blades to black.
+        // RAGE grass instances store raw ground albedo RGB; lift luminance and keep
+        // most of the ground hue so grass clumps blend seamlessly into the terrain.
         let peak = f32::from(r.max(g).max(b)).max(64.0);
-        let lift = (232.0 / peak).clamp(1.0, 2.2);
+        let lift = (196.0 / peak).clamp(1.0, 1.65);
         let blend = |c: u8| -> u8 {
             let lifted = (f32::from(c) * lift).min(255.0);
-            (128.0 + lifted * 0.5).round().clamp(0.0, 255.0) as u8
+            (84.0 + lifted * 0.64).round().clamp(0.0, 255.0) as u8
         };
         [blend(r), blend(g), blend(b), 255]
     };

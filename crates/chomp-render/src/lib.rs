@@ -1658,6 +1658,11 @@ fn shaded(i: VOut, front: bool, cutout_cutoff: f32) -> vec4<f32> {
     } else if (tint.w > 0.5) {
         let t = textureSampleGrad(tex, smp, i.uv, tx, ty);
         alpha = t.a;
+        if (cutout_cutoff > 0.0 && u.eye.w > 0.5) {
+            // Preserve foliage card coverage at mid/far range against mipmap alpha erosion.
+            let cov_boost = 1.0 + smoothstep(6.0, 55.0, sqrt(cam_dist_sq)) * 0.55;
+            alpha = clamp(alpha * cov_boost, 0.0, 1.0);
+        }
         if (cutout_cutoff > 0.0 && alpha <= cutout_cutoff) {
             return vec4<f32>(0.0, 0.0, 0.0, alpha);
         }
@@ -1721,13 +1726,18 @@ fn shaded(i: VOut, front: bool, cutout_cutoff: f32) -> vec4<f32> {
     let ao = mix(0.28, 1.0, clamp(i.ao, 0.0, 1.0));
     var c: vec3<f32>;
     if (u.eye.w > 0.5) {
+        let is_foliage = cutout_cutoff > 0.0;
         let l = normalize(u.light.xyz);
         let v = normalize(select(vec3<f32>(0.0, 0.0, 1.0), to_cam, cam_dist_sq > 1e-6));
-        let ndotl = max(dot(n, l), 0.0);
+        // Soften per-card foliage normals toward the canopy/sky axis so adjacent
+        // leaves and grass blades blend into a cohesive, dense volume.
+        let shade_n = select(n, normalize(mix(n, vec3<f32>(0.0, 0.0, 1.0), 0.48)), is_foliage);
+        let ndotl_raw = max(dot(shade_n, l), 0.0);
+        let ndotl = select(ndotl_raw, clamp((dot(shade_n, l) + 0.22) / 1.22, 0.0, 1.0), is_foliage);
         let ndotv = max(dot(n, v), 0.001);
         let sun_vis = sun_visibility(i.world, face_n, i.pos.xy);
         let sun_color = u.sun_color.rgb * sun_vis;
-        let skylight = hemisphere_skylight(n);
+        let skylight = hemisphere_skylight(shade_n);
 
         let smoothness = 1.0 - roughness;
         let f0 = mix(vec3<f32>(spec_f0), base_color, metalness);
@@ -1736,16 +1746,19 @@ fn shaded(i: VOut, front: bool, cutout_cutoff: f32) -> vec4<f32> {
         let kd = (1.0 - f_env * ibl_weight) * (1.0 - metalness);
 
         let diffuse_direct = kd * base_color * ndotl * sun_color;
-        let spec_direct = ggx_specular(n, v, l, roughness, f0) * sun_color;
+        let spec_direct = ggx_specular(n, v, l, roughness, f0) * sun_color * select(1.0, 0.45, is_foliage);
         let ambient_diff = skylight * ao * kd * base_color;
         let refl = reflect(-v, n);
         let env_spec = sample_sky_env(refl, roughness, skylight) * f_env * ao * ibl_weight;
 
         var sss_light = vec3<f32>(0.0);
-        if (cutout_cutoff > 0.0 && sss > 0.01) {
+        if (is_foliage) {
+            let foliage_sss = max(sss, 0.24);
             let back = pow(max(dot(v, -l), 0.0), 3.0);
-            let wrap = max(dot(-n, l) * 0.5 + 0.5, 0.0);
-            sss_light = base_color * u.sun_color.rgb * (back * 0.36 + wrap * 0.10) * sss * sun_vis * ao;
+            let wrap = max(dot(-shade_n, l) * 0.5 + 0.5, 0.0);
+            let foliage_vis = mix(0.12, 1.0, sun_vis);
+            let sss_tint = base_color * vec3<f32>(1.12, 1.10, 0.68);
+            sss_light = sss_tint * u.sun_color.rgb * (back * 0.36 + wrap * 0.12) * foliage_sss * foliage_vis * ao;
         }
         var local_diffuse = vec3<f32>(0.0);
         for (var li = 0; li < 4; li = li + 1) {
@@ -1790,8 +1803,11 @@ fn shaded(i: VOut, front: bool, cutout_cutoff: f32) -> vec4<f32> {
     return vec4<f32>(c.rgb, smoothstep(0.025, 0.50, c.a));
 }
 @fragment fn cutout_1x(i: VOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
-    let c = shaded(i, front, 0.35);
-    if c.a < 0.35 || is_horizon_clipped(i.world) { discard; }
+    let c = shaded(i, front, 0.18);
+    if is_horizon_clipped(i.world) { discard; }
+    // Subtle IGN-dithered alpha fringe lets TAA resolve soft, thick foliage edges.
+    let ign = fract(52.9829189 * fract(dot(i.pos.xy, vec2<f32>(0.06711056, 0.00583715))));
+    if c.a < mix(0.20, 0.36, ign) { discard; }
     return vec4<f32>(c.rgb, 1.0);
 }
 // No `discard` in `solid` so DX12/Vulkan/Metal keep hardware Early-Z active for all opaque world geometry.
@@ -4993,7 +5009,7 @@ impl Gpu {
                 params: [
                     blend_alpha,
                     if history_valid { 1.0 } else { 0.0 },
-                    0.65,
+                    if w < out_w { 0.55 } else { 0.28 },
                     if v.fly_eye.is_some() { 1.0 } else { 0.0 },
                 ],
             };
