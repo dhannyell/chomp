@@ -522,7 +522,87 @@ fn water_inscatter(n: vec3<f32>, v: vec3<f32>, l: vec3<f32>) -> vec3<f32> {
     return light;
 }
 
-fn water_over(color: vec3<f32>, uv: vec2<f32>, d: f32) -> vec3<f32> {
+fn water_normal(p: vec2<f32>, t: f32) -> vec3<f32> {
+    let f_lo = 1.0 - smoothstep(140.0, 900.0, t);
+    let f_mid = 1.0 - smoothstep(45.0, 260.0, t);
+    let f_hi = 1.0 - smoothstep(15.0, 95.0, t);
+    var g = vec2<f32>(0.0);
+    // Five non-collinear wave octaves break up reflections naturally without parallel striping.
+    g += vec2<f32>( 0.85,  0.52) * sin(dot(p, vec2<f32>( 0.85,  0.52)) * 0.72) * (0.022 * f_lo);
+    g += vec2<f32>(-0.48,  0.88) * sin(dot(p, vec2<f32>(-0.48,  0.88)) * 1.15) * (0.020 * f_lo);
+    g += vec2<f32>( 0.25, -0.97) * sin(dot(p, vec2<f32>( 0.25, -0.97)) * 2.10) * (0.018 * f_mid);
+    g += vec2<f32>(-0.92, -0.39) * sin(dot(p, vec2<f32>(-0.92, -0.39)) * 3.45) * (0.015 * f_mid);
+    g += vec2<f32>( 0.62, -0.78) * sin(dot(p, vec2<f32>( 0.62, -0.78)) * 5.80) * (0.012 * f_hi);
+    return normalize(vec3<f32>(g.x, g.y, 1.0));
+}
+
+fn water_ssr(surface: vec3<f32>, refl_dir: vec3<f32>, cam: vec3<f32>, level: f32, uv: vec2<f32>) -> vec4<f32> {
+    let dims = ssr_dims();
+    let fdims = vec2<f32>(dims);
+    let ign = fract(52.9829189 * fract(dot(uv * fdims, vec2<f32>(0.06711056, 0.00583715))));
+    var prev_t = 0.0;
+    var hit_t = -1.0;
+    var hit_uv = vec2<f32>(0.0);
+    // 16 exponential steps from ~0.08 m to ~440 m with 3-step binary refinement on hit.
+    for (var i = 0; i < 16; i = i + 1) {
+        let u0 = (f32(i) + 0.25 + 0.75 * ign) / 16.0;
+        let step_t = 0.08 + 440.0 * (u0 * u0 * u0);
+        let march_p = surface + refl_dir * step_t;
+        let clip = u.mvp * vec4<f32>(march_p, 1.0);
+        if (clip.w <= 1e-4) { break; }
+        let ndc = clip.xy / clip.w;
+        let suv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+        if (any(suv < vec2<f32>(0.0)) || any(suv > vec2<f32>(1.0))) { break; }
+        let spx = clamp(vec2<i32>(suv * fdims), vec2<i32>(0), dims - vec2<i32>(1));
+        let sd = ssr_depth(spx);
+        if (sd > 1e-6) {
+            let hit_w = reconstruct_world((vec2<f32>(spx) + 0.5) / fdims, sd);
+            let ray_d = length(march_p - cam);
+            let scene_d = length(hit_w - cam);
+            let thick = max(0.65, (step_t - prev_t) * 1.75);
+            if (ray_d >= scene_d && (ray_d - scene_d) < thick && hit_w.z >= level - 0.15) {
+                var lo = prev_t;
+                var hi = step_t;
+                hit_t = step_t;
+                hit_uv = suv;
+                for (var b = 0; b < 3; b = b + 1) {
+                    let mid = 0.5 * (lo + hi);
+                    let mp = surface + refl_dir * mid;
+                    let mc = u.mvp * vec4<f32>(mp, 1.0);
+                    if (mc.w <= 1e-4) { break; }
+                    let mndc = mc.xy / mc.w;
+                    let muv = vec2<f32>(mndc.x * 0.5 + 0.5, 0.5 - mndc.y * 0.5);
+                    if (any(muv < vec2<f32>(0.0)) || any(muv > vec2<f32>(1.0))) { break; }
+                    let mpx = clamp(vec2<i32>(muv * fdims), vec2<i32>(0), dims - vec2<i32>(1));
+                    let md = ssr_depth(mpx);
+                    if (md > 1e-6) {
+                        let mw = reconstruct_world((vec2<f32>(mpx) + 0.5) / fdims, md);
+                        if (length(mp - cam) >= length(mw - cam) && mw.z >= level - 0.15) {
+                            hi = mid;
+                            hit_t = mid;
+                            hit_uv = muv;
+                        } else {
+                            lo = mid;
+                        }
+                    } else {
+                        lo = mid;
+                    }
+                }
+                break;
+            }
+        }
+        prev_t = step_t;
+    }
+    if (hit_t < 0.0) { return vec4<f32>(0.0); }
+    let edge = smoothstep(0.0, 0.07, hit_uv.x) * smoothstep(1.0, 0.93, hit_uv.x)
+        * smoothstep(0.0, 0.10, hit_uv.y) * smoothstep(1.0, 0.90, hit_uv.y);
+    let dist_fade = 1.0 - smoothstep(300.0, 440.0, hit_t);
+    let raw = ssr_color(hit_uv);
+    let safe = select(vec3<f32>(0.0), raw, all(raw >= vec3<f32>(0.0)) && all(raw < vec3<f32>(65504.0)));
+    return vec4<f32>(safe, edge * dist_fade);
+}
+
+fn water_over(color: vec3<f32>, uv: vec2<f32>, d: f32, do_ssr: bool) -> vec3<f32> {
     let cam = u.camera_position.xyz;
     let level = u.env_params.y;
     if (u.env_params.z < 0.5 || u.eye.w <= 0.5 || cam.z <= level) { return color; }
@@ -535,10 +615,7 @@ fn water_over(color: vec3<f32>, uv: vec2<f32>, d: f32) -> vec3<f32> {
     let surface = cam + ray * t;
     let p = surface.xy;
     let v = -ray;
-    let fade = 1.0 - smoothstep(140.0, 950.0, t);
-    let wx = (cos(p.x * 0.21 + p.y * 0.08) * 0.045 + cos(p.x * 0.53 - p.y * 0.37) * 0.025) * fade;
-    let wy = (sin(p.y * 0.19 - p.x * 0.09) * 0.045 + sin(p.y * 0.49 + p.x * 0.31) * 0.025) * fade;
-    let n = normalize(vec3<f32>(wx, wy, 1.0));
+    let n = water_normal(p, t);
     let l = normalize(u.light.xyz);
     let ndotv = max(dot(n, v), 0.001);
     let fresnel = 0.02 + 0.98 * pow(1.0 - ndotv, 5.0);
@@ -546,6 +623,14 @@ fn water_over(color: vec3<f32>, uv: vec2<f32>, d: f32) -> vec3<f32> {
     // Shores, buildings and boats hide part of the sky the water would mirror;
     // the timecycle's water_reflection_color_mult is 0.5.
     let sky_refl = mix(u.fog_color.rgb * 0.85, u.sky_zenith.rgb * 1.1, smoothstep(0.0, 0.55, max(refl.z, 0.0))) * u.water_surface.x;
+    var env_refl = sky_refl;
+    if (do_ssr && t < 380.0) {
+        let ssr_n = normalize(mix(vec3<f32>(0.0, 0.0, 1.0), n, 0.65));
+        let ssr_dir = reflect(-v, ssr_n);
+        let ssr_ray = normalize(vec3<f32>(ssr_dir.x, ssr_dir.y, max(ssr_dir.z, 0.015)));
+        let ssr = water_ssr(surface, ssr_ray, cam, level, uv);
+        env_refl = mix(sky_refl, ssr.rgb * 0.88, ssr.a);
+    }
     let spec = pow(max(dot(n, normalize(v + l)), 0.0), 180.0) * 1.35 * max(dot(n, l), 0.0);
     // As the game's water fog: extinction never below scattering, and the
     // water's colour their ratio.
@@ -563,7 +648,7 @@ fn water_over(color: vec3<f32>, uv: vec2<f32>, d: f32) -> vec3<f32> {
         opacity = clamp(opacity * u.water_surface.y + u.water_surface.z, vec3<f32>(0.0), vec3<f32>(1.0));
     }
     let below = color * (1.0 - opacity) + glow * opacity;
-    let lit = mix(below, sky_refl, fresnel) + u.sun_color.rgb * spec;
+    let lit = mix(below, env_refl, fresnel) + u.sun_color.rgb * spec;
     let far = max(u.sun_color.w, 378.0);
     let water_dist = length(p - cam.xy);
     var haze = smoothstep(240.0, far, water_dist);
@@ -2161,6 +2246,10 @@ fn load_world(px: vec2<i32>, dims: vec2<i32>, fallback: vec3<f32>) -> vec3<f32> 
     return reconstruct_world(uv, d);
 }
 
+fn ssr_dims() -> vec2<i32> { return vec2<i32>(textureDimensions(depth_msaa)); }
+fn ssr_depth(px: vec2<i32>) -> f32 { return textureLoad(depth_msaa, px, 0); }
+fn ssr_color(uv: vec2<f32>) -> vec3<f32> { return textureSampleLevel(hdr_tex, post_smp, uv, 0.0).rgb; }
+
 fn aces_filmic(x: vec3<f32>) -> vec3<f32> {
     if (u.filmic_b.w > 0.5) { return game_filmic(x); }
     return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), vec3<f32>(0.0), vec3<f32>(1.0));
@@ -2259,7 +2348,7 @@ fn encode_output(c: vec3<f32>) -> vec4<f32> {
             }
         }
     }
-    color = water_over(color, (vec2<f32>(px) + 0.5) / vec2<f32>(dims), d);
+    color = water_over(color, (vec2<f32>(px) + 0.5) / vec2<f32>(dims), d, true);
     let bloom = textureSample(bloom_tex, post_smp, v.uv).rgb;
     color += bloom * 0.15;
     color *= u.sky_zenith.w;
@@ -2323,6 +2412,10 @@ fn load_world(px: vec2<i32>, dims: vec2<i32>, fallback: vec3<f32>) -> vec3<f32> 
     let uv = (vec2<f32>(cpx) + 0.5) / vec2<f32>(dims);
     return reconstruct_world(uv, d);
 }
+
+fn ssr_dims() -> vec2<i32> { return vec2<i32>(textureDimensions(depth_tex)); }
+fn ssr_depth(px: vec2<i32>) -> f32 { return textureLoad(depth_tex, px, 0); }
+fn ssr_color(uv: vec2<f32>) -> vec3<f32> { return textureSampleLevel(hdr_tex, taa_smp, uv, 0.0).rgb; }
 
 fn luma(c: vec3<f32>) -> f32 {
     return dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
@@ -2469,7 +2562,7 @@ fn encode_output(c: vec3<f32>) -> vec4<f32> {
             }
         }
     }
-    let curr_color = max(water_over(hdr * gtao_mul, (vec2<f32>(px) + 0.5) / vec2<f32>(dims), d), vec3<f32>(0.0));
+    let curr_color = max(water_over(hdr * gtao_mul, (vec2<f32>(px) + 0.5) / vec2<f32>(dims), d, true), vec3<f32>(0.0));
     if (taa.params.y < 0.5) {
         return vec4<f32>(curr_color, 1.0);
     }
@@ -2514,7 +2607,7 @@ fn encode_output(c: vec3<f32>) -> vec4<f32> {
             let safe_s = select(vec3<f32>(0.0), raw_s, all(raw_s >= vec3<f32>(0.0)) && all(raw_s < vec3<f32>(65504.0)));
             // The neighbourhood the history is clamped to sees the water too,
             // or it would pull the history back to the sea floor.
-            let wet = water_over(safe_s * gtao_mul, (vec2<f32>(npx) + 0.5) / vec2<f32>(dims), textureLoad(depth_tex, npx, 0));
+            let wet = water_over(safe_s * gtao_mul, (vec2<f32>(npx) + 0.5) / vec2<f32>(dims), textureLoad(depth_tex, npx, 0), false);
             let sy = rgb_to_ycocg(tonemap_karis(max(wet, vec3<f32>(0.0))));
             m1 += sy;
             m2 += sy * sy;
@@ -2522,12 +2615,15 @@ fn encode_output(c: vec3<f32>) -> vec4<f32> {
     }
     m1 /= 9.0;
     let sigma = sqrt(max(m2 / 9.0 - m1 * m1, vec3<f32>(0.0)));
-    let bmin = m1 - 1.25 * sigma;
-    let bmax = m1 + 1.25 * sigma;
+    let curr_tm = tonemap_karis(curr_color);
+    let curr_ycocg = rgb_to_ycocg(curr_tm);
+    // Keep the clamp box wide enough to contain the center SSR reflection so
+    // TAA preserves reflected buildings/trees without pulling them back to sky.
+    let bmin = min(m1 - 1.25 * sigma, curr_ycocg - vec3<f32>(0.015));
+    let bmax = max(m1 + 1.25 * sigma, curr_ycocg + vec3<f32>(0.015));
 
     let hist_ycocg = rgb_to_ycocg(tonemap_karis(hist));
     let clamped_hist_tm = ycocg_to_rgb(clamp(hist_ycocg, bmin, bmax));
-    let curr_tm = tonemap_karis(curr_color);
     let blended_tm = mix(clamped_hist_tm, curr_tm, taa.params.x);
     let result = untonemap_karis(blended_tm);
     let valid_res = all(result >= vec3<f32>(0.0)) && all(result < vec3<f32>(65504.0));
