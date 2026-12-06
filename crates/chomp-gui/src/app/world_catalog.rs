@@ -149,6 +149,8 @@ pub(super) struct WorldCatalog {
     /// Each archetype's own `lodDist`: how far its entities are drawn when the
     /// entity does not override it.
     pub archetype_lod_dists: HashMap<u32, f32>,
+    /// Native light emitters (`CLightAttr`) attached to prop/lamp archetypes in `#typ` resources.
+    pub archetype_lights: HashMap<u32, Vec<chomp_vfs::world_map::LightEmitter>>,
     /// The game's weathers with their timecycles; empty without them.
     pub weathers: Vec<super::lighting::Weather>,
     /// The game's water fog atlas, decoded tile by tile as the camera visits.
@@ -401,6 +403,7 @@ impl WorldCatalog {
         let (interiors, archetype_aliases, archetype_models) = load_mlo_catalog(lib, &cells, &navigation);
         let dictionary_members = load_dictionary_members(lib);
         let archetype_lod_dists = load_archetype_lod_dists(lib);
+        let archetype_lights = load_archetype_lights(lib);
         let text = super::game_data::TextFiles::load(lib);
         let weathers = super::lighting::load_weathers(&text);
         let water = super::water::WaterAtlas::load(lib, &text);
@@ -413,6 +416,7 @@ impl WorldCatalog {
             archetype_aliases,
             archetype_models,
             archetype_lod_dists,
+            archetype_lights,
             weathers,
             water,
             dictionary_members,
@@ -1110,6 +1114,103 @@ fn load_archetype_lod_dists(lib: &Library) -> HashMap<u32, f32> {
     map
 }
 
+fn load_archetype_lights(lib: &Library) -> HashMap<u32, Vec<chomp_vfs::world_map::LightEmitter>> {
+    use chomp_vfs::world_map::LightEmitter;
+    const REC_BYTES: usize = 60;
+    let candidates: Vec<_> = lib.assets.iter().enumerate().filter(|(_, a)| is_type_asset(a)).collect();
+    if candidates.is_empty() {
+        return HashMap::new();
+    }
+    let cached = cache_path_named(lib, &candidates, "lights-v1");
+    if let Some(bytes) = cached.as_deref().and_then(|path| std::fs::read(path).ok())
+        && let Some(mut body) = bytes.strip_prefix(b"LT01")
+    {
+        let mut map = HashMap::new();
+        let mut ok = true;
+        while body.len() >= 6 {
+            let name = u32::from_le_bytes(body[..4].try_into().unwrap());
+            let count = u16::from_le_bytes(body[4..6].try_into().unwrap()) as usize;
+            body = &body[6..];
+            let need = count * REC_BYTES;
+            if body.len() < need {
+                ok = false;
+                break;
+            }
+            let mut list = Vec::with_capacity(count);
+            for rec in body[..need].chunks_exact(REC_BYTES) {
+                let f = |o: usize| f32::from_le_bytes(rec[o..o + 4].try_into().unwrap());
+                list.push(LightEmitter {
+                    position: [f(0), f(4), f(8)],
+                    direction: [f(12), f(16), f(20)],
+                    color: [f(24), f(28), f(32)],
+                    intensity: f(36),
+                    falloff: f(40),
+                    falloff_exponent: f(44),
+                    time_flags: u32::from_le_bytes(rec[48..52].try_into().unwrap()),
+                    cone_outer_deg: f(52),
+                    light_type: rec[56],
+                });
+            }
+            body = &body[need..];
+            map.insert(name, list);
+        }
+        if ok && body.is_empty() {
+            return map;
+        }
+    }
+    let scan = || {
+        candidates
+            .par_iter()
+            .flat_map_iter(|&(_, asset)| {
+                decoded_resource(lib, asset)
+                    .map(|data| chomp_vfs::world_map::archetype_lights(&data, asset.size as usize))
+                    .unwrap_or_default()
+            })
+            .collect::<Vec<_>>()
+    };
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(8));
+    let rows = match rayon::ThreadPoolBuilder::new().num_threads(workers).build() {
+        Ok(pool) => pool.install(scan),
+        Err(_) => scan(),
+    };
+    let mut map: HashMap<u32, Vec<LightEmitter>> = HashMap::with_capacity(rows.len());
+    for (name, lights) in rows {
+        map.entry(name).or_insert(lights);
+    }
+    if let Some(path) = &cached
+        && !map.is_empty()
+    {
+        let mut bytes = b"LT01".to_vec();
+        for (&name, list) in &map {
+            let count = list.len().min(u16::MAX as usize);
+            bytes.extend_from_slice(&name.to_le_bytes());
+            bytes.extend_from_slice(&(count as u16).to_le_bytes());
+            for em in list.iter().take(count) {
+                for v in em.position { bytes.extend_from_slice(&v.to_le_bytes()); }
+                for v in em.direction { bytes.extend_from_slice(&v.to_le_bytes()); }
+                for v in em.color { bytes.extend_from_slice(&v.to_le_bytes()); }
+                bytes.extend_from_slice(&em.intensity.to_le_bytes());
+                bytes.extend_from_slice(&em.falloff.to_le_bytes());
+                bytes.extend_from_slice(&em.falloff_exponent.to_le_bytes());
+                bytes.extend_from_slice(&em.time_flags.to_le_bytes());
+                bytes.extend_from_slice(&em.cone_outer_deg.to_le_bytes());
+                bytes.extend_from_slice(&[em.light_type, 0, 0, 0]);
+            }
+        }
+        let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+        if std::fs::create_dir_all(path.parent().unwrap()).is_ok()
+            && std::fs::write(&tmp, bytes).is_ok()
+            && std::fs::rename(&tmp, path).is_err()
+        {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        if let Some(dir) = path.parent() {
+            prune_stale_cache(dir, "lights-", "lights-v1-");
+        }
+    }
+    map
+}
+
 fn read_dict_cache(path: &Path, lib: &Library) -> Option<HashMap<u32, Vec<(u32, usize)>>> {
     if path.metadata().ok()?.len() > 64 << 20 {
         return None;
@@ -1368,6 +1469,7 @@ fn travel_resolves_inside_and_nearby_cells_and_rejects_unknown_points() {
         aliases: HashMap::new(),
         archetype_aliases: HashMap::new(),
         archetype_lod_dists: HashMap::new(),
+        archetype_lights: HashMap::new(),
         weathers: Vec::new(),
         water: Default::default(),
         dictionary_members: HashMap::new(),

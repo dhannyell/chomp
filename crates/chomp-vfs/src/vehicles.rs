@@ -20,9 +20,24 @@ const MODELS: u32 = 0xb7d8_99b8;
 const LODS: u32 = 0x2cb4_69c7;
 const WHEELS: u32 = 0xec2a_c8cc;
 const WHEEL_BONE: u32 = 0xce19_7274;
+const WHEEL_WIDTH: u32 = 0x8cfe_49ff;
+const WHEEL_RADIUS: u32 = 0xf19c_f45e;
+const WHEEL_RIM_RADIUS: u32 = 0x639f_5e8f;
 
 /// Catalogs read, at most (the categories are well under it).
 const LIMIT: u64 = 16 << 20;
+
+#[derive(Debug, Clone, Copy)]
+pub struct WheelSpec {
+    /// JOAAT of the skeleton bone (`wheel_lf`, `wheel_rf`, `wheel_lr`, `wheel_rr`, ...).
+    pub bone: u32,
+    /// Tyre width in metres (`0x8cfe49ff`).
+    pub width: f32,
+    /// Outer tyre radius in metres (`0xf19cf45e`).
+    pub radius: f32,
+    /// Rim radius in metres (`0x639f5e8f`).
+    pub rim_radius: f32,
+}
 
 #[derive(Debug, Clone)]
 pub struct Vehicle {
@@ -31,13 +46,24 @@ pub struct Vehicle {
     pub lods: Vec<u32>,
     /// Its wheels' bones, by the JOAATs of their names.
     pub wheels: Vec<u32>,
+    /// Native wheel dimensions (width, tyre radius, rim radius) per wheel bone.
+    pub wheel_specs: Vec<WheelSpec>,
     /// The category PSO that lists it.
     pub catalog: u32,
 }
 
+fn value_f32(v: &Value) -> Option<f32> {
+    let f = match *v {
+        Value::Float(f) => f,
+        Value::Int(u) => f32::from_bits(u as u32),
+        _ => return None,
+    };
+    (f.is_finite() && f > 0.05 && f < 4.0).then_some(f)
+}
+
 /// The models a PSO's root lists: (name hash, levels of detail), and the
 /// names that have wheels.
-fn records(root: &Value) -> (Vec<(u64, Vec<u64>)>, HashMap<u64, Vec<u32>>) {
+fn records(root: &Value) -> (Vec<(u64, Vec<u64>)>, HashMap<u64, Vec<WheelSpec>>) {
     let (mut models, mut wheeled) = (Vec::new(), HashMap::new());
     let Value::Struct(_, fields) = root else { return (models, wheeled) };
     for r in fields.iter().flat_map(|(_, v)| v.list()) {
@@ -46,7 +72,21 @@ fn records(root: &Value) -> (Vec<(u64, Vec<u64>)>, HashMap<u64, Vec<u32>>) {
             models.push((name, lods.list().iter().filter_map(Value::int).collect()));
         }
         if let Some(w) = r.get(WHEELS) {
-            wheeled.insert(name, w.list().iter().filter_map(|w| w.get(WHEEL_BONE)?.int().map(|b| b as u32)).collect());
+            let specs: Vec<WheelSpec> = w
+                .list()
+                .iter()
+                .filter_map(|w| {
+                    let bone = w.get(WHEEL_BONE)?.int()? as u32;
+                    let radius = w.get(WHEEL_RADIUS).and_then(value_f32).unwrap_or(0.36);
+                    let width = w.get(WHEEL_WIDTH).and_then(value_f32).unwrap_or(0.26);
+                    let rim_radius = w
+                        .get(WHEEL_RIM_RADIUS)
+                        .and_then(value_f32)
+                        .unwrap_or(radius * 0.68);
+                    Some(WheelSpec { bone, width, radius, rim_radius })
+                })
+                .collect();
+            wheeled.insert(name, specs);
         }
     }
     (models, wheeled)
@@ -82,12 +122,19 @@ impl Scan {
         let (list, wheeled) = records(root);
         let mut found = Vec::new();
         for (name, lods) in list {
-            let Some(wheels) = wheeled.get(&name) else { continue };
+            let Some(wheel_specs) = wheeled.get(&name) else { continue };
             let lods: Vec<u32> = lods.iter().filter_map(|h| self.models.get(h).copied()).collect();
             // Named after its plainest level of detail ("dominator", not "dominator_hi").
             let Some(&base) = self.models.get(&name).or(lods.last()) else { continue };
             if !lods.is_empty() {
-                found.push(Vehicle { name: ix.items[base as usize].name.clone(), lods, wheels: wheels.clone(), catalog: k });
+                let wheels = wheel_specs.iter().map(|s| s.bone).collect();
+                found.push(Vehicle {
+                    name: ix.items[base as usize].name.clone(),
+                    lods,
+                    wheels,
+                    wheel_specs: wheel_specs.clone(),
+                    catalog: k,
+                });
             }
         }
         found
@@ -117,7 +164,7 @@ mod tests {
         let root = record(vec![(2, Value::List(vec![model(10), model(20), wheels]))]);
         let (models, wheeled) = records(&root);
         assert_eq!(models, vec![(10, vec![11, 10]), (20, vec![21, 20])]);
-        assert_eq!(wheeled.get(&10), Some(&vec![0xc563_2281]));
+        assert_eq!(wheeled.get(&10).map(|s| s.iter().map(|w| w.bone).collect::<Vec<_>>()), Some(vec![0xc563_2281]));
         assert!(!wheeled.contains_key(&20));
     }
 }

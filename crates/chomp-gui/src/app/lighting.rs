@@ -154,11 +154,13 @@ pub(super) fn timecycle_lighting(c: &Cycle, hour: f32) -> Lighting {
     let sky_tint = rgb("sky_scattering_sky_col", 1.) * g("sky_new_intensity_sky", 1.);
     let sky_sun = rgb("sky_scattering_sun_col", 1.) * sun_lux * g("sky_scattering_sun_intensity_multiplier", 1.);
     let sky_moon = rgb("sky_scattering_moon_col", 1.) * moon_lux * g("sky_scattering_moon_intensity_multiplier", 1.);
-    // The atmosphere is cloudless; cloud cover greys the sky it hides.
+    // The atmosphere is cloudless; heavy cloud cover greys the sky it hides,
+    // while sparse fair-weather clouds leave the clear sky between them blue.
     let cover = g("cloud_cover", 0.).clamp(0., 1.);
+    let overcast_desat = ((cover - 0.45) / 0.55).clamp(0., 1.);
     let sky = |of_sun: Vec3, of_moon: Vec3| {
         let clear = (of_sun * sky_sun + of_moon * sky_moon) * sky_tint;
-        clear.lerp(Vec3::splat(luminance(clear)), cover)
+        clear.lerp(Vec3::splat(luminance(clear)), overcast_desat)
     };
     let zenith = sky(sun_sky.zenith, moon_sky.zenith);
     let horizon = sky(sun_sky.horizon, moon_sky.horizon);
@@ -181,7 +183,11 @@ pub(super) fn timecycle_lighting(c: &Cycle, hour: f32) -> Lighting {
     // above them. Its exposure in EV is log2(key / luminance), positive in
     // the dark, shifted by the compensation curve the timecycle draws over
     // that same EV, and clamped.
-    let ambient = ambient * g("sky_scattering_irradiance_scale", 1.);
+    // The timecycle's `sky_scattering_irradiance_scale` (typically ~1.75)
+    // accounts for RTGI/bent-normal sky occlusion on scene surfaces; without
+    // ray-traced sky visibility, halving it keeps shadows deep and prevents
+    // ambient fill from outshining the sky dome itself.
+    let ambient = ambient * (g("sky_scattering_irradiance_scale", 1.) * 0.50);
     let facing = 0.5 + 0.5 * direction.z.max(0.);
     // The game averages the log of the screen's luminance, so the shade and
     // the sky weigh in as much as the sunlit surfaces.
@@ -204,6 +210,12 @@ pub(super) fn timecycle_lighting(c: &Cycle, hour: f32) -> Lighting {
         ambient: (ambient * exposure).to_array(),
         filmic: filmic(c, hour, ev.exp2()),
         water: water_light(c, hour),
+        cloud_cover: cover,
+        fog: [
+            g("local_atmosphere_fog_density", 0.).max(0.),
+            g("local_atmosphere_fog_height", 100.),
+            g("local_atmosphere_fog_falloff", 500.).max(1.),
+        ],
     }
 }
 

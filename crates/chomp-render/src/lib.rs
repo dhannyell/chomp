@@ -66,8 +66,23 @@ pub struct MaterialDetail {
     /// Linear RGBA; none reads as (0, 0, 0.5, 1).
     pub mask: Option<Arc<WorldTexture>>,
     pub dirt: Option<MaterialDirt>,
+    /// Optional HDR emissive layer (`emissivetex` + tint + strength).
+    pub emissive: Option<MaterialEmissive>,
+    /// True for glass/headlight lenses drawn in the translucent pass in model preview.
+    pub translucent: bool,
     /// A 4-layer material's height blend.
     pub layers: Option<LayerBlend>,
+}
+
+/// Self-illuminated surface layer (`standard_emissive_layer` and variants).
+#[derive(Clone)]
+pub struct MaterialEmissive {
+    /// sRGB emissive texture.
+    pub texture: Arc<WorldTexture>,
+    /// Linear RGB tint.
+    pub color: [f32; 3],
+    /// Calibrated HDR radiance multiplier.
+    pub strength: f32,
 }
 
 /// How a 4-layer material weighs its layers by height: the layers' masks
@@ -132,13 +147,16 @@ struct DetailU {
     i: [f32; 4],
     j: [f32; 4],
     k: [f32; 4],
+    /// Emissive: linear RGB tint in XYZ, calibrated HDR strength in W (`> 0` enables).
+    emissive: [f32; 4],
 }
 
 impl DetailU {
     fn of(m: &MaterialDetail) -> Self {
+        let has_detail = m.bumpiness != 0.0 || m.normal_scale != 0.0 || m.tiling != [0.0, 0.0];
         Self {
             a: [m.normal_scale, m.tiling[0], m.tiling[1], m.intensity],
-            b: [m.index, m.rotation, m.albedo, 1.0],
+            b: [m.index, m.rotation, m.albedo, f32::from(u8::from(has_detail))],
             c: [m.roughness[0], m.roughness[1], m.vertex_mask, m.vertex_contrast],
             d: [m.color[0], m.color[1], m.color[2], m.bumpiness],
             levels: [m.levels[0], m.levels[1], m.levels[2], 0],
@@ -150,6 +168,7 @@ impl DetailU {
             // The game's exponent: 20 at sharpness 0.2 and below, 1 at 0.77.
             j: m.layers.as_ref().map_or([1.; 4], |l| l.sharpness.map(|s| 20. - 19. * ((s - 0.2) * 1.7544).clamp(0., 1.))),
             k: [f32::from(u8::from(m.layers.is_some())), 0., 0., 0.],
+            emissive: m.emissive.as_ref().map_or([0.; 4], |e| [e.color[0], e.color[1], e.color[2], e.strength]),
         }
     }
 }
@@ -197,6 +216,8 @@ pub enum WorldSurface {
     Overlay,
     GroundDecal,
     Translucent,
+    /// Translucent glass/lenses in standalone Model Preview (Standard-Z `LessEqual`).
+    ModelTranslucent,
     Coverage,
 }
 
@@ -433,10 +454,12 @@ pub struct View {
     pub taa: bool,
     /// Temporal frame counter incremented by interactive viewers for jitter progression.
     pub taa_frame: u32,
-    /// Up to 4 active local point lights: XYZ world position, W = radius (<= 0 disables).
-    pub local_lights: [[f32; 4]; 4],
-    /// Linear RGB color in XYZ and intensity in W for each local point light.
-    pub local_light_colors: [[f32; 4]; 4],
+    /// Up to [`MAX_LOCAL_LIGHTS`] active local lights: XYZ world position, W = radius (<= 0 stops).
+    pub local_lights: [[f32; 4]; MAX_LOCAL_LIGHTS],
+    /// Linear RGB color in XYZ and intensity in W for each local light.
+    pub local_light_colors: [[f32; 4]; MAX_LOCAL_LIGHTS],
+    /// Normalized direction in XYZ and cos(outer_angle) in W (`< -1.5` = omnidirectional point light).
+    pub local_light_dirs: [[f32; 4]; MAX_LOCAL_LIGHTS],
     /// World-space eye for free flight. None uses the orbit camera.
     pub fly_eye: Option<[f32; 3]>,
     /// Vertical field of view in radians; 0 is the usual 40°.
@@ -522,7 +545,87 @@ fn water_inscatter(n: vec3<f32>, v: vec3<f32>, l: vec3<f32>) -> vec3<f32> {
     return light;
 }
 
-fn water_over(color: vec3<f32>, uv: vec2<f32>, d: f32) -> vec3<f32> {
+fn water_normal(p: vec2<f32>, t: f32) -> vec3<f32> {
+    let f_lo = 1.0 - smoothstep(140.0, 900.0, t);
+    let f_mid = 1.0 - smoothstep(45.0, 260.0, t);
+    let f_hi = 1.0 - smoothstep(15.0, 95.0, t);
+    var g = vec2<f32>(0.0);
+    // Five non-collinear wave octaves break up reflections naturally without parallel striping.
+    g += vec2<f32>( 0.85,  0.52) * sin(dot(p, vec2<f32>( 0.85,  0.52)) * 0.72) * (0.022 * f_lo);
+    g += vec2<f32>(-0.48,  0.88) * sin(dot(p, vec2<f32>(-0.48,  0.88)) * 1.15) * (0.020 * f_lo);
+    g += vec2<f32>( 0.25, -0.97) * sin(dot(p, vec2<f32>( 0.25, -0.97)) * 2.10) * (0.018 * f_mid);
+    g += vec2<f32>(-0.92, -0.39) * sin(dot(p, vec2<f32>(-0.92, -0.39)) * 3.45) * (0.015 * f_mid);
+    g += vec2<f32>( 0.62, -0.78) * sin(dot(p, vec2<f32>( 0.62, -0.78)) * 5.80) * (0.012 * f_hi);
+    return normalize(vec3<f32>(g.x, g.y, 1.0));
+}
+
+fn water_ssr(surface: vec3<f32>, refl_dir: vec3<f32>, cam: vec3<f32>, level: f32, uv: vec2<f32>) -> vec4<f32> {
+    let dims = ssr_dims();
+    let fdims = vec2<f32>(dims);
+    let ign = fract(52.9829189 * fract(dot(uv * fdims, vec2<f32>(0.06711056, 0.00583715))));
+    var prev_t = 0.0;
+    var hit_t = -1.0;
+    var hit_uv = vec2<f32>(0.0);
+    // 16 exponential steps from ~0.08 m to ~440 m with 3-step binary refinement on hit.
+    for (var i = 0; i < 16; i = i + 1) {
+        let u0 = (f32(i) + 0.25 + 0.75 * ign) / 16.0;
+        let step_t = 0.08 + 440.0 * (u0 * u0 * u0);
+        let march_p = surface + refl_dir * step_t;
+        let clip = u.mvp * vec4<f32>(march_p, 1.0);
+        if (clip.w <= 1e-4) { break; }
+        let ndc = clip.xy / clip.w;
+        let suv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+        if (any(suv < vec2<f32>(0.0)) || any(suv > vec2<f32>(1.0))) { break; }
+        let spx = clamp(vec2<i32>(suv * fdims), vec2<i32>(0), dims - vec2<i32>(1));
+        let sd = ssr_depth(spx);
+        if (sd > 1e-6) {
+            let hit_w = reconstruct_world((vec2<f32>(spx) + 0.5) / fdims, sd);
+            let ray_d = length(march_p - cam);
+            let scene_d = length(hit_w - cam);
+            let thick = max(0.65, (step_t - prev_t) * 1.75);
+            if (ray_d >= scene_d && (ray_d - scene_d) < thick && hit_w.z >= level - 0.15) {
+                var lo = prev_t;
+                var hi = step_t;
+                hit_t = step_t;
+                hit_uv = suv;
+                for (var b = 0; b < 3; b = b + 1) {
+                    let mid = 0.5 * (lo + hi);
+                    let mp = surface + refl_dir * mid;
+                    let mc = u.mvp * vec4<f32>(mp, 1.0);
+                    if (mc.w <= 1e-4) { break; }
+                    let mndc = mc.xy / mc.w;
+                    let muv = vec2<f32>(mndc.x * 0.5 + 0.5, 0.5 - mndc.y * 0.5);
+                    if (any(muv < vec2<f32>(0.0)) || any(muv > vec2<f32>(1.0))) { break; }
+                    let mpx = clamp(vec2<i32>(muv * fdims), vec2<i32>(0), dims - vec2<i32>(1));
+                    let md = ssr_depth(mpx);
+                    if (md > 1e-6) {
+                        let mw = reconstruct_world((vec2<f32>(mpx) + 0.5) / fdims, md);
+                        if (length(mp - cam) >= length(mw - cam) && mw.z >= level - 0.15) {
+                            hi = mid;
+                            hit_t = mid;
+                            hit_uv = muv;
+                        } else {
+                            lo = mid;
+                        }
+                    } else {
+                        lo = mid;
+                    }
+                }
+                break;
+            }
+        }
+        prev_t = step_t;
+    }
+    if (hit_t < 0.0) { return vec4<f32>(0.0); }
+    let edge = smoothstep(0.0, 0.07, hit_uv.x) * smoothstep(1.0, 0.93, hit_uv.x)
+        * smoothstep(0.0, 0.10, hit_uv.y) * smoothstep(1.0, 0.90, hit_uv.y);
+    let dist_fade = 1.0 - smoothstep(300.0, 440.0, hit_t);
+    let raw = ssr_color(hit_uv);
+    let safe = select(vec3<f32>(0.0), raw, all(raw >= vec3<f32>(0.0)) && all(raw < vec3<f32>(65504.0)));
+    return vec4<f32>(safe, edge * dist_fade);
+}
+
+fn water_over(color: vec3<f32>, uv: vec2<f32>, d: f32, do_ssr: bool) -> vec3<f32> {
     let cam = u.camera_position.xyz;
     let level = u.env_params.y;
     if (u.env_params.z < 0.5 || u.eye.w <= 0.5 || cam.z <= level) { return color; }
@@ -535,10 +638,7 @@ fn water_over(color: vec3<f32>, uv: vec2<f32>, d: f32) -> vec3<f32> {
     let surface = cam + ray * t;
     let p = surface.xy;
     let v = -ray;
-    let fade = 1.0 - smoothstep(140.0, 950.0, t);
-    let wx = (cos(p.x * 0.21 + p.y * 0.08) * 0.045 + cos(p.x * 0.53 - p.y * 0.37) * 0.025) * fade;
-    let wy = (sin(p.y * 0.19 - p.x * 0.09) * 0.045 + sin(p.y * 0.49 + p.x * 0.31) * 0.025) * fade;
-    let n = normalize(vec3<f32>(wx, wy, 1.0));
+    let n = water_normal(p, t);
     let l = normalize(u.light.xyz);
     let ndotv = max(dot(n, v), 0.001);
     let fresnel = 0.02 + 0.98 * pow(1.0 - ndotv, 5.0);
@@ -546,6 +646,14 @@ fn water_over(color: vec3<f32>, uv: vec2<f32>, d: f32) -> vec3<f32> {
     // Shores, buildings and boats hide part of the sky the water would mirror;
     // the timecycle's water_reflection_color_mult is 0.5.
     let sky_refl = mix(u.fog_color.rgb * 0.85, u.sky_zenith.rgb * 1.1, smoothstep(0.0, 0.55, max(refl.z, 0.0))) * u.water_surface.x;
+    var env_refl = sky_refl;
+    if (do_ssr && t < 380.0) {
+        let ssr_n = normalize(mix(vec3<f32>(0.0, 0.0, 1.0), n, 0.65));
+        let ssr_dir = reflect(-v, ssr_n);
+        let ssr_ray = normalize(vec3<f32>(ssr_dir.x, ssr_dir.y, max(ssr_dir.z, 0.015)));
+        let ssr = water_ssr(surface, ssr_ray, cam, level, uv);
+        env_refl = mix(sky_refl, ssr.rgb * 0.88, ssr.a);
+    }
     let spec = pow(max(dot(n, normalize(v + l)), 0.0), 180.0) * 1.35 * max(dot(n, l), 0.0);
     // As the game's water fog: extinction never below scattering, and the
     // water's colour their ratio.
@@ -563,7 +671,7 @@ fn water_over(color: vec3<f32>, uv: vec2<f32>, d: f32) -> vec3<f32> {
         opacity = clamp(opacity * u.water_surface.y + u.water_surface.z, vec3<f32>(0.0), vec3<f32>(1.0));
     }
     let below = color * (1.0 - opacity) + glow * opacity;
-    let lit = mix(below, sky_refl, fresnel) + u.sun_color.rgb * spec;
+    let lit = mix(below, env_refl, fresnel) + u.sun_color.rgb * spec;
     let far = max(u.sun_color.w, 378.0);
     let water_dist = length(p - cam.xy);
     var haze = smoothstep(240.0, far, water_dist);
@@ -590,6 +698,10 @@ pub struct Lighting {
     pub filmic: [f32; 7],
     /// How the sea's water lights up and mirrors at this hour.
     pub water: WaterLight,
+    /// Continuous cloud cover from the timecycle (`0.0` clear .. `1.0` overcast).
+    pub cloud_cover: f32,
+    /// Atmospheric height fog from the timecycle: `[density, height, falloff]`.
+    pub fog: [f32; 3],
 }
 
 /// The timecycle's water: how the light it scatters is spread and how much
@@ -629,8 +741,9 @@ impl Default for View {
             msaa: true,
             taa: false,
             taa_frame: 0,
-            local_lights: [[0.; 4]; 4],
-            local_light_colors: [[0.; 4]; 4],
+            local_lights: [[0.; 4]; MAX_LOCAL_LIGHTS],
+            local_light_colors: [[0.; 4]; MAX_LOCAL_LIGHTS],
+            local_light_dirs: [[0., 0., -1., -2.]; MAX_LOCAL_LIGHTS],
             fly_eye: None,
             fov: 0.,
             look_from: None,
@@ -674,6 +787,9 @@ pub trait SurfaceTarget: Send + 'static {
 }
 
 /// Telemetry for the latest frame rendered directly into a [`SurfaceTarget`].
+/// Maximum number of active local point/spot lights evaluated per frame.
+pub const MAX_LOCAL_LIGHTS: usize = 24;
+
 #[derive(Clone, Copy)]
 pub struct SurfaceFrameStats {
     pub model: u64,
@@ -1143,8 +1259,9 @@ struct Uniforms {
     sun_params: [f32; 4],
     /// [weather, water_level, water_enabled, unused]
     env_params: [f32; 4],
-    local_lights: [[f32; 4]; 4],
-    local_light_colors: [[f32; 4]; 4],
+    local_lights: [[f32; 4]; MAX_LOCAL_LIGHTS],
+    local_light_colors: [[f32; 4]; MAX_LOCAL_LIGHTS],
+    local_light_dirs: [[f32; 4]; MAX_LOCAL_LIGHTS],
     /// [center_tx, center_ty, tile_side, 25-bit occupancy mask] for horizon tile clipping.
     horizon_clip: [i32; 4],
     /// Mean sky radiance for timecycle lighting (`sun_params.z` < 0).
@@ -1167,6 +1284,8 @@ struct Uniforms {
     /// Lower corner of the isolated box, and 1 in W when there is one.
     isolate_min: [f32; 4],
     isolate_max: [f32; 4],
+    /// Timecycle exponential height fog: `[density, height, falloff, enabled]`.
+    fog_params: [f32; 4],
 }
 
 #[repr(C)]
@@ -1199,8 +1318,9 @@ struct U {
     sun_clip: array<mat4x4<f32>, 3>,
     sun_params: vec4<f32>,
     env_params: vec4<f32>,
-    local_lights: array<vec4<f32>, 4>,
-    local_light_colors: array<vec4<f32>, 4>,
+    local_lights: array<vec4<f32>, 24>,
+    local_light_colors: array<vec4<f32>, 24>,
+    local_light_dirs: array<vec4<f32>, 24>,
     horizon_clip: vec4<i32>,
     sky_ambient: vec4<f32>,
     water_extinction: vec4<f32>,
@@ -1212,6 +1332,7 @@ struct U {
     debug: vec4<f32>,
     isolate_min: vec4<f32>,
     isolate_max: vec4<f32>,
+    fog_params: vec4<f32>,
 };
 @group(0) @binding(0) var<uniform> u: U;
 @group(1) @binding(0) var<uniform> tint: vec4<f32>;
@@ -1249,6 +1370,7 @@ struct DetailU {
     i: vec4<f32>,
     j: vec4<f32>,
     k: vec4<f32>,
+    emissive: vec4<f32>,
 }
 @group(1) @binding(11) var detail_atlas: texture_2d_array<f32>;
 @group(1) @binding(12) var<uniform> detail: DetailU;
@@ -1487,7 +1609,7 @@ fn perturb_normal(
 fn sample_sky_env(dir: vec3<f32>, roughness: f32, skylight: vec3<f32>) -> vec3<f32> {
     let horizon = u.fog_color.rgb * 0.78;
     let zenith = u.sky_zenith.rgb * 1.05;
-    let ground = vec3<f32>(0.09, 0.10, 0.11);
+    let ground = max(hemisphere_skylight(vec3<f32>(0.0, 0.0, -1.0)), vec3<f32>(0.06, 0.07, 0.08));
     let upper = mix(horizon, zenith, smoothstep(0.0, 0.55, dir.z));
     let sharp = mix(upper, ground, smoothstep(0.05, 0.35, -dir.z));
     return mix(sharp, skylight, roughness * roughness);
@@ -1531,6 +1653,23 @@ fn distance_haze(world: vec3<f32>) -> f32 {
     let distance = length(world.xy - u.camera_position.xy);
     let weather = clamp(u.env_params.x, 0.0, 2.0);
     let far = max(u.sun_color.w, 378.0);
+    if (u.fog_params.w > 0.5 && u.fog_params.x > 0.0) {
+        // Analytical exponential height fog from the timecycle's `local_atmosphere_fog_*`.
+        let dist3 = length(world - u.camera_position.xyz);
+        let h0 = u.fog_params.y;
+        let falloff = max(u.fog_params.z, 1.0);
+        let a0 = max(u.camera_position.z - h0, 0.0) / falloff;
+        let a1 = max(world.z - h0, 0.0) / falloff;
+        let da = a1 - a0;
+        var avg_scale = exp(-0.5 * (a0 + a1));
+        if (abs(da) > 1e-3) {
+            avg_scale = (exp(-a0) - exp(-a1)) / da;
+        }
+        let tau = u.fog_params.x * avg_scale * dist3;
+        let height_fog = 1.0 - exp(-tau);
+        let far_cap = select(smoothstep(far * 0.72, far, distance) * 0.92, smoothstep(far * 0.65, far, distance), far <= 1000.0);
+        return clamp(max(height_fog, far_cap), 0.0, 0.94) * u.fog_color.w;
+    }
     var base = 0.0;
     if (far > 1000.0) {
         // Gentle exponential aerial perspective for long 10+ km horizons so 1-6 km
@@ -1634,6 +1773,11 @@ fn shaded(i: VOut, front: bool, cutout_cutoff: f32) -> vec4<f32> {
     } else if (tint.w > 0.5) {
         let t = textureSampleGrad(tex, smp, i.uv, tx, ty);
         alpha = t.a;
+        if (cutout_cutoff > 0.0 && u.eye.w > 0.5) {
+            // Preserve foliage card coverage at mid/far range against mipmap alpha erosion.
+            let cov_boost = 1.0 + smoothstep(6.0, 55.0, sqrt(cam_dist_sq)) * 0.55;
+            alpha = clamp(alpha * cov_boost, 0.0, 1.0);
+        }
         if (cutout_cutoff > 0.0 && alpha <= cutout_cutoff) {
             return vec4<f32>(0.0, 0.0, 0.0, alpha);
         }
@@ -1697,13 +1841,18 @@ fn shaded(i: VOut, front: bool, cutout_cutoff: f32) -> vec4<f32> {
     let ao = mix(0.28, 1.0, clamp(i.ao, 0.0, 1.0));
     var c: vec3<f32>;
     if (u.eye.w > 0.5) {
+        let is_foliage = cutout_cutoff > 0.0;
         let l = normalize(u.light.xyz);
         let v = normalize(select(vec3<f32>(0.0, 0.0, 1.0), to_cam, cam_dist_sq > 1e-6));
-        let ndotl = max(dot(n, l), 0.0);
+        // Soften per-card foliage normals toward the canopy/sky axis so adjacent
+        // leaves and grass blades blend into a cohesive, dense volume.
+        let shade_n = select(n, normalize(mix(n, vec3<f32>(0.0, 0.0, 1.0), 0.48)), is_foliage);
+        let ndotl_raw = max(dot(shade_n, l), 0.0);
+        let ndotl = select(ndotl_raw, clamp((dot(shade_n, l) + 0.22) / 1.22, 0.0, 1.0), is_foliage);
         let ndotv = max(dot(n, v), 0.001);
         let sun_vis = sun_visibility(i.world, face_n, i.pos.xy);
         let sun_color = u.sun_color.rgb * sun_vis;
-        let skylight = hemisphere_skylight(n);
+        let skylight = hemisphere_skylight(shade_n);
 
         let smoothness = 1.0 - roughness;
         let f0 = mix(vec3<f32>(spec_f0), base_color, metalness);
@@ -1712,44 +1861,98 @@ fn shaded(i: VOut, front: bool, cutout_cutoff: f32) -> vec4<f32> {
         let kd = (1.0 - f_env * ibl_weight) * (1.0 - metalness);
 
         let diffuse_direct = kd * base_color * ndotl * sun_color;
-        let spec_direct = ggx_specular(n, v, l, roughness, f0) * sun_color;
+        let spec_direct = ggx_specular(n, v, l, roughness, f0) * sun_color * select(1.0, 0.45, is_foliage);
         let ambient_diff = skylight * ao * kd * base_color;
         let refl = reflect(-v, n);
         let env_spec = sample_sky_env(refl, roughness, skylight) * f_env * ao * ibl_weight;
 
         var sss_light = vec3<f32>(0.0);
-        if (cutout_cutoff > 0.0 && sss > 0.01) {
+        if (is_foliage) {
+            let foliage_sss = max(sss, 0.24);
             let back = pow(max(dot(v, -l), 0.0), 3.0);
-            let wrap = max(dot(-n, l) * 0.5 + 0.5, 0.0);
-            sss_light = base_color * u.sun_color.rgb * (back * 0.36 + wrap * 0.10) * sss * sun_vis * ao;
+            let wrap = max(dot(-shade_n, l) * 0.5 + 0.5, 0.0);
+            let foliage_vis = mix(0.12, 1.0, sun_vis);
+            let sss_tint = base_color * vec3<f32>(1.12, 1.10, 0.68);
+            sss_light = sss_tint * u.sun_color.rgb * (back * 0.36 + wrap * 0.12) * foliage_sss * foliage_vis * ao;
         }
-        var local_diffuse = vec3<f32>(0.0);
-        for (var li = 0; li < 4; li = li + 1) {
+        var local_light = vec3<f32>(0.0);
+        for (var li = 0; li < 24; li = li + 1) {
             let lp = u.local_lights[li];
-            if (lp.w > 0.0) {
-                let to_light = lp.xyz - i.world;
-                let d2 = dot(to_light, to_light);
-                let r2 = lp.w * lp.w;
-                if (d2 < r2 && d2 > 1e-5) {
-                    let d = sqrt(d2);
-                    let att = pow(1.0 - d / lp.w, 2.0);
-                    let l_dir = to_light / d;
-                    let l_ndotl = max(dot(n, l_dir), 0.0);
+            if (lp.w <= 0.0) {
+                break;
+            }
+            let to_light = lp.xyz - i.world;
+            let d2 = dot(to_light, to_light);
+            let r2 = lp.w * lp.w;
+            if (d2 < r2 && d2 > 1e-5) {
+                let d = sqrt(d2);
+                let norm_d = d / lp.w;
+                let window = pow(max(1.0 - norm_d * norm_d, 0.0), 2.0);
+                let att = window / (1.0 + 0.35 * d2);
+                let l_dir = to_light / d;
+                let ld = u.local_light_dirs[li];
+                var spot = 1.0;
+                if (ld.w > -1.5) {
+                    let cos_theta = dot(-l_dir, ld.xyz);
+                    let cos_inner = mix(ld.w, 1.0, 0.35);
+                    spot = smoothstep(ld.w, cos_inner, cos_theta);
+                }
+                if (spot > 1e-4) {
+                    let l_ndotl = max(dot(shade_n, l_dir), 0.0);
                     let lc = u.local_light_colors[li];
-                    local_diffuse += kd * base_color * l_ndotl * lc.rgb * (lc.w * att);
+                    let radiance = lc.rgb * (lc.w * att * spot);
+                    let l_diff = kd * base_color * l_ndotl;
+                    let l_spec = ggx_specular(n, v, l_dir, roughness, f0) * select(1.0, 0.35, is_foliage);
+                    local_light += (l_diff + l_spec) * radiance;
                 }
             }
         }
-        c = ambient_diff + env_spec + diffuse_direct + spec_direct + sss_light + local_diffuse;
+        c = ambient_diff + env_spec + diffuse_direct + spec_direct + sss_light + local_light;
     } else {
-        let key = max(dot(n, u.light.xyz), 0.0);
-        let fill = max(dot(n, u.eye.xyz), 0.0);
-        let hemi = mix(vec3<f32>(0.10, 0.09, 0.08), vec3<f32>(0.20, 0.22, 0.26), n.z * 0.5 + 0.5);
-        c = base_color * (hemi * ao + key * 0.75 + fill * 0.25);
+        // Studio PBR lighting for Model Preview (key + fill + studio IBL + automotive clearcoat).
+        let to_cam = u.camera_position.xyz - i.world;
+        let v = normalize(select(vec3<f32>(0.0, 0.0, 1.0), to_cam, dot(to_cam, to_cam) > 1e-6));
+        let l_key = normalize(u.light.xyz);
+        let l_fill = normalize(u.eye.xyz);
+        let ndotv = max(dot(n, v), 0.001);
+        let f0 = mix(vec3<f32>(spec_f0), base_color, metalness);
+        let kd = (vec3<f32>(1.0) - f0) * (1.0 - metalness);
+        let key_ndotl = max(dot(n, l_key), 0.0);
+        let fill_ndotl = max(dot(n, l_fill), 0.0);
+        let hemi = mix(vec3<f32>(0.11, 0.11, 0.12), vec3<f32>(0.32, 0.34, 0.38), n.z * 0.5 + 0.5);
+        let refl = reflect(-v, n);
+        let studio_up = smoothstep(-0.15, 0.85, refl.z);
+        let studio_band = exp(-abs(refl.z - 0.18) * 6.0) * 0.55;
+        let studio_env = mix(
+            mix(vec3<f32>(0.08, 0.08, 0.09), vec3<f32>(0.42, 0.44, 0.48), studio_up) + vec3<f32>(studio_band),
+            hemi,
+            roughness * roughness,
+        );
+        let fresnel_env = f0 + (max(vec3<f32>(1.0 - roughness), f0) - f0) * pow(1.0 - ndotv, 5.0);
+        let diff = kd * base_color * (hemi * ao + key_ndotl * vec3<f32>(1.05, 1.02, 0.98) + fill_ndotl * vec3<f32>(0.36, 0.40, 0.46));
+        let spec_key = ggx_specular(n, v, l_key, roughness, f0) * vec3<f32>(1.45, 1.40, 1.32);
+        let spec_fill = ggx_specular(n, v, l_fill, max(roughness, 0.22), f0) * vec3<f32>(0.45, 0.50, 0.58);
+        var env_spec = studio_env * fresnel_env * ao;
+        // Clearcoat sheen on smooth/glossy surfaces (car paint, lacquered trim).
+        let coat_w = smoothstep(0.38, 0.10, roughness) * 0.65;
+        if (coat_w > 0.01) {
+            let coat_f = 0.04 + 0.96 * pow(1.0 - ndotv, 5.0);
+            let coat_spec = ggx_specular(n, v, l_key, 0.08, vec3<f32>(0.04)) * 1.4;
+            let coat_env = (mix(vec3<f32>(0.06), vec3<f32>(0.55, 0.58, 0.64), studio_up) + vec3<f32>(studio_band * 1.3)) * coat_f;
+            env_spec += (coat_spec + coat_env) * coat_w * ao;
+        }
+        c = diff + spec_key + spec_fill + env_spec;
+    }
+    if (detail.emissive.w > 0.0 && tint.w != 2.0 && tint.w != 5.0) {
+        let em_tex = textureSampleGrad(tnorm0, smp, i.uv, tx, ty).rgb;
+        c += em_tex * detail.emissive.rgb * detail.emissive.w;
     }
 
     let haze = distance_haze(i.world);
-    return vec4<f32>(mix(c, u.fog_color.rgb, haze), alpha);
+    let view_ray = normalize(select(vec3<f32>(0.0, 0.0, 1.0), i.world - u.camera_position.xyz, cam_dist_sq > 1e-6));
+    let sun_scatter = pow(max(dot(view_ray, normalize(u.light.xyz)), 0.0), 8.0) * 0.14 * (1.0 - clamp(u.env_params.x * 0.4, 0.0, 0.8));
+    let fog_rgb = u.fog_color.rgb + u.sun_color.rgb * sun_scatter * f32(u.eye.w > 0.5);
+    return vec4<f32>(mix(c, fog_rgb, haze), alpha);
 }
 
 @fragment fn fs(i: VOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
@@ -1763,8 +1966,11 @@ fn shaded(i: VOut, front: bool, cutout_cutoff: f32) -> vec4<f32> {
     return vec4<f32>(c.rgb, smoothstep(0.025, 0.50, c.a));
 }
 @fragment fn cutout_1x(i: VOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
-    let c = shaded(i, front, 0.35);
-    if c.a < 0.35 || is_horizon_clipped(i.world) { discard; }
+    let c = shaded(i, front, 0.18);
+    if is_horizon_clipped(i.world) { discard; }
+    // Subtle IGN-dithered alpha fringe lets TAA resolve soft, thick foliage edges.
+    let ign = fract(52.9829189 * fract(dot(i.pos.xy, vec2<f32>(0.06711056, 0.00583715))));
+    if c.a < mix(0.20, 0.36, ign) { discard; }
     return vec4<f32>(c.rgb, 1.0);
 }
 // No `discard` in `solid` so DX12/Vulkan/Metal keep hardware Early-Z active for all opaque world geometry.
@@ -1830,11 +2036,13 @@ fn shaded(i: VOut, front: bool, cutout_cutoff: f32) -> vec4<f32> {
     let ndotv = max(dot(n, v), 0.001);
     let fresnel = 0.06 + 0.94 * pow(1.0 - ndotv, 5.0);
     let ao = mix(0.35, 1.0, clamp(i.ao, 0.0, 1.0));
-    let skylight = hemisphere_skylight(n);
+    let skylight = select(vec3<f32>(0.24, 0.26, 0.30), hemisphere_skylight(n), u.eye.w > 0.5);
     let refl = reflect(-v, n);
-    let env_sky = sample_sky_env(refl, roughness, skylight);
+    let studio_refl = mix(vec3<f32>(0.08, 0.09, 0.10), vec3<f32>(0.55, 0.58, 0.64), smoothstep(-0.1, 0.8, refl.z));
+    let env_sky = select(studio_refl, sample_sky_env(refl, roughness, skylight), u.eye.w > 0.5);
     let sun_vis = select(1.0, sun_visibility(i.world, normalize(i.n), i.pos.xy), u.eye.w > 0.5);
-    let sun_spec = ggx_specular(n, v, l, roughness, vec3<f32>(0.08)) * u.sun_color.rgb * sun_vis;
+    let light_rgb = select(vec3<f32>(1.15, 1.12, 1.08), u.sun_color.rgb, u.eye.w > 0.5);
+    let sun_spec = ggx_specular(n, v, l, roughness, vec3<f32>(0.08)) * light_rgb * sun_vis;
     let glass_tint = albedo * i.tint * (skylight * ao + max(dot(n, l), 0.0) * 0.5 * u.sun_color.rgb * sun_vis);
     let rgb = mix(glass_tint, env_sky * 1.15, clamp(fresnel * 1.15, 0.10, 0.88)) + sun_spec;
     let alpha = clamp(max(tex_alpha, fresnel * 0.80), 0.14, 0.94);
@@ -1855,8 +2063,9 @@ struct U {
     sun_clip: array<mat4x4<f32>, 3>,
     sun_params: vec4<f32>,
     env_params: vec4<f32>,
-    local_lights: array<vec4<f32>, 4>,
-    local_light_colors: array<vec4<f32>, 4>,
+    local_lights: array<vec4<f32>, 24>,
+    local_light_colors: array<vec4<f32>, 24>,
+    local_light_dirs: array<vec4<f32>, 24>,
     horizon_clip: vec4<i32>,
     sky_ambient: vec4<f32>,
     water_extinction: vec4<f32>,
@@ -1915,37 +2124,37 @@ fn cloud_fbm3(p_in: vec3<f32>, octaves: i32) -> f32 {
     }
     return acc / max(norm, 1e-4);
 }
-fn cloud_density(world_p: vec3<f32>, h_frac: f32, weather: f32, detail_aa: f32) -> f32 {
-    // Classic cumulus vertical profile: soft flat base, rounded dome top.
-    let height_profile = smoothstep(0.0, 0.24, h_frac) * smoothstep(1.0, 0.26, h_frac);
+fn cloud_ign(p: vec2<f32>) -> f32 {
+    return fract(52.9829189 * fract(dot(p, vec2<f32>(0.06711056, 0.00583715))));
+}
+fn cloud_density(world_p: vec3<f32>, h_frac: f32, cover: f32, detail_aa: f32) -> f32 {
+    // Cumulus vertical profile: flat-ish base, rounded dome top.
+    let height_profile = smoothstep(0.0, 0.20, h_frac) * smoothstep(1.0, 0.22, h_frac);
     if (height_profile <= 0.001) { return 0.0; }
-    let base_p = vec3<f32>(world_p.x * 0.00044, world_p.y * 0.00044, world_p.z * 0.00050);
-    let n0 = cloud_noise3(base_p + vec3<f32>(3.1, -1.7, 0.4));
-    let n1 = cloud_noise3(base_p * 2.08 + vec3<f32>(19.7, -13.1, 7.3));
-    let raw = n0 * 0.68 + n1 * 0.32;
-    let shape = raw * raw * (3.0 - 2.0 * raw);
-    // Clear sky = open blue sky with distinct fair-weather cumulus (~25%),
-    // Cloudy = broken cumulus deck (~55%), Overcast = dense blanket (~85%).
-    let w01 = clamp(weather * 0.5, 0.0, 1.0);
-    let coverage = mix(0.60, 0.32, w01);
-    let softness = mix(0.20, 0.24, w01);
+    let base_p = vec3<f32>(world_p.x * 0.00038, world_p.y * 0.00038, world_p.z * 0.00055);
+    let shape = cloud_fbm3(base_p + vec3<f32>(3.1, -1.7, 0.4), 3);
+    // Respect continuous cloud_cover: clear (0.0) stays cloudless, sunny (~0.2)
+    // shows sparse high fair-weather cumulus, overcast (0.7+) forms a dense deck.
+    let coverage = mix(0.78, 0.30, pow(cover, 0.75));
+    let softness = mix(0.14, 0.24, cover);
     var d = smoothstep(coverage, coverage + softness, shape) * height_profile;
-    if (detail_aa > 0.01 && d > 0.005) {
-        let e1 = cloud_noise3(base_p * 3.2 + vec3<f32>(11.3, 5.9, -4.1));
-        let erode_strength = mix(0.16, 0.22, w01) * detail_aa;
-        let edge_factor = clamp(1.0 - d * 0.72, 0.24, 1.0);
-        d = clamp((d - (1.0 - e1) * erode_strength * edge_factor) * (1.0 + 0.20 * detail_aa), 0.0, 1.0);
+    if (detail_aa > 0.01 && d > 0.004) {
+        let e1 = cloud_noise3(base_p * 3.8 + vec3<f32>(11.3, 5.9, -4.1));
+        let e2 = cloud_noise3(base_p * 7.6 + vec3<f32>(-6.7, 14.2, 3.3));
+        let erode = e1 * 0.65 + e2 * 0.35;
+        let erode_strength = mix(0.24, 0.30, cover) * detail_aa;
+        let edge_factor = clamp(1.0 - d * 0.65, 0.22, 1.0);
+        d = clamp((d - (1.0 - erode) * erode_strength * edge_factor) * (1.0 + 0.28 * detail_aa), 0.0, 1.0);
     }
     return d;
 }
-fn cloud_shadow_sample(world_p: vec3<f32>, h_frac: f32, weather: f32) -> f32 {
-    let height_profile = smoothstep(0.0, 0.24, h_frac) * smoothstep(1.0, 0.26, h_frac);
+fn cloud_shadow_sample(world_p: vec3<f32>, h_frac: f32, cover: f32) -> f32 {
+    let height_profile = smoothstep(0.0, 0.20, h_frac) * smoothstep(1.0, 0.22, h_frac);
     if (height_profile <= 0.001) { return 0.0; }
-    let base_p = vec3<f32>(world_p.x * 0.00044, world_p.y * 0.00044, world_p.z * 0.00050);
-    let raw = cloud_noise3(base_p + vec3<f32>(3.1, -1.7, 0.4));
-    let w01 = clamp(weather * 0.5, 0.0, 1.0);
-    let coverage = mix(0.56, 0.30, w01);
-    return smoothstep(coverage, coverage + 0.24, raw) * height_profile;
+    let base_p = vec3<f32>(world_p.x * 0.00038, world_p.y * 0.00038, world_p.z * 0.00055);
+    let raw = cloud_fbm3(base_p + vec3<f32>(3.1, -1.7, 0.4), 2);
+    let coverage = mix(0.74, 0.28, pow(cover, 0.75));
+    return smoothstep(coverage, coverage + 0.20, raw) * height_profile;
 }
 fn hg_phase(cos_theta: f32, g: f32) -> f32 {
     let g2 = g * g;
@@ -1965,57 +2174,74 @@ fn hg_phase(cos_theta: f32, g: f32) -> f32 {
     let mie = pow(sun_cos, 14.0) * 0.18 + pow(sun_cos, 96.0) * 0.45;
     let disc = smoothstep(0.9994, 0.9998, sun_cos) * 3.5 * (1.0 - smoothstep(1.0, 2.0, weather));
     sky += u.sun_color.rgb * (mie * sun_att + disc) * smoothstep(-0.08, 0.12, ray.z);
-    if (u.sun_params.x > 0.5 && ray.z > 0.025) {
-        // Raymarch a curved 3D volumetric cumulus slab (1.2 km .. 2.7 km altitude).
-        let planet_r = 95000.0;
-        let cloud_lo = 1200.0;
-        let cloud_hi = 2700.0;
-        let cam_alt = max(u.camera_position.z, 0.0);
-        let r0 = planet_r + cam_alt;
-        let b = r0 * ray.z;
-        let r_lo = planet_r + cloud_lo;
-        let r_hi = planet_r + cloud_hi;
-        let t_enter = max(0.0, -b + sqrt(max(b * b + (r_lo * r_lo - r0 * r0), 0.0)));
-        let t_exit_raw = -b + sqrt(max(b * b + (r_hi * r_hi - r0 * r0), 0.0));
-        // Lightweight 20-step deterministic midpoint march with Nyquist detail attenuation:
-        // zero dithering, zero slicing bands, and ~10x fewer noise evaluations per pixel.
-        let t_exit = min(t_exit_raw, min(t_enter + 4400.0, 22000.0));
-        if (t_exit > t_enter + 20.0) {
-            let steps = 20;
-            let dt = (t_exit - t_enter) / f32(steps);
-            let detail_aa = 1.0 - smoothstep(95.0, 210.0, dt);
-            let phase = mix(hg_phase(dot(ray, sun_dir), 0.65), hg_phase(dot(ray, sun_dir), -0.22), 0.30);
-            let phase_boost = 0.75 + clamp(phase * 3.4, 0.0, 2.6);
-            let sigma = mix(0.0052, 0.0066, weather * 0.5);
-            let amb_bot = zenith * 0.25 + horizon * 0.30;
-            let amb_top = zenith * 0.90 + horizon * 0.52;
-            var trans = 1.0;
-            var light_acc = vec3<f32>(0.0);
-            for (var s = 0; s < 20; s = s + 1) {
-                if (trans < 0.02) { break; }
-                let t = t_enter + (f32(s) + 0.5) * dt;
-                let wp = u.camera_position.xyz + ray * t;
-                let alt = length(vec3<f32>(wp.x - u.camera_position.x, wp.y - u.camera_position.y, r0 + ray.z * t)) - planet_r;
-                let h_frac = clamp((alt - cloud_lo) / (cloud_hi - cloud_lo), 0.0, 1.0);
-                let d = cloud_density(wp, h_frac, weather, detail_aa);
-                if (d > 0.003) {
-                    // Single-tap directional sun self-shadowing + vertical height shading.
-                    let sp = wp + sun_dir * 340.0;
-                    let hs = clamp(h_frac + sun_dir.z * (340.0 / (cloud_hi - cloud_lo)), 0.0, 1.0);
-                    let sun_od = (cloud_shadow_sample(sp, hs, weather) * 520.0 + d * 180.0 * (1.0 - h_frac)) * sigma * 1.4;
-                    let direct_att = max(exp(-sun_od * 1.35), exp(-sun_od * 0.25) * 0.34);
-                    let powder = mix(0.66, 1.0, 1.0 - exp(-d * dt * sigma * 3.4));
-                    let sun_lit = u.sun_color.rgb * direct_att * powder * phase_boost * (0.95 - weather * 0.14);
-                    let ambient = mix(amb_bot, amb_top, smoothstep(0.05, 0.85, h_frac));
-                    let step_trans = exp(-d * dt * sigma);
-                    light_acc += trans * (sun_lit + ambient) * (1.0 - step_trans);
-                    trans *= step_trans;
+    if (u.sun_params.x > 0.5 && ray.z > 0.015) {
+        let cover = clamp(weather * 0.5, 0.0, 1.0);
+        // Subtle high-altitude cirrus wisps (~8 km) via single-plane projection.
+        if (cover > 0.04 && cover < 0.90) {
+            let t_cirrus = 8000.0 / max(ray.z, 0.08);
+            let cp = (u.camera_position.xy + ray.xy * t_cirrus) * vec2<f32>(0.000032, 0.000052);
+            let c0 = cloud_noise3(vec3<f32>(cp, 1.7));
+            let c1 = cloud_noise3(vec3<f32>(cp * 1.9 + vec2<f32>(5.3, -3.1), 4.2));
+            let hi_fade = smoothstep(0.20, 0.45, ray.z);
+            let wisp = smoothstep(0.60, 0.88, c0 * (1.0 - 0.25 * hi_fade) + c1 * (0.25 * hi_fade));
+            let cirrus_alpha = wisp * 0.14 * smoothstep(0.08, 0.28, ray.z) * exp(-t_cirrus * 0.000025) * (1.0 - smoothstep(0.55, 0.90, cover));
+            let cirrus_col = u.sun_color.rgb * 0.30 + zenith * 0.55 + horizon * 0.35;
+            sky = mix(sky, cirrus_col, cirrus_alpha);
+        }
+        if (cover > 0.24) {
+            // Remap cumulus coverage smoothly above fair-weather sunny (0.20) so
+            // sunny skies stay crisp with cirrus wisps instead of grazing dithered slices.
+            let c_cover = clamp((cover - 0.24) / 0.76, 0.0, 1.0);
+            // Raymarch a curved 3D volumetric cumulus slab (1.6 km .. 3.2 km altitude)
+            // with per-pixel IGN jitter to eliminate slicing bands.
+            let planet_r = 95000.0;
+            let cloud_lo = 1600.0;
+            let cloud_hi = 3200.0;
+            let cam_alt = max(u.camera_position.z, 0.0);
+            let r0 = planet_r + cam_alt;
+            let b = r0 * ray.z;
+            let r_lo = planet_r + cloud_lo;
+            let r_hi = planet_r + cloud_hi;
+            let t_enter = max(0.0, -b + sqrt(max(b * b + (r_lo * r_lo - r0 * r0), 0.0)));
+            let t_exit_raw = -b + sqrt(max(b * b + (r_hi * r_hi - r0 * r0), 0.0));
+            let t_exit = min(t_exit_raw, min(t_enter + 7500.0, 32000.0));
+            if (t_exit > t_enter + 20.0) {
+                let steps = 32;
+                let dt = (t_exit - t_enter) / f32(steps);
+                let jitter = cloud_ign(v.pos.xy);
+                let detail_aa = 1.0 - smoothstep(180.0, 650.0, dt);
+                let phase = mix(hg_phase(dot(ray, sun_dir), 0.65), hg_phase(dot(ray, sun_dir), -0.22), 0.30);
+                let phase_boost = 0.75 + clamp(phase * 3.4, 0.0, 2.6);
+                let sigma = mix(0.0042, 0.0062, c_cover);
+                let amb_bot = zenith * 0.25 + horizon * 0.32;
+                let amb_top = zenith * 0.88 + horizon * 0.52;
+                var trans = 1.0;
+                var light_acc = vec3<f32>(0.0);
+                for (var s = 0; s < 32; s = s + 1) {
+                    if (trans < 0.02) { break; }
+                    let t = t_enter + (f32(s) + jitter) * dt;
+                    let wp = u.camera_position.xyz + ray * t;
+                    let alt = length(vec3<f32>(wp.x - u.camera_position.x, wp.y - u.camera_position.y, r0 + ray.z * t)) - planet_r;
+                    let h_frac = clamp((alt - cloud_lo) / (cloud_hi - cloud_lo), 0.0, 1.0);
+                    let d = cloud_density(wp, h_frac, c_cover, detail_aa);
+                    if (d > 0.003) {
+                        let sp = wp + sun_dir * 340.0;
+                        let hs = clamp(h_frac + sun_dir.z * (340.0 / (cloud_hi - cloud_lo)), 0.0, 1.0);
+                        let sun_od = (cloud_shadow_sample(sp, hs, c_cover) * 520.0 + d * 180.0 * (1.0 - h_frac)) * sigma * 1.4;
+                        let direct_att = max(exp(-sun_od * 1.35), exp(-sun_od * 0.25) * 0.34);
+                        let powder = mix(0.68, 1.0, 1.0 - exp(-d * dt * sigma * 3.2));
+                        let sun_lit = u.sun_color.rgb * direct_att * powder * phase_boost * (0.95 - weather * 0.14);
+                        let ambient = mix(amb_bot, amb_top, smoothstep(0.05, 0.85, h_frac));
+                        let step_trans = exp(-d * dt * sigma);
+                        light_acc += trans * (sun_lit + ambient) * (1.0 - step_trans);
+                        trans *= step_trans;
+                    }
                 }
+                let cloud_alpha = (1.0 - trans) * smoothstep(0.015, 0.14, ray.z);
+                let aerial = exp(-t_enter * 0.000045);
+                let cloud_rgb = mix(horizon * cloud_alpha, light_acc, aerial);
+                sky = sky * (1.0 - cloud_alpha) + cloud_rgb;
             }
-            let cloud_alpha = (1.0 - trans) * smoothstep(0.025, 0.18, ray.z);
-            let aerial = exp(-t_enter * 0.000058);
-            let cloud_rgb = mix(horizon * cloud_alpha, light_acc, aerial);
-            sky = sky * (1.0 - cloud_alpha) + cloud_rgb;
         }
     }
     let ground = vec3<f32>(0.10, 0.12, 0.13);
@@ -2037,8 +2263,9 @@ struct U {
     sun_clip: array<mat4x4<f32>, 3>,
     sun_params: vec4<f32>,
     env_params: vec4<f32>,
-    local_lights: array<vec4<f32>, 4>,
-    local_light_colors: array<vec4<f32>, 4>,
+    local_lights: array<vec4<f32>, 24>,
+    local_light_colors: array<vec4<f32>, 24>,
+    local_light_dirs: array<vec4<f32>, 24>,
     horizon_clip: vec4<i32>,
     sky_ambient: vec4<f32>,
     water_extinction: vec4<f32>,
@@ -2100,6 +2327,10 @@ fn load_world(px: vec2<i32>, dims: vec2<i32>, fallback: vec3<f32>) -> vec3<f32> 
     let uv = (vec2<f32>(cpx) + 0.5) / vec2<f32>(dims);
     return reconstruct_world(uv, d);
 }
+
+fn ssr_dims() -> vec2<i32> { return vec2<i32>(textureDimensions(depth_msaa)); }
+fn ssr_depth(px: vec2<i32>) -> f32 { return textureLoad(depth_msaa, px, 0); }
+fn ssr_color(uv: vec2<f32>) -> vec3<f32> { return textureSampleLevel(hdr_tex, post_smp, uv, 0.0).rgb; }
 
 fn aces_filmic(x: vec3<f32>) -> vec3<f32> {
     if (u.filmic_b.w > 0.5) { return game_filmic(x); }
@@ -2199,7 +2430,7 @@ fn encode_output(c: vec3<f32>) -> vec4<f32> {
             }
         }
     }
-    color = water_over(color, (vec2<f32>(px) + 0.5) / vec2<f32>(dims), d);
+    color = water_over(color, (vec2<f32>(px) + 0.5) / vec2<f32>(dims), d, true);
     let bloom = textureSample(bloom_tex, post_smp, v.uv).rgb;
     color += bloom * 0.15;
     color *= u.sky_zenith.w;
@@ -2220,8 +2451,9 @@ struct U {
     sun_clip: array<mat4x4<f32>, 3>,
     sun_params: vec4<f32>,
     env_params: vec4<f32>,
-    local_lights: array<vec4<f32>, 4>,
-    local_light_colors: array<vec4<f32>, 4>,
+    local_lights: array<vec4<f32>, 24>,
+    local_light_colors: array<vec4<f32>, 24>,
+    local_light_dirs: array<vec4<f32>, 24>,
     horizon_clip: vec4<i32>,
     sky_ambient: vec4<f32>,
     water_extinction: vec4<f32>,
@@ -2263,6 +2495,10 @@ fn load_world(px: vec2<i32>, dims: vec2<i32>, fallback: vec3<f32>) -> vec3<f32> 
     let uv = (vec2<f32>(cpx) + 0.5) / vec2<f32>(dims);
     return reconstruct_world(uv, d);
 }
+
+fn ssr_dims() -> vec2<i32> { return vec2<i32>(textureDimensions(depth_tex)); }
+fn ssr_depth(px: vec2<i32>) -> f32 { return textureLoad(depth_tex, px, 0); }
+fn ssr_color(uv: vec2<f32>) -> vec3<f32> { return textureSampleLevel(hdr_tex, taa_smp, uv, 0.0).rgb; }
 
 fn luma(c: vec3<f32>) -> f32 {
     return dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
@@ -2409,7 +2645,7 @@ fn encode_output(c: vec3<f32>) -> vec4<f32> {
             }
         }
     }
-    let curr_color = max(water_over(hdr * gtao_mul, (vec2<f32>(px) + 0.5) / vec2<f32>(dims), d), vec3<f32>(0.0));
+    let curr_color = max(water_over(hdr * gtao_mul, (vec2<f32>(px) + 0.5) / vec2<f32>(dims), d, true), vec3<f32>(0.0));
     if (taa.params.y < 0.5) {
         return vec4<f32>(curr_color, 1.0);
     }
@@ -2454,7 +2690,7 @@ fn encode_output(c: vec3<f32>) -> vec4<f32> {
             let safe_s = select(vec3<f32>(0.0), raw_s, all(raw_s >= vec3<f32>(0.0)) && all(raw_s < vec3<f32>(65504.0)));
             // The neighbourhood the history is clamped to sees the water too,
             // or it would pull the history back to the sea floor.
-            let wet = water_over(safe_s * gtao_mul, (vec2<f32>(npx) + 0.5) / vec2<f32>(dims), textureLoad(depth_tex, npx, 0));
+            let wet = water_over(safe_s * gtao_mul, (vec2<f32>(npx) + 0.5) / vec2<f32>(dims), textureLoad(depth_tex, npx, 0), false);
             let sy = rgb_to_ycocg(tonemap_karis(max(wet, vec3<f32>(0.0))));
             m1 += sy;
             m2 += sy * sy;
@@ -2462,12 +2698,15 @@ fn encode_output(c: vec3<f32>) -> vec4<f32> {
     }
     m1 /= 9.0;
     let sigma = sqrt(max(m2 / 9.0 - m1 * m1, vec3<f32>(0.0)));
-    let bmin = m1 - 1.25 * sigma;
-    let bmax = m1 + 1.25 * sigma;
+    let curr_tm = tonemap_karis(curr_color);
+    let curr_ycocg = rgb_to_ycocg(curr_tm);
+    // Keep the clamp box wide enough to contain the center SSR reflection so
+    // TAA preserves reflected buildings/trees without pulling them back to sky.
+    let bmin = min(m1 - 1.25 * sigma, curr_ycocg - vec3<f32>(0.015));
+    let bmax = max(m1 + 1.25 * sigma, curr_ycocg + vec3<f32>(0.015));
 
     let hist_ycocg = rgb_to_ycocg(tonemap_karis(hist));
     let clamped_hist_tm = ycocg_to_rgb(clamp(hist_ycocg, bmin, bmax));
-    let curr_tm = tonemap_karis(curr_color);
     let blended_tm = mix(clamped_hist_tm, curr_tm, taa.params.x);
     let result = untonemap_karis(blended_tm);
     let valid_res = all(result >= vec3<f32>(0.0)) && all(result < vec3<f32>(65504.0));
@@ -2574,7 +2813,7 @@ struct Mesh {
     world_textures: std::collections::HashMap<u16, (wgpu::BindGroup, Arc<wgpu::TextureView>)>,
     part_normals: std::collections::HashMap<u16, Arc<wgpu::TextureView>>,
     part_pbrs: std::collections::HashMap<u16, Arc<wgpu::TextureView>>,
-    part_details: std::collections::HashMap<u16, (DetailU, Option<Arc<wgpu::TextureView>>, Option<Arc<wgpu::TextureView>>)>,
+    part_details: std::collections::HashMap<u16, (DetailU, Option<Arc<wgpu::TextureView>>, Option<Arc<wgpu::TextureView>>, Option<Arc<wgpu::TextureView>>)>,
     /// Strong references keeping globally cached TextureViews alive while this mesh is resident.
     _texture_refs: Vec<Arc<wgpu::TextureView>>,
     plain: wgpu::BindGroup,
@@ -2681,6 +2920,7 @@ struct SampledPipelines {
     overlay_pipeline: wgpu::RenderPipeline,
     ground_decal_pipeline: wgpu::RenderPipeline,
     translucent_pipeline: wgpu::RenderPipeline,
+    model_translucent_pipeline: wgpu::RenderPipeline,
     coverage_pipeline: wgpu::RenderPipeline,
     line_pipeline: wgpu::RenderPipeline,
     wire_pipeline: wgpu::RenderPipeline,
@@ -2758,6 +2998,8 @@ struct Gpu {
     globals: wgpu::BindGroup,
     horizon_uniform: wgpu::Buffer,
     horizon_globals: wgpu::BindGroup,
+    interior_uniform: wgpu::Buffer,
+    interior_globals: wgpu::BindGroup,
     uploader: MeshUploader,
     target_gen: u64,
     target: Option<Target>,
@@ -2838,18 +3080,19 @@ impl MeshUploader {
         terrain_normals: Option<&[Arc<wgpu::TextureView>; 4]>,
         normal_map: Option<&wgpu::TextureView>,
         pbr_map: Option<&wgpu::TextureView>,
-        detail: Option<(&DetailU, Option<&wgpu::TextureView>, Option<&wgpu::TextureView>)>,
+        detail: Option<(&DetailU, Option<&wgpu::TextureView>, Option<&wgpu::TextureView>, Option<&wgpu::TextureView>)>,
         layer_masks: Option<&wgpu::TextureView>,
     ) -> wgpu::BindGroup {
         use wgpu::util::DeviceExt;
         let detail_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("detail"),
-            contents: bytemuck::bytes_of(&detail.map_or(DetailU::default(), |(d, _, _)| *d)),
+            contents: bytemuck::bytes_of(&detail.map_or(DetailU::default(), |(d, _, _, _)| *d)),
             usage: wgpu::BufferUsages::UNIFORM,
         });
         let atlas = self.atlas_view();
-        let mask = detail.and_then(|(_, m, _)| m).unwrap_or(&self.neutral_mask);
-        let dirt = detail.and_then(|(_, _, d)| d).unwrap_or(&self.white);
+        let mask = detail.and_then(|(_, m, _, _)| m).unwrap_or(&self.neutral_mask);
+        let dirt = detail.and_then(|(_, _, d, _)| d).unwrap_or(&self.white);
+        let emissive = detail.and_then(|(_, _, _, e)| e);
         let mode = if layers.is_some() {
             if terrain_normals.is_some() { 5. } else { 2. }
         } else if pbr_map.is_some() {
@@ -2880,7 +3123,7 @@ impl MeshUploader {
                 wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(layers.map_or(pbr_map.unwrap_or(&self.neutral_pbr), |views| &views[1])) },
                 wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(layers.map_or(mask, |views| &views[2])) },
                 wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(layers.map_or(dirt, |views| &views[3])) },
-                wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(tn(0)) },
+                wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(layers.map_or(emissive.unwrap_or(&self.flat_normal), |_| tn(0))) },
                 wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(tn(1)) },
                 wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::TextureView(tn(2)) },
                 wgpu::BindGroupEntry { binding: 10, resource: wgpu::BindingResource::TextureView(tn(3)) },
@@ -2919,7 +3162,7 @@ impl MeshUploader {
         let mut texture_refs: Vec<Arc<wgpu::TextureView>> = Vec::new();
         let mut part_normals: std::collections::HashMap<u16, Arc<wgpu::TextureView>> = std::collections::HashMap::new();
         let mut part_pbrs: std::collections::HashMap<u16, Arc<wgpu::TextureView>> = std::collections::HashMap::new();
-        let mut part_details: std::collections::HashMap<u16, (DetailU, Option<Arc<wgpu::TextureView>>, Option<Arc<wgpu::TextureView>>)> = std::collections::HashMap::new();
+        let mut part_details: std::collections::HashMap<u16, (DetailU, Option<Arc<wgpu::TextureView>>, Option<Arc<wgpu::TextureView>>, Option<Arc<wgpu::TextureView>>)> = std::collections::HashMap::new();
         let batch_bytes = std::cell::Cell::new(0usize);
         let mut view_of_img = |img: &Arc<Image>, srgb: bool| -> Arc<wgpu::TextureView> {
             uploaded_img.entry((Arc::as_ptr(img), srgb))
@@ -3027,7 +3270,7 @@ impl MeshUploader {
                     let detail = if layers.is_some() {
                         m.details.get(mat as usize).and_then(Option::as_ref)
                             .filter(|d| d.layers.is_some())
-                            .map(|d| (DetailU::of(d), None, None))
+                            .map(|d| (DetailU::of(d), None, None, None))
                     } else {
                         m.details.get(mat as usize).and_then(Option::as_ref).map(|d| {
                             let mask = d.mask.as_ref()
@@ -3036,7 +3279,10 @@ impl MeshUploader {
                             let dirt = d.dirt.as_ref()
                                 .filter(|dirt| dirt.texture.width > 0 && dirt.texture.height > 0)
                                 .map(|dirt| view_of_world(&dirt.texture, true));
-                            (DetailU::of(d), mask, dirt)
+                            let emissive = d.emissive.as_ref()
+                                .filter(|e| e.texture.width > 0 && e.texture.height > 0)
+                                .map(|e| view_of_world(&e.texture, true));
+                            (DetailU::of(d), mask, dirt, emissive)
                         })
                     };
                     if let Some(d) = &detail && layers.is_none() {
@@ -3049,7 +3295,7 @@ impl MeshUploader {
                         terrain_normals.as_ref(),
                         normal_map.as_deref(),
                         pbr_map.as_deref(),
-                        detail.as_ref().map(|(d, m, dirt)| (d, m.as_deref(), dirt.as_deref())),
+                        detail.as_ref().map(|(d, m, dirt, em)| (d, m.as_deref(), dirt.as_deref(), em.as_deref())),
                         layer_masks.as_deref(),
                     )
                 });
@@ -3083,19 +3329,31 @@ impl MeshUploader {
                 contents: bytemuck::cast_slice(&[WorldTransform::IDENTITY]),
                 usage: wgpu::BufferUsages::VERTEX,
             });
-            let parts: Vec<DrawPart> = m.parts.iter().map(|&(start, count, mat)| {
+            let mut solid_parts = Vec::with_capacity(m.parts.len());
+            let mut trans_parts = Vec::new();
+            for &(start, count, mat) in m.parts {
                 let (tint, textured) = &appearances[&mat];
-                DrawPart {
+                let is_trans = m.details.get(mat as usize).and_then(Option::as_ref).is_some_and(|d| d.translucent);
+                let part = DrawPart {
                     start, count, material: mat, tint: tint.clone(), textured: textured.clone(),
-                    layered_terrain: false, instances: 0..1, surface: None, visibility: None,
-                    bounds: None, page: 0, baked_solid: false,
+                    layered_terrain: false, instances: 0..1,
+                    surface: is_trans.then_some(WorldSurface::ModelTranslucent),
+                    visibility: None, bounds: None, page: 0, baked_solid: false,
+                };
+                if is_trans {
+                    trans_parts.push(part);
+                } else {
+                    solid_parts.push(part);
                 }
-            }).collect();
-            let n_parts = parts.len();
+            }
+            let solid_end = solid_parts.len();
+            solid_parts.extend(trans_parts);
+            let n_parts = solid_parts.len();
+            let parts = solid_parts;
             let plain = self.tint(CLAY, None);
             return Mesh {
                 vertices: vec![(0, vbuf, None)], ibuf, instance_buffer, parts,
-                layer_ranges: [0..n_parts, n_parts..n_parts, n_parts..n_parts],
+                layer_ranges: [0..solid_end, solid_end..solid_end, solid_end..n_parts],
                 world_textures: Default::default(), part_normals, part_pbrs, part_details,
                 _texture_refs: texture_refs, plain, sphere: m.sphere,
                 visibility_bounds: None, cast_shadows: true, clip_loaded_tiles: false,
@@ -3791,12 +4049,12 @@ impl Gpu {
                 let coverage = surface == Some(WorldSurface::Coverage);
                 let cable = surface == Some(WorldSurface::Cable);
                 let overlay = matches!(surface, Some(WorldSurface::Overlay | WorldSurface::GroundDecal));
-                let translucent = surface == Some(WorldSurface::Translucent);
+                let translucent = matches!(surface, Some(WorldSurface::Translucent | WorldSurface::ModelTranslucent));
                 let blended = overlay || translucent;
                 let fragment = match surface {
                     Some(WorldSurface::Overlay) => "overlay",
                     Some(WorldSurface::GroundDecal) => "ground_decal",
-                    Some(WorldSurface::Translucent) => "translucent",
+                    Some(WorldSurface::Translucent | WorldSurface::ModelTranslucent) => "translucent",
                     Some(WorldSurface::Solid) if horizon_clip => "solid_horizon",
                     Some(WorldSurface::Solid | WorldSurface::Coverage) => "solid",
                     Some(WorldSurface::Cable) => "cable_fs",
@@ -3846,6 +4104,7 @@ impl Gpu {
                     depth_compare: Some(match surface {
                         Some(WorldSurface::Coverage) => wgpu::CompareFunction::Equal,
                         Some(WorldSurface::Overlay | WorldSurface::GroundDecal | WorldSurface::Translucent) => wgpu::CompareFunction::GreaterEqual,
+                        Some(WorldSurface::ModelTranslucent) => wgpu::CompareFunction::LessEqual,
                         Some(_) => wgpu::CompareFunction::Greater,
                         None => wgpu::CompareFunction::Less,
                     }),
@@ -3872,6 +4131,7 @@ impl Gpu {
             let overlay_pipeline = make_pipeline(Some(WorldSurface::Overlay), false, false);
             let ground_decal_pipeline = make_pipeline(Some(WorldSurface::GroundDecal), false, false);
             let translucent_pipeline = make_pipeline(Some(WorldSurface::Translucent), false, false);
+            let model_translucent_pipeline = make_pipeline(Some(WorldSurface::ModelTranslucent), false, false);
             let coverage_pipeline = make_pipeline(Some(WorldSurface::Coverage), false, false);
             let make_lines = |vertex: &str, fragment: &str| device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("lines"),
@@ -4020,7 +4280,7 @@ impl Gpu {
             let post_pipeline = make_post_pipeline("aces gtao post", "post_fs", output_format.into());
             SampledPipelines {
                 pipeline, solid_pipeline, horizon_solid_pipeline, terrain_pipeline, cutout_pipeline, cable_pipeline,
-                overlay_pipeline, ground_decal_pipeline, translucent_pipeline, coverage_pipeline,
+                overlay_pipeline, ground_decal_pipeline, translucent_pipeline, model_translucent_pipeline, coverage_pipeline,
                 line_pipeline, wire_pipeline, grid_pipeline, sky_pipeline,
                 bloom_extract_pipeline, bloom_blur_pipeline, post_pipeline, post_layout,
             }
@@ -4154,6 +4414,17 @@ impl Gpu {
             layout: &global_layout,
             entries: &[wgpu::BindGroupEntry { binding: 0, resource: horizon_uniform.as_entire_binding() }],
         });
+        let interior_uniform = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("interior uniforms"),
+            size: std::mem::size_of::<Uniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let interior_globals = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &global_layout,
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: interior_uniform.as_entire_binding() }],
+        });
         let sun_uniforms: [wgpu::Buffer; 3] = std::array::from_fn(|_| {
             device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("sun cascade uniforms"),
@@ -4205,7 +4476,7 @@ impl Gpu {
             taa_resolve_layout, taa_present_layout, taa_resolve_pipeline, taa_present_pipeline,
             sun_pipeline, sun_cutout_pipeline, sun_depth_layers, sun_map, sun_uniforms, sun_globals,
             sun_cached_clip: [None; 3], sun_cached_shadows: 2, lines: None, wire: None, floor: None,
-            uniform, globals, horizon_uniform, horizon_globals, uploader,
+            uniform, globals, horizon_uniform, horizon_globals, interior_uniform, interior_globals, uploader,
             target_gen: 0, target: None, taa: None,
             taa_prev_vp: None, taa_prev_eye: None, taa_prev_key: None,
             taa_jitter_index: 0, taa_valid_frames: 0,
@@ -4237,7 +4508,7 @@ impl Gpu {
             let (view, _) = self.uploader.upload_cached_world_texture(tex, true);
             let normal_map = mesh.part_normals.get(&material).map(|v| v.as_ref());
             let pbr_map = mesh.part_pbrs.get(&material).map(|v| v.as_ref());
-            let detail = mesh.part_details.get(&material).map(|(d, m, dirt)| (d, m.as_deref(), dirt.as_deref()));
+            let detail = mesh.part_details.get(&material).map(|(d, m, dirt, em)| (d, m.as_deref(), dirt.as_deref(), em.as_deref()));
             let bg = self.uploader.material([1., 1., 1.], Some(&view), None, None, normal_map, pbr_map, detail, None);
             mesh.world_textures.insert(material, (bg, view));
         } else {
@@ -4488,6 +4759,7 @@ impl Gpu {
                     Some(WorldSurface::Overlay) => &p.overlay_pipeline,
                     Some(WorldSurface::GroundDecal) => &p.ground_decal_pipeline,
                     Some(WorldSurface::Translucent) => &p.translucent_pipeline,
+                    Some(WorldSurface::ModelTranslucent) => &p.model_translucent_pipeline,
                     Some(WorldSurface::Coverage) => &p.coverage_pipeline,
                     _ => &p.pipeline,
                 } });
@@ -4739,9 +5011,15 @@ impl Gpu {
             sky_zenith: Vec3::from(zenith_rgb).extend(exposure).to_array(),
             sun_clip: active_sun_clip.map(|m| m.to_cols_array_2d()),
             sun_params: [f32::from(v.clouds), v.shadows as f32, if lighting.is_some() { -1. } else { v.time_of_day as f32 }, 1. / SUN_MAP_SIZE as f32],
-            env_params: [v.weather as f32, 0.0, f32::from(v.water), f32::from(v.gtao)],
+            env_params: [
+                lighting.map_or(v.weather as f32, |l| l.cloud_cover.clamp(0., 1.) * 2.),
+                0.0,
+                f32::from(v.water),
+                f32::from(v.gtao),
+            ],
             local_lights: v.local_lights,
             local_light_colors: v.local_light_colors,
+            local_light_dirs: v.local_light_dirs,
             horizon_clip: [0, 0, 128, 0],
             sky_ambient: lighting.map_or([0.; 4], |l| Vec3::from(l.ambient).extend(0.).to_array()),
             water_extinction: (Vec3::from(v.water_optics.extinction)
@@ -4761,11 +5039,20 @@ impl Gpu {
             debug: [v.shading.debug_code(), 0., 0., 0.],
             isolate_min: v.isolate.map_or([0.; 4], |(lo, _)| [lo[0], lo[1], lo[2], 1.]),
             isolate_max: v.isolate.map_or([0.; 4], |(_, hi)| [hi[0], hi[1], hi[2], 0.]),
+            fog_params: lighting.map_or([0.; 4], |l| [l.fog[0], l.fog[1], l.fog[2], 1.]),
         };
         self.queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&u));
         let mut hu = u;
         hu.horizon_clip = v.horizon_tile_mask;
         self.queue.write_buffer(&self.horizon_uniform, 0, bytemuck::bytes_of(&hu));
+        // Interior tiles sit under a roof/shell: attenuate unoccluded outdoor sky
+        // and direct sun so warm interior local lights and window bounce read cleanly.
+        let mut iu = u;
+        for ch in 0..3 {
+            iu.sky_ambient[ch] *= 0.42;
+            iu.sun_color[ch] *= 0.35;
+        }
+        self.queue.write_buffer(&self.interior_uniform, 0, bytemuck::bytes_of(&iu));
         let encode_start = std::time::Instant::now();
         let mut stats = FrameProfileStats::default();
         // Reject tiles outside the view or entirely behind the distance fog, then sort
@@ -4779,14 +5066,14 @@ impl Gpu {
                 id & INTERIOR_SCENE_BIT != 0 && v.hidden_scenes & HIDE_INTERIORS != 0
             }
         };
-        let mut visible: Vec<_> = self.tiles.iter().filter(|(id, _)| !hidden(**id)).map(|(_, mesh)| mesh).filter(|mesh| {
+        let mut visible: Vec<_> = self.tiles.iter().filter(|(id, _)| !hidden(**id)).map(|(id, mesh)| (*id & INTERIOR_SCENE_BIT != 0, mesh)).filter(|(_, mesh)| {
             let Some((lo, hi)) = mesh.visibility_bounds else { return true };
             if camera_xy.distance_squared(camera_xy.clamp(lo.truncate(), hi.truncate())) > tile_cull * tile_cull {
                 return false;
             }
             box_in_frustum(&planes, lo, hi)
         }).collect();
-        visible.sort_unstable_by(|a, b| {
+        visible.sort_unstable_by(|(_, a), (_, b)| {
             a.clip_loaded_tiles.cmp(&b.clip_loaded_tiles).then_with(|| {
                 let dist = |m: &Mesh| {
                     if let Some((lo, hi)) = m.visibility_bounds {
@@ -4838,16 +5125,19 @@ impl Gpu {
             pass.set_pipeline(&p.pipeline);
             pass.set_bind_group(0, &self.globals, &[]);
             pass.set_bind_group(2, &self.sun_map, &[]);
-            let mut using_horizon_globals = false;
+            // 0 = outdoor globals, 1 = horizon globals, 2 = interior globals.
+            let mut active_globals: u8 = 0;
             for layer in 0..=2 {
-                for mesh in main.into_iter().chain(visible.iter().copied()) {
-                    if mesh.clip_loaded_tiles != using_horizon_globals {
-                        using_horizon_globals = mesh.clip_loaded_tiles;
-                        pass.set_bind_group(
-                            0,
-                            if using_horizon_globals { &self.horizon_globals } else { &self.globals },
-                            &[],
-                        );
+                for (is_interior, mesh) in main.into_iter().map(|m| (false, m)).chain(visible.iter().copied()) {
+                    let want_globals: u8 = if mesh.clip_loaded_tiles { 1 } else if is_interior { 2 } else { 0 };
+                    if want_globals != active_globals {
+                        active_globals = want_globals;
+                        let bg = match active_globals {
+                            1 => &self.horizon_globals,
+                            2 => &self.interior_globals,
+                            _ => &self.globals,
+                        };
+                        pass.set_bind_group(0, bg, &[]);
                     }
                     self.draw_mesh(&mut pass, p, mesh, &v, layer, &planes, &mut stats);
                 }
@@ -4857,12 +5147,12 @@ impl Gpu {
                     pass.set_pipeline(&p.sky_pipeline);
                     pass.set_bind_group(0, &self.globals, &[]);
                     pass.draw(0..3, 0..1);
-                    using_horizon_globals = false;
+                    active_globals = 0;
                     pass.set_pipeline(&p.pipeline);
                     pass.set_bind_group(2, &self.sun_map, &[]);
                 }
             }
-            if using_horizon_globals {
+            if active_globals != 0 {
                 pass.set_bind_group(0, &self.globals, &[]);
             }
             if let Some((points, n)) = self.wire.as_ref().filter(|_| v.shading == Shading::Wireframe) {
@@ -4943,7 +5233,7 @@ impl Gpu {
                 params: [
                     blend_alpha,
                     if history_valid { 1.0 } else { 0.0 },
-                    0.65,
+                    if w < out_w { 0.55 } else { 0.28 },
                     if v.fly_eye.is_some() { 1.0 } else { 0.0 },
                 ],
             };
@@ -5758,9 +6048,15 @@ mod tests {
             ..Default::default()
         };
         let unlit = capture(&mut viewer, wall_view).unwrap();
+        let mut local_lights = [[0.; 4]; MAX_LOCAL_LIGHTS];
+        let mut local_light_colors = [[0.; 4]; MAX_LOCAL_LIGHTS];
+        let local_light_dirs = [[0., 0., -1., -2.]; MAX_LOCAL_LIGHTS];
+        local_lights[0] = [0., -2., 0., 12.];
+        local_light_colors[0] = [1.0, 0.85, 0.65, 3.5];
         let lit = capture(&mut viewer, View {
-            local_lights: [[0., -2., 0., 12.], [0.; 4], [0.; 4], [0.; 4]],
-            local_light_colors: [[1.0, 0.85, 0.65, 3.5], [0.; 4], [0.; 4], [0.; 4]],
+            local_lights,
+            local_light_colors,
+            local_light_dirs,
             ..wall_view
         }).unwrap();
         let center = (24 * 64 + 32) * 4;
