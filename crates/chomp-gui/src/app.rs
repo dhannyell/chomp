@@ -1903,23 +1903,14 @@ impl Chomp {
         let Some(c) = lib.character_of(id) else { return };
         // The character's rig is looked for when writing (see write_glb).
         let skeleton_id = self.anim_ref[0].or_else(|| crate::animation_playback::human_reference(&lib).map(|x| x.0));
-        // Each part's finest drawable is picked when writing (using the active outfit variation when selected).
-        let selected_outfit = self
+        // Each part's finest drawable is picked when writing (using the active outfit & hair variation when selected).
+        let (selected_outfit, selected_hair) = self
             .model
             .as_ref()
             .filter(|m| m.id == id)
             .and_then(|m| m.character_variants.as_ref())
-            .and_then(|cv| cv.selected_outfit());
-        let parts = if let Some((comp, outfit)) = selected_outfit {
-            lib.assets
-                .get(comp as usize)
-                .and_then(|a| decoded_resource(&lib, a).ok())
-                .map(|data| worn_parts(&lib, chomp_vfs::characters::outfit_with_decorations(&data, Some(outfit))))
-                .filter(|p| !p.is_empty())
-                .unwrap_or_else(|| character_parts(&lib, c))
-        } else {
-            character_parts(&lib, c)
-        };
+            .map_or((None, HairOverride::Default), |cv| (cv.selected_outfit(), cv.selected_hair()));
+        let parts = character_parts_for_selection(&lib, c, selected_outfit, &selected_hair);
         let pieces: Vec<Asset> = parts.iter().flat_map(|p| p.0.iter().filter_map(|&l| lib.assets.get(l as usize).cloned())).collect();
         let groups: Vec<usize> = parts.iter().map(|p| p.0.iter().filter(|&&l| (l as usize) < lib.assets.len()).count()).collect();
         let looks: Vec<Look> = parts.iter().map(|p| p.1.clone()).collect();
@@ -4226,15 +4217,37 @@ pub(super) struct CharacterOutfitOption {
     pub outfit: Option<(u32, u32)>,
 }
 
+#[derive(Clone)]
+pub(super) enum HairOverride {
+    /// Keep whatever hair the active outfit wears.
+    Default,
+    /// Replace the composition's `CATEGORY_HAIR` slot with this part.
+    Use(chomp_vfs::characters::Worn),
+    /// Remove the `CATEGORY_HAIR` slot (bald / scalp view).
+    None,
+}
+
+#[derive(Clone)]
+pub(super) struct CharacterHairOption {
+    pub label: String,
+    pub choice: HairOverride,
+}
+
 pub(super) struct CharacterVariants {
     pub options: Vec<CharacterOutfitOption>,
     pub idx: usize,
+    pub hair_options: Vec<CharacterHairOption>,
+    pub hair_idx: usize,
     pub busy: bool,
 }
 
 impl CharacterVariants {
     pub fn selected_outfit(&self) -> Option<(u32, u32)> {
         self.options.get(self.idx).and_then(|o| o.outfit)
+    }
+
+    pub fn selected_hair(&self) -> HairOverride {
+        self.hair_options.get(self.hair_idx).map_or(HairOverride::Default, |h| h.choice.clone())
     }
 }
 
@@ -4383,8 +4396,46 @@ fn shown_mesh(data: &[u8], size: usize, drawable: usize, look: &Look, among_othe
             m.decoration_atlases.clone_from(&look.decorations);
         }
     }
+    // The decoration atlases lay the body out on the second UV set; the bake
+    // needs each triangle on both sets to carry them onto the colour texture.
+    for p in &mesh.parts {
+        let Some(m) = mesh.materials.get_mut(p.shader as usize) else { continue };
+        if m.decoration_atlases.is_empty() {
+            continue;
+        }
+        let [base, decor] = [&mesh.uv_sets[0], &mesh.uv_sets[1]];
+        let corners = &mesh.indices[p.start as usize..(p.start + p.count) as usize];
+        m.decoration_uvs.extend(corners.chunks_exact(3).filter_map(|t| {
+            let uv = |set: &Vec<[f32; 2]>, k: usize| set.get(t[k] as usize).copied();
+            Some([uv(base, 0)?, uv(base, 1)?, uv(base, 2)?, uv(decor, 0)?, uv(decor, 1)?, uv(decor, 2)?])
+        }));
+    }
     mesh.repair_normals();
     Ok((!(among_others && mesh.indices.len() <= 3)).then_some(mesh))
+}
+
+/// Formats a ped hair drawable name (e.g. `player_story000_00_hairponytail_fr1_000_wavy_l08_non_sb_n_full`)
+/// into a compact, readable UI label (e.g. `Ponytail 000 · wavy`).
+fn format_hair_label(drawable_name: &str) -> String {
+    let lower = drawable_name.to_ascii_lowercase();
+    let tokens: Vec<&str> = lower.split('_').collect();
+    let Some(hi) = tokens.iter().position(|t| t.starts_with("hair") && t.len() > 4) else {
+        return drawable_name.to_string();
+    };
+    let style_raw = tokens[hi].trim_start_matches("hair");
+    let mut chars = style_raw.chars();
+    let style = match chars.next() {
+        Some(first) => format!("{}{}", first.to_ascii_uppercase(), chars.as_str()),
+        None => style_raw.to_string(),
+    };
+    let num = tokens.get(hi + 2).filter(|t| t.bytes().all(|b| b.is_ascii_digit()));
+    let tex = tokens.get(hi + 3).filter(|t| matches!(**t, "straight" | "wavy" | "curly" | "braided" | "coily" | "afro"));
+    match (num, tex) {
+        (Some(n), Some(t)) => format!("{style} {n} · {t}"),
+        (Some(n), None) => format!("{style} {n}"),
+        (None, Some(t)) => format!("{style} · {t}"),
+        (None, None) => style,
+    }
 }
 
 /// An assembly put together as one model, in its parts' shared space: a
@@ -4392,8 +4443,12 @@ fn shown_mesh(data: &[u8], size: usize, drawable: usize, look: &Look, among_othe
 fn build_character_variants(lib: &Library, id: u32) -> Option<CharacterVariants> {
     let mut options = Vec::new();
     let mut seen: std::collections::HashSet<(u32, u32)> = std::collections::HashSet::new();
+    let mut comp_ids: Vec<u32> = Vec::new();
     // 1. Named profiles & outfits from poppedprofiles.
     for model in lib.population_models(id) {
+        if !comp_ids.contains(&model.composition) {
+            comp_ids.push(model.composition);
+        }
         for profile in &model.profiles {
             for &outfit in &profile.outfits {
                 if !seen.insert((model.composition, outfit)) {
@@ -4415,6 +4470,9 @@ fn build_character_variants(lib: &Library, id: u32) -> Option<CharacterVariants>
     if let Some(c) = lib.character_of(id) {
         let mut comp_outfit_num = 0usize;
         for &comp_id in &c.compositions {
+            if !comp_ids.contains(&comp_id) {
+                comp_ids.push(comp_id);
+            }
             let Some(asset) = lib.assets.get(comp_id as usize) else { continue };
             if !asset.format.starts_with("resource 0x71 ") {
                 continue;
@@ -4435,27 +4493,132 @@ fn build_character_variants(lib: &Library, id: u32) -> Option<CharacterVariants>
             }
         }
     }
-    if options.len() <= 1 {
+    // 3. Hairstyles declared as `CATEGORY_HAIR` (`0x864b_03ae`) slots in the character's composition(s).
+    let mut seen_hair_keys: std::collections::HashSet<u64> = std::collections::HashSet::new();
+    let mut hair_entries: Vec<CharacterHairOption> = Vec::new();
+    for comp_id in comp_ids {
+        let Some(asset) = lib.assets.get(comp_id as usize) else { continue };
+        if !asset.format.starts_with("resource 0x71 ") {
+            continue;
+        }
+        let Ok(data) = decoded_resource(lib, asset) else { continue };
+        for w in chomp_vfs::characters::category_options(&data, chomp_vfs::characters::CATEGORY_HAIR) {
+            if !seen_hair_keys.insert(w.key) {
+                continue;
+            }
+            let Some((_, lods)) = lib.characters.entry(w.key) else { continue };
+            let Some(dname) = lods.first().and_then(|&k| lib.assets.get(k as usize)).map(|a| a.name.as_ref()) else {
+                continue;
+            };
+            if dname.to_ascii_lowercase().contains("scextrahiddenpoly") {
+                continue;
+            }
+            hair_entries.push(CharacterHairOption {
+                label: format_hair_label(dname),
+                choice: HairOverride::Use(w),
+            });
+        }
+    }
+    hair_entries.sort_by(|a, b| a.label.cmp(&b.label));
+    // Disambiguate duplicate formatted labels (e.g. different mesh variants of the same style).
+    let mut label_counts: HashMap<String, usize> = HashMap::new();
+    for entry in &hair_entries {
+        *label_counts.entry(entry.label.clone()).or_default() += 1;
+    }
+    let mut label_seen: HashMap<String, usize> = HashMap::new();
+    for entry in &mut hair_entries {
+        if label_counts.get(&entry.label).copied().unwrap_or(0) > 1 {
+            let n = label_seen.entry(entry.label.clone()).or_default();
+            *n += 1;
+            entry.label = format!("{} ({n})", entry.label);
+        }
+    }
+    let mut hair_options = Vec::new();
+    if !hair_entries.is_empty() {
+        hair_options.push(CharacterHairOption {
+            label: tr("Default hair").to_string(),
+            choice: HairOverride::Default,
+        });
+        hair_options.extend(hair_entries);
+        hair_options.push(CharacterHairOption {
+            label: tr("No hair").to_string(),
+            choice: HairOverride::None,
+        });
+    }
+    if options.len() > 1 {
+        options.insert(
+            0,
+            CharacterOutfitOption {
+                label: tr("Default outfit").to_string(),
+                outfit: None,
+            },
+        );
+    } else {
+        options.clear();
+    }
+    if options.len() <= 1 && hair_options.len() <= 1 {
         return None;
     }
-    options.insert(
-        0,
-        CharacterOutfitOption {
-            label: tr("Default outfit").to_string(),
-            outfit: None,
-        },
-    );
-    Some(CharacterVariants { options, idx: 0, busy: false })
+    Some(CharacterVariants { options, idx: 0, hair_options, hair_idx: 0, busy: false })
+}
+
+fn apply_hair_override(worn: &mut Vec<chomp_vfs::characters::Worn>, hair: &HairOverride) {
+    match hair {
+        HairOverride::Default => {}
+        HairOverride::None => {
+            worn.retain(|w| w.category != chomp_vfs::characters::CATEGORY_HAIR);
+        }
+        HairOverride::Use(custom) => {
+            worn.retain(|w| w.category != chomp_vfs::characters::CATEGORY_HAIR);
+            worn.push(custom.clone());
+        }
+    }
+}
+
+fn character_parts_for_selection(
+    lib: &Library,
+    c: &chomp_vfs::characters::Character,
+    selected_outfit: Option<(u32, u32)>,
+    selected_hair: &HairOverride,
+) -> Vec<(Vec<u32>, Look)> {
+    use chomp_vfs::characters::outfit_with_decorations;
+    let mut raw_outfit = if let Some((comp, outfit)) = selected_outfit {
+        lib.assets
+            .get(comp as usize)
+            .and_then(|a| decoded_resource(lib, a).ok())
+            .map(|data| outfit_with_decorations(&data, Some(outfit)))
+            .filter(|o| !o.0.is_empty())
+    } else {
+        None
+    };
+    if raw_outfit.is_none() {
+        raw_outfit = c
+            .compositions
+            .iter()
+            .filter_map(|&k| lib.assets.get(k as usize))
+            .filter_map(|a| decoded_resource(lib, a).ok())
+            .map(|d| outfit_with_decorations(&d, None))
+            .find(|o| !o.0.is_empty());
+    }
+    if let Some((mut worn, presets)) = raw_outfit {
+        apply_hair_override(&mut worn, selected_hair);
+        let parts = worn_parts(lib, (worn, presets));
+        if !parts.is_empty() {
+            return parts;
+        }
+    }
+    c.parts.iter().map(|p| (p.lods.clone(), Look::default())).collect()
 }
 
 fn load_assembly(lib: &Library, asm: &chomp_vfs::assembly::Assembly) -> Result<(chomp_render::Model, Vec<ModelTex>), String> {
-    load_assembly_outfit(lib, asm, None)
+    load_assembly_outfit(lib, asm, None, &HairOverride::Default)
 }
 
 fn load_assembly_outfit(
     lib: &Library,
     asm: &chomp_vfs::assembly::Assembly,
     selected: Option<(u32, u32)>,
+    hair: &HairOverride,
 ) -> Result<(chomp_render::Model, Vec<ModelTex>), String> {
     let c = match asm.source {
         chomp_vfs::assembly::Source::Character(c) => c,
@@ -4465,14 +4628,7 @@ fn load_assembly_outfit(
         }
     };
     let c = lib.characters.list.get(c as usize).ok_or("Character not found")?;
-    let parts = if let Some((comp, outfit)) = selected {
-        let asset = lib.assets.get(comp as usize).ok_or_else(|| tr("Outfit reference unavailable").to_string())?;
-        let data = decoded_resource(lib, asset)?;
-        let worn = worn_parts(lib, chomp_vfs::characters::outfit_with_decorations(&data, Some(outfit)));
-        if worn.is_empty() { character_parts(lib, c) } else { worn }
-    } else {
-        character_parts(lib, c)
-    };
+    let parts = character_parts_for_selection(lib, c, selected, hair);
     let all: Vec<Asset> = parts.iter().flat_map(|p| p.0.iter().filter_map(|&l| lib.assets.get(l as usize).cloned())).collect();
     let groups: Vec<usize> = parts.iter().map(|p| p.0.iter().filter(|&&l| (l as usize) < lib.assets.len()).count()).collect();
     let pieces = finest(lib, &all, &groups);
@@ -6451,8 +6607,21 @@ pub(crate) fn preview_color_texture(
         let srgb = value as f32 / 255.0;
         if srgb <= 0.04045 { srgb / 12.92 } else { ((srgb + 0.055) / 1.055).powf(2.4) }
     });
+    let source = decoration_lookup(&material.decoration_uvs, width, height);
     for layer in layers {
-        for (dst, src) in color.pixels_mut().zip(resize(&layer)?.pixels()) {
+        let layer = image::RgbaImage::from_raw(layer.width, layer.height, layer.rgba.clone())?;
+        for (at, dst) in color.pixels_mut().enumerate() {
+            let src = match &source {
+                Some(source) => match source[at] {
+                    Some([u, v]) => sample_bilinear(&layer, u, v),
+                    None => continue,
+                },
+                None => sample_bilinear(
+                    &layer,
+                    (at as u32 % width) as f32 / width as f32 + 0.5 / width as f32,
+                    (at as u32 / width) as f32 / height as f32 + 0.5 / height as f32,
+                ),
+            };
             if src[3] == 0 {
                 continue;
             }
@@ -6470,6 +6639,69 @@ pub(crate) fn preview_color_texture(
         }
     }
     Some(Arc::new(chomp_render::Image { width, height, rgba: color.into_raw() }))
+}
+
+/// For each texel of a `width` x `height` colour texture, where it lies on
+/// the decoration atlases (their UV): the triangles' second-set UV at the
+/// texel, from their first-set UV around it. Texels no triangle covers take
+/// a neighbour's, a few texels out, so filtering across UV seams finds ink;
+/// the rest stay bare. `None` when no triangles are known: the atlases then
+/// share the colour texture's UV.
+fn decoration_lookup(triangles: &[[[f32; 2]; 6]], width: u32, height: u32) -> Option<Vec<Option<[f32; 2]>>> {
+    if triangles.is_empty() {
+        return None;
+    }
+    let (w, h) = (width as usize, height as usize);
+    let mut out = vec![None; w * h];
+    for t in triangles {
+        let p = [0, 1, 2].map(|k| [t[k][0] * width as f32, t[k][1] * height as f32]);
+        let area = (p[1][0] - p[0][0]) * (p[2][1] - p[0][1]) - (p[2][0] - p[0][0]) * (p[1][1] - p[0][1]);
+        if area.abs() < 1e-12 {
+            continue;
+        }
+        let lo = |c: usize| (p.iter().map(|q| q[c]).fold(f32::MAX, f32::min).floor().max(0.0)) as usize;
+        let hi = |c: usize, n: usize| (p.iter().map(|q| q[c]).fold(f32::MIN, f32::max).ceil().max(0.0) as usize).min(n);
+        for y in lo(1)..hi(1, h) {
+            for x in lo(0)..hi(0, w) {
+                let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
+                let edge = |a: [f32; 2], b: [f32; 2]| ((b[0] - a[0]) * (py - a[1]) - (px - a[0]) * (b[1] - a[1])) / area;
+                let b = [edge(p[1], p[2]), edge(p[2], p[0]), edge(p[0], p[1])];
+                if b.iter().any(|&b| b < -1e-4) {
+                    continue;
+                }
+                out[y * w + x] = Some([0, 1].map(|c| b[0] * t[3][c] + b[1] * t[4][c] + b[2] * t[5][c]));
+            }
+        }
+    }
+    for _ in 0..4 {
+        let before = out.clone();
+        for y in 0..h {
+            for x in 0..w {
+                if before[y * w + x].is_some() {
+                    continue;
+                }
+                let near = [(x.wrapping_sub(1), y), (x + 1, y), (x, y.wrapping_sub(1)), (x, y + 1)];
+                out[y * w + x] = near.iter().filter(|&&(nx, ny)| nx < w && ny < h).find_map(|&(nx, ny)| before[ny * w + nx]);
+            }
+        }
+    }
+    Some(out)
+}
+
+/// The image at UV (`u`, `v`), filtered between its four nearest texels.
+fn sample_bilinear(image: &image::RgbaImage, u: f32, v: f32) -> image::Rgba<u8> {
+    let (w, h) = image.dimensions();
+    let x = (u * w as f32 - 0.5).clamp(0.0, (w - 1) as f32);
+    let y = (v * h as f32 - 0.5).clamp(0.0, (h - 1) as f32);
+    let (x0, y0) = (x.floor() as u32, y.floor() as u32);
+    let (x1, y1) = ((x0 + 1).min(w - 1), (y0 + 1).min(h - 1));
+    let (fx, fy) = (x - x0 as f32, y - y0 as f32);
+    let [a, b, c, d] = [(x0, y0), (x1, y0), (x0, y1), (x1, y1)].map(|(x, y)| image.get_pixel(x, y).0);
+    image::Rgba(std::array::from_fn(|k| {
+        let top = a[k] as f32 + (b[k] as f32 - a[k] as f32) * fx;
+        let bottom = c[k] as f32 + (d[k] as f32 - c[k] as f32) * fx;
+        (top + (bottom - top) * fy).round() as u8
+    }))
 }
 
 fn undecorated_color_texture(

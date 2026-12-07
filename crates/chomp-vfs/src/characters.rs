@@ -463,6 +463,11 @@ const ID: u32 = 1;
 const MEMBERS: u32 = 2;
 const STATE: u32 = 3;
 
+/// Component slot category JOAAT for head hair (`joaat("hair")`).
+pub const CATEGORY_HAIR: u32 = 0x864b_03ae;
+/// Component slot category JOAAT for facial hair / beard (`joaat("beard")`).
+pub const CATEGORY_BEARD: u32 = 0x44d2_709f;
+
 /// A part an outfit wears.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Worn {
@@ -711,6 +716,142 @@ pub fn outfit_with_decorations(data: &[u8], requested: Option<u32>) -> (Vec<Worn
         }
     }
     (worn, decorations)
+}
+
+/// Lists every distinct non-first-person part of `wanted_category` (e.g.
+/// [`CATEGORY_HAIR`] or [`CATEGORY_BEARD`]) declared by any slot in a `0x71`
+/// composition, including barbershop/wardrobe slots not referenced by the
+/// default outfit.
+pub fn category_options(data: &[u8], wanted_category: u32) -> Vec<Worn> {
+    use crate::pso::{Field, Structure};
+    const DEFAULT_STATE: u32 = 0x44e2_1c90;
+    let Some(mut doc) = Document::resident(data) else { return Vec::new() };
+    let field = |name, offset, kind, aux, reference| Field { name, offset, kind, sub: 0, aux, reference };
+    doc.structures.entry(OUTFIT).or_insert(Structure { size: 0x50, fields: vec![field(ID, 0, 0x4a, 0, 0), field(crate::pso::ELEMENT, 0, 0x05, 0, MEMBER), field(MEMBERS, 0x38, 0x5c, 1, 0)] });
+    doc.structures.entry(MEMBER).or_insert(Structure { size: 8, fields: vec![field(ID, 0, 0x4a, 0, 0), field(STATE, 4, 0x4a, 0, 0)] });
+    add_implicit_outfit_layout(&mut doc);
+    let Some(root) = doc.root() else { return Vec::new() };
+    struct Slot {
+        overrides: u32,
+        records: Vec<Record>,
+        first_person: bool,
+        palette: u32,
+        category: u32,
+    }
+    fn walk<'v>(v: &'v Value, out: &mut Vec<&'v Value>) {
+        match v {
+            Value::Struct(..) => out.push(v),
+            Value::List(l) => l.iter().for_each(|x| walk(x, out)),
+            _ => {}
+        }
+        if let Value::Struct(_, fields) = v {
+            fields.iter().for_each(|(_, x)| if !matches!(x, Value::Struct(..)) { walk(x, out) });
+        }
+    }
+    let mut all = Vec::new();
+    walk(&root, &mut all);
+    let int = |v: &Value, n: u32| v.get(n).and_then(Value::int).unwrap_or(0);
+    let mut slot_order: Vec<u32> = Vec::new();
+    let mut slots: HashMap<u32, Slot> = HashMap::new();
+    for v in all {
+        if v.type_name() != Some(SLOT) {
+            continue;
+        }
+        let records = v
+            .get(RECORDS)
+            .map(Value::list)
+            .unwrap_or_default()
+            .iter()
+            .map(|r| Record {
+                state: int(r, RECORD_STATE) as u32,
+                key: r.get(USE).map_or(0, |u| int(u, KEY)),
+                textures: r.get(USE).map_or_else(Vec::new, |u| {
+                    let s = TEXTURES.map(|field| int(u, field));
+                    let count = s.iter().rposition(|&hash| hash != 0).map_or(0, |index| index + 1);
+                    s[..count].to_vec()
+                }),
+                group: int(r, GROUP) as u32,
+                hides: r
+                    .get(HIDES)
+                    .map(Value::map)
+                    .unwrap_or_default()
+                    .iter()
+                    .filter_map(|(k, bits)| match bits {
+                        Value::Bytes(b) => Some((k.int()? as u32, b.as_slice().try_into().ok()?)),
+                        _ => None,
+                    })
+                    .collect(),
+            })
+            .collect();
+        let first_person = v.get(ATTRIBUTES).map(Value::map).unwrap_or_default().iter().any(|(k, values)| {
+            k.int() == Some(u64::from(IS_FP_ASSET)) && values.list().iter().any(|x| x.int() == Some(u64::from(TRUE)))
+        });
+        let id = int(v, SLOT_ID) as u32;
+        if !slots.contains_key(&id) {
+            slot_order.push(id);
+        }
+        slots.insert(id, Slot {
+            overrides: int(v, OVERRIDES) as u32,
+            records,
+            first_person,
+            palette: int(v, PALETTE) as u32,
+            category: int(v, DECORATION_CATEGORY) as u32,
+        });
+    }
+    let mut seen_keys = HashSet::new();
+    let mut out = Vec::new();
+    for id in slot_order {
+        let mut got = Record::default();
+        let mut got_fp = false;
+        let mut palette = 0;
+        let mut category = 0;
+        let mut slot = id;
+        for _ in 0..16 {
+            let Some(entry) = slots.get(&slot) else { break };
+            got_fp |= entry.first_person;
+            if palette == 0 {
+                palette = entry.palette;
+            }
+            if category == 0 {
+                category = entry.category;
+            }
+            let rec = entry
+                .records
+                .iter()
+                .find(|r| r.state == DEFAULT_STATE && r.key != 0)
+                .or_else(|| entry.records.iter().find(|r| r.key != 0));
+            if let Some(r) = rec {
+                if got.key == 0 {
+                    got.key = r.key;
+                    got.state = r.state;
+                }
+                if got.group == 0 {
+                    got.group = r.group;
+                }
+                if got.hides.is_empty() {
+                    got.hides = r.hides.clone();
+                }
+                if got.textures.is_empty() {
+                    got.textures = r.textures.clone();
+                }
+            }
+            slot = entry.overrides;
+        }
+        if !got_fp && category == wanted_category && got.key != 0 && seen_keys.insert(got.key) {
+            out.push(Worn {
+                key: got.key,
+                slot: id,
+                state: got.state,
+                first_person: false,
+                group: got.group,
+                hides: got.hides,
+                palette,
+                category,
+                textures: got.textures,
+            });
+        }
+    }
+    out
 }
 
 /// Direct-UV colour layers from the decoration preset catalog, by preset ID.

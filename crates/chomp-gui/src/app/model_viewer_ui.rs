@@ -587,7 +587,6 @@ impl Chomp {
 
     /// Switches the active character population outfit in place, keeping the camera.
     fn set_character_outfit(&mut self, idx: usize, cx: &mut Context<Self>) {
-        let Some(lib) = self.lib.clone() else { return };
         let Some(m) = self.model.as_mut() else { return };
         let Some(cv) = m.character_variants.as_mut() else { return };
         if cv.busy || cv.options.is_empty() {
@@ -598,8 +597,32 @@ impl Chomp {
             return;
         }
         cv.idx = idx;
+        self.reload_character_variant(cx);
+    }
+
+    /// Switches the active character hairstyle in place, keeping the camera and outfit.
+    fn set_character_hair(&mut self, idx: usize, cx: &mut Context<Self>) {
+        let Some(m) = self.model.as_mut() else { return };
+        let Some(cv) = m.character_variants.as_mut() else { return };
+        if cv.busy || cv.hair_options.is_empty() {
+            return;
+        }
+        let idx = idx % cv.hair_options.len();
+        if cv.hair_idx == idx {
+            return;
+        }
+        cv.hair_idx = idx;
+        self.reload_character_variant(cx);
+    }
+
+    /// Reloads the active character with its selected outfit & hair override, keeping the camera.
+    fn reload_character_variant(&mut self, cx: &mut Context<Self>) {
+        let Some(lib) = self.lib.clone() else { return };
+        let Some(m) = self.model.as_mut() else { return };
+        let Some(cv) = m.character_variants.as_mut() else { return };
         cv.busy = true;
-        let selected = cv.selected_outfit();
+        let selected_outfit = cv.selected_outfit();
+        let selected_hair = cv.selected_hair();
         let (source, area, model_id) = (m.source, m.area.clone(), m.id);
         cx.notify();
         cx.spawn(async move |this, cx| {
@@ -607,7 +630,7 @@ impl Chomp {
                 .background_executor()
                 .spawn(async move {
                     let asm = lib.assembly(source).ok_or_else(|| "Character not found".to_string())?;
-                    load_assembly_outfit(&lib, asm, selected)
+                    load_assembly_outfit(&lib, asm, selected_outfit, &selected_hair)
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
@@ -638,18 +661,15 @@ impl Chomp {
         .detach();
     }
 
-    /// Character profile / outfit variation stepper, matching the v5 mockup.
+    /// Character profile / outfit & hair variation steppers, matching the v5 mockup.
     fn character_variant_panel(&self, t: &Theme, m: &ModelView, cx: &mut Context<Self>) -> Option<Div> {
         let cv = m.character_variants.as_ref()?;
-        let n = cv.options.len();
-        if n <= 1 {
+        let n_outfits = cv.options.len();
+        let n_hairs = cv.hair_options.len();
+        if n_outfits <= 1 && n_hairs <= 1 {
             return None;
         }
-        let idx = cv.idx;
         let busy = cv.busy;
-        let prev = (idx + n - 1) % n;
-        let next = (idx + 1) % n;
-        let cur_label = cv.options[idx].label.clone();
 
         let step_btn = |id: (&'static str, usize), arrow: &'static str, enabled: bool| {
             div()
@@ -666,81 +686,162 @@ impl Chomp {
                 .child(arrow)
         };
 
-        let row = div()
-            .h(px(32.))
-            .px(px(8.))
+        let mut summary_parts = Vec::new();
+        if n_outfits > 1 {
+            summary_parts.push(trf("{} outfits", &[&group(n_outfits)]));
+        }
+        if n_hairs > 1 {
+            // Exclude "Default hair" & "No hair" from the hairstyle count when > 2, or show total selectable options.
+            let hair_styles = n_hairs.saturating_sub(2).max(1);
+            summary_parts.push(trf("{} hairstyles", &[&group(hair_styles)]));
+        }
+        let summary = summary_parts.join(" · ");
+
+        let mut panel = div()
             .flex()
-            .items_center()
-            .gap(px(8.))
-            .rounded(px(2.))
-            .border_1()
-            .border_color(t.border)
-            .child(
-                ui::display(t, tr("Profile"), 11.)
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(t.text_muted)
-                    .w(px(64.))
-                    .flex_none(),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_ellipsis()
-                    .text_size(px(12.))
-                    .text_color(t.text)
-                    .child(cur_label),
-            )
+            .flex_col()
+            .flex_none()
+            .gap(px(6.))
             .child(
                 div()
                     .flex()
-                    .flex_none()
                     .items_center()
-                    .gap(px(2.))
+                    .justify_between()
+                    .child(ui::field_label(t, tr("Variations")))
                     .child(
-                        step_btn(("char-outfit-step", 0), "‹", !busy)
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                this.set_character_outfit(prev, cx);
-                            })),
-                    )
-                    .child(
-                        ui::mono(t, format!("{} / {}", idx + 1, n))
+                        ui::mono(t, summary)
                             .text_size(px(11.))
-                            .text_color(t.text_faint)
-                            .min_w(px(50.))
-                            .whitespace_nowrap()
-                            .text_center(),
-                    )
-                    .child(
-                        step_btn(("char-outfit-step", 1), "›", !busy)
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                this.set_character_outfit(next, cx);
-                            })),
+                            .text_color(t.text_faint),
                     ),
             );
 
-        Some(
-            div()
-                .flex()
-                .flex_col()
-                .flex_none()
-                .gap(px(6.))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(ui::field_label(t, tr("Variations")))
-                        .child(
-                            ui::mono(t, trf("{} outfits", &[&group(n)]))
-                                .text_size(px(11.))
-                                .text_color(t.text_faint),
-                        ),
-                )
-                .child(row),
-        )
+        if n_outfits > 1 {
+            let idx = cv.idx;
+            let prev = (idx + n_outfits - 1) % n_outfits;
+            let next = (idx + 1) % n_outfits;
+            let cur_label = cv.options[idx].label.clone();
+            panel = panel.child(
+                div()
+                    .h(px(32.))
+                    .px(px(8.))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .rounded(px(2.))
+                    .border_1()
+                    .border_color(t.border)
+                    .child(
+                        ui::display(t, tr("Profile"), 11.)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t.text_muted)
+                            .w(px(64.))
+                            .flex_none(),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .text_size(px(12.))
+                            .text_color(t.text)
+                            .child(cur_label),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .gap(px(2.))
+                            .child(
+                                step_btn(("char-outfit-step", 0), "‹", !busy)
+                                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                        this.set_character_outfit(prev, cx);
+                                    })),
+                            )
+                            .child(
+                                ui::mono(t, format!("{} / {}", idx + 1, n_outfits))
+                                    .text_size(px(11.))
+                                    .text_color(t.text_faint)
+                                    .min_w(px(50.))
+                                    .whitespace_nowrap()
+                                    .text_center(),
+                            )
+                            .child(
+                                step_btn(("char-outfit-step", 1), "›", !busy)
+                                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                        this.set_character_outfit(next, cx);
+                                    })),
+                            ),
+                    ),
+            );
+        }
+
+        if n_hairs > 1 {
+            let idx = cv.hair_idx;
+            let prev = (idx + n_hairs - 1) % n_hairs;
+            let next = (idx + 1) % n_hairs;
+            let cur_label = cv.hair_options[idx].label.clone();
+            panel = panel.child(
+                div()
+                    .h(px(32.))
+                    .px(px(8.))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .rounded(px(2.))
+                    .border_1()
+                    .border_color(t.border)
+                    .child(
+                        ui::display(t, tr("Hair"), 11.)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t.text_muted)
+                            .w(px(64.))
+                            .flex_none(),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .text_size(px(12.))
+                            .text_color(t.text)
+                            .child(cur_label),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .gap(px(2.))
+                            .child(
+                                step_btn(("char-hair-step", 0), "‹", !busy)
+                                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                        this.set_character_hair(prev, cx);
+                                    })),
+                            )
+                            .child(
+                                ui::mono(t, format!("{} / {}", idx + 1, n_hairs))
+                                    .text_size(px(11.))
+                                    .text_color(t.text_faint)
+                                    .min_w(px(50.))
+                                    .whitespace_nowrap()
+                                    .text_center(),
+                            )
+                            .child(
+                                step_btn(("char-hair-step", 1), "›", !busy)
+                                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                        this.set_character_hair(next, cx);
+                                    })),
+                            ),
+                    ),
+            );
+        }
+
+        Some(panel)
     }
 
     /// Saves the shown picture as a PNG, at the viewport's size.
