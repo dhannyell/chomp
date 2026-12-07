@@ -501,6 +501,7 @@ struct Record {
     group: u32,
     hides: Vec<(u32, [u8; 32])>,
     textures: Vec<u64>,
+    triggered_states: Vec<u32>,
 }
 
 /// The parts of a composition's default outfit, each once, in order.
@@ -624,6 +625,14 @@ pub fn outfit_with_decorations(data: &[u8], requested: Option<u32>) -> (Vec<Worn
                                 _ => None,
                             })
                             .collect(),
+                        triggered_states: r
+                            .get(TRIGGERED_STATES)
+                            .map(Value::list)
+                            .unwrap_or_default()
+                            .iter()
+                            .filter_map(|s| s.int().map(|v| v as u32))
+                            .filter(|&s| s != 0)
+                            .collect(),
                     })
                     .collect();
                 // The slot's attributes: name -> values.
@@ -660,22 +669,14 @@ pub fn outfit_with_decorations(data: &[u8], requested: Option<u32>) -> (Vec<Worn
     let mut decorations = Vec::new();
     let mut seen = HashSet::new();
     let mut stack: Vec<(u32, u32)> = selected.1.iter().rev().copied().collect();
-    while let Some((id, state)) = stack.pop() {
-        if !seen.insert((id, state)) {
-            continue;
-        }
-        if let Some(members) = by_id.get(&id) {
-            stack.extend(members.iter().rev().copied());
-            continue;
-        }
-        // The slot's record in that state; what it leaves out, the slot it
-        // overrides gives.
+    let resolve_state = |slot_id: u32, state: u32| -> (Record, bool, u32, u32, Option<&Vec<u32>>, Vec<u32>) {
         let mut got = Record::default();
         let mut got_fp = false;
         let mut palette = 0;
         let mut category = 0;
         let mut selected_decorations = None;
-        let mut slot = id;
+        let mut triggered = Vec::new();
+        let mut slot = slot_id;
         for _ in 0..16 {
             let Some(entry) = slots.get(&slot) else { break };
             got_fp |= entry.first_person;
@@ -701,18 +702,74 @@ pub fn outfit_with_decorations(data: &[u8], requested: Option<u32>) -> (Vec<Worn
                 if got.textures.is_empty() {
                     got.textures = r.textures.clone();
                 }
+                triggered.extend(r.triggered_states.iter().copied());
             }
             slot = entry.overrides;
         }
-        if !got_fp && let Some(presets) = selected_decorations {
-            for &preset in presets {
-                if !decorations.contains(&preset) {
-                    decorations.push(preset);
+        (got, got_fp, palette, category, selected_decorations, triggered)
+    };
+    let mut triggered_states: HashSet<u32> = HashSet::new();
+    while let Some((id, state)) = stack.pop() {
+        if !seen.insert((id, state)) {
+            continue;
+        }
+        if let Some(members) = by_id.get(&id) {
+            stack.extend(members.iter().rev().copied());
+            continue;
+        }
+        // The slot's record in that state; what it leaves out, the slot it
+        // overrides gives.
+        let (got, got_fp, palette, category, selected_decorations, triggered) = resolve_state(id, state);
+        if !got_fp {
+            triggered_states.extend(triggered);
+            if let Some(presets) = selected_decorations {
+                for &preset in presets {
+                    if !decorations.contains(&preset) {
+                        decorations.push(preset);
+                    }
                 }
             }
         }
         if got.key != 0 && !worn.iter().any(|w| w.key == got.key) {
             worn.push(Worn { key: got.key, slot: id, state, first_person: got_fp, group: got.group, hides: got.hides, palette, category, textures: got.textures });
+        }
+    }
+    // Apply clothing-triggered state transitions (`0x8369_8d93`): e.g. pants/shorts
+    // broadcast a state that switches underlying genitals & genital hair slots to
+    // their hidden placeholder record (`scextrahiddenpoly`).
+    if !triggered_states.is_empty() {
+        for w in &mut worn {
+            if w.first_person {
+                continue;
+            }
+            let mut matched_state = None;
+            let mut slot = w.slot;
+            'walk: for _ in 0..16 {
+                let Some(entry) = slots.get(&slot) else { break };
+                for r in &entry.records {
+                    if r.state != w.state && r.key != 0 && triggered_states.contains(&r.state) {
+                        matched_state = Some(r.state);
+                        break 'walk;
+                    }
+                }
+                slot = entry.overrides;
+            }
+            if let Some(new_state) = matched_state {
+                let (got, _, _, _, _, _) = resolve_state(w.slot, new_state);
+                if got.key != 0 {
+                    w.key = got.key;
+                    w.state = new_state;
+                    if got.group != 0 {
+                        w.group = got.group;
+                    }
+                    if !got.hides.is_empty() {
+                        w.hides = got.hides;
+                    }
+                    if !got.textures.is_empty() {
+                        w.textures = got.textures;
+                    }
+                }
+            }
         }
     }
     (worn, decorations)
@@ -781,6 +838,7 @@ pub fn category_options(data: &[u8], wanted_category: u32) -> Vec<Worn> {
                         _ => None,
                     })
                     .collect(),
+                triggered_states: Vec::new(),
             })
             .collect();
         let first_person = v.get(ATTRIBUTES).map(Value::map).unwrap_or_default().iter().any(|(k, values)| {
@@ -932,8 +990,10 @@ fn add_implicit_outfit_layout(doc: &mut Document<'_>) {
             field(USE, 8, 0x05, 0, DRAWABLE_USE),
             field(GROUP, 0x40, 0x4a, 0, 0),
             field(ELEMENT, 0, 0x4a, 0, 0),
+            field(TRIGGERED_STATES, 0x48, 0x5c, 3, 0),
+            field(ELEMENT, 0, 0x4a, 0, 0),
             field(ELEMENT, 0, 0x65, 256, 0),
-            field(HIDES, 0x58, 0x71, 0, 0x0004_0003),
+            field(HIDES, 0x58, 0x71, 0, 0x0006_0005),
         ]),
         (DRAWABLE_USE, 0x38, vec![
             field(KEY, 0, 0x4f, 0, 0),
@@ -965,6 +1025,7 @@ const RECORD_STATE: u32 = 0x3ead_dcd7;
 const USE: u32 = 0xe7cb_9e1b;
 const KEY: u32 = 0x41ac_f8eb;
 const GROUP: u32 = 0x1d52_bc91;
+const TRIGGERED_STATES: u32 = 0x8369_8d93;
 const HIDES: u32 = 0x35ff_19d7;
 const ATTRIBUTES: u32 = 0x12f8_5293;
 const PALETTE: u32 = 0xe13e_baf8;
