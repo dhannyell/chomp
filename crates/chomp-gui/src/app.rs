@@ -1959,7 +1959,7 @@ impl Chomp {
                 };
                 let looks = groups.map(|g| g.1).unwrap_or_default();
                 let skeleton_id = if separate { character_skeleton(&lib, &a.name, &pieces).or(skeleton_id) } else { skeleton_id };
-                let (bytes, missing) = encode_glb_with_variant(&lib, &a.name, &pieces, skeleton_id, separate, &looks, grooms.and_then(|g| hair_mesh(&lib, &g)), variant)?;
+                let (bytes, missing) = encode_glb_with_variant(&lib, &a.name, &pieces, skeleton_id, separate, &looks, grooms.and_then(|g| hair_guides(&lib, &g)), variant)?;
                 if let Some(d) = out.parent() {
                     std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
                 }
@@ -4677,17 +4677,20 @@ fn encode_glb_with_variant(lib: &Library, name: &str, pieces: &[Asset], skeleton
             owner.push(piece);
         }
     }
-    if let Some(hair) = hair {
-        meshes.push(hair);
-        mapped.push(None);
-        owner.push(usize::MAX);
-    }
     // An assembly is one mesh, without the surfaces its pieces share.
     if !separate && pieces.len() > 1 && meshes.len() > 1 {
         let all: Vec<[u16; 8]> = meshes.iter().zip(&mapped).flat_map(|(m, j)| j.clone().unwrap_or_else(|| vec![[0; 8]; m.positions.len()])).collect();
         let skinned = mapped.iter().any(Option::is_some);
         meshes = vec![chomp_vfs::gltf::assemble(std::mem::take(&mut meshes))?];
         mapped = vec![skinned.then_some(all)];
+        owner = vec![0];
+    }
+    // Hair stays an object of its own: its guides are lines, which an
+    // assembly of triangles cannot hold.
+    if let Some(hair) = hair {
+        meshes.push(hair);
+        mapped.push(None);
+        owner.push(usize::MAX);
     }
     let ttdb = lib.ttdb.unopened();
     let mut decoded = HashMap::new();
@@ -4778,7 +4781,7 @@ fn encode_glb_with_variant(lib: &Library, name: &str, pieces: &[Asset], skeleton
             })
             .collect()
     } else {
-        (0..meshes.len()).map(|i| if meshes.len() == 1 { name.to_string() } else { format!("{name}_{i}") }).collect()
+        (0..meshes.len()).map(|i| if owner.get(i) == Some(&usize::MAX) { "hair".to_string() } else if owner.iter().filter(|&&o| o != usize::MAX).count() == 1 { name.to_string() } else { format!("{name}_{i}") }).collect()
     };
     let objects: Vec<chomp_vfs::gltf::Object> = (0..meshes.len())
         .map(|i| chomp_vfs::gltf::Object { name: &names[i], mesh: &meshes[i], textures: &textures[i], joints: mapped[i].as_deref() })
@@ -5140,11 +5143,9 @@ fn skin_fallback(lib: &Library, mut parts: Vec<(Vec<u32>, Look)>) -> Vec<(Vec<u3
 /// About how many hair strands a character is drawn with, all its grooms
 /// together, how wide one is and the colour hair is given (the game's
 /// own is not known yet).
-const HAIR_STRANDS: usize = 110_000;
+const HAIR_STRANDS: usize = 300_000;
 const HAIR_WIDTH: f32 = 0.00075;
-/// Segments a strand is drawn with, at most.
-const HAIR_SEGMENTS: usize = 28;
-const HAIR_COLOUR: [u8; 3] = [0x26, 0x1b, 0x14];
+const HAIR_COLOUR: [u8; 3] = [0x33, 0x24, 0x1a];
 
 /// The strand hair (grooms) of a character's parts: for each part, that of
 /// the first of its levels of detail that has some.
@@ -5182,29 +5183,32 @@ fn character_grooms_split(lib: &Library, parts: &[(Vec<u32>, Look)]) -> (Vec<u32
     (head, body)
 }
 
-/// Grooms as one mesh: their guide strands and strands grown between them,
+/// Grooms as one mesh: the strands the game grows from their guides,
 /// as thin ribbons that face away from the middle of each groom's roots
 /// (a head's, an arm's). None when none can be read.
+#[cfg(test)]
 fn hair_mesh(lib: &Library, grooms: &[u32]) -> Option<chomp_vfs::mesh::Mesh> {
     hair_mesh_styled(lib, grooms, HAIR_STRANDS, HAIR_WIDTH, HAIR_COLOUR)
+}
+
+/// A character's grooms for export: their guide strands exactly as stored,
+/// as lines (what modding tools take as hair curves). Nothing is grown:
+/// the full hair is the game's own work at run time. None when none can be
+/// read.
+fn hair_guides(lib: &Library, grooms: &[u32]) -> Option<chomp_vfs::mesh::Mesh> {
+    let read: Vec<chomp_vfs::groom::Groom> = grooms.iter().filter_map(|&g| chomp_vfs::groom::parse(&decoded_resource(lib, lib.assets.get(g as usize)?).ok()?)).collect();
+    Some(chomp_vfs::groom::guides(&read)).filter(|m| !m.indices.is_empty())
 }
 
 fn hair_mesh_styled(lib: &Library, grooms: &[u32], budget: usize, width: f32, colour: [u8; 3]) -> Option<chomp_vfs::mesh::Mesh> {
     use chomp_vfs::groom;
     let read: Vec<groom::Groom> = grooms.iter().filter_map(|&g| groom::parse(&decoded_resource(lib, lib.assets.get(g as usize)?).ok()?)).collect();
-    // Each groom's share of the budget follows the skin it covers, so hair
-    // is as dense across grooms whose guides are spaced differently (a
-    // sideburn's next to the crown's); a groom with tightly spaced guides
-    // over little skin (a brow) still gets a few strands per guide.
-    const GUIDES_PER_CM2: f32 = 6.0;
-    let shares: Vec<f32> = read
-        .iter()
-        .map(|g| (g.root_area() * 1e4).max(g.strands.len() as f32 / GUIDES_PER_CM2))
-        .collect();
-    let total: f32 = shares.iter().sum();
-    if total <= 0.0 {
+    // As many strands as the game grows, fewer in step past the budget.
+    let expected: usize = read.iter().map(|g| g.expected()).sum();
+    if expected == 0 {
         return None;
     }
+    let scale = (budget as f32 / expected as f32).min(1.0);
     // Compute each groom's local centre from all grooms within 0.25 m of its
     // root mean (so head hair + brows + lashes + beard share the skull centre,
     // while chest/leg body-hair grooms keep their own torso/limb centre).
@@ -5237,8 +5241,7 @@ fn hair_mesh_styled(lib: &Library, grooms: &[u32], budget: usize, width: f32, co
                 }
             }
             let centre = [0, 1, 2].map(|c| 0.5 * (bmin[c] + bmax[c]));
-            let strands = (budget as f32 * shares[gi] / total) as usize;
-            groom::Grown { strands: groom::grow(g, strands, HAIR_SEGMENTS), centre, triangles: g.triangles.clone() }
+            groom::Grown { strands: groom::grow(g, scale), centre, triangles: g.triangles.clone() }
         })
         .collect();
     Some(groom::ribbons(&groups, width, colour)).filter(|m| !m.indices.is_empty())
@@ -5645,7 +5648,7 @@ fn characters_in_model_preview() {
             let all: Vec<Asset> = parts.iter().flat_map(|p| p.0.iter().map(|&l| lib.assets[l as usize].clone())).collect();
             let pieces = finest(&lib, &all, &parts.iter().map(|p| p.0.len()).collect::<Vec<_>>());
             let skeleton = character_skeleton(&lib, name, &pieces).or_else(|| crate::animation_playback::human_reference(&lib).map(|x| x.0));
-            let hair = hair_mesh(&lib, &character_grooms(&lib, &parts));
+            let hair = hair_guides(&lib, &character_grooms(&lib, &parts));
             let (glb, missing) = encode_glb(&lib, name, &pieces, skeleton, true, &parts.iter().map(|p| p.1.clone()).collect::<Vec<_>>(), hair).unwrap();
             println!("{name}: GLB {} bytes, missing {missing:?}", glb.len());
             std::fs::write(dir.join(format!("{name}.glb")), &glb).unwrap();

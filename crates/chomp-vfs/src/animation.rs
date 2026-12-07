@@ -151,6 +151,8 @@ pub mod root {
     /// A ped's mover: where it stands and which way it faces.
     pub const MOVER_TRANSLATION: u32 = 0x7e58_c0a0;
     pub const MOVER_ROTATION: u32 = 0xbd8d_191d;
+    /// The rotation peds and props alike carry.
+    pub const MOVER_FACING: u32 = 0x103c_a38a;
     /// A camera's place, rotation and vertical field of view in degrees.
     pub const CAMERA_TRANSLATION: u32 = 0x6dde_f121;
     pub const CAMERA_ROTATION: u32 = 0xd9ad_1a74;

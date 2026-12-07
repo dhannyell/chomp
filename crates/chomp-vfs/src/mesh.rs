@@ -111,6 +111,9 @@ pub struct Material {
     pub render_bucket: u8,
     /// Draw both sides of generated strand ribbons in exported models.
     pub double_sided: bool,
+    /// Its indices are line segments (two each), not triangles: a groom's
+    /// guide strands as they are stored.
+    pub lines: bool,
     pub shader_hash: u32,
     pub texture_parameters: Vec<u32>,
     pub(crate) map_palette: Vec<[u8; 4]>,
@@ -986,7 +989,7 @@ fn materials(r: &Res, at: usize) -> Vec<Material> {
                     if p[..3] == [255, 187, 255] { [255; 4] } else { [p[0], p[1], p[2], 255] }
                 }).collect())
                 .unwrap_or_default();
-            Material { textures, base_color_slots, decoration_atlases: Vec::new(), render_bucket, double_sided: false, shader_hash: r.u32(s).unwrap_or(0), texture_parameters, map_palette, tint: None, constants }
+            Material { textures, base_color_slots, decoration_atlases: Vec::new(), render_bucket, double_sided: false, lines: false, shader_hash: r.u32(s).unwrap_or(0), texture_parameters, map_palette, tint: None, constants }
         })
         .collect()
 }
@@ -1978,6 +1981,7 @@ mod tests {
         let mat = Material {
             decoration_atlases: Vec::new(),
             double_sided: false,
+            lines: false,
             textures: vec![0x1111, 0x77ef_2b3d_b816_c966],
             texture_parameters: vec![0xc8e8_c282, 0x8e0d_63ee],
             constants: vec![

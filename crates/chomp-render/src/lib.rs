@@ -1997,21 +1997,21 @@ fn shaded(i: VOut, front: bool, cutout_cutoff: f32) -> vec4<f32> {
             let b_len = length(raw_b);
             let strand_t = select(normalize(cross(n, vec3<f32>(1.0, 0.0, 0.0))), raw_b / max(b_len, 1e-6), b_len > 1e-8);
             let h_vec = normalize(v + l_key);
-            // Primary lobe (R): shifted toward root, crisp neutral-warm anisotropic highlight.
+            // Primary lobe (R): shifted toward root, crisp neutral-warm anisotropic highlight along locks.
             let t_r = normalize(strand_t - 0.08 * n);
             let tdoth_r = dot(t_r, h_vec);
             let sin_r = sqrt(max(1.0 - tdoth_r * tdoth_r, 0.0));
-            let lobe_r = pow(sin_r, 64.0) * 0.28;
+            let lobe_r = pow(sin_r, 48.0) * 0.62;
             // Secondary lobe (TRT): shifted toward tip, warm melanin-tinted sheen.
             let t_trt = normalize(strand_t + 0.14 * n);
             let tdoth_trt = dot(t_trt, h_vec);
             let sin_trt = sqrt(max(1.0 - tdoth_trt * tdoth_trt, 0.0));
-            let lobe_trt = pow(sin_trt, 18.0) * 0.55;
-            // Backlit grazing rim transmission (TT).
-            let rim_tt = pow(1.0 - ndotv, 2.8) * (0.25 + 0.75 * max(dot(n, l_key) * 0.5 + 0.5, 0.0));
-            let tip_w = mix(0.25, 1.0, clamp(i.uv.y, 0.0, 1.0));
-            let warm_tint = strand_base * 1.45 + vec3<f32>(0.055, 0.032, 0.018);
-            hair_sheen = (vec3<f32>(0.22, 0.20, 0.18) * lobe_r + warm_tint * (lobe_trt + rim_tt * 0.38)) * tip_w * ao;
+            let lobe_trt = pow(sin_trt, 14.0) * 0.88;
+            // Backlit grazing rim transmission (TT) for sunlit hair silhouette.
+            let rim_tt = pow(1.0 - ndotv, 2.4) * (0.30 + 0.70 * max(dot(n, l_key) * 0.5 + 0.5, 0.0));
+            let tip_w = mix(0.20, 1.0, clamp(i.uv.y, 0.0, 1.0));
+            let warm_tint = strand_base * 1.85 + vec3<f32>(0.075, 0.045, 0.022);
+            hair_sheen = (vec3<f32>(0.42, 0.37, 0.31) * lobe_r + warm_tint * (lobe_trt + rim_tt * 0.58)) * tip_w * ao;
         }
         var env_spec = studio_env * fresnel_env * ao * env_scale;
         // Clearcoat sheen on smooth/glossy surfaces (car paint, lacquered trim), disabled on characters.

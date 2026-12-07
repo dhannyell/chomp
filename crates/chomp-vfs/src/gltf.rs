@@ -441,7 +441,9 @@ pub fn glb_scene_with_material_maps(
                 shaders.push((part.shader, materials.len() - 1));
                 materials.len() - 1
             });
-            let _ = write!(prims, "{}{{\"attributes\":{{{attrs}}},\"indices\":{a},\"material\":{m}}}", if prims.is_empty() { "" } else { "," });
+            // Line segments (glTF mode 1) for strand guides; triangles otherwise.
+            let mode = if mesh.materials.get(part.shader as usize).is_some_and(|m| m.lines) { ",\"mode\":1" } else { "" };
+            let _ = write!(prims, "{}{{\"attributes\":{{{attrs}}},\"indices\":{a},\"material\":{m}{mode}}}", if prims.is_empty() { "" } else { "," });
         }
         let name = object.name.replace(['"', '\\'], "_");
         meshes.push(format!("{{\"name\":\"{name}\",\"primitives\":[{prims}]}}"));
