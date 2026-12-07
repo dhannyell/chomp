@@ -1903,14 +1903,16 @@ impl Chomp {
         let Some(c) = lib.character_of(id) else { return };
         // The character's rig is looked for when writing (see write_glb).
         let skeleton_id = self.anim_ref[0].or_else(|| crate::animation_playback::human_reference(&lib).map(|x| x.0));
-        // Each part's finest drawable is picked when writing (using the active outfit & hair variation when selected).
-        let (selected_outfit, selected_hair) = self
+        // Each part's finest drawable is picked when writing (using the active outfit, hair & beard variation when selected).
+        let (selected_outfit, selected_hair, selected_beard) = self
             .model
             .as_ref()
             .filter(|m| m.id == id)
             .and_then(|m| m.character_variants.as_ref())
-            .map_or((None, HairOverride::Default), |cv| (cv.selected_outfit(), cv.selected_hair()));
-        let parts = character_parts_for_selection(&lib, c, selected_outfit, &selected_hair);
+            .map_or((None, SlotOverride::Default, SlotOverride::Default), |cv| {
+                (cv.selected_outfit(), cv.selected_hair(), cv.selected_beard())
+            });
+        let parts = character_parts_for_selection(&lib, c, selected_outfit, &selected_hair, &selected_beard);
         let pieces: Vec<Asset> = parts.iter().flat_map(|p| p.0.iter().filter_map(|&l| lib.assets.get(l as usize).cloned())).collect();
         let groups: Vec<usize> = parts.iter().map(|p| p.0.iter().filter(|&&l| (l as usize) < lib.assets.len()).count()).collect();
         let looks: Vec<Look> = parts.iter().map(|p| p.1.clone()).collect();
@@ -4218,26 +4220,28 @@ pub(super) struct CharacterOutfitOption {
 }
 
 #[derive(Clone)]
-pub(super) enum HairOverride {
-    /// Keep whatever hair the active outfit wears.
+pub(super) enum SlotOverride {
+    /// Keep whatever part the active outfit wears for this category.
     Default,
-    /// Replace the composition's `CATEGORY_HAIR` slot with this part.
+    /// Replace the composition's category slot with this part.
     Use(chomp_vfs::characters::Worn),
-    /// Remove the `CATEGORY_HAIR` slot (bald / scalp view).
+    /// Remove the category slot completely (e.g. bald or clean-shaven).
     None,
 }
 
 #[derive(Clone)]
-pub(super) struct CharacterHairOption {
+pub(super) struct CharacterSlotOption {
     pub label: String,
-    pub choice: HairOverride,
+    pub choice: SlotOverride,
 }
 
 pub(super) struct CharacterVariants {
     pub options: Vec<CharacterOutfitOption>,
     pub idx: usize,
-    pub hair_options: Vec<CharacterHairOption>,
+    pub hair_options: Vec<CharacterSlotOption>,
     pub hair_idx: usize,
+    pub beard_options: Vec<CharacterSlotOption>,
+    pub beard_idx: usize,
     pub busy: bool,
 }
 
@@ -4246,8 +4250,12 @@ impl CharacterVariants {
         self.options.get(self.idx).and_then(|o| o.outfit)
     }
 
-    pub fn selected_hair(&self) -> HairOverride {
-        self.hair_options.get(self.hair_idx).map_or(HairOverride::Default, |h| h.choice.clone())
+    pub fn selected_hair(&self) -> SlotOverride {
+        self.hair_options.get(self.hair_idx).map_or(SlotOverride::Default, |h| h.choice.clone())
+    }
+
+    pub fn selected_beard(&self) -> SlotOverride {
+        self.beard_options.get(self.beard_idx).map_or(SlotOverride::Default, |b| b.choice.clone())
     }
 }
 
@@ -4414,15 +4422,15 @@ fn shown_mesh(data: &[u8], size: usize, drawable: usize, look: &Look, among_othe
     Ok((!(among_others && mesh.indices.len() <= 3)).then_some(mesh))
 }
 
-/// Formats a ped hair drawable name (e.g. `player_story000_00_hairponytail_fr1_000_wavy_l08_non_sb_n_full`)
-/// into a compact, readable UI label (e.g. `Ponytail 000 · wavy`).
-fn format_hair_label(drawable_name: &str) -> String {
+/// Formats a ped hair/beard drawable name (e.g. `player_story000_00_hairponytail_fr1_000_wavy_l08_...`
+/// or `cs_jason_beardstubble_mr1_000_straight_l04_m_full`) into a compact UI label.
+fn format_slot_label(drawable_name: &str, prefix: &str) -> String {
     let lower = drawable_name.to_ascii_lowercase();
     let tokens: Vec<&str> = lower.split('_').collect();
-    let Some(hi) = tokens.iter().position(|t| t.starts_with("hair") && t.len() > 4) else {
+    let Some(hi) = tokens.iter().position(|t| t.starts_with(prefix) && t.len() > prefix.len()) else {
         return drawable_name.to_string();
     };
-    let style_raw = tokens[hi].trim_start_matches("hair");
+    let style_raw = tokens[hi].trim_start_matches(prefix);
     let mut chars = style_raw.chars();
     let style = match chars.next() {
         Some(first) => format!("{}{}", first.to_ascii_uppercase(), chars.as_str()),
@@ -4430,12 +4438,87 @@ fn format_hair_label(drawable_name: &str) -> String {
     };
     let num = tokens.get(hi + 2).filter(|t| t.bytes().all(|b| b.is_ascii_digit()));
     let tex = tokens.get(hi + 3).filter(|t| matches!(**t, "straight" | "wavy" | "curly" | "braided" | "coily" | "afro"));
-    match (num, tex) {
-        (Some(n), Some(t)) => format!("{style} {n} · {t}"),
-        (Some(n), None) => format!("{style} {n}"),
-        (None, Some(t)) => format!("{style} · {t}"),
-        (None, None) => style,
+    let len = tokens
+        .iter()
+        .skip(hi + 2)
+        .find(|t| t.len() == 3 && t.starts_with('l') && t[1..].bytes().all(|b| b.is_ascii_digit()))
+        .map(|t| t.to_ascii_uppercase());
+    let mut out = match num {
+        Some(n) => format!("{style} {n}"),
+        None => style,
+    };
+    if prefix == "beard" {
+        if let Some(l) = len {
+            out = format!("{out} · {l}");
+        } else if let Some(t) = tex {
+            out = format!("{out} · {t}");
+        }
+    } else if let Some(t) = tex {
+        out = format!("{out} · {t}");
     }
+    out
+}
+
+fn collect_slot_options(
+    lib: &Library,
+    comp_ids: &[u32],
+    category: u32,
+    prefix: &str,
+    default_label: &str,
+    none_label: &str,
+) -> Vec<CharacterSlotOption> {
+    let mut seen_keys: std::collections::HashSet<u64> = std::collections::HashSet::new();
+    let mut entries: Vec<CharacterSlotOption> = Vec::new();
+    for &comp_id in comp_ids {
+        let Some(asset) = lib.assets.get(comp_id as usize) else { continue };
+        if !asset.format.starts_with("resource 0x71 ") {
+            continue;
+        }
+        let Ok(data) = decoded_resource(lib, asset) else { continue };
+        for w in chomp_vfs::characters::category_options(&data, category) {
+            if !seen_keys.insert(w.key) {
+                continue;
+            }
+            let Some((_, lods)) = lib.characters.entry(w.key) else { continue };
+            let Some(dname) = lods.first().and_then(|&k| lib.assets.get(k as usize)).map(|a| a.name.as_ref()) else {
+                continue;
+            };
+            if dname.to_ascii_lowercase().contains("scextrahiddenpoly") {
+                continue;
+            }
+            entries.push(CharacterSlotOption {
+                label: format_slot_label(dname, prefix),
+                choice: SlotOverride::Use(w),
+            });
+        }
+    }
+    if entries.is_empty() {
+        return Vec::new();
+    }
+    entries.sort_by(|a, b| a.label.cmp(&b.label));
+    let mut label_counts: HashMap<String, usize> = HashMap::new();
+    for entry in &entries {
+        *label_counts.entry(entry.label.clone()).or_default() += 1;
+    }
+    let mut label_seen: HashMap<String, usize> = HashMap::new();
+    for entry in &mut entries {
+        if label_counts.get(&entry.label).copied().unwrap_or(0) > 1 {
+            let n = label_seen.entry(entry.label.clone()).or_default();
+            *n += 1;
+            entry.label = format!("{} ({n})", entry.label);
+        }
+    }
+    let mut out = Vec::with_capacity(entries.len() + 2);
+    out.push(CharacterSlotOption {
+        label: default_label.to_string(),
+        choice: SlotOverride::Default,
+    });
+    out.extend(entries);
+    out.push(CharacterSlotOption {
+        label: none_label.to_string(),
+        choice: SlotOverride::None,
+    });
+    out
 }
 
 /// An assembly put together as one model, in its parts' shared space: a
@@ -4493,58 +4576,23 @@ fn build_character_variants(lib: &Library, id: u32) -> Option<CharacterVariants>
             }
         }
     }
-    // 3. Hairstyles declared as `CATEGORY_HAIR` (`0x864b_03ae`) slots in the character's composition(s).
-    let mut seen_hair_keys: std::collections::HashSet<u64> = std::collections::HashSet::new();
-    let mut hair_entries: Vec<CharacterHairOption> = Vec::new();
-    for comp_id in comp_ids {
-        let Some(asset) = lib.assets.get(comp_id as usize) else { continue };
-        if !asset.format.starts_with("resource 0x71 ") {
-            continue;
-        }
-        let Ok(data) = decoded_resource(lib, asset) else { continue };
-        for w in chomp_vfs::characters::category_options(&data, chomp_vfs::characters::CATEGORY_HAIR) {
-            if !seen_hair_keys.insert(w.key) {
-                continue;
-            }
-            let Some((_, lods)) = lib.characters.entry(w.key) else { continue };
-            let Some(dname) = lods.first().and_then(|&k| lib.assets.get(k as usize)).map(|a| a.name.as_ref()) else {
-                continue;
-            };
-            if dname.to_ascii_lowercase().contains("scextrahiddenpoly") {
-                continue;
-            }
-            hair_entries.push(CharacterHairOption {
-                label: format_hair_label(dname),
-                choice: HairOverride::Use(w),
-            });
-        }
-    }
-    hair_entries.sort_by(|a, b| a.label.cmp(&b.label));
-    // Disambiguate duplicate formatted labels (e.g. different mesh variants of the same style).
-    let mut label_counts: HashMap<String, usize> = HashMap::new();
-    for entry in &hair_entries {
-        *label_counts.entry(entry.label.clone()).or_default() += 1;
-    }
-    let mut label_seen: HashMap<String, usize> = HashMap::new();
-    for entry in &mut hair_entries {
-        if label_counts.get(&entry.label).copied().unwrap_or(0) > 1 {
-            let n = label_seen.entry(entry.label.clone()).or_default();
-            *n += 1;
-            entry.label = format!("{} ({n})", entry.label);
-        }
-    }
-    let mut hair_options = Vec::new();
-    if !hair_entries.is_empty() {
-        hair_options.push(CharacterHairOption {
-            label: tr("Default hair").to_string(),
-            choice: HairOverride::Default,
-        });
-        hair_options.extend(hair_entries);
-        hair_options.push(CharacterHairOption {
-            label: tr("No hair").to_string(),
-            choice: HairOverride::None,
-        });
-    }
+    // 3. Hairstyles (`CATEGORY_HAIR`) and beards (`CATEGORY_BEARD`) declared in the character's composition(s).
+    let hair_options = collect_slot_options(
+        lib,
+        &comp_ids,
+        chomp_vfs::characters::CATEGORY_HAIR,
+        "hair",
+        tr("Default hair"),
+        tr("No hair"),
+    );
+    let beard_options = collect_slot_options(
+        lib,
+        &comp_ids,
+        chomp_vfs::characters::CATEGORY_BEARD,
+        "beard",
+        tr("Default beard"),
+        tr("No beard"),
+    );
     if options.len() > 1 {
         options.insert(
             0,
@@ -4556,20 +4604,20 @@ fn build_character_variants(lib: &Library, id: u32) -> Option<CharacterVariants>
     } else {
         options.clear();
     }
-    if options.len() <= 1 && hair_options.len() <= 1 {
+    if options.len() <= 1 && hair_options.len() <= 1 && beard_options.len() <= 1 {
         return None;
     }
-    Some(CharacterVariants { options, idx: 0, hair_options, hair_idx: 0, busy: false })
+    Some(CharacterVariants { options, idx: 0, hair_options, hair_idx: 0, beard_options, beard_idx: 0, busy: false })
 }
 
-fn apply_hair_override(worn: &mut Vec<chomp_vfs::characters::Worn>, hair: &HairOverride) {
-    match hair {
-        HairOverride::Default => {}
-        HairOverride::None => {
-            worn.retain(|w| w.category != chomp_vfs::characters::CATEGORY_HAIR);
+fn apply_slot_override(worn: &mut Vec<chomp_vfs::characters::Worn>, category: u32, choice: &SlotOverride) {
+    match choice {
+        SlotOverride::Default => {}
+        SlotOverride::None => {
+            worn.retain(|w| w.category != category);
         }
-        HairOverride::Use(custom) => {
-            worn.retain(|w| w.category != chomp_vfs::characters::CATEGORY_HAIR);
+        SlotOverride::Use(custom) => {
+            worn.retain(|w| w.category != category);
             worn.push(custom.clone());
         }
     }
@@ -4579,7 +4627,8 @@ fn character_parts_for_selection(
     lib: &Library,
     c: &chomp_vfs::characters::Character,
     selected_outfit: Option<(u32, u32)>,
-    selected_hair: &HairOverride,
+    selected_hair: &SlotOverride,
+    selected_beard: &SlotOverride,
 ) -> Vec<(Vec<u32>, Look)> {
     use chomp_vfs::characters::outfit_with_decorations;
     let mut raw_outfit = if let Some((comp, outfit)) = selected_outfit {
@@ -4601,7 +4650,8 @@ fn character_parts_for_selection(
             .find(|o| !o.0.is_empty());
     }
     if let Some((mut worn, presets)) = raw_outfit {
-        apply_hair_override(&mut worn, selected_hair);
+        apply_slot_override(&mut worn, chomp_vfs::characters::CATEGORY_HAIR, selected_hair);
+        apply_slot_override(&mut worn, chomp_vfs::characters::CATEGORY_BEARD, selected_beard);
         let parts = worn_parts(lib, (worn, presets));
         if !parts.is_empty() {
             return parts;
@@ -4611,14 +4661,15 @@ fn character_parts_for_selection(
 }
 
 fn load_assembly(lib: &Library, asm: &chomp_vfs::assembly::Assembly) -> Result<(chomp_render::Model, Vec<ModelTex>), String> {
-    load_assembly_outfit(lib, asm, None, &HairOverride::Default)
+    load_assembly_outfit(lib, asm, None, &SlotOverride::Default, &SlotOverride::Default)
 }
 
 fn load_assembly_outfit(
     lib: &Library,
     asm: &chomp_vfs::assembly::Assembly,
     selected: Option<(u32, u32)>,
-    hair: &HairOverride,
+    hair: &SlotOverride,
+    beard: &SlotOverride,
 ) -> Result<(chomp_render::Model, Vec<ModelTex>), String> {
     let c = match asm.source {
         chomp_vfs::assembly::Source::Character(c) => c,
@@ -4628,7 +4679,7 @@ fn load_assembly_outfit(
         }
     };
     let c = lib.characters.list.get(c as usize).ok_or("Character not found")?;
-    let parts = character_parts_for_selection(lib, c, selected, hair);
+    let parts = character_parts_for_selection(lib, c, selected, hair, beard);
     let all: Vec<Asset> = parts.iter().flat_map(|p| p.0.iter().filter_map(|&l| lib.assets.get(l as usize).cloned())).collect();
     let groups: Vec<usize> = parts.iter().map(|p| p.0.iter().filter(|&&l| (l as usize) < lib.assets.len()).count()).collect();
     let pieces = finest(lib, &all, &groups);
@@ -5141,6 +5192,7 @@ struct Look {
 /// A character's parts, each as its drawables and how it looks: its
 /// default outfit when it has a composition, else every part its catalogs
 /// name.
+#[cfg(test)]
 fn character_parts(lib: &Library, c: &chomp_vfs::characters::Character) -> Vec<(Vec<u32>, Look)> {
     use chomp_vfs::characters::outfit_with_decorations;
     let worn = c.compositions.iter().filter_map(|&k| lib.assets.get(k as usize)).filter_map(|a| decoded_resource(lib, a).ok()).map(|d| outfit_with_decorations(&d, None)).find(|o| !o.0.is_empty()).unwrap_or_default();

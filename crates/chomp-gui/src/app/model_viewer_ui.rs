@@ -615,7 +615,22 @@ impl Chomp {
         self.reload_character_variant(cx);
     }
 
-    /// Reloads the active character with its selected outfit & hair override, keeping the camera.
+    /// Switches the active character beard in place, keeping the camera, outfit and hair.
+    fn set_character_beard(&mut self, idx: usize, cx: &mut Context<Self>) {
+        let Some(m) = self.model.as_mut() else { return };
+        let Some(cv) = m.character_variants.as_mut() else { return };
+        if cv.busy || cv.beard_options.is_empty() {
+            return;
+        }
+        let idx = idx % cv.beard_options.len();
+        if cv.beard_idx == idx {
+            return;
+        }
+        cv.beard_idx = idx;
+        self.reload_character_variant(cx);
+    }
+
+    /// Reloads the active character with its selected outfit, hair & beard override, keeping the camera.
     fn reload_character_variant(&mut self, cx: &mut Context<Self>) {
         let Some(lib) = self.lib.clone() else { return };
         let Some(m) = self.model.as_mut() else { return };
@@ -623,6 +638,7 @@ impl Chomp {
         cv.busy = true;
         let selected_outfit = cv.selected_outfit();
         let selected_hair = cv.selected_hair();
+        let selected_beard = cv.selected_beard();
         let (source, area, model_id) = (m.source, m.area.clone(), m.id);
         cx.notify();
         cx.spawn(async move |this, cx| {
@@ -630,7 +646,7 @@ impl Chomp {
                 .background_executor()
                 .spawn(async move {
                     let asm = lib.assembly(source).ok_or_else(|| "Character not found".to_string())?;
-                    load_assembly_outfit(&lib, asm, selected_outfit, &selected_hair)
+                    load_assembly_outfit(&lib, asm, selected_outfit, &selected_hair, &selected_beard)
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
@@ -666,7 +682,8 @@ impl Chomp {
         let cv = m.character_variants.as_ref()?;
         let n_outfits = cv.options.len();
         let n_hairs = cv.hair_options.len();
-        if n_outfits <= 1 && n_hairs <= 1 {
+        let n_beards = cv.beard_options.len();
+        if n_outfits <= 1 && n_hairs <= 1 && n_beards <= 1 {
             return None;
         }
         let busy = cv.busy;
@@ -694,6 +711,10 @@ impl Chomp {
             // Exclude "Default hair" & "No hair" from the hairstyle count when > 2, or show total selectable options.
             let hair_styles = n_hairs.saturating_sub(2).max(1);
             summary_parts.push(trf("{} hairstyles", &[&group(hair_styles)]));
+        }
+        if n_beards > 1 {
+            let beard_styles = n_beards.saturating_sub(2).max(1);
+            summary_parts.push(trf("{} beards", &[&group(beard_styles)]));
         }
         let summary = summary_parts.join(" · ");
 
@@ -835,6 +856,69 @@ impl Chomp {
                                 step_btn(("char-hair-step", 1), "›", !busy)
                                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                         this.set_character_hair(next, cx);
+                                    })),
+                            ),
+                    ),
+            );
+        }
+
+        if n_beards > 1 {
+            let idx = cv.beard_idx;
+            let prev = (idx + n_beards - 1) % n_beards;
+            let next = (idx + 1) % n_beards;
+            let cur_label = cv.beard_options[idx].label.clone();
+            panel = panel.child(
+                div()
+                    .h(px(32.))
+                    .px(px(8.))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .rounded(px(2.))
+                    .border_1()
+                    .border_color(t.border)
+                    .child(
+                        ui::display(t, tr("Beard"), 11.)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t.text_muted)
+                            .w(px(64.))
+                            .flex_none(),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .text_size(px(12.))
+                            .text_color(t.text)
+                            .child(cur_label),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .gap(px(2.))
+                            .child(
+                                step_btn(("char-beard-step", 0), "‹", !busy)
+                                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                        this.set_character_beard(prev, cx);
+                                    })),
+                            )
+                            .child(
+                                ui::mono(t, format!("{} / {}", idx + 1, n_beards))
+                                    .text_size(px(11.))
+                                    .text_color(t.text_faint)
+                                    .min_w(px(50.))
+                                    .whitespace_nowrap()
+                                    .text_center(),
+                            )
+                            .child(
+                                step_btn(("char-beard-step", 1), "›", !busy)
+                                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                        this.set_character_beard(next, cx);
                                     })),
                             ),
                     ),
