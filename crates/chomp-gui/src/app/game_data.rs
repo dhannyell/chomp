@@ -155,6 +155,9 @@ pub(super) fn material_detail(
         emissive: emissive.map(|(em, tex)| material_emissive(&em, tex)),
         translucent: false,
         layers: None,
+        subsurface: 0.0,
+        no_clearcoat: false,
+        is_hair: false,
     }
 }
 

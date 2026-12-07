@@ -22,6 +22,7 @@ pub mod ogg;
 pub mod ttdb;
 pub mod palettes;
 pub mod pamh;
+pub mod population;
 pub mod pso;
 pub mod recipe_tints;
 pub mod rbf;

@@ -33,6 +33,40 @@ pub struct Groom {
     pub strands: Vec<Strand>,
     /// Triangles of three guides, by their roots, that hair is grown in.
     pub triangles: Vec<[u16; 3]>,
+    /// Every stored point, guide after guide, `per_guide` each (tips that
+    /// repeat included): what the game blends, index by index.
+    pub rest: Vec<[f32; 3]>,
+    pub per_guide: usize,
+    /// Per root triangle (the array at +0x48): its low byte weighs how
+    /// likely a strand is to grow there.
+    pub density: Vec<u32>,
+    /// Per guide (the f16 array at +0x30): the longest a strand grown from
+    /// it may be.
+    pub lengths: Vec<f32>,
+    /// The word at +0x60: two f16, how much strand lengths vary (low) and
+    /// the shortest share of a length a strand keeps (high).
+    pub variation: u32,
+    /// The word at +0x7c, which seeds the strands' placement.
+    pub seed: u32,
+    /// The word at +0x50: flags.
+    pub flags: u32,
+    /// The byte at +0x12d of the resource: how its clumped strands gather.
+    /// 0: in clumps around points drawn in a root triangle, as many per
+    /// triangle as the density's third byte says; 1: around the guides
+    /// themselves; 2: one clump per triangle, around its middle.
+    pub kind: u8,
+    /// The word at +0x80, which seeds the clumps.
+    pub clump_seed: u32,
+    /// Two f16 each, as `variation`: how a clump's length varies (+0x64)
+    /// and a strand's within it (+0x68).
+    pub clump_variation: u32,
+    pub strand_variation: u32,
+    /// The 16 bytes at +0x90: along a clumped strand, root to tip, how far
+    /// it has come back to its clump's middle (255 all the way).
+    pub profile: [u8; 16],
+    /// Per guide (the array at +0x00): its second byte is how far from
+    /// their clump's middle strands start, in millimetres.
+    pub guide_info: Vec<u32>,
 }
 
 fn u16_at(b: &[u8], at: usize) -> Option<u16> {
@@ -73,6 +107,7 @@ pub fn parse(b: &[u8]) -> Option<Groom> {
     let at = t + u32_at(b, t + 0x44)? as usize;
     let data = b.get(at..at + guides * points * 8)?;
     let mut strands = Vec::with_capacity(guides);
+    let mut rest = Vec::with_capacity(guides * points);
     let mut length = 0.0f32;
     for s in data.chunks_exact(points * 8) {
         let mut pts: Vec<[f32; 3]> = Vec::with_capacity(points);
@@ -81,6 +116,7 @@ pub fn parse(b: &[u8]) -> Option<Groom> {
             if !v.iter().all(|x| x.is_finite() && x.abs() < 4.0) {
                 return None;
             }
+            rest.push(v);
             // Points past the tip repeat it.
             if pts.last() != Some(&v) {
                 pts.push(v);
@@ -101,8 +137,89 @@ pub fn parse(b: &[u8]) -> Option<Groom> {
         .map(|d| d.chunks_exact(6).map(|c| [0, 2, 4].map(|k| u16::from_le_bytes([c[k], c[k + 1]]))).collect())
         .unwrap_or_default();
     // Not triangles after all: none, and strands grow between neighbours.
-    let triangles = if triangles.iter().flatten().all(|&g| (g as usize) < guides) { triangles } else { Vec::new() };
-    Some(Groom { strands, triangles })
+    let triangles = if triangles.iter().flatten().all(|&g| (g as usize) < guides) {
+        triangles
+    } else {
+        Vec::new()
+    };
+    // An array at the offset in `slot`, of `n` items of `size` bytes.
+    let array = |slot: usize, n: usize, size: usize| {
+        let off = u32_at(b, t + slot).filter(|&o| o != 0 && o != u32::MAX)? as usize;
+        b.get(t + off..t + off + n * size)
+    };
+    let density = array(0x48, triangles.len(), 4)
+        .map(|d| {
+            d.chunks_exact(4)
+                .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect()
+        })
+        .unwrap_or_default();
+    let lengths = array(0x30, guides, 2)
+        .map(|d| {
+            d.chunks_exact(2)
+                .map(|c| f16(u16::from_le_bytes([c[0], c[1]])))
+                .collect()
+        })
+        .unwrap_or_default();
+    let guide_info = array(0x00, guides, 4)
+        .map(|d| {
+            d.chunks_exact(4)
+                .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut profile = [0u8; 16];
+    profile.copy_from_slice(b.get(t + 0x90..t + 0xa0)?);
+    Some(Groom {
+        strands,
+        triangles,
+        rest,
+        per_guide: points,
+        density,
+        lengths,
+        variation: u32_at(b, t + 0x60)?,
+        seed: u32_at(b, t + 0x7c)?,
+        flags: u32_at(b, t + 0x50)?,
+        kind: b.get(0x12d).copied().unwrap_or(0),
+        clump_seed: u32_at(b, t + 0x80)?,
+        clump_variation: u32_at(b, t + 0x64)?,
+        strand_variation: u32_at(b, t + 0x68)?,
+        profile,
+        guide_info,
+    })
+}
+
+impl Groom {
+    /// The strands the game grows from it at full detail: loose ones,
+    /// the density words' first bytes summed, and clumped ones, their
+    /// second bytes, or the guides' first ([`Groom::kind`] 1).
+    pub fn expected(&self) -> usize {
+        (0..2).map(|set| self.weights(set).iter().map(|&w| w as usize).sum::<usize>()).sum()
+    }
+
+    /// What set `set` (0 loose, 1 clumped) picks from and how likely each
+    /// is: per root triangle a byte of its density word, or per guide the
+    /// first byte of its word when clumped strands gather around guides.
+    fn weights(&self, set: u32) -> Vec<u32> {
+        if set == 1 && self.kind == 1 {
+            self.guide_info.iter().map(|i| i & 255).collect()
+        } else {
+            self.density.iter().map(|d| (d >> (8 * set)) & 255).collect()
+        }
+    }
+
+    /// The area its root triangles cover, in the model's units squared;
+    /// 0 without triangles.
+    pub fn root_area(&self) -> f32 {
+        self.triangles
+            .iter()
+            .filter_map(|t| {
+                let [a, b, c] = t.map(|g| self.strands.get(g as usize).and_then(|s| s.points.first().copied()));
+                let n = cross(sub(b?, a?), sub(c?, a?));
+                Some(0.5 * (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt())
+            })
+            .sum()
+    }
 }
 
 fn dist(a: [f32; 3], b: [f32; 3]) -> f32 {
@@ -164,75 +281,279 @@ pub fn links_with(ix: &Index, count: &crate::Count) -> HashMap<u32, Vec<u32>> {
     out
 }
 
-/// A small, stable pseudo-random number in [0, 1) from two integers.
-fn noise(a: u32, b: u32) -> f32 {
-    let mut x = a.wrapping_mul(0x9e37_79b9) ^ b.wrapping_mul(0x85eb_ca6b);
-    x ^= x >> 16;
-    x = x.wrapping_mul(0x7feb_352d);
-    x ^= x >> 15;
-    x = x.wrapping_mul(0x846c_a68b);
-    x ^= x >> 16;
-    (x >> 8) as f32 / (1u32 << 24) as f32
+/// The game's 24-bit linear congruential step.
+fn lcg(x: u32, add: u32) -> u32 {
+    12_616_645u32.wrapping_mul(x & 0xff_ffff).wrapping_add(add)
 }
 
-/// The full hair: about `total` strands of `segments` segments, the guides
-/// among them. Each grown strand blends three guides at random weights,
-/// point by point: those of a root triangle, as many in each as its area
-/// gives; without triangles, a guide and its two nearest.
-pub fn grow(groom: &Groom, total: usize, segments: usize) -> Vec<Strand> {
-    // No more segments than the groom's longest strand has: brows stay short.
-    let segments = segments.min(groom.strands.iter().map(|g| g.points.len().saturating_sub(1)).max().unwrap_or(0));
-    let s: Vec<Strand> = groom.strands.iter().map(|g| g.even(segments)).collect();
-    if s.len() < 3 || total <= s.len() {
-        return s;
+/// The game's permuted output of a generator state: 24 bits.
+fn rxs(s: u32) -> u32 {
+    let w = ((s >> ((s >> 28) + 4)) ^ s).wrapping_mul(277_803_737);
+    (w >> 22) ^ (w & 0xff_ffff)
+}
+
+/// The game's PCG step: the next state and its output.
+fn pcg(state: u32) -> (u32, u32) {
+    let s = 747_796_405u32.wrapping_mul(state).wrapping_add(0xac56_4b05);
+    (s, rxs(s))
+}
+
+/// 24 random bits as a number in [0, 1).
+fn unit(x: u32) -> f32 {
+    x as f32 / (1u32 << 24) as f32
+}
+
+/// The two-dimensional offsets the game's strand pass picks from (its
+/// shader's constant table), as f32 bits: pairs, a clumped strand's start
+/// around its clump's middle in units of the clump's radius.
+const DISC: [u32; 128] = [
+    0xbf1c5b29, 0x3ee5e5b0, 0xbeafcd68, 0xbf70ebe1, 0x3f65b7d0, 0xbf6c6bd9, 0xbd9410f9, 0x3ec5e56d,
+    0x3e8abd1b, 0xbe0d594f, 0x3e88cd21, 0xbf5ff3bf, 0xbf41f384, 0xbefbf5d8, 0xbf7ecbfd, 0x3dc63172,
+    0xbdf8b264, 0xbee68db9, 0xbedbc59c, 0xbcacc0be, 0xbf6f1fde, 0x3f6defe9, 0xbf7f7fff, 0xbf75f3ec,
+    0xbf0a3f25, 0xbe8c5d20, 0xbf2d7753, 0xbf5c23b8, 0x3eb37d63, 0x3e37f951, 0xbf3c2b73, 0x3e499956,
+    0xbf28d34a, 0x3f3b176a, 0x3f007af2, 0xbf419b91, 0xbbc8ffb9, 0xbf7903f1, 0x3f34536d, 0xbe68198f,
+    0xbe95a533, 0x3f0e132b, 0xbd072086, 0x3e07392a, 0x3dcb71b9, 0xbf226741, 0xbedbf5d8, 0xbf2c8366,
+    0x3e21f96a, 0x3f186339, 0xbf5157a2, 0xbe6389f8, 0xbf79e7f4, 0x3f02f70a, 0xbf7063e0, 0xbf349774,
+    0xbe3ea9a4, 0xbe28198f, 0x3f129718, 0xbf03bf0e, 0xbebc3d68, 0x3e876d11, 0xbca0407d, 0xbf3de376,
+    0x3e5fb9bf, 0xbbe703b0, 0xbe928d43, 0xbf259b3d, 0x3f50ebab, 0xbf2cdf6a, 0xbf042b0f, 0x3f33ab65,
+    0x3e5649d4, 0x3e8774ef, 0x3f335f5f, 0xbf756feb, 0xbf055f14, 0x3f5ec7c9, 0x3f310364, 0xbf397764,
+    0x3eed9dbb, 0x3b460cbf, 0xbd9ab192, 0xbea6fd65, 0x3ee565c3, 0xbee3bde0, 0xbd1461b7, 0x3f1dd745,
+    0xbf6fabe1, 0x3eba2d73, 0xbf63d3c7, 0x3e5de9c0, 0xbf0dc316, 0x3d172043, 0xbf4923a3, 0x3f55d7aa,
+    0xbf153b2a, 0xbf0bd70a, 0x3f39a36e, 0xbf03f317, 0x3ec46d83, 0xbe8b252d, 0xbd90d174, 0xbc864021,
+    0x3e2ad927, 0xbe7029ae, 0x3edb7dc8, 0x3ea49d39, 0x3e6a2a0b, 0xbeba8d65, 0xbf7827f0, 0xbec45d85,
+    0x3f795fee, 0xbf42c387, 0xbea13554, 0xbe5c99af, 0x3d8110a1, 0xbec4c597, 0xbf485b9f, 0x3f085b18,
+    0x3f00a30e, 0xbf6f07de, 0xbf1baf32, 0x3e61f9f0, 0x3f11e322, 0xbdcb5137, 0x3e0368f1, 0x3e075925,
+];
+
+/// Weights at a point of a triangle the game draws from a seed.
+fn barycentric(seed: u32) -> [f32; 3] {
+    let s1 = lcg(seed, 1_013_904_223);
+    let s2 = lcg(s1, 1_013_904_223);
+    let s3 = lcg(s2, s1);
+    let s4 = lcg(s3, s2);
+    let s4x = (s4 >> 12) ^ s4;
+    let s5 = lcg(s4x, (s3 >> 12) ^ s3);
+    let s6 = lcg(s5, s4x);
+    let r1 = unit((s5 & 0xff_ffff) ^ (s5 >> 12)).sqrt();
+    let r2 = unit((s6 & 0xff_ffff) ^ (s6 >> 12));
+    [1.0 - r1, (1.0 - r2) * r1, r2 * r1]
+}
+
+/// The game's pick of a root triangle for strand slot `id`: up to four
+/// tries, each a triangle at random kept as likely as `chance` says. The
+/// triangle, the try's hash (whose top byte picks a clump) and the number
+/// that seeds the strand.
+/// Each generator salts it with its own number less one: 0 for loose
+/// strands, 1, 15 or 3 for clumped ones as [`Groom::kind`] is 0, 1 or 2.
+fn pick(id: u32, tris: usize, salt: u32, chance: impl Fn(usize) -> f32) -> Option<(usize, u32, u32)> {
+    let base = 0xef3e_fb11u32.wrapping_add(salt.wrapping_mul(1_664_525));
+    for attempt in 0..4u32 {
+        let a = attempt.wrapping_mul(1_664_525).wrapping_add(0x8697_1f6d);
+        let b = a
+            .wrapping_mul(356_399_566)
+            .wrapping_add(id.wrapping_mul(1_664_525).wrapping_add(base));
+        let c = 835_524_561u32.wrapping_mul(b).wrapping_add(356_399_566);
+        let d = c.wrapping_mul(b).wrapping_add(835_524_561);
+        let cx = (c >> 16) ^ c;
+        let dx = (d >> 16) ^ d;
+        let e = a.wrapping_add(d.wrapping_mul(c));
+        let ex = (e >> 16) ^ e;
+        let f = ((b >> 16) ^ b).wrapping_add(ex.wrapping_mul(cx));
+        let g = f.wrapping_mul(dx).wrapping_add(cx);
+        let h = g.wrapping_mul(f).wrapping_add(dx);
+        let tri = ((f >> 16) % tris as u32) as usize;
+        if unit(h.wrapping_mul(g).wrapping_add(ex) & 0xff_ffff) < chance(tri).min(1.0) {
+            return Some((tri, g, h >> 8));
+        }
     }
-    let blend = |abc: [&Strand; 3], seed: u32, k: u32| {
-        let r1 = noise(seed, 2 * k).sqrt();
-        let r2 = noise(seed, 2 * k + 1);
-        let w = [1.0 - r1, (1.0 - r2) * r1, r2 * r1];
-        let n = abc.iter().map(|g| g.points.len()).min().unwrap_or(0);
-        Strand { points: (0..n).map(|p| [0, 1, 2].map(|c| (0..3).map(|g| w[g] * abc[g].points[p][c]).sum())).collect() }
-    };
-    let mut out = s.clone();
-    let extra = total - s.len();
-    if !groom.triangles.is_empty() {
-        let area = |t: &[u16; 3]| {
-            let [a, b, c] = t.map(|g| s[g as usize].points[0]);
-            let n = cross(sub(b, a), sub(c, a));
-            0.5 * (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt()
+    None
+}
+
+/// A length shortened at random as a variation word (two f16: how much,
+/// and the shortest share kept) and a roll in [0, 1) say.
+fn vary(length: f32, variation: u32, roll: f32) -> f32 {
+    let spread = f16(variation as u16);
+    let least = f16((variation >> 16) as u16);
+    length + (length * (roll * (1.0 - least) + least) - length) * spread
+}
+
+/// The full hair as the game grows it (its compute pass that interpolates
+/// strands), at rest, in two sets: loose strands and clumped ones, as many
+/// as [`Groom::expected`] counts, times `scale`. Each strand slot picks a
+/// root triangle (up to four tries, kept as likely as the triangle's byte
+/// makes it; a slot whose tries all fail grows nothing). A loose strand
+/// grows from a point in it at random weights, the blend of the
+/// triangle's three guides point by point at those weights, cut to a
+/// length drawn from the guides' own. A clumped one belongs to a clump
+/// (see [`Groom::kind`]: one of the triangle's, the triangle's only one,
+/// or a guide, which its slot then picks instead): it follows the clump's
+/// middle strand, grown like a loose one from the clump's point (a point
+/// drawn in the triangle, its middle, or the guide), starting off it by
+/// the clump's radius in a direction drawn from the game's table and
+/// coming back to it as the groom's profile says. Without triangles or the arrays this needs, the guides as
+/// they are.
+pub fn grow(groom: &Groom, scale: f32) -> Vec<Strand> {
+    let n = groom.per_guide;
+    let tris = groom.triangles.len();
+    let guides = groom.strands.len();
+    if tris == 0
+        || n < 2
+        || groom.density.len() != tris
+        || groom.lengths.len() != guides
+        || groom.rest.len() != guides * n
+    {
+        return groom.strands.clone();
+    }
+    let mut out = Vec::new();
+    for set in 0..2u32 {
+        let clumped = set == 1;
+        // Clumped strands around guides pick a guide, the rest a triangle.
+        let around_guides = clumped && groom.kind == 1;
+        let weights = groom.weights(set);
+        if around_guides && weights.len() != guides {
+            continue;
+        }
+        // How likely each is: the game scales its byte by a run-time
+        // factor; relative to the likeliest here.
+        let top = weights.iter().copied().max().unwrap_or(0).max(1) as f32;
+        let salt = match (clumped, groom.kind) {
+            (false, _) => 0,
+            (true, 1) => 15,
+            (true, 2) => 3,
+            (true, _) => 1,
         };
-        let areas: Vec<f32> = groom.triangles.iter().map(area).collect();
-        let sum: f32 = areas.iter().sum();
-        if sum > 0.0 {
-            for (i, (t, a)) in groom.triangles.iter().zip(&areas).enumerate() {
-                let want = a / sum * extra as f32;
-                // Whole strands; the fraction left decides one more.
-                let n = want as u32 + u32::from(noise(i as u32, 0xffff) < want.fract());
-                for k in 0..n {
-                    out.push(blend(t.map(|g| &s[g as usize]), i as u32, k));
+        let slots = weights.len() * weights.iter().copied().max().unwrap_or(0) as usize;
+        for id in 0..(slots as f32 * scale) as u32 {
+            let Some((which, hash, next)) = pick(id, weights.len(), salt, |t| weights[t] as f32 / top) else {
+                continue;
+            };
+            // The guides the strand blends and its weights on them.
+            let corners = if around_guides { [which; 3] } else { groom.triangles[which].map(|g| g as usize) };
+            let blend = |w: &[f32; 3], v: &dyn Fn(usize) -> f32| {
+                (0..3).map(|k| w[k] * v(corners[k])).sum::<f32>()
+            };
+            let info = |g: usize, byte: u32| groom.guide_info.get(g).map_or(0, |i| (i >> (8 * byte)) & 255) as f32;
+            let (w, length, start) = if !clumped {
+                let seed = 961u32
+                    .wrapping_mul(which as u32)
+                    .wrapping_add(groom.seed.wrapping_mul(566_029))
+                    .wrapping_add(next.wrapping_mul(31));
+                let w = barycentric(seed);
+                let length = vary(
+                    blend(&w, &|g| groom.lengths[g]),
+                    groom.variation,
+                    unit(pcg(seed).1),
+                );
+                (w, length, None)
+            } else {
+                let cs = groom.clump_seed.wrapping_mul(658_489);
+                // The clump: its seed, where its middle strand grows and how
+                // far from it strands start; then the seed of the strand.
+                let (seed, w, radius, strand) = match groom.kind {
+                    1 => {
+                        let g = which as u32;
+                        let seed = (37 * g).wrapping_add(cs);
+                        let strand = (29 * g).wrapping_add(groom.clump_seed.wrapping_mul(14_297));
+                        (seed, [1.0, 0.0, 0.0], 0.001 * info(which, 1), strand)
+                    }
+                    2 => {
+                        let seed = 1369u32.wrapping_mul(which as u32).wrapping_add(cs);
+                        let radius = 0.001 * ((groom.density[which] >> 24) & 255) as f32;
+                        (seed, [1.0 / 3.0; 3], radius, seed)
+                    }
+                    _ => {
+                        let clumps = ((groom.density[which] >> 16) & 255).max(1);
+                        let clump = (hash >> 24) % clumps;
+                        let seed = 1369u32
+                            .wrapping_mul(which as u32)
+                            .wrapping_add(cs)
+                            .wrapping_add(37 * clump);
+                        let w = barycentric(seed);
+                        (seed, w, 0.001 * blend(&w, &|g| info(g, 1)), seed)
+                    }
+                };
+                let clump_roll =
+                    rxs(1_192_405_134u32.wrapping_add((-93_469_191i32 as u32).wrapping_mul(seed)));
+                let clump_length = vary(
+                    blend(&w, &|g| groom.lengths[g]),
+                    groom.clump_variation,
+                    unit(clump_roll),
+                );
+                let (state, roll) = pcg(strand.wrapping_add(next));
+                let length = vary(clump_length, groom.strand_variation, unit(roll));
+                let k = (pcg(state).1 & 63) as usize;
+                (
+                    w,
+                    length,
+                    Some((
+                        [f32::from_bits(DISC[2 * k]), f32::from_bits(DISC[2 * k + 1])],
+                        radius,
+                    )),
+                )
+            };
+            // Point by point: each step goes where the blended guides do, no
+            // further than the length left; steps under a millimetre are dropped.
+            let at = |p: usize| -> [f32; 3] {
+                [0, 1, 2].map(|c| {
+                    (0..3)
+                        .map(|k| w[k] * groom.rest[corners[k] * n + p][c])
+                        .sum()
+                })
+            };
+            let mut prev = at(0);
+            let mut points = vec![prev];
+            let mut along = vec![0.0f32];
+            let mut used = 0.0f32;
+            for p in 1..n {
+                let here = at(p);
+                let step = sub(here, prev);
+                let span = dist(here, prev).max(f32::EPSILON);
+                let go = span.min((length - used).max(0.0));
+                let go = if go > 1.0 / 1024.0 { go } else { 0.0 };
+                used += go;
+                let last = *points.last().unwrap();
+                points.push([0, 1, 2].map(|c| last[c] + step[c] / span * go));
+                along.push(used);
+                prev = here;
+            }
+            // A clumped strand: off the middle across the root's direction, by
+            // as much as the profile leaves at each point.
+            if let Some(([x, y], radius)) = start {
+                let up = normalize(sub(at(n - 1), at(0)));
+                let u = normalize(cross(
+                    up,
+                    if up[1].abs() < 0.9 {
+                        [0.0, 1.0, 0.0]
+                    } else {
+                        [1.0, 0.0, 0.0]
+                    },
+                ));
+                let v = cross(up, u);
+                let off = [0, 1, 2].map(|c| (x * u[c] + y * v[c]) * radius);
+                for (point, &a) in points.iter_mut().zip(&along) {
+                    let left = 1.0
+                        - profile(&groom.profile, if length > 0.0 { a / length } else { 0.0 })
+                            / 255.0;
+                    for c in 0..3 {
+                        point[c] += off[c] * left;
+                    }
                 }
             }
-            return out;
-        }
-    }
-    let per_guide = extra / s.len();
-    for (i, g) in s.iter().enumerate() {
-        // The two nearest roots.
-        let mut near = [(f32::MAX, 0usize); 2];
-        for (j, o) in s.iter().enumerate().filter(|(j, _)| *j != i) {
-            let d = dist(g.points[0], o.points[0]);
-            if d < near[1].0 {
-                near[1] = (d, j);
-                if d < near[0].0 {
-                    near.swap(0, 1);
-                }
-            }
-        }
-        for k in 0..per_guide as u32 {
-            out.push(blend([g, &s[near[0].1], &s[near[1].1]], i as u32, k));
+            // Tips that stop short repeat their last point, as stored guides do.
+            points.dedup();
+            out.push(Strand { points });
         }
     }
     out
+}
+
+/// The profile at `t` along a strand (0 root, 1 tip): its 16 bytes spread
+/// evenly, linearly between them.
+fn profile(p: &[u8; 16], t: f32) -> f32 {
+    let f = 15.0 * t.clamp(0.0, 1.0);
+    let i = (f as usize).min(15);
+    let j = (i + 1).min(15);
+    p[i] as f32 + (f - i as f32) * (p[j] as f32 - p[i] as f32)
 }
 
 impl Strand {
@@ -264,7 +585,7 @@ impl Strand {
     }
 }
 
-/// A groom's strands, as [`grow`] gives them (its guides first), the middle
+/// A groom's strands, as [`grow`] gives them, the middle
 /// they grow away from (of a head, an arm) and its root triangles.
 pub struct Grown {
     pub strands: Vec<Strand>,
@@ -272,59 +593,115 @@ pub struct Grown {
     pub triangles: Vec<[u16; 3]>,
 }
 
-/// How far above the skin the root triangles are drawn.
-const LIFT: f32 = 0.0006;
+/// The grooms' guide strands as they are stored, as line segments: every
+/// point of every guide, nothing grown, resampled or widened. The texture
+/// coordinate's v runs from the root (0) to the tip (1). One material, with
+/// no colour (the data names none).
+pub fn guides(grooms: &[Groom]) -> mesh::Mesh {
+    let mut m = mesh::Mesh::default();
+    for s in grooms
+        .iter()
+        .flat_map(|g| &g.strands)
+        .filter(|s| s.points.len() >= 2)
+    {
+        let first = m.positions.len() as u32;
+        let last = (s.points.len() - 1) as f32;
+        for (p, &point) in s.points.iter().enumerate() {
+            m.positions.push(point);
+            m.uvs.push([0.0, p as f32 / last]);
+        }
+        for p in 0..s.points.len() as u32 - 1 {
+            m.indices.extend_from_slice(&[first + p, first + p + 1]);
+        }
+    }
+    let count = m.positions.len();
+    m.uv_sets = [
+        m.uvs.clone(),
+        vec![[0.0; 2]; count],
+        vec![[0.0; 2]; count],
+        vec![[0.0; 2]; count],
+    ];
+    m.world_tints = vec![[255; 4]; count];
+    m.joints = vec![[0; 8]; count];
+    m.weights = vec![[0; 8]; count];
+    m.regions = vec![0; count];
+    m.parts = vec![mesh::Part {
+        start: 0,
+        count: m.indices.len() as u32,
+        shader: 0,
+        bones: 0,
+    }];
+    m.materials = vec![mesh::Material {
+        lines: true,
+        ..Default::default()
+    }];
+    m
+}
 
 /// Strands as flat ribbons `width` wide, each lying across the direction
-/// away from its group's centre, facing out; under them, the root triangles
-/// as a surface just off the skin, where the hair is thickest. One material
-/// with the colour `tint`.
+/// away from its group's centre, facing out. Root triangles (`g.triangles`)
+/// are the invisible guide-interpolation mesh and are used only to orient
+/// guide strand normals, never emitted as solid geometry. One material with
+/// the colour `tint`.
 pub fn ribbons(groups: &[Grown], width: f32, tint: [u8; 3]) -> mesh::Mesh {
     let mut m = mesh::Mesh::default();
     for g in groups {
+        // Compute smooth outward normals on the guide roots from g.triangles
+        // (without emitting the interpolation triangles as solid geometry).
         let roots: Vec<[f32; 3]> = g.strands.iter().map(|s| s.points[0]).collect();
-        let first = m.positions.len() as u32;
-        let mut used = false;
+        let mut root_normals = vec![[0.0f32; 3]; roots.len()];
         for t in &g.triangles {
             let Some(c) = t.iter().map(|&i| roots.get(i as usize).copied()).collect::<Option<Vec<_>>>() else { continue };
-            used = true;
             let out = normalize(sub(c[0], g.centre));
-            let n = cross(sub(c[1], c[0]), sub(c[2], c[0]));
-            let order = if n[0] * out[0] + n[1] * out[1] + n[2] * out[2] >= 0.0 { [0, 1, 2] } else { [0, 2, 1] };
-            m.indices.extend(order.map(|k| first + t[k] as u32));
-        }
-        if used {
-            for r in &roots {
-                let out = normalize(sub(*r, g.centre));
-                m.positions.push([0, 1, 2].map(|c| r[c] + LIFT * out[c]));
-                m.normals.push(out);
-                m.uvs.push([0.5, 0.0]);
+            let mut n = cross(sub(c[1], c[0]), sub(c[2], c[0]));
+            if n[0] * out[0] + n[1] * out[1] + n[2] * out[2] < 0.0 {
+                n = n.map(|x| -x);
+            }
+            for &vi in t {
+                if let Some(acc) = root_normals.get_mut(vi as usize) {
+                    acc[0] += n[0];
+                    acc[1] += n[1];
+                    acc[2] += n[2];
+                }
             }
         }
-    }
-    for (s, centre) in groups.iter().flat_map(|g| g.strands.iter().map(move |s| (s, g.centre))) {
-        let n = s.points.len();
-        if n < 2 {
-            continue;
-        }
-        let first = m.positions.len() as u32;
-        for p in 0..n {
-            let here = s.points[p];
-            let along = sub(s.points[(p + 1).min(n - 1)], s.points[p.saturating_sub(1)]);
-            let out = normalize(sub(here, centre));
-            let side = normalize(cross(along, out));
-            // Thinner toward the tip.
-            let half = width * 0.5 * (1.0 - 0.7 * p as f32 / (n - 1) as f32);
-            for sign in [-1.0, 1.0] {
-                m.positions.push([0, 1, 2].map(|c| here[c] + sign * half * side[c]));
-                m.normals.push(out);
-                m.uvs.push([(sign + 1.0) * 0.5, p as f32 / (n - 1) as f32]);
+        // Short facial grooms (eyebrows/stubble, <= 6 points) can sit slightly
+        // inside the unmorphed base head mesh; lift them 0.9 mm outward along
+        // the surface normal so outer eyebrow strands stay visible.
+        let max_pts = g.strands.iter().map(|s| s.points.len()).max().unwrap_or(0);
+        let lift = if max_pts <= 6 { 0.0009 } else { 0.0 };
+        for (si, s) in g.strands.iter().enumerate() {
+            let n = s.points.len();
+            if n < 2 {
+                continue;
             }
-        }
-        for p in 0..n as u32 - 1 {
-            let a = first + 2 * p;
-            // Wound to face out.
-            m.indices.extend_from_slice(&[a, a + 1, a + 2, a + 1, a + 3, a + 2]);
+            let guide_n = root_normals.get(si).copied().and_then(|acc| {
+                let len = (acc[0] * acc[0] + acc[1] * acc[1] + acc[2] * acc[2]).sqrt();
+                (len > 1e-9).then(|| acc.map(|x| x / len))
+            });
+            let first = m.positions.len() as u32;
+            for p in 0..n {
+                let here = s.points[p];
+                let along = sub(s.points[(p + 1).min(n - 1)], s.points[p.saturating_sub(1)]);
+                let out = guide_n.unwrap_or_else(|| normalize(sub(here, g.centre)));
+                let side = normalize(cross(along, out));
+                let v = p as f32 / (n - 1) as f32;
+                // Thinner toward the tip.
+                let half = width * 0.5 * (1.0 - 0.7 * v);
+                for sign in [-1.0, 1.0] {
+                    m.positions.push([0, 1, 2].map(|c| here[c] + lift * out[c] + sign * half * side[c]));
+                    // Cylindrical cross-section normal rounding so each ribbon shades like a round fiber.
+                    let cyl_n = normalize([0, 1, 2].map(|c| out[c] + sign * 0.42 * side[c]));
+                    m.normals.push(cyl_n);
+                    m.uvs.push([(sign + 1.0) * 0.5, v]);
+                    m.world_tints.push([255; 4]);
+                }
+            }
+            for p in 0..n as u32 - 1 {
+                let a = first + 2 * p;
+                // Wound to face out.
+                m.indices.extend_from_slice(&[a, a + 1, a + 2, a + 1, a + 3, a + 2]);
+            }
         }
     }
     let count = m.positions.len();
@@ -333,7 +710,7 @@ pub fn ribbons(groups: &[Grown], width: f32, tint: [u8; 3]) -> mesh::Mesh {
     m.weights = vec![[0; 8]; count];
     m.regions = vec![0; count];
     m.parts = vec![mesh::Part { start: 0, count: m.indices.len() as u32, shader: 0, bones: 0 }];
-    m.materials = vec![mesh::Material { tint: Some(tint), ..Default::default() }];
+    m.materials = vec![mesh::Material { tint: Some(tint), double_sided: true, ..Default::default() }];
     m
 }
 
@@ -394,5 +771,159 @@ mod tests {
         assert_eq!(g.triangles, vec![[0, 1, 1]]);
         let long = Strand { points: (0..9).map(|k| [0.0, 0.0, k as f32]).collect() };
         assert_eq!(long.even(4).points, (0..5).map(|k| [0.0, 0.0, 2.0 * k as f32]).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn root_area_sums_root_triangles() {
+        let root = |x: f32, y: f32| Strand {
+            points: vec![[x, y, 0.0], [x, y, 0.01]],
+        };
+        let square = Groom {
+            strands: vec![
+                root(0.0, 0.0),
+                root(2.0, 0.0),
+                root(2.0, 2.0),
+                root(0.0, 2.0),
+            ],
+            triangles: vec![[0, 1, 2], [0, 2, 3]],
+            ..Default::default()
+        };
+        assert!((square.root_area() - 4.0).abs() < 1e-6);
+        // A guide number past the strands adds nothing.
+        let broken = Groom { triangles: vec![[0, 1, 9]], ..square.clone() };
+        assert_eq!(broken.root_area(), 0.0);
+        assert_eq!(Groom::default().root_area(), 0.0);
+    }
+
+    #[test]
+    fn guides_keep_every_stored_point_as_lines() {
+        let a = Strand {
+            points: vec![[0.0, 0.0, 0.0], [0.0, 0.0, 0.01], [0.0, 0.0, 0.02]],
+        };
+        let b = Strand {
+            points: vec![[1.0, 0.0, 0.0], [1.0, 0.0, 0.01]],
+        };
+        let lone = Strand {
+            points: vec![[5.0, 0.0, 0.0]],
+        };
+        let m = guides(&[
+            Groom {
+                strands: vec![a.clone(), lone],
+                ..Default::default()
+            },
+            Groom {
+                strands: vec![b.clone()],
+                ..Default::default()
+            },
+        ]);
+        // Exactly the stored points, in order; a strand of one point has no segment.
+        assert_eq!(m.positions, [a.points, b.points].concat());
+        assert_eq!(m.indices, vec![0, 1, 1, 2, 3, 4]);
+        assert_eq!(
+            m.uvs.iter().map(|u| u[1]).collect::<Vec<_>>(),
+            vec![0.0, 0.5, 1.0, 0.0, 1.0]
+        );
+        assert!(m.materials[0].lines && m.materials[0].tint.is_none());
+        let glb = crate::gltf::glb(&m, "hair");
+        let json_len = u32::from_le_bytes(glb[12..16].try_into().unwrap()) as usize;
+        let json = std::str::from_utf8(&glb[20..20 + json_len]).unwrap();
+        assert!(json.contains("\"mode\":1"), "{json}");
+    }
+
+    #[test]
+    fn grown_strands_blend_their_triangles_guides_within_their_length() {
+        // Three straight guides of five points 1 cm apart, rising in z from a
+        // right triangle's corners; guide lengths 4 cm, varied down to half.
+        let corners = [[0.0, 0.0], [0.1, 0.0], [0.0, 0.1]];
+        let rest: Vec<[f32; 3]> = corners
+            .iter()
+            .flat_map(|&[x, y]| (0..5).map(move |k| [x, y, 0.01 * k as f32]))
+            .collect();
+        let strands = rest
+            .chunks(5)
+            .map(|c| Strand { points: c.to_vec() })
+            .collect();
+        // Low f16: 1.0 (all variation), high: 0.5 (down to half).
+        let g = Groom {
+            strands,
+            triangles: vec![[0, 1, 2]],
+            rest,
+            per_guide: 5,
+            density: vec![255],
+            lengths: vec![0.04; 3],
+            variation: 0x3800_3c00,
+            seed: 3,
+            ..Default::default()
+        };
+        let grown = grow(&g, 1.0);
+        // Every slot finds the only triangle, which is as dense as can be.
+        assert_eq!(grown.len(), 255);
+        for s in &grown {
+            let [x, y, z] = s.points[0];
+            assert!(x >= -1e-6 && y >= -1e-6 && x + y <= 0.1 + 1e-6 && z.abs() < 1e-6);
+            // Straight up from the root, no longer than the length drawn.
+            let tip = *s.points.last().unwrap();
+            assert!((tip[0] - x).abs() < 1e-6 && (tip[1] - y).abs() < 1e-6);
+            assert!(tip[2] >= 0.02 - 1e-3 && tip[2] <= 0.04 + 1e-6, "{tip:?}");
+        }
+        // Lengths do vary, and the same groom grows the same hair.
+        assert!(grown.iter().any(|s| s.points.last().unwrap()[2] < 0.035));
+        assert_eq!(
+            grow(&g, 1.0)
+                .iter()
+                .map(|s| s.points.clone())
+                .collect::<Vec<_>>(),
+            grown.iter().map(|s| s.points.clone()).collect::<Vec<_>>()
+        );
+        // A triangle no strand may grow in grows nothing.
+        assert!(
+            grow(
+                &Groom {
+                    density: vec![0],
+                    ..g.clone()
+                },
+                1.0
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn clumps_gather_where_the_groom_kind_says() {
+        let corners = [[0.0f32, 0.0], [0.1, 0.0], [0.0, 0.1]];
+        let rest: Vec<[f32; 3]> = corners
+            .iter()
+            .flat_map(|&[x, y]| (0..5).map(move |k| [x, y, 0.01 * k as f32]))
+            .collect();
+        let strands = rest.chunks(5).map(|c| Strand { points: c.to_vec() }).collect();
+        // Clumped only (second byte), clumps of 2 mm (the table spans a
+        // square, so up to √2 of that off), no profile: strands
+        // stay off their middle all the way.
+        let g = Groom {
+            strands,
+            triangles: vec![[0, 1, 2]],
+            rest,
+            per_guide: 5,
+            density: vec![0x0200_1000],
+            lengths: vec![0.04; 3],
+            guide_info: vec![0x0000_0208, 0x0000_0200, 0x0000_0200],
+            ..Default::default()
+        };
+        let near = |s: &Strand, p: [f32; 2], r: f32| {
+            let [x, y, _] = s.points[0];
+            ((x - p[0]).powi(2) + (y - p[1]).powi(2)).sqrt() <= r + 1e-5
+        };
+        // One clump in the triangle's middle, as wide as the density's last byte.
+        let middle = Groom { kind: 2, ..g.clone() };
+        assert_eq!(middle.expected(), 16);
+        let grown = grow(&middle, 1.0);
+        assert!(!grown.is_empty());
+        for s in &grown { assert!(near(s, [0.1 / 3.0, 0.1 / 3.0], 0.002 * std::f32::consts::SQRT_2), "{:?}", s.points[0]); }
+        // Around the guides, as likely as their first byte: only the first.
+        let guided = Groom { kind: 1, ..g.clone() };
+        assert_eq!(guided.expected(), 8);
+        let grown = grow(&guided, 1.0);
+        assert!(!grown.is_empty());
+        assert!(grown.iter().all(|s| near(s, [0.0, 0.0], 0.002 * std::f32::consts::SQRT_2)));
     }
 }

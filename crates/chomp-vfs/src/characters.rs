@@ -40,6 +40,133 @@ use crate::pso::{Document, Value};
 use crate::{Index, Kind};
 use std::collections::{HashMap, HashSet};
 
+const PED_CATALOG: u32 = 0x0160_bc2b;
+const PED_CATALOG_ROOT: u32 = 0xdd77_771e;
+const PED_LIST: u32 = 0x5a24_736f;
+const PED_ID: u32 = 0xacec_22be;
+const PED_MODEL: u32 = 0xe91f_a78e;
+const PED_FRAGMENT: u32 = 0x9312_4ebd;
+const PED_SUPER_LOD_TYPE: u32 = 0x33c6_0b50;
+
+/// High-level character group derived from the game's naming conventions and `poppedprofiles`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CharacterGroup {
+    Player,
+    Story,
+    Animals,
+    Population,
+    Parts,
+    Other,
+}
+
+impl CharacterGroup {
+    pub const ALL: [Self; 6] = [
+        Self::Player,
+        Self::Story,
+        Self::Animals,
+        Self::Population,
+        Self::Parts,
+        Self::Other,
+    ];
+
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Player => "Playable",
+            Self::Story => "Story & missions",
+            Self::Animals => "Animals",
+            Self::Population => "Population",
+            Self::Parts => "Parts & heads",
+            Self::Other => "Uncategorized",
+        }
+    }
+}
+
+/// Biological class of an animal character, derived from the `cr<x>_` prefix.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AnimalClass {
+    Birds,
+    Mammals,
+    Fish,
+    Reptiles,
+    Amphibians,
+    Crustaceans,
+    Insects,
+}
+
+impl AnimalClass {
+    pub const ALL: [Self; 7] = [
+        Self::Birds,
+        Self::Mammals,
+        Self::Fish,
+        Self::Reptiles,
+        Self::Amphibians,
+        Self::Crustaceans,
+        Self::Insects,
+    ];
+
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Birds => "Birds",
+            Self::Mammals => "Mammals",
+            Self::Fish => "Fish",
+            Self::Reptiles => "Reptiles",
+            Self::Amphibians => "Amphibians",
+            Self::Crustaceans => "Crustaceans",
+            Self::Insects => "Insects",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        let l = name.to_ascii_lowercase();
+        if l.starts_with("crb_") {
+            Some(Self::Birds)
+        } else if l.starts_with("crm_") {
+            Some(Self::Mammals)
+        } else if l.starts_with("crf_") {
+            Some(Self::Fish)
+        } else if l.starts_with("crr_") {
+            Some(Self::Reptiles)
+        } else if l.starts_with("cra_") {
+            Some(Self::Amphibians)
+        } else if l.starts_with("crc_") {
+            Some(Self::Crustaceans)
+        } else if l.starts_with("cri_") {
+            Some(Self::Insects)
+        } else {
+            None
+        }
+    }
+}
+
+/// Classifies a character assembly by naming convention and presence in `poppedprofiles`.
+pub fn classify(name: &str, in_population: bool) -> (CharacterGroup, Option<AnimalClass>) {
+    let l = name.to_ascii_lowercase();
+    if l.starts_with("player_") {
+        return (CharacterGroup::Player, None);
+    }
+    if let Some(cls) = AnimalClass::from_name(&l) {
+        return (CharacterGroup::Animals, Some(cls));
+    }
+    if l.starts_with("cs_") || l.starts_with("ex_") || l.starts_with("u_m_") || l.starts_with("u_f_") {
+        return (CharacterGroup::Story, None);
+    }
+    if l.starts_with("head_") || matches!(l.as_str(), "head" | "eyes" | "teeth" | "gore" | "gorehinv" | "canvas") {
+        return (CharacterGroup::Parts, None);
+    }
+    if in_population || l.starts_with("a_m_") || l.starts_with("a_f_") || l.starts_with("g_m_") || l.starts_with("g_f_") || l.starts_with("ag_") || l.starts_with("s_m_") || l.starts_with("s_f_") {
+        return (CharacterGroup::Population, None);
+    }
+    (CharacterGroup::Other, None)
+}
+
 /// A part of a character: one drawable per level of detail.
 #[derive(Debug, Clone)]
 pub struct Part {
@@ -61,6 +188,14 @@ pub struct Character {
     /// Resources named as it is (index items), one of which may be its
     /// composition.
     pub compositions: Vec<u32>,
+    pub ped: Option<PedRecord>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct PedRecord {
+    pub hash: u32,
+    pub catalog: u32,
+    pub human: bool,
 }
 
 #[derive(Debug, Default)]
@@ -89,6 +224,129 @@ impl Characters {
 
     pub fn is_empty(&self) -> bool {
         self.list.is_empty()
+    }
+
+    /// Indexes the ped catalog independently of references from population profiles.
+    pub fn add_ped_catalog(&mut self, ix: &Index) {
+        let human_lod = crate::rpf9::joaat("slod_human") as u64;
+        let Some((catalog, rows)) = ix.items.iter().enumerate()
+            .filter(|(_, item)| item.hash == Some(PED_CATALOG) && item.format.contains("PSO"))
+            .find_map(|(index, item)| {
+                let file = ix.root.join(&ix.files[item.file as usize]);
+                let raw = crate::read_stored(&file, item.offset, item.stored).ok()?;
+                let data = crate::decode(&raw, item.size).ok()?;
+                let root = Document::parse(&data)?.root()?;
+                (root.type_name() == Some(PED_CATALOG_ROOT)).then_some(())?;
+                let rows = root.get(PED_LIST)?.list().iter().filter_map(|row| {
+                    let id = u32::try_from(row.get(PED_ID)?.int()?).ok()?;
+                    let model = row.get(PED_MODEL).and_then(Value::int).filter(|&hash| hash != 0);
+                    let fragment = row.get(PED_FRAGMENT).and_then(Value::int).filter(|&hash| hash != 0);
+                    let human = row.get(PED_SUPER_LOD_TYPE).and_then(Value::int) == Some(human_lod);
+                    Some((id, model, fragment, human))
+                }).collect::<Vec<_>>();
+                (!rows.is_empty()).then_some((index as u32, rows))
+            }) else { return };
+
+        let models: HashSet<_> = rows.iter().filter_map(|&(_, model, _, _)| model).collect();
+        let mut plans = HashMap::new();
+        let mut fragments = HashMap::new();
+        for (id, item) in ix.items.iter().enumerate() {
+            let Some(hash) = item.hash64.filter(|hash| models.contains(hash)) else { continue };
+            if item.format.starts_with("resource 0x71 ") {
+                plans.entry(hash).or_insert(id as u32);
+            } else if item.format.starts_with("resource · fragment ") {
+                fragments.entry(hash).or_insert(id as u32);
+            }
+        }
+        let mut by_name: HashMap<_, _> = self.list.iter().enumerate().filter(|(_, c)| !c.pool)
+            .map(|(index, c)| (crate::rpf9::joaat(&c.name), index)).collect();
+        let catalog_ids: HashSet<_> = rows.iter().map(|&(hash, _, _, _)| hash).collect();
+        let mut seen = HashSet::new();
+        for (hash, model, fragment, human) in rows {
+            if !seen.insert(hash) {
+                continue;
+            }
+            let plan = model.and_then(|id| plans.get(&id).copied());
+            // A human ped can reference the shared body rig in this field.
+            // Only use the fragment as geometry when it is the ped's own model.
+            let own_fragment = model.filter(|&id| Some(id) == fragment)
+                .and_then(|id| fragments.get(&id).copied());
+            let named_entry = plan.into_iter().chain(own_fragment)
+                .map(|id| &ix.items[id as usize].name)
+                .find(|name| !name.bytes().all(|c| c.is_ascii_hexdigit()));
+            let existing = by_name.remove(&hash).or_else(|| {
+                let name_hash = crate::rpf9::joaat(named_entry?);
+                (!catalog_ids.contains(&name_hash)).then(|| by_name.remove(&name_hash)).flatten()
+            });
+            let index = existing.unwrap_or_else(|| {
+                let name = named_entry.cloned().unwrap_or_else(|| format!("ped_{hash:08x}"));
+                self.list.push(Character { name, parts: Vec::new(), pool: false, compositions: Vec::new(), ped: None });
+                self.list.len() - 1
+            });
+            let composed_parts = if let Some(plan) = plan.filter(|_| !human) {
+                let item = &ix.items[plan as usize];
+                let file = ix.root.join(&ix.files[item.file as usize]);
+                crate::read_stored(&file, item.offset, item.stored).ok()
+                    .and_then(|raw| crate::decode(&raw, item.size).ok())
+                    .map_or_else(Vec::new, |data| self.outfit_parts(&data))
+            } else {
+                Vec::new()
+            };
+            let character = &mut self.list[index];
+            character.ped = Some(PedRecord { hash, catalog, human });
+            if let Some(plan) = plan {
+                character.compositions.retain(|&id| id != plan);
+                character.compositions.insert(0, plan);
+                self.by_item.entry(plan).or_insert(index as u32);
+            }
+            if !composed_parts.is_empty() {
+                for &lod in composed_parts.iter().flat_map(|part| &part.lods) {
+                    self.by_item.entry(lod).or_insert(index as u32);
+                }
+                character.parts = composed_parts;
+            } else if let Some(fragment) = own_fragment.filter(|_| character.parts.is_empty()) {
+                character.parts.push(Part { lods: vec![fragment], kind: String::new(), shared: false });
+                self.by_item.entry(fragment).or_insert(index as u32);
+            }
+        }
+    }
+
+    fn outfit_parts(&self, data: &[u8]) -> Vec<Part> {
+        outfit(data).into_iter().filter(|part| !part.first_person).filter_map(|part| {
+            let (_, lods) = self.entry(part.key)?;
+            Some(Part { lods: lods.to_vec(), kind: String::new(), shared: false })
+        }).collect()
+    }
+
+    /// Gives profile-backed human compositions their own assembly when the
+    /// part catalogs did not identify them by name.
+    pub fn add_population_models(&mut self, ix: &Index, models: &HashMap<u32, crate::population::ModelProfiles>) {
+        let mut ids: Vec<_> = models.keys().copied().collect();
+        ids.sort_unstable();
+        for id in ids {
+            if self.by_item.contains_key(&id) {
+                continue;
+            }
+            let item = &ix.items[id as usize];
+            let file = ix.root.join(&ix.files[item.file as usize]);
+            let Some(data) = crate::read_stored(&file, item.offset, item.stored).ok()
+                .and_then(|raw| crate::decode(&raw, item.size).ok()) else { continue };
+            if Document::resident(&data).and_then(|doc| doc.root()).and_then(|root| root.type_name()) != Some(0x8dcb_4cf5) {
+                continue;
+            }
+            let parts = self.outfit_parts(&data);
+            if parts.is_empty() {
+                continue;
+            }
+            let model = &models[&id];
+            let name = if item.name.bytes().all(|c| c.is_ascii_hexdigit()) {
+                model.hash32.map_or_else(|| format!("ped_{:016x}", model.hash64), |h| format!("ped_{h:08x}"))
+            } else {
+                item.name.clone()
+            };
+            self.by_item.insert(id, self.list.len() as u32);
+            self.list.push(Character { name, parts, pool: false, compositions: vec![id], ped: None });
+        }
     }
 }
 
@@ -205,6 +463,11 @@ const ID: u32 = 1;
 const MEMBERS: u32 = 2;
 const STATE: u32 = 3;
 
+/// Component slot category JOAAT for head hair (`joaat("hair")`).
+pub const CATEGORY_HAIR: u32 = 0x864b_03ae;
+/// Component slot category JOAAT for facial hair / beard (`joaat("beard")`).
+pub const CATEGORY_BEARD: u32 = 0x44d2_709f;
+
 /// A part an outfit wears.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Worn {
@@ -223,6 +486,8 @@ pub struct Worn {
     pub hides: Vec<(u32, [u8; 32])>,
     /// The colour palette its slot names (see [`crate::palettes`]); 0: none.
     pub palette: u32,
+    /// The slot category that decoration presets target.
+    pub category: u32,
     /// Textures its record puts in place of the drawable's own (a skin's
     /// colour, normals), by hash.
     pub textures: Vec<u64>,
@@ -236,18 +501,89 @@ struct Record {
     group: u32,
     hides: Vec<(u32, [u8; 32])>,
     textures: Vec<u64>,
+    triggered_states: Vec<u32>,
 }
 
 /// The parts of a composition's default outfit, each once, in order.
 pub fn outfit(data: &[u8]) -> Vec<Worn> {
+    outfit_with_decorations(data, None).0
+}
+
+/// Resolves the exact outfit in this composition. An unknown ID has no parts.
+pub fn outfit_by_id(data: &[u8], id: u32) -> Vec<Worn> {
+    outfit_with_decorations(data, Some(id)).0
+}
+
+/// Lists every top-level outfit ID declared inside a `0x71` composition.
+pub fn outfit_ids(data: &[u8]) -> Vec<u32> {
     use crate::pso::{Field, Structure};
     let Some(mut doc) = Document::resident(data) else { return Vec::new() };
     let field = |name, offset, kind, aux, reference| Field { name, offset, kind, sub: 0, aux, reference };
     doc.structures.entry(OUTFIT).or_insert(Structure { size: 0x50, fields: vec![field(ID, 0, 0x4a, 0, 0), field(crate::pso::ELEMENT, 0, 0x05, 0, MEMBER), field(MEMBERS, 0x38, 0x5c, 1, 0)] });
     doc.structures.entry(MEMBER).or_insert(Structure { size: 8, fields: vec![field(ID, 0, 0x4a, 0, 0), field(STATE, 4, 0x4a, 0, 0)] });
+    add_implicit_outfit_layout(&mut doc);
     let Some(root) = doc.root() else { return Vec::new() };
+    let mut outfits: Vec<(u32, Vec<u32>)> = Vec::new();
+    fn walk<'v>(v: &'v Value, out: &mut Vec<&'v Value>) {
+        match v {
+            Value::Struct(..) => out.push(v),
+            Value::List(l) => l.iter().for_each(|x| walk(x, out)),
+            _ => {}
+        }
+        if let Value::Struct(_, fields) = v {
+            fields.iter().for_each(|(_, x)| if !matches!(x, Value::Struct(..)) { walk(x, out) });
+        }
+    }
+    let mut all = Vec::new();
+    walk(&root, &mut all);
+    let int = |v: &Value, k: u32| v.get(k).and_then(Value::int).unwrap_or(0);
+    for v in all {
+        if v.type_name() == Some(OUTFIT) {
+            let id = int(v, ID) as u32;
+            let members: Vec<u32> = v.get(MEMBERS).map(Value::list).unwrap_or_default().iter().map(|m| int(m, ID) as u32).collect();
+            if id != 0 && !members.is_empty() {
+                outfits.push((id, members));
+            }
+        }
+    }
+    let included: HashSet<u32> = outfits.iter().flat_map(|o| o.1.iter().copied()).collect();
+    let mut seen = HashSet::new();
+    let mut top: Vec<u32> = outfits
+        .iter()
+        .filter(|o| !included.contains(&o.0))
+        .map(|o| o.0)
+        .filter(|&id| seen.insert(id))
+        .collect();
+    // If all outfits reference each other, fall back to listing every distinct outfit ID.
+    if top.is_empty() {
+        for (id, _) in outfits {
+            if seen.insert(id) {
+                top.push(id);
+            }
+        }
+    }
+    top
+}
+
+/// The selected drawables and the decoration presets of the same outfit.
+pub fn outfit_with_decorations(data: &[u8], requested: Option<u32>) -> (Vec<Worn>, Vec<u32>) {
+    use crate::pso::{Field, Structure};
+    let Some(mut doc) = Document::resident(data) else { return Default::default() };
+    let field = |name, offset, kind, aux, reference| Field { name, offset, kind, sub: 0, aux, reference };
+    doc.structures.entry(OUTFIT).or_insert(Structure { size: 0x50, fields: vec![field(ID, 0, 0x4a, 0, 0), field(crate::pso::ELEMENT, 0, 0x05, 0, MEMBER), field(MEMBERS, 0x38, 0x5c, 1, 0)] });
+    doc.structures.entry(MEMBER).or_insert(Structure { size: 8, fields: vec![field(ID, 0, 0x4a, 0, 0), field(STATE, 4, 0x4a, 0, 0)] });
+    add_implicit_outfit_layout(&mut doc);
+    let Some(root) = doc.root() else { return Default::default() };
     // Lists of lists of structures of one type, wherever the root keeps them.
-    let mut slots: HashMap<u32, (u32, Vec<Record>, bool, u32)> = HashMap::new();
+    struct Slot {
+        overrides: u32,
+        records: Vec<Record>,
+        first_person: bool,
+        palette: u32,
+        category: u32,
+        decorations: Vec<u32>,
+    }
+    let mut slots: HashMap<u32, Slot> = HashMap::new();
     let mut outfits: Vec<(u32, Vec<(u32, u32)>)> = Vec::new();
     fn walk<'v>(v: &'v Value, out: &mut Vec<&'v Value>) {
         match v {
@@ -273,7 +609,11 @@ pub fn outfit(data: &[u8]) -> Vec<Worn> {
                     .map(|r| Record {
                         state: int(r, RECORD_STATE) as u32,
                         key: r.get(USE).map_or(0, |u| int(u, KEY)),
-                        textures: r.get(USE).map_or_else(Vec::new, |u| TEXTURES.iter().map(|&f| int(u, f)).filter(|&t| t != 0).collect()),
+                        textures: r.get(USE).map_or_else(Vec::new, |u| {
+                            let slots = TEXTURES.map(|field| int(u, field));
+                            let count = slots.iter().rposition(|&hash| hash != 0).map_or(0, |index| index + 1);
+                            slots[..count].to_vec()
+                        }),
                         group: int(r, GROUP) as u32,
                         hides: r
                             .get(HIDES)
@@ -285,45 +625,71 @@ pub fn outfit(data: &[u8]) -> Vec<Worn> {
                                 _ => None,
                             })
                             .collect(),
+                        triggered_states: r
+                            .get(TRIGGERED_STATES)
+                            .map(Value::list)
+                            .unwrap_or_default()
+                            .iter()
+                            .filter_map(|s| s.int().map(|v| v as u32))
+                            .filter(|&s| s != 0)
+                            .collect(),
                     })
                     .collect();
                 // The slot's attributes: name -> values.
                 let first_person = v.get(ATTRIBUTES).map(Value::map).unwrap_or_default().iter().any(|(k, values)| {
                     k.int() == Some(u64::from(IS_FP_ASSET)) && values.list().iter().any(|x| x.int() == Some(u64::from(TRUE)))
                 });
-                slots.insert(int(v, SLOT_ID) as u32, (int(v, OVERRIDES) as u32, records, first_person, int(v, PALETTE) as u32));
+                let decorations = v.get(ATTRIBUTES).map(Value::map).unwrap_or_default().iter()
+                    .find(|(k, _)| k.int() == Some(0xd9f1_087b)) // decorationpresets
+                    .into_iter().flat_map(|(_, values)| values.list())
+                    .filter_map(|value| value.int().and_then(|n| u32::try_from(n).ok()))
+                    .filter(|&n| n != 0).collect();
+                slots.insert(int(v, SLOT_ID) as u32, Slot {
+                    overrides: int(v, OVERRIDES) as u32,
+                    records,
+                    first_person,
+                    palette: int(v, PALETTE) as u32,
+                    category: int(v, DECORATION_CATEGORY) as u32,
+                    decorations,
+                });
             }
             Some(OUTFIT) => outfits.push((int(v, ID) as u32, v.get(MEMBERS).map(Value::list).unwrap_or_default().iter().map(|m| (int(m, ID) as u32, int(m, STATE) as u32)).collect())),
             _ => {}
         }
     }
-    let included: HashSet<u32> = outfits.iter().flat_map(|o| o.1.iter().map(|m| m.0)).collect();
-    let Some(default) = outfits.iter().find(|o| !included.contains(&o.0)) else { return Vec::new() };
+    let selected = if let Some(id) = requested {
+        outfits.iter().find(|o| o.0 == id)
+    } else {
+        let included: HashSet<u32> = outfits.iter().flat_map(|o| o.1.iter().map(|m| m.0)).collect();
+        outfits.iter().find(|o| !included.contains(&o.0))
+    };
+    let Some(selected) = selected else { return Default::default() };
     let by_id: HashMap<u32, &[(u32, u32)]> = outfits.iter().map(|o| (o.0, o.1.as_slice())).collect();
     let mut worn: Vec<Worn> = Vec::new();
+    let mut decorations = Vec::new();
     let mut seen = HashSet::new();
-    let mut stack: Vec<(u32, u32)> = default.1.iter().rev().copied().collect();
-    while let Some((id, state)) = stack.pop() {
-        if !seen.insert((id, state)) {
-            continue;
-        }
-        if let Some(members) = by_id.get(&id) {
-            stack.extend(members.iter().rev().copied());
-            continue;
-        }
-        // The slot's record in that state; what it leaves out, the slot it
-        // overrides gives.
+    let mut stack: Vec<(u32, u32)> = selected.1.iter().rev().copied().collect();
+    let resolve_state = |slot_id: u32, state: u32| -> (Record, bool, u32, u32, Option<&Vec<u32>>, Vec<u32>) {
         let mut got = Record::default();
         let mut got_fp = false;
         let mut palette = 0;
-        let mut slot = id;
+        let mut category = 0;
+        let mut selected_decorations = None;
+        let mut triggered = Vec::new();
+        let mut slot = slot_id;
         for _ in 0..16 {
-            let Some((overrides, records, fp, pal)) = slots.get(&slot) else { break };
-            got_fp |= *fp;
+            let Some(entry) = slots.get(&slot) else { break };
+            got_fp |= entry.first_person;
             if palette == 0 {
-                palette = *pal;
+                palette = entry.palette;
             }
-            if let Some(r) = records.iter().find(|r| r.state == state) {
+            if category == 0 {
+                category = entry.category;
+            }
+            if selected_decorations.is_none() && !entry.decorations.is_empty() {
+                selected_decorations = Some(&entry.decorations);
+            }
+            if let Some(r) = entry.records.iter().find(|r| r.state == state) {
                 if got.key == 0 {
                     got.key = r.key;
                 }
@@ -336,14 +702,308 @@ pub fn outfit(data: &[u8]) -> Vec<Worn> {
                 if got.textures.is_empty() {
                     got.textures = r.textures.clone();
                 }
+                triggered.extend(r.triggered_states.iter().copied());
             }
-            slot = *overrides;
+            slot = entry.overrides;
+        }
+        (got, got_fp, palette, category, selected_decorations, triggered)
+    };
+    let mut triggered_states: HashSet<u32> = HashSet::new();
+    while let Some((id, state)) = stack.pop() {
+        if !seen.insert((id, state)) {
+            continue;
+        }
+        if let Some(members) = by_id.get(&id) {
+            stack.extend(members.iter().rev().copied());
+            continue;
+        }
+        // The slot's record in that state; what it leaves out, the slot it
+        // overrides gives.
+        let (got, got_fp, palette, category, selected_decorations, triggered) = resolve_state(id, state);
+        if !got_fp {
+            triggered_states.extend(triggered);
+            if let Some(presets) = selected_decorations {
+                for &preset in presets {
+                    if !decorations.contains(&preset) {
+                        decorations.push(preset);
+                    }
+                }
+            }
         }
         if got.key != 0 && !worn.iter().any(|w| w.key == got.key) {
-            worn.push(Worn { key: got.key, slot: id, state, first_person: got_fp, group: got.group, hides: got.hides, palette, textures: got.textures });
+            worn.push(Worn { key: got.key, slot: id, state, first_person: got_fp, group: got.group, hides: got.hides, palette, category, textures: got.textures });
         }
     }
-    worn
+    // Apply clothing-triggered state transitions (`0x8369_8d93`): e.g. pants/shorts
+    // broadcast a state that switches underlying genitals & genital hair slots to
+    // their hidden placeholder record (`scextrahiddenpoly`).
+    if !triggered_states.is_empty() {
+        for w in &mut worn {
+            if w.first_person {
+                continue;
+            }
+            let mut matched_state = None;
+            let mut slot = w.slot;
+            'walk: for _ in 0..16 {
+                let Some(entry) = slots.get(&slot) else { break };
+                for r in &entry.records {
+                    if r.state != w.state && r.key != 0 && triggered_states.contains(&r.state) {
+                        matched_state = Some(r.state);
+                        break 'walk;
+                    }
+                }
+                slot = entry.overrides;
+            }
+            if let Some(new_state) = matched_state {
+                let (got, _, _, _, _, _) = resolve_state(w.slot, new_state);
+                if got.key != 0 {
+                    w.key = got.key;
+                    w.state = new_state;
+                    if got.group != 0 {
+                        w.group = got.group;
+                    }
+                    if !got.hides.is_empty() {
+                        w.hides = got.hides;
+                    }
+                    if !got.textures.is_empty() {
+                        w.textures = got.textures;
+                    }
+                }
+            }
+        }
+    }
+    (worn, decorations)
+}
+
+/// Lists every distinct non-first-person part of `wanted_category` (e.g.
+/// [`CATEGORY_HAIR`] or [`CATEGORY_BEARD`]) declared by any slot in a `0x71`
+/// composition, including barbershop/wardrobe slots not referenced by the
+/// default outfit.
+pub fn category_options(data: &[u8], wanted_category: u32) -> Vec<Worn> {
+    use crate::pso::{Field, Structure};
+    const DEFAULT_STATE: u32 = 0x44e2_1c90;
+    let Some(mut doc) = Document::resident(data) else { return Vec::new() };
+    let field = |name, offset, kind, aux, reference| Field { name, offset, kind, sub: 0, aux, reference };
+    doc.structures.entry(OUTFIT).or_insert(Structure { size: 0x50, fields: vec![field(ID, 0, 0x4a, 0, 0), field(crate::pso::ELEMENT, 0, 0x05, 0, MEMBER), field(MEMBERS, 0x38, 0x5c, 1, 0)] });
+    doc.structures.entry(MEMBER).or_insert(Structure { size: 8, fields: vec![field(ID, 0, 0x4a, 0, 0), field(STATE, 4, 0x4a, 0, 0)] });
+    add_implicit_outfit_layout(&mut doc);
+    let Some(root) = doc.root() else { return Vec::new() };
+    struct Slot {
+        overrides: u32,
+        records: Vec<Record>,
+        first_person: bool,
+        palette: u32,
+        category: u32,
+    }
+    fn walk<'v>(v: &'v Value, out: &mut Vec<&'v Value>) {
+        match v {
+            Value::Struct(..) => out.push(v),
+            Value::List(l) => l.iter().for_each(|x| walk(x, out)),
+            _ => {}
+        }
+        if let Value::Struct(_, fields) = v {
+            fields.iter().for_each(|(_, x)| if !matches!(x, Value::Struct(..)) { walk(x, out) });
+        }
+    }
+    let mut all = Vec::new();
+    walk(&root, &mut all);
+    let int = |v: &Value, n: u32| v.get(n).and_then(Value::int).unwrap_or(0);
+    let mut slot_order: Vec<u32> = Vec::new();
+    let mut slots: HashMap<u32, Slot> = HashMap::new();
+    for v in all {
+        if v.type_name() != Some(SLOT) {
+            continue;
+        }
+        let records = v
+            .get(RECORDS)
+            .map(Value::list)
+            .unwrap_or_default()
+            .iter()
+            .map(|r| Record {
+                state: int(r, RECORD_STATE) as u32,
+                key: r.get(USE).map_or(0, |u| int(u, KEY)),
+                textures: r.get(USE).map_or_else(Vec::new, |u| {
+                    let s = TEXTURES.map(|field| int(u, field));
+                    let count = s.iter().rposition(|&hash| hash != 0).map_or(0, |index| index + 1);
+                    s[..count].to_vec()
+                }),
+                group: int(r, GROUP) as u32,
+                hides: r
+                    .get(HIDES)
+                    .map(Value::map)
+                    .unwrap_or_default()
+                    .iter()
+                    .filter_map(|(k, bits)| match bits {
+                        Value::Bytes(b) => Some((k.int()? as u32, b.as_slice().try_into().ok()?)),
+                        _ => None,
+                    })
+                    .collect(),
+                triggered_states: Vec::new(),
+            })
+            .collect();
+        let first_person = v.get(ATTRIBUTES).map(Value::map).unwrap_or_default().iter().any(|(k, values)| {
+            k.int() == Some(u64::from(IS_FP_ASSET)) && values.list().iter().any(|x| x.int() == Some(u64::from(TRUE)))
+        });
+        let id = int(v, SLOT_ID) as u32;
+        if !slots.contains_key(&id) {
+            slot_order.push(id);
+        }
+        slots.insert(id, Slot {
+            overrides: int(v, OVERRIDES) as u32,
+            records,
+            first_person,
+            palette: int(v, PALETTE) as u32,
+            category: int(v, DECORATION_CATEGORY) as u32,
+        });
+    }
+    let mut seen_keys = HashSet::new();
+    let mut out = Vec::new();
+    for id in slot_order {
+        let mut got = Record::default();
+        let mut got_fp = false;
+        let mut palette = 0;
+        let mut category = 0;
+        let mut slot = id;
+        for _ in 0..16 {
+            let Some(entry) = slots.get(&slot) else { break };
+            got_fp |= entry.first_person;
+            if palette == 0 {
+                palette = entry.palette;
+            }
+            if category == 0 {
+                category = entry.category;
+            }
+            let rec = entry
+                .records
+                .iter()
+                .find(|r| r.state == DEFAULT_STATE && r.key != 0)
+                .or_else(|| entry.records.iter().find(|r| r.key != 0));
+            if let Some(r) = rec {
+                if got.key == 0 {
+                    got.key = r.key;
+                    got.state = r.state;
+                }
+                if got.group == 0 {
+                    got.group = r.group;
+                }
+                if got.hides.is_empty() {
+                    got.hides = r.hides.clone();
+                }
+                if got.textures.is_empty() {
+                    got.textures = r.textures.clone();
+                }
+            }
+            slot = entry.overrides;
+        }
+        if !got_fp && category == wanted_category && got.key != 0 && seen_keys.insert(got.key) {
+            out.push(Worn {
+                key: got.key,
+                slot: id,
+                state: got.state,
+                first_person: false,
+                group: got.group,
+                hides: got.hides,
+                palette,
+                category,
+                textures: got.textures,
+            });
+        }
+    }
+    out
+}
+
+/// Direct-UV colour layers from the decoration preset catalog, by preset ID.
+/// The target category is shared with the drawable slots in a composition.
+pub fn decoration_atlases(data: &[u8]) -> Option<HashMap<u32, (u32, Vec<u64>)>> {
+    let document = Document::parse(data)?;
+    if !document.structures.contains_key(&0x40e7_9f52)
+        || !document.structures.contains_key(&0x77f0_121d)
+    {
+        return None;
+    }
+    let root = document.root()?;
+    let mut atlases = HashMap::new();
+    for preset in root.get(0xfef7_2e2a)?.list() {
+        let Some(id) = preset.get(0xacec_22be).and_then(Value::int) else { continue };
+        let Some(category) = preset.get(DECORATION_CATEGORY).and_then(Value::int) else { continue };
+        // Projected decals name a projection drawable and need a separate bake.
+        if preset.get(0x50c3_948e).and_then(Value::int).unwrap_or(0) != 0 {
+            continue;
+        }
+        let Some(layers) = preset.get(0xef88_8d7e) else { continue };
+        let textures: Vec<u64> = layers.list().iter().filter_map(|layer| {
+            // Mode zero uses ordinary source-over. Other modes need the shader's
+            // multiply, screen or overlay operations and are not baked here.
+            match layer.get(0x4b62_1302)? {
+                Value::Bytes(mode) if mode.as_slice() == [0; 4] => {}
+                Value::Int(0) => {}
+                _ => return None,
+            }
+            layer.get(0x5ada_ff50)?.list().first()?.int().filter(|&hash| hash != 0)
+        }).collect();
+        if !textures.is_empty() {
+            atlases.insert(id as u32, (category as u32, textures));
+        }
+    }
+    (!atlases.is_empty()).then_some(atlases)
+}
+
+/// Some compositions only describe the two lists that wrap their slots and outfits.
+/// Their other layouts match the ones embedded in fully described compositions.
+fn add_implicit_outfit_layout(doc: &mut Document<'_>) {
+    use crate::pso::{ELEMENT, Field, Structure};
+    const ROOT: u32 = 0x8dcb_4cf5;
+    const SLOT_LIST: u32 = 0x60bc_b6f3;
+    const OUTFIT_LIST: u32 = 0x4c70_a132;
+    const RECORD: u32 = 0x37e5_2277;
+    const DRAWABLE_USE: u32 = 0x147f_dab5;
+    if doc.structures.contains_key(&ROOT)
+        || !doc.structures.contains_key(&SLOT_LIST)
+        || !doc.structures.contains_key(&OUTFIT_LIST)
+        || !doc.blocks.iter().any(|&(kind, size, _)| kind == ROOT && size == 0xc0)
+    {
+        return;
+    }
+
+    let field = |name, offset, kind, aux, reference| Field { name, offset, kind, sub: 0, aux, reference };
+    for (name, size, fields) in [
+        (ROOT, 0xc0, vec![
+            field(ELEMENT, 0, 0x05, 0, SLOT_LIST),
+            field(0x0526_9a03, 0, 0x50, 0, 2),
+            field(ELEMENT, 0, 0x05, 0, OUTFIT_LIST),
+            field(0x9bcf_5f90, 0x60, 0x50, 2, 2),
+        ]),
+        (SLOT, 0x58, vec![
+            field(SLOT_ID, 0, 0x4a, 0, 0),
+            field(OVERRIDES, 4, 0x4a, 0, 0),
+            field(ELEMENT, 0, 0x05, 0, RECORD),
+            field(RECORDS, 8, 0x5c, 2, 0),
+            field(DECORATION_CATEGORY, 0x18, 0x4a, 0, 0),
+            field(PALETTE, 0x24, 0x4a, 0, 0),
+            field(ELEMENT, 0, 0x4a, 0, 0),
+            field(ELEMENT, 0, 0x4a, 0, 0),
+            field(ELEMENT, 0, 0x5c, 6, 0),
+            field(ATTRIBUTES, 0x28, 0x71, 0, 0x0007_0005),
+        ]),
+        (RECORD, 0xb8, vec![
+            field(RECORD_STATE, 0, 0x4a, 0, 0),
+            field(USE, 8, 0x05, 0, DRAWABLE_USE),
+            field(GROUP, 0x40, 0x4a, 0, 0),
+            field(ELEMENT, 0, 0x4a, 0, 0),
+            field(TRIGGERED_STATES, 0x48, 0x5c, 3, 0),
+            field(ELEMENT, 0, 0x4a, 0, 0),
+            field(ELEMENT, 0, 0x65, 256, 0),
+            field(HIDES, 0x58, 0x71, 0, 0x0006_0005),
+        ]),
+        (DRAWABLE_USE, 0x38, vec![
+            field(KEY, 0, 0x4f, 0, 0),
+            field(TEXTURES[0], 8, 0x4f, 0, 0),
+            field(TEXTURES[1], 0x10, 0x4f, 0, 0),
+            field(TEXTURES[2], 0x18, 0x4f, 0, 0),
+        ]),
+    ] {
+        doc.structures.entry(name).or_insert(Structure { size, fields });
+    }
 }
 
 /// The regions hidden in each group by everything worn.
@@ -365,9 +1025,11 @@ const RECORD_STATE: u32 = 0x3ead_dcd7;
 const USE: u32 = 0xe7cb_9e1b;
 const KEY: u32 = 0x41ac_f8eb;
 const GROUP: u32 = 0x1d52_bc91;
+const TRIGGERED_STATES: u32 = 0x8369_8d93;
 const HIDES: u32 = 0x35ff_19d7;
 const ATTRIBUTES: u32 = 0x12f8_5293;
 const PALETTE: u32 = 0xe13e_baf8;
+const DECORATION_CATEGORY: u32 = 0xb536_67be;
 /// A record's textures for its drawable: colour, normals, and a third.
 const TEXTURES: [u32; 3] = [0xead7_33fc, 0xd689_b17f, 0x9d10_00d8];
 /// joaat("isfpasset") and joaat("true"), an attribute and its value.
@@ -420,7 +1082,7 @@ fn group(mut named: Vec<(String, Entry)>) -> Characters {
         let name = words[..end].join("_");
         let kind = words.get(end).copied().unwrap_or_default().to_string();
         let c = *by_name.entry(name.clone()).or_insert_with(|| {
-            out.list.push(Character { name, parts: Vec::new(), pool: false, compositions: Vec::new() });
+            out.list.push(Character { name, parts: Vec::new(), pool: false, compositions: Vec::new(), ped: None });
             out.list.len() - 1
         });
         for &l in &e.lods {

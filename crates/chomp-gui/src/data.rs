@@ -115,10 +115,15 @@ pub struct Library {
     /// asset, from `first_assembly` on.
     pub assemblies: Vec<chomp_vfs::assembly::Assembly>,
     pub first_assembly: u32,
+    pub population_models: std::collections::HashMap<u32, chomp_vfs::population::ModelProfiles>,
     /// Every rig (fragment) and the JOAATs of its bones' names, read once
     /// when a character is first exported.
     /// The clothing palettes, found when a character is first shown.
     palettes: std::sync::OnceLock<Option<chomp_vfs::palettes::Palettes>>,
+    /// Ped body-part skin texture catalogs (`0x4eeb_5ccd` PSOs), loaded lazily
+    /// when a character references a skin texture hash absent from TTDB.
+    skin_catalogs: std::sync::OnceLock<chomp_vfs::palettes::SkinCatalogs>,
+    decoration_atlases: std::sync::OnceLock<Option<HashMap<u32, (u32, Vec<u64>)>>>,
     /// The vehicles' colours, found when a vehicle is first shown.
     recipe_tints: std::sync::OnceLock<Option<chomp_vfs::recipe_tints::RecipeTints>>,
     pub rigs: std::sync::OnceLock<Vec<(u32, std::collections::HashSet<u32>)>>,
@@ -158,6 +163,45 @@ impl Library {
             .as_ref()
     }
 
+    /// Ped skin/body-part texture catalogs (`0x4eeb_5ccd` PSOs), parsed in
+    /// parallel once on demand when a character has a missing/unreadable skin hash.
+    pub fn skin_catalogs(&self) -> &chomp_vfs::palettes::SkinCatalogs {
+        use rayon::prelude::*;
+        self.skin_catalogs.get_or_init(|| {
+            let psos: Vec<&Asset> = self.assets.iter()
+                .filter(|a| a.kind == AssetKind::Data && a.format.contains("PSO") && a.size < 2_000_000)
+                .collect();
+            let parsed: Vec<Vec<(u64, [u8; 3])>> = psos
+                .par_iter()
+                .filter_map(|a| {
+                    let raw = chomp_vfs::read_stored(&self.file_path(a), a.offset, a.stored).ok()?;
+                    let data = chomp_vfs::decode(&raw, a.size).ok()?;
+                    chomp_vfs::palettes::SkinCatalogs::parse_catalog(&data)
+                })
+                .collect();
+            let mut out = chomp_vfs::palettes::SkinCatalogs::default();
+            for cat in parsed {
+                out.add_catalog(cat);
+            }
+            out
+        })
+    }
+
+    /// Finds the decoration catalog by its metadata schema.
+    pub fn decoration_atlases(&self) -> Option<&HashMap<u32, (u32, Vec<u64>)>> {
+        self.decoration_atlases.get_or_init(|| {
+            let mut candidates: Vec<_> = self.assets.iter()
+                .filter(|asset| asset.kind == AssetKind::Data && asset.format.contains("PSO"))
+                .collect();
+            candidates.sort_by_key(|asset| std::cmp::Reverse(asset.size));
+            candidates.into_iter().find_map(|asset| {
+                let raw = chomp_vfs::read_stored(&self.file_path(asset), asset.offset, asset.stored).ok()?;
+                let data = chomp_vfs::decode(&raw, asset.size).ok()?;
+                chomp_vfs::characters::decoration_atlases(&data)
+            })
+        }).as_ref()
+    }
+
     /// The vehicles' colours: the XML document that is theirs. It is among
     /// the biggest, so the biggest are looked at first.
     pub fn recipe_tints(&self) -> Option<&chomp_vfs::recipe_tints::RecipeTints> {
@@ -178,6 +222,21 @@ impl Library {
         self.assemblies.get(id.checked_sub(self.first_assembly)? as usize)
     }
 
+    /// The vehicle an assembly entry stands for.
+    pub fn vehicle_of(&self, id: u32) -> Option<&chomp_vfs::vehicles::Vehicle> {
+        match self.assembly(id).map(|a| a.source) {
+            Some(chomp_vfs::assembly::Source::Vehicle(v)) => self.vehicles.get(v as usize),
+            _ => None,
+        }
+    }
+
+    /// The high-level family of a vehicle assembly, derived from its catalog PSO name.
+    pub fn vehicle_family(&self, id: u32) -> Option<chomp_vfs::vehicles::VehicleFamily> {
+        let v = self.vehicle_of(id)?;
+        let cat = self.assets.get(v.catalog as usize).map(|a| a.name.as_ref()).unwrap_or_default();
+        Some(chomp_vfs::vehicles::VehicleFamily::from_catalog(cat))
+    }
+
     /// The character an entry is a part, a composition or the assembly of.
     pub fn character_of(&self, id: u32) -> Option<&chomp_vfs::characters::Character> {
         match self.assembly(id).map(|a| a.source) {
@@ -187,13 +246,39 @@ impl Library {
         }
     }
 
-    pub fn matches_words(&self, asset: &Asset, words: &[String]) -> bool {
+    pub fn population_models(&self, id: u32) -> impl Iterator<Item = &chomp_vfs::population::ModelProfiles> {
+        std::iter::once(id)
+            .chain(self.assembly(id).into_iter().flat_map(|a| a.plans.iter().copied()))
+            .filter_map(|entry| self.population_models.get(&entry))
+    }
+
+    /// Character group & optional animal class for a Character assembly.
+    pub fn character_group(&self, id: u32) -> Option<(chomp_vfs::characters::CharacterGroup, Option<chomp_vfs::characters::AnimalClass>)> {
+        let asm = self.assembly(id)?;
+        if !matches!(asm.source, chomp_vfs::assembly::Source::Character(_)) {
+            return None;
+        }
+        let in_pop = self.population_models(id).next().is_some();
+        Some(chomp_vfs::characters::classify(&asm.name, in_pop))
+    }
+
+    pub fn matches_words(&self, id: u32, asset: &Asset, words: &[String]) -> bool {
         let name = asset.sort_name();
         let archive = &self.archive_search[asset.archive as usize];
         let format = &self.format_search[asset.format_id as usize];
         words.iter().all(|word| {
             let word = word.as_str();
+            let hash = word.strip_prefix("0x").unwrap_or(word);
+            let hash32 = (hash.len() == 8).then(|| u32::from_str_radix(hash, 16).ok()).flatten();
             name.contains(word) || archive.contains(word) || format.contains(word)
+                || self.assembly(id).and_then(|a| a.ped).is_some_and(|ped| hash32 == Some(ped.hash))
+                || ((asset.kind == AssetKind::Character || format.starts_with("resource 0x71 "))
+                    && self.population_models(id).any(|model| {
+                        (hash.len() == 16 && u64::from_str_radix(hash, 16) == Ok(model.hash64))
+                            || hash32.is_some_and(|h| model.hash32 == Some(h))
+                            || model.profiles.iter().any(|profile| hash32 == Some(profile.hash)
+                                || profile.name.as_ref().is_some_and(|s| s.to_ascii_lowercase().contains(word)))
+                    }))
         })
     }
 
@@ -211,7 +296,10 @@ impl Library {
         let archive_labels: Vec<SharedString> = ix.archives.iter().map(|a| a.path.clone().into()).collect();
         let archive_search = archive_labels.iter().map(|path| path.to_lowercase().into_boxed_str()).collect();
         let bvh = bvh_links(&ix);
-        let ((characters, vehicles), grooms) = rayon::join(|| chomp_vfs::catalogs::find(&ix, count), || chomp_vfs::groom::links_with(&ix, count));
+        let ((mut characters, vehicles), grooms) = rayon::join(|| chomp_vfs::catalogs::find(&ix, count), || chomp_vfs::groom::links_with(&ix, count));
+        characters.add_ped_catalog(&ix);
+        let population_models = chomp_vfs::population::find(&ix);
+        characters.add_population_models(&ix, &population_models);
         let (subtitle_files, text_tables) = subtitle_sources(&ix);
         let mut formats = HashMap::new();
         let mut format_search = Vec::new();
@@ -260,12 +348,16 @@ impl Library {
                 (SharedString::from(label.clone()), id)
             });
             let lower = a.name.to_lowercase();
+            let kind = match a.source {
+                chomp_vfs::assembly::Source::Vehicle(_) => AssetKind::Vehicle,
+                chomp_vfs::assembly::Source::Character(_) => AssetKind::Character,
+            };
             let row = Asset {
                 name: a.name.clone().into(),
                 lower_name: (lower != a.name).then(|| lower.into_boxed_str()),
                 format_id: *format_id,
                 format: format.clone(),
-                kind: AssetKind::Assembly,
+                kind,
                 family: 0,
                 modified: false,
                 ..anchor.clone()
@@ -309,7 +401,7 @@ impl Library {
         }
         by_kind.sort_by_key(|&(_, n)| std::cmp::Reverse(n));
         let named = assets[..first_assembly as usize].iter().filter(|a| !is_hash_name(a)).count();
-        Self { install, assets, tree, bvh, characters, vehicles, grooms, assemblies, first_assembly, palettes: Default::default(), recipe_tints: Default::default(), rigs: Default::default(), subtitle_files, text_tables, movie_subtitles: Default::default(), index_ms: ix.millis, indexed, families, kind_counts: by_kind, named, archive_search, format_search, ttdb, mod_pictures: Default::default() }
+        Self { install, assets, tree, bvh, characters, vehicles, grooms, assemblies, first_assembly, population_models, palettes: Default::default(), skin_catalogs: Default::default(), decoration_atlases: Default::default(), recipe_tints: Default::default(), rigs: Default::default(), subtitle_files, text_tables, movie_subtitles: Default::default(), index_ms: ix.millis, indexed, families, kind_counts: by_kind, named, archive_search, format_search, ttdb, mod_pictures: Default::default() }
     }
 }
 

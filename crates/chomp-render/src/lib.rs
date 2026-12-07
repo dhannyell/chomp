@@ -72,6 +72,12 @@ pub struct MaterialDetail {
     pub translucent: bool,
     /// A 4-layer material's height blend.
     pub layers: Option<LayerBlend>,
+    /// Ped subsurface scattering strength (e.g. `0.55` from ped skin shaders).
+    pub subsurface: f32,
+    /// Disables automotive studio clearcoat and softens specular for organic/cloth character materials.
+    pub no_clearcoat: bool,
+    /// Strand-hair shading (root-to-tip darkening along `uv.y` and soft matte specular).
+    pub is_hair: bool,
 }
 
 /// Self-illuminated surface layer (`standard_emissive_layer` and variants).
@@ -153,7 +159,7 @@ struct DetailU {
 
 impl DetailU {
     fn of(m: &MaterialDetail) -> Self {
-        let has_detail = m.bumpiness != 0.0 || m.normal_scale != 0.0 || m.tiling != [0.0, 0.0];
+        let has_detail = m.bumpiness != 0.0 || m.normal_scale != 0.0 || (m.tiling != [0.0, 0.0] && m.albedo >= 0.0);
         Self {
             a: [m.normal_scale, m.tiling[0], m.tiling[1], m.intensity],
             b: [m.index, m.rotation, m.albedo, f32::from(u8::from(has_detail))],
@@ -167,7 +173,12 @@ impl DetailU {
             i: m.layers.as_ref().map_or([1.; 4], |l| l.height_scale),
             // The game's exponent: 20 at sharpness 0.2 and below, 1 at 0.77.
             j: m.layers.as_ref().map_or([1.; 4], |l| l.sharpness.map(|s| 20. - 19. * ((s - 0.2) * 1.7544).clamp(0., 1.))),
-            k: [f32::from(u8::from(m.layers.is_some())), 0., 0., 0.],
+            k: [
+                f32::from(u8::from(m.layers.is_some())),
+                m.subsurface,
+                f32::from(u8::from(m.no_clearcoat)),
+                f32::from(u8::from(m.is_hair)),
+            ],
             emissive: m.emissive.as_ref().map_or([0.; 4], |e| [e.color[0], e.color[1], e.color[2], e.strength]),
         }
     }
@@ -219,6 +230,10 @@ pub enum WorldSurface {
     /// Translucent glass/lenses in standalone Model Preview (Standard-Z `LessEqual`).
     ModelTranslucent,
     Coverage,
+    /// Strand hair in standalone Model Preview: each strand covers a share
+    /// of a pixel's samples, as the game's strand renderer weights strands
+    /// thinner than a pixel by their coverage.
+    ModelHair,
 }
 
 /// Geometry shared with the map's CPU hit testing.
@@ -1910,13 +1925,44 @@ fn shaded(i: VOut, front: bool, cutout_cutoff: f32) -> vec4<f32> {
         c = ambient_diff + env_spec + diffuse_direct + spec_direct + sss_light + local_light;
     } else {
         // Studio PBR lighting for Model Preview (key + fill + studio IBL + automotive clearcoat).
+        let is_character = detail.k.z > 0.5;
+        let is_hair = detail.k.w > 0.5;
+        let skin_sss = clamp(detail.k.y, 0.0, 1.0);
+        let is_skin = is_character && skin_sss > 0.1;
+        let eff_metalness = select(metalness, select(metalness, 0.0, metalness < 0.45), is_character);
+        // Cloth/fabric stays matte (~0.88), skin stays natural matte-satin (~0.64+), hair stays soft (~0.88).
+        let char_min_rough = select(select(0.88, 0.64, is_skin), 0.88, is_hair);
+        let eff_roughness = select(roughness, max(roughness, char_min_rough), is_character);
+        let eff_f0 = select(spec_f0, select(0.024, 0.028, is_skin), is_character);
+        // Strand hair gets root-to-tip shading along uv.y so dense strands show depth instead of a flat shell.
+        var strand_base = select(base_color, base_color * mix(0.45, 1.28, clamp(i.uv.y, 0.0, 1.0)), is_hair);
+        // Ped cloth (`0xd5ed50f4`) carries its palette preset's tileable fabric weave (`0xd2b598e5`, R channel) in `layer3`.
+        let is_cloth_weave = is_character && !is_skin && !is_hair && detail.b.w < 0.5 && detail.a.y > 0.5;
+        if (is_cloth_weave) {
+            let wuv = i.uv * detail.a.yz;
+            let uv_foot = max(length(tx * detail.a.y), length(ty * detail.a.z));
+            // `uv_foot` is the pixel's footprint in weave tiles (256 texels): the
+            // weave is gone before its threads shrink to a pixel, where the
+            // derivative bump below only draws moiré.
+            let weave_fade = 1.0 - smoothstep(0.0015, 0.005, uv_foot);
+            if (weave_fade > 0.01) {
+                let weave = textureSampleGrad(layer3, smp, wuv, tx * detail.a.y, ty * detail.a.z);
+                let h = weave.r;
+                // Thread/rib contrast on albedo + micro-bump from weave height derivatives, faded cleanly at distance.
+                let albedo_mod = mix(1.0, clamp(0.84 + h * 0.32, 0.78, 1.16), weave_fade);
+                strand_base *= albedo_mod;
+                let gx = dpdx(h) * 2.2 * weave_fade;
+                let gy = dpdy(h) * 2.2 * weave_fade;
+                n = perturb_normal(n, clamp(vec2<f32>(gx, gy), vec2<f32>(-0.42), vec2<f32>(0.42)), px, py, tx, ty);
+            }
+        }
         let to_cam = u.camera_position.xyz - i.world;
         let v = normalize(select(vec3<f32>(0.0, 0.0, 1.0), to_cam, dot(to_cam, to_cam) > 1e-6));
         let l_key = normalize(u.light.xyz);
         let l_fill = normalize(u.eye.xyz);
         let ndotv = max(dot(n, v), 0.001);
-        let f0 = mix(vec3<f32>(spec_f0), base_color, metalness);
-        let kd = (vec3<f32>(1.0) - f0) * (1.0 - metalness);
+        let f0 = mix(vec3<f32>(eff_f0), strand_base, eff_metalness);
+        let kd = (vec3<f32>(1.0) - f0) * (1.0 - eff_metalness);
         let key_ndotl = max(dot(n, l_key), 0.0);
         let fill_ndotl = max(dot(n, l_fill), 0.0);
         let hemi = mix(vec3<f32>(0.11, 0.11, 0.12), vec3<f32>(0.32, 0.34, 0.38), n.z * 0.5 + 0.5);
@@ -1926,22 +1972,63 @@ fn shaded(i: VOut, front: bool, cutout_cutoff: f32) -> vec4<f32> {
         let studio_env = mix(
             mix(vec3<f32>(0.08, 0.08, 0.09), vec3<f32>(0.42, 0.44, 0.48), studio_up) + vec3<f32>(studio_band),
             hemi,
-            roughness * roughness,
+            eff_roughness * eff_roughness,
         );
-        let fresnel_env = f0 + (max(vec3<f32>(1.0 - roughness), f0) - f0) * pow(1.0 - ndotv, 5.0);
-        let diff = kd * base_color * (hemi * ao + key_ndotl * vec3<f32>(1.05, 1.02, 0.98) + fill_ndotl * vec3<f32>(0.36, 0.40, 0.46));
-        let spec_key = ggx_specular(n, v, l_key, roughness, f0) * vec3<f32>(1.45, 1.40, 1.32);
-        let spec_fill = ggx_specular(n, v, l_fill, max(roughness, 0.22), f0) * vec3<f32>(0.45, 0.50, 0.58);
-        var env_spec = studio_env * fresnel_env * ao;
-        // Clearcoat sheen on smooth/glossy surfaces (car paint, lacquered trim).
-        let coat_w = smoothstep(0.38, 0.10, roughness) * 0.65;
+        let fresnel_env = f0 + (max(vec3<f32>(1.0 - eff_roughness), f0) - f0) * pow(1.0 - ndotv, 5.0);
+        let diff = kd * strand_base * (hemi * ao + key_ndotl * vec3<f32>(1.05, 1.02, 0.98) + fill_ndotl * vec3<f32>(0.36, 0.40, 0.46));
+        var sss_scatter = vec3<f32>(0.0);
+        if (skin_sss > 0.05) {
+            let wrap = skin_sss * 0.52;
+            let wrap_key = clamp((dot(n, l_key) + wrap) / (1.0 + wrap), 0.0, 1.0);
+            let sss_band = max(wrap_key - key_ndotl, 0.0);
+            let rim_sss = pow(1.0 - ndotv, 3.0) * (0.12 + 0.25 * wrap_key) * skin_sss;
+            sss_scatter = strand_base * vec3<f32>(1.0, 0.38, 0.24) * (sss_band * skin_sss * 0.60 + rim_sss * 0.35);
+        }
+        let spec_scale = select(1.0, select(select(0.18, 0.22, is_skin), 0.08, is_hair), is_character);
+        let env_scale = select(1.0, select(select(0.18, 0.22, is_skin), 0.06, is_hair), is_character);
+        let spec_key = ggx_specular(n, v, l_key, eff_roughness, f0) * vec3<f32>(1.45, 1.40, 1.32) * spec_scale;
+        let spec_fill = ggx_specular(n, v, l_fill, max(eff_roughness, 0.22), f0) * vec3<f32>(0.45, 0.50, 0.58) * spec_scale;
+        // Kajiya-Kay / Marschner-inspired dual-lobe anisotropic hair sheen + backlit rim transmission.
+        var hair_sheen = vec3<f32>(0.0);
+        if (is_hair) {
+            // Reconstruct world-space strand tangent (root->tip along uv.y) from screen-space derivatives.
+            let det = tx.x * ty.y - tx.y * ty.x;
+            let raw_b = (py * tx.x - px * ty.x) * select(-1.0, 1.0, det >= 0.0);
+            let b_len = length(raw_b);
+            let strand_t = select(normalize(cross(n, vec3<f32>(1.0, 0.0, 0.0))), raw_b / max(b_len, 1e-6), b_len > 1e-8);
+            let h_vec = normalize(v + l_key);
+            // Primary lobe (R): shifted toward root, crisp neutral-warm anisotropic highlight along locks.
+            let t_r = normalize(strand_t - 0.08 * n);
+            let tdoth_r = dot(t_r, h_vec);
+            let sin_r = sqrt(max(1.0 - tdoth_r * tdoth_r, 0.0));
+            let lobe_r = pow(sin_r, 48.0) * 0.62;
+            // Secondary lobe (TRT): shifted toward tip, warm melanin-tinted sheen.
+            let t_trt = normalize(strand_t + 0.14 * n);
+            let tdoth_trt = dot(t_trt, h_vec);
+            let sin_trt = sqrt(max(1.0 - tdoth_trt * tdoth_trt, 0.0));
+            let lobe_trt = pow(sin_trt, 14.0) * 0.88;
+            // Backlit grazing rim transmission (TT) for sunlit hair silhouette.
+            let rim_tt = pow(1.0 - ndotv, 2.4) * (0.30 + 0.70 * max(dot(n, l_key) * 0.5 + 0.5, 0.0));
+            let tip_w = mix(0.20, 1.0, clamp(i.uv.y, 0.0, 1.0));
+            let warm_tint = strand_base * 1.85 + vec3<f32>(0.075, 0.045, 0.022);
+            hair_sheen = (vec3<f32>(0.42, 0.37, 0.31) * lobe_r + warm_tint * (lobe_trt + rim_tt * 0.58)) * tip_w * ao;
+        }
+        var env_spec = studio_env * fresnel_env * ao * env_scale;
+        // Clearcoat sheen on smooth/glossy surfaces (car paint, lacquered trim), disabled on characters.
+        let coat_w = select(smoothstep(0.38, 0.10, eff_roughness) * 0.65, 0.0, is_character);
         if (coat_w > 0.01) {
             let coat_f = 0.04 + 0.96 * pow(1.0 - ndotv, 5.0);
             let coat_spec = ggx_specular(n, v, l_key, 0.08, vec3<f32>(0.04)) * 1.4;
             let coat_env = (mix(vec3<f32>(0.06), vec3<f32>(0.55, 0.58, 0.64), studio_up) + vec3<f32>(studio_band * 1.3)) * coat_f;
             env_spec += (coat_spec + coat_env) * coat_w * ao;
         }
-        c = diff + spec_key + spec_fill + env_spec;
+        // Soft Charlie/velvet sheen at grazing angles on cloth/fabric (matches Xbox ped cloth shader).
+        var cloth_sheen = vec3<f32>(0.0);
+        if (is_cloth_weave) {
+            let grazing = pow(1.0 - ndotv, 3.0);
+            cloth_sheen = (strand_base * 0.65 + vec3<f32>(0.08)) * grazing * (0.12 + 0.20 * key_ndotl) * ao;
+        }
+        c = diff + sss_scatter + hair_sheen + cloth_sheen + spec_key + spec_fill + env_spec;
     }
     if (detail.emissive.w > 0.0 && tint.w != 2.0 && tint.w != 5.0) {
         let em_tex = textureSampleGrad(tnorm0, smp, i.uv, tx, ty).rgb;
@@ -1973,6 +2060,33 @@ fn shaded(i: VOut, front: bool, cutout_cutoff: f32) -> vec4<f32> {
     if c.a < mix(0.20, 0.36, ign) { discard; }
     return vec4<f32>(c.rgb, 1.0);
 }
+struct HairOut {
+    @location(0) color: vec4<f32>,
+    @builtin(sample_mask) mask: u32,
+}
+// A ribbon stands for a strand thinner than itself: it covers that share
+// of the pixel's samples, picked anew per pixel and depth, so strands that
+// cross blend as the game's coverage-weighted strands do instead of
+// stacking into an opaque sheet. One sample (no MSAA) dithers instead.
+@fragment fn hair_fs(i: VOut, @builtin(front_facing) front: bool) -> HairOut {
+    let c = shaded(i, front, 0.0);
+    let along = clamp(i.uv.y, 0.0, 1.0);
+    let cover = HAIR_COVER * (1.0 - 0.65 * along);
+    var h = bitcast<u32>(i.pos.z) ^ (u32(i.pos.x) * 0x8da6b343u) ^ (u32(i.pos.y) * 0xd8163841u);
+    h = (h ^ (h >> 16u)) * 0x7feb352du;
+    h = (h ^ (h >> 15u)) * 0x846ca68bu;
+    h = h ^ (h >> 16u);
+    let want = cover * 4.0 + f32(h & 0xffu) / 256.0;
+    let n = min(u32(want), 4u);
+    // n samples of 4, from a random first one.
+    let first = (h >> 8u) & 3u;
+    let run = (1u << n) - 1u;
+    var mask = ((run << first) | (run >> (4u - first))) & 0xfu;
+    if (n == 0u) { mask = 0u; }
+    if (mask == 0u) { discard; }
+    return HairOut(vec4<f32>(c.rgb, 1.0), mask);
+}
+const HAIR_COVER: f32 = 0.65;
 // No `discard` in `solid` so DX12/Vulkan/Metal keep hardware Early-Z active for all opaque world geometry.
 @fragment fn solid(i: VOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     let c = shaded(i, front, 0.0);
@@ -2922,6 +3036,7 @@ struct SampledPipelines {
     translucent_pipeline: wgpu::RenderPipeline,
     model_translucent_pipeline: wgpu::RenderPipeline,
     coverage_pipeline: wgpu::RenderPipeline,
+    hair_pipeline: wgpu::RenderPipeline,
     line_pipeline: wgpu::RenderPipeline,
     wire_pipeline: wgpu::RenderPipeline,
     grid_pipeline: wgpu::RenderPipeline,
@@ -3333,11 +3448,13 @@ impl MeshUploader {
             let mut trans_parts = Vec::new();
             for &(start, count, mat) in m.parts {
                 let (tint, textured) = &appearances[&mat];
-                let is_trans = m.details.get(mat as usize).and_then(Option::as_ref).is_some_and(|d| d.translucent);
+                let detail = m.details.get(mat as usize).and_then(Option::as_ref);
+                let is_trans = detail.is_some_and(|d| d.translucent);
+                let is_hair = detail.is_some_and(|d| d.is_hair);
                 let part = DrawPart {
                     start, count, material: mat, tint: tint.clone(), textured: textured.clone(),
                     layered_terrain: false, instances: 0..1,
-                    surface: is_trans.then_some(WorldSurface::ModelTranslucent),
+                    surface: if is_trans { Some(WorldSurface::ModelTranslucent) } else if is_hair { Some(WorldSurface::ModelHair) } else { None },
                     visibility: None, bounds: None, page: 0, baked_solid: false,
                 };
                 if is_trans {
@@ -4059,6 +4176,7 @@ impl Gpu {
                     Some(WorldSurface::Solid | WorldSurface::Coverage) => "solid",
                     Some(WorldSurface::Cable) => "cable_fs",
                     Some(WorldSurface::Cutout) => if samples > 1 { "cutout" } else { "cutout_1x" },
+                    Some(WorldSurface::ModelHair) => "hair_fs",
                     None => "fs",
                 };
                 let mut color = wgpu::ColorTargetState::from(HDR_COLOR);
@@ -4105,6 +4223,7 @@ impl Gpu {
                         Some(WorldSurface::Coverage) => wgpu::CompareFunction::Equal,
                         Some(WorldSurface::Overlay | WorldSurface::GroundDecal | WorldSurface::Translucent) => wgpu::CompareFunction::GreaterEqual,
                         Some(WorldSurface::ModelTranslucent) => wgpu::CompareFunction::LessEqual,
+                        Some(WorldSurface::ModelHair) => wgpu::CompareFunction::Less,
                         Some(_) => wgpu::CompareFunction::Greater,
                         None => wgpu::CompareFunction::Less,
                     }),
@@ -4133,6 +4252,7 @@ impl Gpu {
             let translucent_pipeline = make_pipeline(Some(WorldSurface::Translucent), false, false);
             let model_translucent_pipeline = make_pipeline(Some(WorldSurface::ModelTranslucent), false, false);
             let coverage_pipeline = make_pipeline(Some(WorldSurface::Coverage), false, false);
+            let hair_pipeline = make_pipeline(Some(WorldSurface::ModelHair), false, false);
             let make_lines = |vertex: &str, fragment: &str| device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("lines"),
                 layout: Some(&line_layout),
@@ -4280,7 +4400,7 @@ impl Gpu {
             let post_pipeline = make_post_pipeline("aces gtao post", "post_fs", output_format.into());
             SampledPipelines {
                 pipeline, solid_pipeline, horizon_solid_pipeline, terrain_pipeline, cutout_pipeline, cable_pipeline,
-                overlay_pipeline, ground_decal_pipeline, translucent_pipeline, model_translucent_pipeline, coverage_pipeline,
+                overlay_pipeline, ground_decal_pipeline, translucent_pipeline, model_translucent_pipeline, coverage_pipeline, hair_pipeline,
                 line_pipeline, wire_pipeline, grid_pipeline, sky_pipeline,
                 bloom_extract_pipeline, bloom_blur_pipeline, post_pipeline, post_layout,
             }
@@ -4761,6 +4881,7 @@ impl Gpu {
                     Some(WorldSurface::Translucent) => &p.translucent_pipeline,
                     Some(WorldSurface::ModelTranslucent) => &p.model_translucent_pipeline,
                     Some(WorldSurface::Coverage) => &p.coverage_pipeline,
+                    Some(WorldSurface::ModelHair) => &p.hair_pipeline,
                     _ => &p.pipeline,
                 } });
             }
@@ -5420,6 +5541,22 @@ fn srgb_mip_tables() -> &'static SrgbMipTables {
     })
 }
 
+/// The next mip of linear data: each channel the plain mean of its 2x2 block.
+fn downsample_linear(level: &[u8], width: u32, height: u32, next: &mut [u8]) {
+    let next_width = (width / 2).max(1);
+    for (index, pixel) in next.chunks_exact_mut(4).enumerate() {
+        let x = 2 * (index as u32 % next_width);
+        let y = 2 * (index as u32 / next_width);
+        let right = (x + 1).min(width - 1);
+        let bottom = (y + 1).min(height - 1);
+        let offsets = [(y * width + x), (y * width + right), (bottom * width + x), (bottom * width + right)].map(|i| i as usize * 4);
+        for (c, out) in pixel.iter_mut().enumerate() {
+            let sum: u32 = offsets.iter().map(|&i| u32::from(level[i + c])).sum();
+            *out = ((sum + 2) / 4) as u8;
+        }
+    }
+}
+
 fn downsample_srgb(level: &[u8], width: u32, height: u32, next: &mut [u8]) {
     let tables = srgb_mip_tables();
     let next_width = (width / 2).max(1);
@@ -5583,7 +5720,9 @@ fn upload_atlas(device: &wgpu::Device, queue: &wgpu::Queue, atlas: &DetailAtlas)
 
 fn upload_pixels(device: &wgpu::Device, queue: &wgpu::Queue, img: &Image, srgb: bool) -> wgpu::TextureView {
     let (w, h) = (img.width.max(1), img.height.max(1));
-    let levels = if srgb { 32 - w.max(h).leading_zeros() } else { 1 };
+    // Linear data (normals, masks, fabric weave) needs its mips as much as
+    // colour does: minified without them it sparkles on cloth and skin.
+    let levels = 32 - w.max(h).leading_zeros();
     let tex = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("texture"),
         size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
@@ -5609,7 +5748,11 @@ fn upload_pixels(device: &wgpu::Device, queue: &wgpu::Queue, img: &Image, srgb: 
         }
         let (nw, nh) = ((lw / 2).max(1), (lh / 2).max(1));
         let mut next = vec![0u8; (nw * nh * 4) as usize];
-        downsample_srgb(&level, lw, lh, &mut next);
+        if srgb {
+            downsample_srgb(&level, lw, lh, &mut next);
+        } else {
+            downsample_linear(&level, lw, lh, &mut next);
+        }
         level = next;
         (lw, lh) = (nw, nh);
     }
