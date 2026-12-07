@@ -233,8 +233,7 @@ impl Characters {
             .filter(|(_, item)| item.hash == Some(PED_CATALOG) && item.format.contains("PSO"))
             .find_map(|(index, item)| {
                 let file = ix.root.join(&ix.files[item.file as usize]);
-                let raw = crate::read_stored(&file, item.offset, item.stored).ok()?;
-                let data = crate::decode(&raw, item.size).ok()?;
+                let data = item.read(&file).ok()?;
                 let root = Document::parse(&data)?.root()?;
                 (root.type_name() == Some(PED_CATALOG_ROOT)).then_some(())?;
                 let rows = root.get(PED_LIST)?.list().iter().filter_map(|row| {
@@ -286,8 +285,7 @@ impl Characters {
             let composed_parts = if let Some(plan) = plan.filter(|_| !human) {
                 let item = &ix.items[plan as usize];
                 let file = ix.root.join(&ix.files[item.file as usize]);
-                crate::read_stored(&file, item.offset, item.stored).ok()
-                    .and_then(|raw| crate::decode(&raw, item.size).ok())
+                item.read(&file).ok()
                     .map_or_else(Vec::new, |data| self.outfit_parts(&data))
             } else {
                 Vec::new()
@@ -329,8 +327,7 @@ impl Characters {
             }
             let item = &ix.items[id as usize];
             let file = ix.root.join(&ix.files[item.file as usize]);
-            let Some(data) = crate::read_stored(&file, item.offset, item.stored).ok()
-                .and_then(|raw| crate::decode(&raw, item.size).ok()) else { continue };
+            let Some(data) = item.read(&file).ok() else { continue };
             if Document::resident(&data).and_then(|doc| doc.root()).and_then(|root| root.type_name()) != Some(0x8dcb_4cf5) {
                 continue;
             }

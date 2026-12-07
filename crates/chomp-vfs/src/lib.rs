@@ -13,6 +13,7 @@ pub mod catalogs;
 pub mod characters;
 pub mod dds;
 mod payload_cache;
+mod entry_payload;
 pub mod encode;
 pub mod gltf;
 pub mod groom;
@@ -51,6 +52,7 @@ use rayon::prelude::*;
 
 use rpf9::{HEADER, Header};
 use toc_cipher::Cipher;
+pub use entry_payload::{EntryEncoding, read_entry};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TocProfile { Cached, Discovered, MissingExecutable, Unrecognized, SamplesRejected }
@@ -420,6 +422,13 @@ pub struct Item {
     pub kind: Kind,
     /// What the payload says it is: container and inner magic.
     pub format: String,
+    pub encoding: Option<std::sync::Arc<EntryEncoding>>,
+}
+
+impl Item {
+    pub fn read(&self, file: &Path) -> Result<Vec<u8>, rpf9::Error> {
+        read_entry(file, self.offset, self.stored, self.size, self.encoding.as_deref())
+    }
 }
 
 pub struct Index {
@@ -691,7 +700,11 @@ impl Walker<'_> {
                 (None, None, None) => format!("#{i}"),
             };
             let at = base + r.offset;
-            let (mut kind, mut format, nested) = self.formats.classify(f, at, r.stored);
+            let encoding = EntryEncoding::from_row(r, &toc, self.cipher.and_then(|c| c.payload.as_ref()));
+            let (mut kind, mut format, nested) = match &encoding {
+                Some(encoding) => encoding.classify(f, at, r.stored),
+                None => self.formats.classify(f, at, r.stored),
+            };
             if r.tag != 0 && format.ends_with("00000000") {
                 (kind, format) = resource(r.tag, r.flags);
             }
@@ -713,7 +726,8 @@ impl Walker<'_> {
                     self.pending = 0;
                 }
             }
-            self.items.push(Item { name, hash: r.hash, hash64: r.hash64, archive: me, file: self.file, offset: at, stored: r.stored, size: r.size, kind, format });
+            let size = if encoding.is_some() { r.decoded_size } else { r.size };
+            self.items.push(Item { name, hash: r.hash, hash64: r.hash64, archive: me, file: self.file, offset: at, stored: r.stored, size, kind, format, encoding });
         }
     }
 }
@@ -795,7 +809,10 @@ fn sniff(f: &File, at: u64, stored: u64) -> (Kind, String, bool) {
     if n < 4 || !read_exact_at(f, &mut buf[..n], at) {
         return (Kind::Data, "empty".into(), false);
     }
-    let b = &buf[..n];
+    sniff_bytes(&buf[..n])
+}
+
+fn sniff_bytes(b: &[u8]) -> (Kind, String, bool) {
     let b = &b[payload_start(b)..];
     if rpf9::is_rpf9(b) {
         return (Kind::Archive, "RPF9".into(), true);
@@ -991,7 +1008,7 @@ fn harvest_file() -> Option<PathBuf> {
 
 /// What the cache was built from: entries and archive files.
 fn harvest_stamp(ix: &Index) -> String {
-    format!("# chomp harvest v1 items={} files={}", ix.items.len(), ix.files.len())
+    format!("# chomp harvest v2 items={} files={}", ix.items.len(), ix.files.len())
 }
 
 fn printable_runs(b: &[u8], out: &mut HashSet<String>) {
@@ -1082,7 +1099,7 @@ pub fn harvest_names(ix: &Index) -> Vec<String> {
         .filter(|i| i.size <= LIMIT && !matches!(i.kind, Kind::Archive | Kind::Video | Kind::Audio))
         .fold(HashSet::new, |mut keep, i| {
             let path = ix.root.join(&ix.files[i.file as usize]);
-            if let Ok(data) = read_stored(&path, i.offset, i.stored).map_err(|e| e.to_string()).and_then(|raw| decode(&raw, i.size).map_err(|e| e.0)) {
+            if let Ok(data) = i.read(&path) {
                 let mut s = HashSet::new();
                 printable_runs(&data, &mut s);
                 hits(s, &mut keep);

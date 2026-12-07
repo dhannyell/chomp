@@ -1328,9 +1328,16 @@ impl Preview {
         let want = a.size.min(limit);
         let whole = want == a.size;
         let raw_len = if whole { a.stored } else { a.stored.min(want + want / 4 + 64) };
-        let decoded = chomp_vfs::read_stored(&path, a.offset, raw_len)
-            .map_err(|e| e.to_string())
-            .and_then(|raw| chomp_vfs::decode(&raw, want).map_err(|e| tr_error(&e.0)));
+        let decoded = if whole || a.encoding.is_some() {
+            a.read(&path).map(|mut data| {
+                if !whole {
+                    data.truncate(want as usize);
+                }
+                data
+            })
+        } else {
+            chomp_vfs::read_entry(&path, a.offset, raw_len, want, None)
+        }.map_err(|e| tr_error(&e.0));
         match decoded {
             Ok(b) => {
                 let table = if whole && a.format.contains("localized text") { chomp_vfs::loctext::parse(&b).filter(|e| !e.is_empty()) } else { None };
@@ -1385,6 +1392,29 @@ impl Preview {
             Err(e) => Self { bytes: Default::default(), whole: false, lines: None, note: None, error: Some(e.into()), picture: None, textures: None },
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires the local Xbox 1.0.2.1 game installation"]
+fn previews_encrypted_main_colortable() {
+    let mut install = chomp_vfs::open_install(std::env::var_os("CHOMP_GAME_ROOT").unwrap()).unwrap();
+    install.archives.retain(|path| {
+        matches!(path.to_str(), Some("anim.rpf" | "common.rpf" | "data.rpf"))
+    });
+    let index = chomp_vfs::index_with_saved_names(&install, &chomp_vfs::Captures::default());
+    let lib = Library::build(install, index);
+    let hash = chomp_vfs::rpf9::hash64("data/ui/loose/main_colortable");
+    let asset = lib.assets.iter().find(|a| a.hash64 == Some(hash)).expect("main_colortable indexed");
+    assert!(asset.format.contains("PSO metadata"));
+    let path = lib.file_path(asset);
+    let preview = Preview::load(path.clone(), asset, PREVIEW_BYTES);
+    assert!(preview.whole, "{:?}", preview.error);
+    assert_eq!(preview.bytes.len(), 48_232);
+    assert!(preview.lines.as_ref().unwrap().iter().any(|line| line.starts_with("PSIN")));
+    let exported = asset.read(&path).unwrap();
+    assert_eq!(&*preview.bytes, &exported);
+    assert!(chomp_vfs::pso::Document::parse(&exported).unwrap().root().is_some());
 }
 
 /// A PSO file's sections, one per line.
@@ -1638,7 +1668,7 @@ impl Chomp {
         cx.spawn(async move |this, cx| {
             let a = lib.assets[id as usize].clone();
             let path = lib.file_path(&a);
-            let source = cx.background_executor().spawn(async move { Source::open(&path, a.offset, a.stored, a.size) }).await;
+            let source = cx.background_executor().spawn(async move { Source::open(&path, &a) }).await;
             let ok = this
                 .update(cx, |this, cx| {
                     if this.preview_generation != generation {
@@ -1733,7 +1763,7 @@ impl Chomp {
         cx.spawn(async move |this, cx| {
             let a = lib.assets[id as usize].clone();
             let path = lib.file_path(&a);
-            let bank = cx.background_executor().spawn(async move { sound::Bank::open(&path, a.offset, a.stored, a.size) }).await;
+            let bank = cx.background_executor().spawn(async move { sound::Bank::open(&path, &a) }).await;
             this.update(cx, |this, cx| {
                 let Some(s) = this.sounds.as_mut().filter(|s| s.id == id) else { return };
                 match bank {
@@ -2021,7 +2051,7 @@ impl Chomp {
             let r = cx
                 .background_executor()
                 .spawn(async move {
-                    let source = Source::open(&path, a.offset, a.stored, a.size)?;
+                    let source = Source::open(&path, &a)?;
                     mp4::export(&source, &out, &progress)
                 })
                 .await;
@@ -2054,8 +2084,7 @@ impl Chomp {
             let r = cx
                 .background_executor()
                 .spawn(async move {
-                    let raw = chomp_vfs::read_stored(&path, a.offset, a.stored).map_err(|e| tr_error(&e.to_string()))?;
-                    let data = chomp_vfs::decode(&raw, a.size).map_err(|e| tr_error(&e.0))?;
+                    let data = a.read(&path).map_err(|e| tr_error(&e.0))?;
                     if let Some(d) = out.parent() {
                         std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
                     }
@@ -4337,8 +4366,7 @@ fn is_scene(a: &Asset) -> bool {
 
 /// An asset's decoded resource.
 fn decoded_resource(lib: &Library, a: &Asset) -> Result<Vec<u8>, String> {
-    let raw = chomp_vfs::read_stored(&lib.file_path(a), a.offset, a.stored).map_err(|e| e.to_string())?;
-    chomp_vfs::decode(&raw, a.size).map_err(|e| e.0)
+    a.read(&lib.file_path(a)).map_err(|e| e.0)
 }
 
 /// Where the drawables to export are: the one the viewer shows, or every one
@@ -5688,8 +5716,7 @@ fn load_model_level_with(
     level: usize,
     choice: VehicleVariantChoice,
 ) -> Result<(chomp_render::Model, Vec<ModelTex>, Vec<usize>, Option<VehicleVariants>), String> {
-    let raw = chomp_vfs::read_stored(&lib.file_path(a), a.offset, a.stored).map_err(|e| e.to_string())?;
-    let b = chomp_vfs::decode(&raw, a.size).map_err(|e| tr_error(&e.0))?;
+    let b = a.read(&lib.file_path(a)).map_err(|e| tr_error(&e.0))?;
     let fragment = a.format.contains("fragment");
     let levels = chomp_vfs::mesh::drawable_levels(&b, a.size as usize, fragment);
     let m = chomp_vfs::mesh::drawable_level(&b, a.size as usize, fragment, level).map_err(|e| tr_error(&e))?;

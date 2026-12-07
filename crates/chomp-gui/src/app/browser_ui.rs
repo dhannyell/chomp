@@ -1228,8 +1228,11 @@ impl Chomp {
                 if a.kind.is_assembly() {
                     return Err(tr("an assembly has no bytes of its own; export it from the detail panel").to_string());
                 }
-                let stored = chomp_vfs::read_stored(&files[i], a.offset, a.stored).map_err(|e| tr_error(&e.to_string()))?;
-                let bytes = if original { stored } else { chomp_vfs::decode(&stored, a.size).map_err(|e| tr_error(&e.0))? };
+                let bytes = if original {
+                    chomp_vfs::read_stored(&files[i], a.offset, a.stored).map_err(|e| tr_error(&e.to_string()))?
+                } else {
+                    a.read(&files[i]).map_err(|e| tr_error(&e.0))?
+                };
                 Ok((names[i].clone(), bytes))
             }),
         };

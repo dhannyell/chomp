@@ -256,9 +256,9 @@ pub fn links_with(ix: &Index, count: &crate::Count) -> HashMap<u32, Vec<u32>> {
     let mut out: HashMap<u32, Vec<u32>> = HashMap::new();
     for i in ix.items.iter().filter(|i| reads(i)) {
         let file = ix.root.join(&ix.files[i.file as usize]);
-        let read = crate::read_stored(&file, i.offset, i.stored);
+        let read = i.read(&file);
         count.add(i.stored);
-        let Some(b) = read.ok().and_then(|raw| crate::decode(&raw, i.size).ok()) else { continue };
+        let Ok(b) = read else { continue };
         let mut records: Vec<(u32, usize)> = Vec::new();
         for at in (0..b.len().saturating_sub(32)).step_by(8) {
             let (Some(h), Some(0), Some(0), Some(p)) = (u64_at(&b, at), u64_at(&b, at + 8), u64_at(&b, at + 16), u64_at(&b, at + 24)) else { continue };

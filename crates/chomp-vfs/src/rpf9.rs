@@ -1,6 +1,6 @@
 //! RPF9 index (TOC) parsing. The file keeps the index encrypted from 0x40 on;
 //! this parses a plaintext index (decoded offline, captured, or unsigned) and
-//! the payloads from the archive itself, which are not encrypted.
+//! the locations and optional encoding descriptors for the archive payloads.
 //!
 //! Layout:
 //! header 0x40 bytes: "9FPR", u32 index size at 4, u32 index limit at 8,
@@ -18,6 +18,9 @@ const NAME_HASH64: u64 = 0x73bc_b72d_ce74_f11f;
 const LOCATION: u64 = 0x33f7_0dfa_f2c5_0989;
 /// The compact location some archives use instead (20 bytes a record).
 const LOCATION_COMPACT: u64 = 0xba18_0afb_232d_1b4b;
+const LOCATION_ALT: u64 = 0x4eaa_16dd_8299_95bc;
+const FILE_CIPHER: u64 = 0x2860_30a3_58a7_89fb;
+const CHUNKS: u64 = 0xe0c1_2d7a_5d48_84c5;
 
 #[derive(Debug)]
 pub struct Error(pub String);
@@ -95,6 +98,10 @@ pub struct Row {
     /// Compact location only: the record's second and last words.
     pub flags: u32,
     pub tag: u32,
+    pub(crate) file_cipher: Option<usize>,
+    pub(crate) chunk_table: Option<usize>,
+    pub(crate) raw_deflate: bool,
+    pub(crate) decoded_size: u64,
 }
 
 /// Parses a plaintext index (`toc` starts with the 64-byte header).
@@ -132,7 +139,11 @@ pub fn parse(toc: &[u8]) -> Result<Vec<Row>, Error> {
             return err("invalid descriptor");
         }
         if group == 0 {
-            cols.push(Col { id: u64_at(d, 0), count: u32_at(d, 8), displacement: u32_at(d, 12) as usize, stride });
+            let id = u64_at(d, 0);
+            if (id == FILE_CIPHER && stride != 64) || (id == CHUNKS && stride != 8) {
+                return err("invalid payload descriptor stride");
+            }
+            cols.push(Col { id, count: u32_at(d, 8), displacement: u32_at(d, 12) as usize, stride });
         }
     }
     let width = match h[44] {
@@ -165,14 +176,17 @@ pub fn parse(toc: &[u8]) -> Result<Vec<Row>, Error> {
             if v >= c.count {
                 return err(format!("entry {i}: reference outside the column"));
             }
-            let rec = &toc[base + c.displacement + v as usize * c.stride..];
+            let at = base + c.displacement + v as usize * c.stride;
+            let rec = &toc[at..at + c.stride];
             match c.id {
                 NAME_HASH if c.stride == 4 => r.hash = Some(u32_at(rec, 0)),
                 NAME_HASH64 if c.stride == 8 => r.hash64 = Some(u64_at(rec, 0)),
                 LOCATION if c.stride == 24 => {
                     r.offset = (u64_at(rec, 0) & 0xff_ffff_ffff) * 16;
-                    r.stored = u64_at(rec, 8) * 16;
-                    r.size = u64_at(rec, 16);
+                    r.stored = (u64_at(rec, 8) & 0xff_ffff_ffff) * 16;
+                    r.size = u64_at(rec, 16) & 0x0fff_ffff_ffff;
+                    r.decoded_size = r.size;
+                    r.raw_deflate = rec[6] == 1;
                     r.has_location = true;
                 }
                 // u32 size, u32 flags, u32 stored / 16, u32 offset / 16, u32.
@@ -180,10 +194,23 @@ pub fn parse(toc: &[u8]) -> Result<Vec<Row>, Error> {
                     r.offset = u32_at(rec, 12) as u64 * 16;
                     r.stored = u32_at(rec, 8) as u64 * 16;
                     r.size = u32_at(rec, 0) as u64;
+                    r.decoded_size = u64::from(u32_at(rec, 0) & 0x7fff_fff0)
+                        + u64::from(u32_at(rec, 4) & !0xf);
+                    r.raw_deflate = rec[17] == 1;
                     r.flags = u32_at(rec, 4);
                     r.tag = u32_at(rec, 16);
                     r.has_location = true;
                 }
+                LOCATION_ALT if c.stride == 16 && !r.has_location => {
+                    r.offset = u64::from(u32_at(rec, 4)) * 16;
+                    r.stored = u64::from(u32_at(rec, 0)) * 16;
+                    r.size = u64_at(rec, 8) & 0xffff_ffff_ffff;
+                    r.decoded_size = r.size;
+                    r.raw_deflate = rec[15] == 1;
+                    r.has_location = true;
+                }
+                FILE_CIPHER => r.file_cipher = Some(at),
+                CHUNKS => r.chunk_table = Some(at),
                 _ => {}
             }
         }

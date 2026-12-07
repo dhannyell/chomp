@@ -34,9 +34,7 @@ pub(crate) fn read(lib: &Library, a: &Asset) -> Result<Vec<u8>, String> {
     if a.stored > MAX_RESOURCE || a.size > MAX_RESOURCE {
         return Err("Resource is too large for animation preview".into());
     }
-    let raw =
-        chomp_vfs::read_stored(&lib.file_path(a), a.offset, a.stored).map_err(|e| e.to_string())?;
-    chomp_vfs::decode(&raw, a.size).map_err(|e| e.0)
+    a.read(&lib.file_path(a)).map_err(|e| e.0)
 }
 fn ptr(b: &[u8], at: usize) -> Option<usize> {
     let x = u64::from_le_bytes(b.get(at..at.checked_add(8)?)?.try_into().ok()?);

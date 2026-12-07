@@ -24,6 +24,7 @@ pub struct Asset {
     pub size: u64,
     pub stored: u64,
     pub offset: u64,
+    pub encoding: Option<std::sync::Arc<chomp_vfs::EntryEncoding>>,
     /// Top-level archive file (index into the install's archives).
     pub file: u32,
     pub format: SharedString,
@@ -33,6 +34,10 @@ pub struct Asset {
 }
 
 impl Asset {
+    pub fn read(&self, file: &std::path::Path) -> Result<Vec<u8>, chomp_vfs::rpf9::Error> {
+        chomp_vfs::read_entry(file, self.offset, self.stored, self.size, self.encoding.as_deref())
+    }
+
     pub fn sort_name(&self) -> &str {
         self.lower_name.as_deref().unwrap_or(&self.name)
     }
@@ -156,8 +161,7 @@ impl Library {
                 let mut psos: Vec<&Asset> = self.assets.iter().filter(|a| a.kind == AssetKind::Data && a.format.contains("PSO")).collect();
                 psos.sort_by_key(|a| std::cmp::Reverse(a.size));
                 psos.into_iter().find_map(|a| {
-                    let raw = chomp_vfs::read_stored(&self.file_path(a), a.offset, a.stored).ok()?;
-                    chomp_vfs::palettes::Palettes::parse(&chomp_vfs::decode(&raw, a.size).ok()?)
+                    chomp_vfs::palettes::Palettes::parse(&a.read(&self.file_path(a)).ok()?)
                 })
             })
             .as_ref()
@@ -174,8 +178,7 @@ impl Library {
             let parsed: Vec<Vec<(u64, [u8; 3])>> = psos
                 .par_iter()
                 .filter_map(|a| {
-                    let raw = chomp_vfs::read_stored(&self.file_path(a), a.offset, a.stored).ok()?;
-                    let data = chomp_vfs::decode(&raw, a.size).ok()?;
+                    let data = a.read(&self.file_path(a)).ok()?;
                     chomp_vfs::palettes::SkinCatalogs::parse_catalog(&data)
                 })
                 .collect();
@@ -195,8 +198,7 @@ impl Library {
                 .collect();
             candidates.sort_by_key(|asset| std::cmp::Reverse(asset.size));
             candidates.into_iter().find_map(|asset| {
-                let raw = chomp_vfs::read_stored(&self.file_path(asset), asset.offset, asset.stored).ok()?;
-                let data = chomp_vfs::decode(&raw, asset.size).ok()?;
+                let data = asset.read(&self.file_path(asset)).ok()?;
                 chomp_vfs::characters::decoration_atlases(&data)
             })
         }).as_ref()
@@ -210,8 +212,7 @@ impl Library {
                 let mut docs: Vec<&Asset> = self.assets.iter().filter(|a| a.kind == AssetKind::Data && a.format.contains("XML")).collect();
                 docs.sort_by_key(|a| std::cmp::Reverse(a.size));
                 docs.into_iter().find_map(|a| {
-                    let raw = chomp_vfs::read_stored(&self.file_path(a), a.offset, a.stored).ok()?;
-                    chomp_vfs::recipe_tints::RecipeTints::parse(&chomp_vfs::decode(&raw, a.size).ok()?)
+                    chomp_vfs::recipe_tints::RecipeTints::parse(&a.read(&self.file_path(a)).ok()?)
                 })
             })
             .as_ref()
@@ -327,6 +328,7 @@ impl Library {
                     size: i.size,
                     stored: i.stored,
                     offset: i.offset,
+                    encoding: i.encoding,
                     file: i.file,
                     format: format.clone(),
                     family: 0,

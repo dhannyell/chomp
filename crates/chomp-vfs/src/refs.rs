@@ -14,14 +14,24 @@ use std::path::PathBuf;
 
 use rayon::prelude::*;
 
-use crate::{Index, Kind, decode, read_stored};
+use crate::{EntryEncoding, Index, Kind, read_entry};
 
 /// What a scan needs of the index, so the index itself can go.
 pub struct Job {
     root: PathBuf,
     files: Vec<PathBuf>,
-    items: Vec<(Option<u64>, u32, u64, u64, u64, bool)>,
+    items: Vec<Entry>,
     stamp: String,
+}
+
+struct Entry {
+    hash: Option<u64>,
+    file: u32,
+    offset: u64,
+    stored: u64,
+    size: u64,
+    scan: bool,
+    encoding: Option<std::sync::Arc<EntryEncoding>>,
 }
 
 /// Payloads read for references, at most.
@@ -29,12 +39,16 @@ const LIMIT: u64 = 4 << 20;
 
 impl Job {
     pub fn new(ix: &Index) -> Self {
-        let items: Vec<_> = ix.items.iter().map(|i| (i.hash64, i.file, i.offset, i.stored, i.size, matches!(i.kind, Kind::Data) && i.size <= LIMIT)).collect();
-        let mix = items.iter().fold(0u64, |a, i| a.rotate_left(5) ^ i.0.unwrap_or(0) ^ i.2);
+        let items: Vec<_> = ix.items.iter().map(|i| Entry {
+            hash: i.hash64, file: i.file, offset: i.offset, stored: i.stored, size: i.size,
+            scan: matches!(i.kind, Kind::Data) && i.size <= LIMIT,
+            encoding: i.encoding.clone(),
+        }).collect();
+        let mix = items.iter().fold(0u64, |a, i| a.rotate_left(5) ^ i.hash.unwrap_or(0) ^ i.offset);
         Job {
             root: ix.root.clone(),
             files: ix.files.clone(),
-            stamp: format!("chomp refs v1 items={} files={} mix={mix:016x}", items.len(), ix.files.len()),
+            stamp: format!("chomp refs v2 items={} files={} mix={mix:016x}", items.len(), ix.files.len()),
             items,
         }
     }
@@ -54,16 +68,15 @@ impl Job {
 
     /// (citing entry, cited entry) pairs.
     fn scan(&self) -> Vec<(u32, u32)> {
-        let by64: HashMap<u64, u32> = self.items.iter().enumerate().filter_map(|(k, i)| Some((i.0?, k as u32))).collect();
+        let by64: HashMap<u64, u32> = self.items.iter().enumerate().filter_map(|(k, i)| Some((i.hash?, k as u32))).collect();
         self.items
             .par_iter()
             .enumerate()
-            .filter(|(_, i)| i.5)
-            .flat_map_iter(|(k, &(_, file, offset, stored, size, _))| {
+            .filter(|(_, i)| i.scan)
+            .flat_map_iter(|(k, i)| {
                 let mut out = Vec::new();
-                let path = self.root.join(&self.files[file as usize]);
-                let Ok(raw) = read_stored(&path, offset, stored) else { return out };
-                let Ok(d) = decode(&raw, size) else { return out };
+                let path = self.root.join(&self.files[i.file as usize]);
+                let Ok(d) = read_entry(&path, i.offset, i.stored, i.size, i.encoding.as_deref()) else { return out };
                 let mut seen = HashSet::new();
                 // Hashes sit 4-aligned at least; small values are counts and offsets.
                 for w in d.windows(8).step_by(4) {

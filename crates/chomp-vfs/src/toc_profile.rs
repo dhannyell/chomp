@@ -6,6 +6,7 @@ use std::ops::Range;
 pub(super) struct Profile {
     pub substitutions: usize,
     pub rounds: usize,
+    pub forward: Option<usize>,
     pub directory: usize,
     pub records: usize,
     pub iv: usize,
@@ -15,14 +16,15 @@ pub(super) struct Profile {
 impl Profile {
     pub(super) fn encode(self) -> String {
         format!(
-            "chomp-toc-1 {:x} {:x} {:x} {:x} {:x} {:x}\n",
-            self.substitutions, self.rounds, self.directory, self.records, self.iv, self.bootstrap
+            "chomp-toc-3 {:x} {:x} {:x} {:x} {:x} {:x} {:x}\n",
+            self.substitutions, self.rounds, self.directory, self.records, self.iv, self.bootstrap,
+            self.forward.unwrap_or(0)
         )
     }
 
     pub(super) fn decode(s: &str) -> Option<Self> {
         let mut fields = s.split_ascii_whitespace();
-        if fields.next()? != "chomp-toc-1" {
+        if fields.next()? != "chomp-toc-3" {
             return None;
         }
         let mut next = || usize::from_str_radix(fields.next()?, 16).ok();
@@ -33,6 +35,7 @@ impl Profile {
             records: next()?,
             iv: next()?,
             bootstrap: next()?.try_into().ok()?,
+            forward: match next()? { 0 => None, rva => Some(rva) },
         };
         fields.next().is_none().then_some(profile)
     }
@@ -101,6 +104,27 @@ impl<'a> Image<'a> {
                 let end = offset.checked_add(size)?;
                 self.bytes[section.disk.clone()].get(offset..end)
             })
+    }
+
+    /// A table bank has sixteen byte permutations followed by the round tables.
+    /// Some executables contain several banks with this layout.
+    pub(super) fn table_banks(&self) -> Vec<usize> {
+        const SUBSTITUTIONS: usize = 16 * 256;
+        const BANK: usize = SUBSTITUTIONS + 16 * 1024;
+        let mut banks = Vec::new();
+        for section in self.sections.iter().filter(|s| !s.executable) {
+            let bytes = &self.bytes[section.disk.clone()];
+            let mut offset = section.rva.next_multiple_of(16) - section.rva;
+            while let Some(bank) = bytes.get(offset..offset + BANK) {
+                if bank[..SUBSTITUTIONS].chunks_exact(256).all(is_permutation) {
+                    banks.push(section.rva + offset);
+                    offset += SUBSTITUTIONS;
+                } else {
+                    offset += 16;
+                }
+            }
+        }
+        banks
     }
 
     /// Recognizes the instruction shapes used by this cipher implementation.
@@ -174,6 +198,7 @@ impl<'a> Image<'a> {
                     profiles.push(Profile {
                         substitutions,
                         rounds,
+                        forward: None,
                         directory,
                         records,
                         iv,
@@ -184,6 +209,19 @@ impl<'a> Image<'a> {
         }
         profiles
     }
+}
+
+fn is_permutation(bytes: &[u8]) -> bool {
+    let mut seen = [0u64; 4];
+    for &byte in bytes {
+        let bit = 1u64 << (byte % 64);
+        let word = &mut seen[usize::from(byte / 64)];
+        if *word & bit != 0 {
+            return false;
+        }
+        *word |= bit;
+    }
+    true
 }
 
 fn round_tables(code: &[u8], offset: usize, section_rva: usize) -> Option<usize> {

@@ -43,8 +43,7 @@ pub(super) fn open(lib: &Library, id: u32) -> (u32, Option<Overlay>) {
 }
 
 fn read_fit(lib: &Library, a: &Asset, model: &chomp_render::Model) -> Result<Fit, String> {
-    let raw = chomp_vfs::read_stored(&lib.file_path(a), a.offset, a.stored).map_err(|e| e.to_string())?;
-    let b = chomp_vfs::decode(&raw, a.size).map_err(|e| e.0)?;
+    let b = a.read(&lib.file_path(a)).map_err(|e| e.0)?;
     let parts: Vec<(u32, u32)> = model.parts.iter().map(|&(start, count, _)| (start, count)).collect();
     chomp_vfs::bvh::parse(&b, a.size as usize)?.fit(&model.positions, &model.indices, &parts)
 }

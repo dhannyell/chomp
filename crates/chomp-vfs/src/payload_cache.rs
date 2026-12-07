@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use crate::{Captures, Kind, sniff};
 
-const VERSION: u64 = 1;
+const VERSION: u64 = 2;
 const RECORD: usize = 18;
 const CACHE_LIMIT: u64 = 128 << 20;
 

@@ -22,7 +22,7 @@ pub(crate) fn each<T: Send>(ix: &Index, count: &Count, f: impl Fn(u32, &Value) -
         .filter(|(_, i)| reads(i))
         .filter_map(|(k, i)| {
             let file = ix.root.join(&ix.files[i.file as usize]);
-            let data = crate::read_stored(&file, i.offset, i.stored).ok().and_then(|raw| crate::decode(&raw, i.size).ok());
+            let data = i.read(&file).ok();
             count.add(i.stored);
             let root = data.as_deref().and_then(Document::parse).and_then(|d| d.root())?;
             Some(f(k as u32, &root))
