@@ -48,11 +48,13 @@ pub struct Groom {
     pub variation: u32,
     /// The word at +0x7c, which seeds the strands' placement.
     pub seed: u32,
-    /// The word at +0x50: with 8 set, clumped strands gather by where they
-    /// are on the skin's texture (the game builds that grid at run time;
-    /// here the density's third byte counts a triangle's clumps), else one
-    /// clump per triangle.
+    /// The word at +0x50: flags.
     pub flags: u32,
+    /// The byte at +0x12d of the resource: how its clumped strands gather.
+    /// 0: in clumps around points drawn in a root triangle, as many per
+    /// triangle as the density's third byte says; 1: around the guides
+    /// themselves; 2: one clump per triangle, around its middle.
+    pub kind: u8,
     /// The word at +0x80, which seeds the clumps.
     pub clump_seed: u32,
     /// Two f16 each, as `variation`: how a clump's length varies (+0x64)
@@ -178,6 +180,7 @@ pub fn parse(b: &[u8]) -> Option<Groom> {
         variation: u32_at(b, t + 0x60)?,
         seed: u32_at(b, t + 0x7c)?,
         flags: u32_at(b, t + 0x50)?,
+        kind: b.get(0x12d).copied().unwrap_or(0),
         clump_seed: u32_at(b, t + 0x80)?,
         clump_variation: u32_at(b, t + 0x64)?,
         strand_variation: u32_at(b, t + 0x68)?,
@@ -187,28 +190,22 @@ pub fn parse(b: &[u8]) -> Option<Groom> {
 }
 
 impl Groom {
-    /// The strands the game grows from it at full detail: per root
-    /// triangle, its density bytes' worth, the first counting loose
-    /// strands, the second clumped ones.
+    /// The strands the game grows from it at full detail: loose ones,
+    /// the density words' first bytes summed, and clumped ones, their
+    /// second bytes, or the guides' first ([`Groom::kind`] 1).
     pub fn expected(&self) -> usize {
-        self.density
-            .iter()
-            .map(|d| (d & 255) as usize + ((d >> 8) & 255) as usize)
-            .sum()
+        (0..2).map(|set| self.weights(set).iter().map(|&w| w as usize).sum::<usize>()).sum()
     }
 
-    /// Slots that grow about as many strands as `byte` (0 loose, 1
-    /// clumped) of the triangles' density words counts: each slot picks a
-    /// triangle at random and keeps it as likely as its byte is of the
-    /// densest's.
-    fn slots(&self, byte: u32) -> usize {
-        self.triangles.len()
-            * self
-                .density
-                .iter()
-                .map(|d| ((d >> (8 * byte)) & 255) as usize)
-                .max()
-                .unwrap_or(0)
+    /// What set `set` (0 loose, 1 clumped) picks from and how likely each
+    /// is: per root triangle a byte of its density word, or per guide the
+    /// first byte of its word when clumped strands gather around guides.
+    fn weights(&self, set: u32) -> Vec<u32> {
+        if set == 1 && self.kind == 1 {
+            self.guide_info.iter().map(|i| i & 255).collect()
+        } else {
+            self.density.iter().map(|d| (d >> (8 * set)) & 255).collect()
+        }
     }
 
     /// The area its root triangles cover, in the model's units squared;
@@ -346,12 +343,15 @@ fn barycentric(seed: u32) -> [f32; 3] {
 /// tries, each a triangle at random kept as likely as `chance` says. The
 /// triangle, the try's hash (whose top byte picks a clump) and the number
 /// that seeds the strand.
-fn pick(id: u32, tris: usize, chance: impl Fn(usize) -> f32) -> Option<(usize, u32, u32)> {
+/// Each generator salts it with its own number less one: 0 for loose
+/// strands, 1, 15 or 3 for clumped ones as [`Groom::kind`] is 0, 1 or 2.
+fn pick(id: u32, tris: usize, salt: u32, chance: impl Fn(usize) -> f32) -> Option<(usize, u32, u32)> {
+    let base = 0xef3e_fb11u32.wrapping_add(salt.wrapping_mul(1_664_525));
     for attempt in 0..4u32 {
         let a = attempt.wrapping_mul(1_664_525).wrapping_add(0x8697_1f6d);
         let b = a
             .wrapping_mul(356_399_566)
-            .wrapping_add(id.wrapping_mul(1_664_525).wrapping_add(0xef41_0d11));
+            .wrapping_add(id.wrapping_mul(1_664_525).wrapping_add(base));
         let c = 835_524_561u32.wrapping_mul(b).wrapping_add(356_399_566);
         let d = c.wrapping_mul(b).wrapping_add(835_524_561);
         let cx = (c >> 16) ^ c;
@@ -379,17 +379,18 @@ fn vary(length: f32, variation: u32, roll: f32) -> f32 {
 
 /// The full hair as the game grows it (its compute pass that interpolates
 /// strands), at rest, in two sets: loose strands and clumped ones, as many
-/// as the triangles' density bytes count ([`Groom::expected`]) times
-/// `scale`. Each strand slot picks a root triangle (up to four tries, kept
-/// as likely as the triangle's byte makes it; a slot whose tries all fail
-/// grows nothing). A loose strand grows from a point in it at random
-/// weights, the blend of the triangle's three guides point by point at
-/// those weights, cut to a length drawn from the guides' own. A clumped one
-/// belongs to one of the triangle's clumps (see [`Groom::flags`]): it
-/// follows the clump's middle strand, grown like a loose one from the
-/// clump's own point, starting off it by the guides' radius in a direction
-/// drawn from the game's table and coming back to it as the groom's
-/// profile says. Without triangles or the arrays this needs, the guides as
+/// as [`Groom::expected`] counts, times `scale`. Each strand slot picks a
+/// root triangle (up to four tries, kept as likely as the triangle's byte
+/// makes it; a slot whose tries all fail grows nothing). A loose strand
+/// grows from a point in it at random weights, the blend of the
+/// triangle's three guides point by point at those weights, cut to a
+/// length drawn from the guides' own. A clumped one belongs to a clump
+/// (see [`Groom::kind`]: one of the triangle's, the triangle's only one,
+/// or a guide, which its slot then picks instead): it follows the clump's
+/// middle strand, grown like a loose one from the clump's point (a point
+/// drawn in the triangle, its middle, or the guide), starting off it by
+/// the clump's radius in a direction drawn from the game's table and
+/// coming back to it as the groom's profile says. Without triangles or the arrays this needs, the guides as
 /// they are.
 pub fn grow(groom: &Groom, scale: f32) -> Vec<Strand> {
     let n = groom.per_guide;
@@ -406,21 +407,35 @@ pub fn grow(groom: &Groom, scale: f32) -> Vec<Strand> {
     let mut out = Vec::new();
     for set in 0..2u32 {
         let clumped = set == 1;
-        let byte = |t: usize| (groom.density[t] >> (8 * set)) & 255;
-        // How likely a triangle is: the game scales the byte by a run-time
-        // factor; relative to the densest triangle here.
-        let top = (0..tris).map(byte).max().unwrap_or(0).max(1) as f32;
-        for id in 0..(groom.slots(set) as f32 * scale) as u32 {
-            let Some((tri, hash, next)) = pick(id, tris, |t| byte(t) as f32 / top) else {
+        // Clumped strands around guides pick a guide, the rest a triangle.
+        let around_guides = clumped && groom.kind == 1;
+        let weights = groom.weights(set);
+        if around_guides && weights.len() != guides {
+            continue;
+        }
+        // How likely each is: the game scales its byte by a run-time
+        // factor; relative to the likeliest here.
+        let top = weights.iter().copied().max().unwrap_or(0).max(1) as f32;
+        let salt = match (clumped, groom.kind) {
+            (false, _) => 0,
+            (true, 1) => 15,
+            (true, 2) => 3,
+            (true, _) => 1,
+        };
+        let slots = weights.len() * weights.iter().copied().max().unwrap_or(0) as usize;
+        for id in 0..(slots as f32 * scale) as u32 {
+            let Some((which, hash, next)) = pick(id, weights.len(), salt, |t| weights[t] as f32 / top) else {
                 continue;
             };
-            let corners = groom.triangles[tri].map(|g| g as usize);
+            // The guides the strand blends and its weights on them.
+            let corners = if around_guides { [which; 3] } else { groom.triangles[which].map(|g| g as usize) };
             let blend = |w: &[f32; 3], v: &dyn Fn(usize) -> f32| {
                 (0..3).map(|k| w[k] * v(corners[k])).sum::<f32>()
             };
+            let info = |g: usize, byte: u32| groom.guide_info.get(g).map_or(0, |i| (i >> (8 * byte)) & 255) as f32;
             let (w, length, start) = if !clumped {
                 let seed = 961u32
-                    .wrapping_mul(tri as u32)
+                    .wrapping_mul(which as u32)
                     .wrapping_add(groom.seed.wrapping_mul(566_029))
                     .wrapping_add(next.wrapping_mul(31));
                 let w = barycentric(seed);
@@ -431,17 +446,32 @@ pub fn grow(groom: &Groom, scale: f32) -> Vec<Strand> {
                 );
                 (w, length, None)
             } else {
-                let clumps = if groom.flags & 8 != 0 {
-                    ((groom.density[tri] >> 16) & 255).max(1)
-                } else {
-                    1
+                let cs = groom.clump_seed.wrapping_mul(658_489);
+                // The clump: its seed, where its middle strand grows and how
+                // far from it strands start; then the seed of the strand.
+                let (seed, w, radius, strand) = match groom.kind {
+                    1 => {
+                        let g = which as u32;
+                        let seed = (37 * g).wrapping_add(cs);
+                        let strand = (29 * g).wrapping_add(groom.clump_seed.wrapping_mul(14_297));
+                        (seed, [1.0, 0.0, 0.0], 0.001 * info(which, 1), strand)
+                    }
+                    2 => {
+                        let seed = 1369u32.wrapping_mul(which as u32).wrapping_add(cs);
+                        let radius = 0.001 * ((groom.density[which] >> 24) & 255) as f32;
+                        (seed, [1.0 / 3.0; 3], radius, seed)
+                    }
+                    _ => {
+                        let clumps = ((groom.density[which] >> 16) & 255).max(1);
+                        let clump = (hash >> 24) % clumps;
+                        let seed = 1369u32
+                            .wrapping_mul(which as u32)
+                            .wrapping_add(cs)
+                            .wrapping_add(37 * clump);
+                        let w = barycentric(seed);
+                        (seed, w, 0.001 * blend(&w, &|g| info(g, 1)), seed)
+                    }
                 };
-                let clump = (hash >> 24) % clumps;
-                let seed = 1369u32
-                    .wrapping_mul(tri as u32)
-                    .wrapping_add(groom.clump_seed.wrapping_mul(658_489))
-                    .wrapping_add(37 * clump);
-                let w = barycentric(seed);
                 let clump_roll =
                     rxs(1_192_405_134u32.wrapping_add((-93_469_191i32 as u32).wrapping_mul(seed)));
                 let clump_length = vary(
@@ -449,16 +479,9 @@ pub fn grow(groom: &Groom, scale: f32) -> Vec<Strand> {
                     groom.clump_variation,
                     unit(clump_roll),
                 );
-                let (state, roll) = pcg(seed.wrapping_add(next));
+                let (state, roll) = pcg(strand.wrapping_add(next));
                 let length = vary(clump_length, groom.strand_variation, unit(roll));
                 let k = (pcg(state).1 & 63) as usize;
-                let radius = 0.001
-                    * blend(&w, &|g| {
-                        groom
-                            .guide_info
-                            .get(g)
-                            .map_or(0.0, |i| ((i >> 8) & 255) as f32)
-                    });
                 (
                     w,
                     length,
@@ -863,5 +886,44 @@ mod tests {
             )
             .is_empty()
         );
+    }
+
+    #[test]
+    fn clumps_gather_where_the_groom_kind_says() {
+        let corners = [[0.0f32, 0.0], [0.1, 0.0], [0.0, 0.1]];
+        let rest: Vec<[f32; 3]> = corners
+            .iter()
+            .flat_map(|&[x, y]| (0..5).map(move |k| [x, y, 0.01 * k as f32]))
+            .collect();
+        let strands = rest.chunks(5).map(|c| Strand { points: c.to_vec() }).collect();
+        // Clumped only (second byte), clumps of 2 mm (the table spans a
+        // square, so up to √2 of that off), no profile: strands
+        // stay off their middle all the way.
+        let g = Groom {
+            strands,
+            triangles: vec![[0, 1, 2]],
+            rest,
+            per_guide: 5,
+            density: vec![0x0200_1000],
+            lengths: vec![0.04; 3],
+            guide_info: vec![0x0000_0208, 0x0000_0200, 0x0000_0200],
+            ..Default::default()
+        };
+        let near = |s: &Strand, p: [f32; 2], r: f32| {
+            let [x, y, _] = s.points[0];
+            ((x - p[0]).powi(2) + (y - p[1]).powi(2)).sqrt() <= r + 1e-5
+        };
+        // One clump in the triangle's middle, as wide as the density's last byte.
+        let middle = Groom { kind: 2, ..g.clone() };
+        assert_eq!(middle.expected(), 16);
+        let grown = grow(&middle, 1.0);
+        assert!(!grown.is_empty());
+        for s in &grown { assert!(near(s, [0.1 / 3.0, 0.1 / 3.0], 0.002 * std::f32::consts::SQRT_2), "{:?}", s.points[0]); }
+        // Around the guides, as likely as their first byte: only the first.
+        let guided = Groom { kind: 1, ..g.clone() };
+        assert_eq!(guided.expected(), 8);
+        let grown = grow(&guided, 1.0);
+        assert!(!grown.is_empty());
+        assert!(grown.iter().all(|s| near(s, [0.0, 0.0], 0.002 * std::f32::consts::SQRT_2)));
     }
 }
