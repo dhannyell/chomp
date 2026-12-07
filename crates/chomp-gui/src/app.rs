@@ -4404,22 +4404,114 @@ fn shown_mesh(data: &[u8], size: usize, drawable: usize, look: &Look, among_othe
             m.decoration_atlases.clone_from(&look.decorations);
         }
     }
-    // The decoration atlases lay the body out on the second UV set; the bake
-    // needs each triangle on both sets to carry them onto the colour texture.
-    for p in &mesh.parts {
-        let Some(m) = mesh.materials.get_mut(p.shader as usize) else { continue };
-        if m.decoration_atlases.is_empty() {
-            continue;
-        }
-        let [base, decor] = [&mesh.uv_sets[0], &mesh.uv_sets[1]];
-        let corners = &mesh.indices[p.start as usize..(p.start + p.count) as usize];
-        m.decoration_uvs.extend(corners.chunks_exact(3).filter_map(|t| {
-            let uv = |set: &Vec<[f32; 2]>, k: usize| set.get(t[k] as usize).copied();
-            Some([uv(base, 0)?, uv(base, 1)?, uv(base, 2)?, uv(decor, 0)?, uv(decor, 1)?, uv(decor, 2)?])
-        }));
-    }
+    split_decorated_sheets(&mut mesh);
     mesh.repair_normals();
     Ok((!(among_others && mesh.indices.len() <= 3)).then_some(mesh))
+}
+
+/// The body's decoration atlases lay it out on the second UV set (the head's
+/// share its colour texture's, the first), so the bake needs each triangle on
+/// both sets. Where the colour texture is shared (mirrored limbs reuse the
+/// same texels) one baked texture cannot carry both sides' ink: the
+/// triangles are split into sheets whose texels each lead to one place on
+/// the atlases, every sheet past the first drawn with a copy of the material
+/// (same textures, its own bake).
+fn split_decorated_sheets(mesh: &mut chomp_vfs::mesh::Mesh) {
+    const GRID: usize = 512;
+    let [base, decor] = [&mesh.uv_sets[0], &mesh.uv_sets[1]];
+    let mut indices = Vec::with_capacity(mesh.indices.len());
+    let mut parts = Vec::with_capacity(mesh.parts.len());
+    let mut copies: HashMap<(u16, usize), u16> = HashMap::new();
+    let mut new_materials = Vec::new();
+    let mut sheets: HashMap<u16, Vec<Vec<Option<[f32; 2]>>>> = HashMap::new();
+    for p in &mesh.parts {
+        let corners = &mesh.indices[p.start as usize..(p.start + p.count) as usize];
+        let decorated = mesh.materials.get(p.shader as usize)
+            .is_some_and(|m| !m.decoration_atlases.is_empty() && m.shader_hash != 0x379e_fcef);
+        if !decorated {
+            parts.push(chomp_vfs::mesh::Part { start: indices.len() as u32, ..*p });
+            indices.extend_from_slice(corners);
+            continue;
+        }
+        let grids = sheets.entry(p.shader).or_default();
+        let mut by_sheet: Vec<Vec<(u32, [[f32; 2]; 6])>> = Vec::new();
+        for (n, t) in corners.chunks_exact(3).enumerate() {
+            let uv = |set: &Vec<[f32; 2]>, k: usize| set.get(t[k] as usize).copied();
+            let (Some(a), Some(b), Some(c), Some(d), Some(e), Some(f)) =
+                (uv(base, 0), uv(base, 1), uv(base, 2), uv(decor, 0), uv(decor, 1), uv(decor, 2))
+            else {
+                continue;
+            };
+            let tri = [a, b, c, d, e, f];
+            // The texels the triangle covers (and its middle), with the atlas
+            // place each leads to.
+            let mut texels = Vec::new();
+            let px = [a, b, c].map(|q| [q[0] * GRID as f32, q[1] * GRID as f32]);
+            let area = (px[1][0] - px[0][0]) * (px[2][1] - px[0][1]) - (px[2][0] - px[0][0]) * (px[1][1] - px[0][1]);
+            let at = |w: [f32; 3]| [0, 1].map(|k| w[0] * d[k] + w[1] * e[k] + w[2] * f[k]);
+            let mid = [0, 1].map(|k| (px[0][k] + px[1][k] + px[2][k]) / 3.0);
+            texels.push(((mid[1].max(0.0) as usize).min(GRID - 1) * GRID + (mid[0].max(0.0) as usize).min(GRID - 1), at([1.0 / 3.0; 3])));
+            if area.abs() > 1e-9 {
+                let lo = |k: usize| px.iter().map(|q| q[k]).fold(f32::MAX, f32::min).floor().max(0.0) as usize;
+                let hi = |k: usize| (px.iter().map(|q| q[k]).fold(f32::MIN, f32::max).ceil().max(0.0) as usize).min(GRID);
+                for y in lo(1)..hi(1) {
+                    for x in lo(0)..hi(0) {
+                        let (cx, cy) = (x as f32 + 0.5, y as f32 + 0.5);
+                        let edge = |p: [f32; 2], q: [f32; 2]| ((q[0] - p[0]) * (cy - p[1]) - (cx - p[0]) * (q[1] - p[1])) / area;
+                        let w = [edge(px[1], px[2]), edge(px[2], px[0]), edge(px[0], px[1])];
+                        if w.iter().all(|&w| w >= 0.0) {
+                            texels.push((y * GRID + x, at(w)));
+                        }
+                    }
+                }
+            }
+            let fits = |grid: &Vec<Option<[f32; 2]>>| texels.iter().all(|&(i, q)| {
+                grid[i].is_none_or(|o| (o[0] - q[0]).abs() + (o[1] - q[1]).abs() < 0.02)
+            });
+            let sheet = match grids.iter().position(fits) {
+                Some(s) => s,
+                None => {
+                    grids.push(vec![None; GRID * GRID]);
+                    grids.len() - 1
+                }
+            };
+            for &(i, q) in &texels {
+                grids[sheet][i] = Some(q);
+            }
+            if by_sheet.len() <= sheet {
+                by_sheet.resize_with(sheet + 1, Vec::new);
+            }
+            by_sheet[sheet].push(((3 * n) as u32, tri));
+        }
+        for (sheet, tris) in by_sheet.into_iter().enumerate() {
+            if tris.is_empty() {
+                continue;
+            }
+            let material = if sheet == 0 {
+                p.shader
+            } else {
+                *copies.entry((p.shader, sheet)).or_insert_with(|| {
+                    let mut copy = mesh.materials[p.shader as usize].clone();
+                    copy.decoration_uvs.clear();
+                    new_materials.push(copy);
+                    (mesh.materials.len() + new_materials.len() - 1) as u16
+                })
+            };
+            let start = indices.len() as u32;
+            for &(offset, tri) in &tris {
+                indices.extend_from_slice(&corners[offset as usize..offset as usize + 3]);
+                let target = match (material as usize).checked_sub(mesh.materials.len()) {
+                    Some(k) => &mut new_materials[k],
+                    None => &mut mesh.materials[material as usize],
+                };
+                target.decoration_uvs.push(tri);
+            }
+            parts.push(chomp_vfs::mesh::Part { start, count: indices.len() as u32 - start, shader: material, bones: p.bones });
+        }
+    }
+    mesh.materials.extend(new_materials);
+    mesh.indices = indices;
+    mesh.parts = parts;
 }
 
 /// Formats a ped hair/beard drawable name (e.g. `player_story000_00_hairponytail_fr1_000_wavy_l08_...`
@@ -5838,7 +5930,19 @@ fn characters_in_model_preview() {
             }
         }
         std::fs::write(dir.join(format!("{name}.txt")), log).unwrap();
-        let (model, _) = load_assembly(&lib, lib.assembly(row).unwrap()).unwrap();
+        let (mut model, _) = load_assembly(&lib, lib.assembly(row).unwrap()).unwrap();
+        // CHOMP_KEEP_MATERIALS: optional material numbers (commas) to draw alone.
+        if let Ok(keep) = std::env::var("CHOMP_KEEP_MATERIALS") {
+            let keep: Vec<u16> = keep.split(',').filter_map(|k| k.parse().ok()).collect();
+            model.parts.retain(|p| keep.contains(&p.2));
+        }
+        if std::env::var_os("CHOMP_CHARACTER_TEXTURES").is_some() {
+            for (k, image) in model.textures.iter().enumerate() {
+                if let Some(image) = image.as_ref().filter(|i| i.width >= 512) {
+                    image::save_buffer(dir.join(format!("{name}_material_{k}.png")), &image.rgba, image.width, image.height, image::ColorType::Rgba8).unwrap();
+                }
+            }
+        }
         let id = viewer.show(Arc::new(model));
         for (k, &[yaw, pitch, zoom, px, py]) in views.iter().enumerate() {
             viewer.view(chomp_render::View { width: 1280, height: 1280, yaw, pitch, zoom, pan: [px, py], ..Default::default() });

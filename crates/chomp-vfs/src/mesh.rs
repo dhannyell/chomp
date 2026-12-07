@@ -108,6 +108,10 @@ pub struct Material {
     pub base_color_slots: Vec<usize>,
     /// Resolved colour layers from the selected character outfit.
     pub decoration_atlases: Vec<u64>,
+    /// The triangles the decorations land on, each corner's colour-texture
+    /// UV (set 0) then its decoration UV (set 1): the decoration atlases lay
+    /// the body out on the second set, not on the colour texture's.
+    pub decoration_uvs: Vec<[[f32; 2]; 6]>,
     pub render_bucket: u8,
     /// Draw both sides of generated strand ribbons in exported models.
     pub double_sided: bool,
@@ -989,7 +993,7 @@ fn materials(r: &Res, at: usize) -> Vec<Material> {
                     if p[..3] == [255, 187, 255] { [255; 4] } else { [p[0], p[1], p[2], 255] }
                 }).collect())
                 .unwrap_or_default();
-            Material { textures, base_color_slots, decoration_atlases: Vec::new(), render_bucket, double_sided: false, lines: false, shader_hash: r.u32(s).unwrap_or(0), texture_parameters, map_palette, tint: None, constants }
+            Material { textures, base_color_slots, decoration_atlases: Vec::new(), decoration_uvs: Vec::new(), render_bucket, double_sided: false, lines: false, shader_hash: r.u32(s).unwrap_or(0), texture_parameters, map_palette, tint: None, constants }
         })
         .collect()
 }
@@ -1980,6 +1984,7 @@ mod tests {
     fn emissive_extracts_texture_color_and_intensity() {
         let mat = Material {
             decoration_atlases: Vec::new(),
+            decoration_uvs: Vec::new(),
             double_sided: false,
             lines: false,
             textures: vec![0x1111, 0x77ef_2b3d_b816_c966],
