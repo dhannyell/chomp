@@ -98,7 +98,7 @@ impl Job {
         Job {
             root: ix.root.clone(),
             files: ix.files.clone(),
-            stamp: format!("chomp world v3 items={} files={} maps={maps} mix={mix:016x}", items.len(), ix.files.len()),
+            stamp: format!("chomp world v4 items={} files={} maps={maps} mix={mix:016x}", items.len(), ix.files.len()),
             items,
         }
     }

@@ -48,7 +48,7 @@ impl Job {
         Job {
             root: ix.root.clone(),
             files: ix.files.clone(),
-            stamp: format!("chomp refs v2 items={} files={} mix={mix:016x}", items.len(), ix.files.len()),
+            stamp: format!("chomp refs v3 items={} files={} mix={mix:016x}", items.len(), ix.files.len()),
             items,
         }
     }

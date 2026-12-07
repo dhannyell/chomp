@@ -1327,16 +1327,10 @@ impl Preview {
     fn load(path: std::path::PathBuf, a: &Asset, limit: u64) -> Self {
         let want = a.size.min(limit);
         let whole = want == a.size;
-        let raw_len = if whole { a.stored } else { a.stored.min(want + want / 4 + 64) };
-        let decoded = if whole || a.encoding.is_some() {
-            a.read(&path).map(|mut data| {
-                if !whole {
-                    data.truncate(want as usize);
-                }
-                data
-            })
+        let decoded = if whole {
+            a.read(&path)
         } else {
-            chomp_vfs::read_entry(&path, a.offset, raw_len, want, None)
+            chomp_vfs::read_entry_preview(&path, a.offset, a.stored, want, a.encoding.as_deref())
         }.map_err(|e| tr_error(&e.0));
         match decoded {
             Ok(b) => {

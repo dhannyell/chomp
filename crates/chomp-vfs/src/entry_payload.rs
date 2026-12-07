@@ -1,4 +1,4 @@
-//! RPF9 entries with an explicit payload cipher or raw Deflate stream.
+//! RPF9 entries that require their chunk table, payload cipher, or raw Deflate stream.
 
 use std::fs::File;
 use std::io::Read;
@@ -47,30 +47,63 @@ struct Chunk {
     codec: u8,
 }
 
+struct ChunkTable<'a> {
+    words: &'a [u8],
+    format: u8,
+}
+
+impl<'a> ChunkTable<'a> {
+    fn read(toc: &'a [u8], at: usize) -> Result<Self, Error> {
+        let v = &toc[at..at + 8];
+        let offset = u32::from_le_bytes(v[..4].try_into().unwrap()) as usize;
+        let count = u16::from_le_bytes(v[4..6].try_into().unwrap()) as usize;
+        let start = at
+            .checked_add(offset)
+            .ok_or_else(|| Error("invalid RPF9 chunk table offset".into()))?;
+        let words = toc
+            .get(start..)
+            .and_then(|b| b.get(..count * 8))
+            .ok_or_else(|| Error("RPF9 chunk table exceeds the index".into()))?;
+        Ok(Self {
+            words,
+            format: v[7],
+        })
+    }
+
+    fn words(&self) -> impl Iterator<Item = u64> + '_ {
+        self.words
+            .chunks_exact(8)
+            .map(|word| u64::from_le_bytes(word.try_into().unwrap()))
+    }
+}
+
 impl Chunk {
+    fn codec(word: u64, format: u8) -> Option<u8> {
+        let shift = match format {
+            2 => 62,
+            3 => 60,
+            4 => 56,
+            _ => return None,
+        };
+        Some(((word >> shift) & 3) as u8)
+    }
+
     fn parse(word: u64, format: u8) -> Result<Self, Error> {
-        let (total, pad, size, codec) = match format {
+        let (total, pad, size) = match format {
             2 => (
                 (word >> 28) & 0x0fff_fff0,
                 (word >> 58) & 15,
                 (word & 0xff_ffff) << 4,
-                word >> 62,
             ),
             3 => {
                 let stored = 0x10000 - ((word >> 16) & 0xffff);
                 let pad = (word >> 16) & 15;
-                (
-                    stored + pad,
-                    pad,
-                    0x10000 - (word & 0xffff),
-                    (word >> 60) & 3,
-                )
+                (stored + pad, pad, 0x10000 - (word & 0xffff))
             }
             4 => (
                 (word >> 24) & 0x0fff_fff0,
                 (word >> 52) & 15,
                 word & 0x0fff_ffff,
-                (word >> 56) & 3,
             ),
             _ => return Err(Error(format!("unsupported RPF9 chunk format {format}"))),
         };
@@ -81,7 +114,7 @@ impl Chunk {
             stored: stored as usize,
             pad: pad as usize,
             size: size as usize,
-            codec: codec as u8,
+            codec: Self::codec(word, format).unwrap(),
         })
     }
 }
@@ -130,11 +163,26 @@ impl EntryEncoding {
         keys: Option<&Arc<PayloadCipher>>,
     ) -> Option<Arc<Self>> {
         let raw_deflate = row.raw_deflate && row.chunk_table.is_none();
-        (row.file_cipher.is_some() || raw_deflate).then(|| {
-            Arc::new(Self {
-                layout: Layout::new(row, toc, keys, raw_deflate),
-            })
-        })
+        let explicit = row.file_cipher.is_some() || raw_deflate;
+        if !explicit {
+            let at = row.chunk_table?;
+            match ChunkTable::read(toc, at) {
+                // Pure zlib streams already use the legacy fast path. Any
+                // literal block needs its TOC size, even at the end of a file.
+                Ok(table)
+                    if !table
+                        .words()
+                        .any(|word| matches!(Chunk::codec(word, table.format), Some(0..=2))) =>
+                {
+                    return None;
+                }
+                Ok(_) => {}
+                Err(error) => return Some(Arc::new(Self { layout: Err(error) })),
+            }
+        }
+        Some(Arc::new(Self {
+            layout: Layout::new(row, toc, keys, raw_deflate),
+        }))
     }
 
     pub(crate) fn classify(&self, file: &File, offset: u64, stored: u64) -> (Kind, String, bool) {
@@ -195,22 +243,11 @@ impl Layout {
         let mut chunks = Vec::new();
         let mut lead = 0;
         if let Some(at) = row.chunk_table {
-            let v = &toc[at..at + 8];
-            let offset = u32::from_le_bytes(v[..4].try_into().unwrap()) as usize;
-            let count = u16::from_le_bytes(v[4..6].try_into().unwrap()) as usize;
-            let start = at
-                .checked_add(offset)
-                .ok_or_else(|| Error("invalid RPF9 chunk table offset".into()))?;
-            let table = toc
-                .get(start..)
-                .and_then(|b| b.get(..count * 8))
-                .ok_or_else(|| Error("RPF9 chunk table exceeds the index".into()))?;
-            for word in table.chunks_exact(8) {
-                chunks.push(Chunk::parse(
-                    u64::from_le_bytes(word.try_into().unwrap()),
-                    v[7],
-                )?);
-            }
+            let table = ChunkTable::read(toc, at)?;
+            chunks = table
+                .words()
+                .map(|word| Chunk::parse(word, table.format))
+                .collect::<Result<_, _>>()?;
             let total = chunks
                 .iter()
                 .map(|c| c.stored as u64 + c.pad as u64)
@@ -240,22 +277,46 @@ impl Layout {
         Ok(())
     }
 
-    fn decode(&self, mut raw: Vec<u8>) -> Result<Vec<u8>, Error> {
+    fn prefix_len(&self, stored: u64, size: usize) -> u64 {
+        if size >= self.size || self.raw_deflate {
+            return stored;
+        }
+        if self.chunks.is_empty() {
+            return stored.min(size as u64);
+        }
+        let mut stored = self.lead as u64;
+        let mut decoded = 0u64;
+        for chunk in &self.chunks {
+            stored += chunk.stored as u64 + chunk.pad as u64;
+            decoded += chunk.size as u64;
+            if decoded >= size as u64 {
+                break;
+            }
+        }
+        stored
+    }
+
+    fn decode(&self, mut raw: Vec<u8>, stored: u64, limit: usize) -> Result<Vec<u8>, Error> {
+        let expected = self.size.min(limit);
+        let partial = expected < self.size;
         let mut data = raw
             .get_mut(self.lead..)
             .ok_or_else(|| Error("RPF9 payload prefix exceeds the stored data".into()))?;
-        self.decrypt(data, data.len())?;
+        let len = (stored as usize)
+            .checked_sub(self.lead)
+            .ok_or_else(|| Error("RPF9 payload prefix exceeds the stored data".into()))?;
+        self.decrypt(data, len)?;
         if self.raw_deflate {
             let mut out = Vec::new();
             flate2::read::DeflateDecoder::new(&*data)
-                .take(self.size as u64 + 1)
+                .take(expected as u64 + u64::from(!partial))
                 .read_to_end(&mut out)
                 .map_err(|e| Error(e.to_string()))?;
-            return validate_size(out, self.size);
+            return validate_size(out, expected);
         }
         if self.chunks.is_empty() {
-            raw.truncate(self.size);
-            return validate_size(raw, self.size);
+            raw.truncate(expected);
+            return validate_size(raw, expected);
         }
         let mut out = Vec::new();
         for chunk in &self.chunks {
@@ -289,11 +350,15 @@ impl Layout {
             if out.len() - start != chunk.size {
                 return Err(Error("RPF9 chunk size mismatch".into()));
             }
+            if partial && out.len() >= expected {
+                out.truncate(expected);
+                break;
+            }
             data = rest
                 .get_mut(chunk.pad..)
                 .ok_or_else(|| Error("RPF9 padding exceeds the stored data".into()))?;
         }
-        validate_size(out, self.size)
+        validate_size(out, expected)
     }
 }
 
@@ -321,7 +386,86 @@ pub fn read_entry(
         .transpose()?;
     let raw = read_stored(file, offset, stored).map_err(|e| Error(e.to_string()))?;
     match layout {
-        Some(layout) => layout.decode(raw),
+        Some(layout) => layout.decode(raw, stored, layout.size),
         None => decode(&raw, size),
+    }
+}
+
+/// Read a prefix for a preview. Chunked entries only need the blocks that
+/// cover the requested decoded prefix.
+pub fn read_entry_preview(
+    file: &Path,
+    offset: u64,
+    stored: u64,
+    size: u64,
+    encoding: Option<&EntryEncoding>,
+) -> Result<Vec<u8>, Error> {
+    if let Some(encoding) = encoding {
+        let layout = encoding.layout.as_ref().map_err(|e| Error(e.0.clone()))?;
+        let size = usize::try_from(size).map_err(|e| Error(e.to_string()))?;
+        let raw = read_stored(file, offset, layout.prefix_len(stored, size))
+            .map_err(|e| Error(e.to_string()))?;
+        layout.decode(raw, stored, size)
+    } else {
+        let span = stored.min(size.saturating_add(size / 4 + 64));
+        read_entry(file, offset, span, size, None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn reads_literal_blocks_between_and_after_zlib_streams() {
+        let first = [0x41; 4096];
+        let second = [0x42; 2048];
+        let middle = b"literal block";
+        let last = b"last block";
+        let parts = [&first[..], middle, &second[..], last];
+        let mut raw = vec![0; 16];
+        let mut toc = vec![8, 0, 0, 0, parts.len() as u8, 0, 8, 3];
+        for (part, codec) in parts.into_iter().zip([3u64, 0, 3, 0]) {
+            let stored = if codec == 3 {
+                let mut zlib =
+                    flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+                zlib.write_all(part).unwrap();
+                zlib.finish().unwrap()
+            } else {
+                part.to_vec()
+            };
+            let word = (codec << 60)
+                | ((0x10000 - stored.len() as u64) << 16)
+                | (0x10000 - part.len() as u64);
+            toc.extend_from_slice(&word.to_le_bytes());
+            raw.extend_from_slice(&stored);
+            raw.resize(raw.len().next_multiple_of(16), 0);
+        }
+        let expected = parts.concat();
+        let stored = raw.len() as u64;
+        let row = Row {
+            chunk_table: Some(0),
+            stored,
+            decoded_size: expected.len() as u64,
+            ..Row::default()
+        };
+        let encoding = EntryEncoding::from_row(&row, &toc, None).unwrap();
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        file.write_all(&raw).unwrap();
+        assert_eq!(
+            read_entry(file.path(), 0, stored, first.len() as u64, Some(&encoding)).unwrap(),
+            expected
+        );
+
+        let size = first.len() + middle.len() + 1;
+        let span = encoding.layout.as_ref().unwrap().prefix_len(stored, size);
+        assert!(span < stored);
+        // Leave the final block unreadable to verify the prefix needs only earlier blocks.
+        file.as_file().set_len(span).unwrap();
+        assert_eq!(
+            read_entry_preview(file.path(), 0, stored, size as u64, Some(&encoding)).unwrap(),
+            expected[..size]
+        );
     }
 }

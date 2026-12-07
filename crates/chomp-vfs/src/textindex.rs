@@ -15,7 +15,7 @@ use rayon::prelude::*;
 
 use crate::{EntryEncoding, Index, Kind, loctext, rbf, read_entry as read_payload};
 
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 /// Data payloads read for text, at most; the strings tables are read whole.
 const LIMIT: u64 = 4 << 20;
 const LOC_LIMIT: u64 = 64 << 20;

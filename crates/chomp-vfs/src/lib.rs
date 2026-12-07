@@ -52,7 +52,7 @@ use rayon::prelude::*;
 
 use rpf9::{HEADER, Header};
 use toc_cipher::Cipher;
-pub use entry_payload::{EntryEncoding, read_entry};
+pub use entry_payload::{EntryEncoding, read_entry, read_entry_preview};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TocProfile { Cached, Discovered, MissingExecutable, Unrecognized, SamplesRejected }
@@ -701,7 +701,8 @@ impl Walker<'_> {
             };
             let at = base + r.offset;
             let encoding = EntryEncoding::from_row(r, &toc, self.cipher.and_then(|c| c.payload.as_ref()));
-            let (mut kind, mut format, nested) = match &encoding {
+            let encoded_stream = r.file_cipher.is_some() || (r.raw_deflate && r.chunk_table.is_none());
+            let (mut kind, mut format, nested) = match encoding.as_ref().filter(|_| encoded_stream) {
                 Some(encoding) => encoding.classify(f, at, r.stored),
                 None => self.formats.classify(f, at, r.stored),
             };
@@ -726,7 +727,7 @@ impl Walker<'_> {
                     self.pending = 0;
                 }
             }
-            let size = if encoding.is_some() { r.decoded_size } else { r.size };
+            let size = if encoded_stream { r.decoded_size } else { r.size };
             self.items.push(Item { name, hash: r.hash, hash64: r.hash64, archive: me, file: self.file, offset: at, stored: r.stored, size, kind, format, encoding });
         }
     }
@@ -1008,7 +1009,7 @@ fn harvest_file() -> Option<PathBuf> {
 
 /// What the cache was built from: entries and archive files.
 fn harvest_stamp(ix: &Index) -> String {
-    format!("# chomp harvest v2 items={} files={}", ix.items.len(), ix.files.len())
+    format!("# chomp harvest v3 items={} files={}", ix.items.len(), ix.files.len())
 }
 
 fn printable_runs(b: &[u8], out: &mut HashSet<String>) {
