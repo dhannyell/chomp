@@ -120,6 +120,9 @@ pub struct Library {
     /// when a character is first exported.
     /// The clothing palettes, found when a character is first shown.
     palettes: std::sync::OnceLock<Option<chomp_vfs::palettes::Palettes>>,
+    /// Ped body-part skin texture catalogs (`0x4eeb_5ccd` PSOs), loaded lazily
+    /// when a character references a skin texture hash absent from TTDB.
+    skin_catalogs: std::sync::OnceLock<chomp_vfs::palettes::SkinCatalogs>,
     decoration_atlases: std::sync::OnceLock<Option<HashMap<u32, (u32, Vec<u64>)>>>,
     /// The vehicles' colours, found when a vehicle is first shown.
     recipe_tints: std::sync::OnceLock<Option<chomp_vfs::recipe_tints::RecipeTints>>,
@@ -158,6 +161,30 @@ impl Library {
                 })
             })
             .as_ref()
+    }
+
+    /// Ped skin/body-part texture catalogs (`0x4eeb_5ccd` PSOs), parsed in
+    /// parallel once on demand when a character has a missing/unreadable skin hash.
+    pub fn skin_catalogs(&self) -> &chomp_vfs::palettes::SkinCatalogs {
+        use rayon::prelude::*;
+        self.skin_catalogs.get_or_init(|| {
+            let psos: Vec<&Asset> = self.assets.iter()
+                .filter(|a| a.kind == AssetKind::Data && a.format.contains("PSO") && a.size < 2_000_000)
+                .collect();
+            let parsed: Vec<Vec<(u64, [u8; 3])>> = psos
+                .par_iter()
+                .filter_map(|a| {
+                    let raw = chomp_vfs::read_stored(&self.file_path(a), a.offset, a.stored).ok()?;
+                    let data = chomp_vfs::decode(&raw, a.size).ok()?;
+                    chomp_vfs::palettes::SkinCatalogs::parse_catalog(&data)
+                })
+                .collect();
+            let mut out = chomp_vfs::palettes::SkinCatalogs::default();
+            for cat in parsed {
+                out.add_catalog(cat);
+            }
+            out
+        })
     }
 
     /// Finds the decoration catalog by its metadata schema.
@@ -374,7 +401,7 @@ impl Library {
         }
         by_kind.sort_by_key(|&(_, n)| std::cmp::Reverse(n));
         let named = assets[..first_assembly as usize].iter().filter(|a| !is_hash_name(a)).count();
-        Self { install, assets, tree, bvh, characters, vehicles, grooms, assemblies, first_assembly, population_models, palettes: Default::default(), decoration_atlases: Default::default(), recipe_tints: Default::default(), rigs: Default::default(), subtitle_files, text_tables, movie_subtitles: Default::default(), index_ms: ix.millis, indexed, families, kind_counts: by_kind, named, archive_search, format_search, ttdb, mod_pictures: Default::default() }
+        Self { install, assets, tree, bvh, characters, vehicles, grooms, assemblies, first_assembly, population_models, palettes: Default::default(), skin_catalogs: Default::default(), decoration_atlases: Default::default(), recipe_tints: Default::default(), rigs: Default::default(), subtitle_files, text_tables, movie_subtitles: Default::default(), index_ms: ix.millis, indexed, families, kind_counts: by_kind, named, archive_search, format_search, ttdb, mod_pictures: Default::default() }
     }
 }
 

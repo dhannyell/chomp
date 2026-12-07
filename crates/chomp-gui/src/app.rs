@@ -4478,6 +4478,7 @@ fn load_assembly_outfit(
     let pieces = finest(lib, &all, &groups);
     let mut meshes: Vec<chomp_vfs::mesh::Mesh> = Vec::new();
     let mut mesh_fabrics: Vec<Option<chomp_vfs::palettes::Fabric>> = Vec::new();
+    let mut mesh_skin_recolors: Vec<Option<([u8; 3], [u8; 3])>> = Vec::new();
     for (piece, a) in pieces.iter().enumerate() {
         let Ok(data) = decoded_resource(lib, a) else { continue };
         let first = meshes.len();
@@ -4486,6 +4487,7 @@ fn load_assembly_outfit(
             let Ok(Some(mesh)) = shown_mesh(&data, a.size as usize, drawable, &look, pieces.len() > 1) else { continue };
             if !meshes[first..].iter().any(|m| m.positions == mesh.positions && m.indices == mesh.indices) {
                 mesh_fabrics.extend(std::iter::repeat(look.fabric).take(mesh.materials.len()));
+                mesh_skin_recolors.extend(std::iter::repeat(look.skin_recolor).take(mesh.materials.len()));
                 meshes.push(mesh);
             }
         }
@@ -4495,9 +4497,15 @@ fn load_assembly_outfit(
     }
     let mut m = chomp_vfs::gltf::assemble(meshes)?;
     // Hair shares no surface with anything: put after, not assembled.
+    // Split head/facial grooms from body hair (arm/chest/leg) so body hair uses
+    // much finer strands (~0.18 mm) and a softer lighter colour instead of thick dark lines.
     let hair_mat_start = m.materials.len();
-    if let Some(hair) = hair_mesh(lib, &character_grooms(lib, &parts)) {
+    let (head_grooms, body_grooms) = character_grooms_split(lib, &parts);
+    if let Some(hair) = hair_mesh_styled(lib, &head_grooms, HAIR_STRANDS, HAIR_WIDTH, HAIR_COLOUR) {
         append(&mut m, hair);
+    }
+    if let Some(body_hair) = hair_mesh_styled(lib, &body_grooms, 8_000, 0.00012, [0x96, 0x76, 0x5c]) {
+        append(&mut m, body_hair);
     }
     // Read per-material subsurface scattering strength and shader classification
     // before `render_model` consumes `m`:
@@ -4531,8 +4539,8 @@ fn load_assembly_outfit(
         }).clone()
     };
     // Keep ped `pbr_maps` (`speculartex`, now properly aligned after `shown_mesh`) for natural
-    // roughness variation and skin micro-pore normal detail, while disabling automotive clearcoat
-    // and world-atlas albedo/contrast tinting on character surfaces.
+    // roughness variation, while replacing the world detail atlas with the preset fabric weave
+    // textures on clothing.
     model.details.resize(ped_meta.len(), None);
     for (mi, (detail, (sss, is_eye))) in model.details.iter_mut().zip(ped_meta).enumerate() {
         let is_hair = mi >= hair_mat_start;
@@ -4546,36 +4554,44 @@ fn load_assembly_outfit(
                 }
                 *img = Arc::new(chomp_render::Image { width: img.width, height: img.height, rgba });
             }
+        } else if let Some((donor_rgb, target_rgb)) = mesh_skin_recolors.get(mi).copied().flatten() {
+            // Rebalance a donor body skin texture from its catalog ABGR colour to the target's exact colour.
+            if let Some(Some(img)) = model.textures.get_mut(mi) {
+                let to_lin = |c: u8| ((c as f32) / 255.0).powf(2.2);
+                let to_srgb = |x: f32| (x.clamp(0.0, 1.0).powf(1.0 / 2.2) * 255.0 + 0.5) as u8;
+                let ratio = [0, 1, 2].map(|c| (to_lin(target_rgb[c]) / to_lin(donor_rgb[c]).max(0.005)).clamp(0.55, 1.85));
+                let mut rgba = img.rgba.clone();
+                for px in rgba.chunks_exact_mut(4) {
+                    px[0] = to_srgb(to_lin(px[0]) * ratio[0]);
+                    px[1] = to_srgb(to_lin(px[1]) * ratio[1]);
+                    px[2] = to_srgb(to_lin(px[2]) * ratio[2]);
+                }
+                *img = Arc::new(chomp_render::Image { width: img.width, height: img.height, rgba });
+            }
         }
         let fabric = mesh_fabrics.get(mi).copied().flatten();
         let weave_tex = fabric.and_then(|f| decode_weave(f.weave_tex));
-        match detail {
-            Some(d) => {
-                d.normal_scale = d.normal_scale.min(0.45);
-                d.albedo = 0.0;
-                d.vertex_mask = 0.0;
-                d.vertex_contrast = 0.0;
-                d.dirt = None;
-                d.subsurface = sss;
-                d.no_clearcoat = !is_eye;
-                d.is_hair = is_hair;
-            }
-            None => {
-                let (tiling, albedo, mask) = match (fabric, weave_tex) {
-                    (Some(fab), Some(tex)) => ([fab.tiling, fab.tiling], -1.0, Some(tex)),
-                    _ => ([0.0, 0.0], 0.0, None),
-                };
-                *detail = Some(chomp_render::MaterialDetail {
-                    tiling,
-                    albedo,
-                    mask,
-                    subsurface: sss,
-                    no_clearcoat: !is_eye,
-                    is_hair,
-                    ..Default::default()
-                });
-            }
-        }
+        let (tiling, albedo, mask) = if let (Some(fab), Some(tex)) = (fabric, weave_tex) {
+            ([fab.tiling, fab.tiling], -1.0, Some(tex))
+        } else {
+            ([0.0, 0.0], 0.0, None)
+        };
+        let (translucent, emissive) = match detail {
+            Some(d) => (d.translucent, d.emissive.clone()),
+            None => (false, None),
+        };
+        *detail = Some(chomp_render::MaterialDetail {
+            tiling,
+            albedo,
+            mask,
+            translucent,
+            emissive,
+            subsurface: sss,
+            // Eyes too: the automotive clearcoat veils the iris in studio blue.
+            no_clearcoat: true,
+            is_hair,
+            ..Default::default()
+        });
     }
     Ok((model, used))
 }
@@ -4960,6 +4976,7 @@ struct Look {
     decorations: Vec<u64>,
     tint: Option<[u8; 3]>,
     fabric: Option<chomp_vfs::palettes::Fabric>,
+    skin_recolor: Option<([u8; 3], [u8; 3])>,
 }
 
 /// A character's parts, each as its drawables and how it looks: its
@@ -5011,19 +5028,21 @@ fn worn_parts(lib: &Library, (worn, presets): (Vec<chomp_vfs::characters::Worn>,
             let decorations = decorations.iter().filter(|(category, _)| *category == w.category)
                 .flat_map(|(_, textures)| textures.iter().copied()).collect();
             let fabric = palettes.and_then(|p| p.fabric(w.palette));
-            let look = Look { hidden: hides.get(&w.group).copied().filter(|_| w.group != 0), textures, decorations, tint, fabric };
+            let look = Look { hidden: hides.get(&w.group).copied().filter(|_| w.group != 0), textures, decorations, tint, fabric, skin_recolor: None };
             Some((lods, look))
         })
         .collect();
     skin_fallback(lib, parts)
 }
 
-/// Gives a part whose colour texture cannot be read (missing from TTDB or unreadable BCPack)
-/// the average colour of the biggest colour texture that can, among the
-/// parts without a palette: the face's, for a body whose skin texture is missing.
+/// Resolves missing/unreadable ped skin textures:
+/// 1. First checks the game's `0x4eeb_5ccd` ped skin texture catalogs to find
+///    the closest-colour readable donor texture in the **same** body-part UV
+///    catalog (preserving real collarbones, palms, nails and skin mottling).
+/// 2. For any remaining unresolved part, falls back to the neck-edge colour of
+///    the character's face texture.
 fn skin_fallback(lib: &Library, mut parts: Vec<(Vec<u32>, Look)>) -> Vec<(Vec<u32>, Look)> {
     let ttdb = lib.ttdb.unopened();
-    let mut decoded = HashMap::new();
     let primary_missing_or_unreadable = |textures: &[u64]| {
         let Some(&first) = textures.iter().find(|&&h| h != 0) else { return false };
         match ttdb.find(first) {
@@ -5031,6 +5050,29 @@ fn skin_fallback(lib: &Library, mut parts: Vec<(Vec<u32>, Look)>) -> Vec<(Vec<u3
             Some((s, i)) => is_srgb(s.texture(i).format) && !s.readable(i),
         }
     };
+    let any_missing = parts.iter().any(|(_, look)| look.tint.is_none() && primary_missing_or_unreadable(&look.textures));
+    if !any_missing {
+        return parts;
+    }
+    // 1. Resolve against the ped skin texture catalogs (`0x4eeb_5ccd` PSOs).
+    let catalogs = lib.skin_catalogs();
+    for (_, look) in &mut parts {
+        if look.tint.is_some() || !primary_missing_or_unreadable(&look.textures) {
+            continue;
+        }
+        let Some((idx, &first)) = look.textures.iter().enumerate().find(|(_, h)| **h != 0) else { continue };
+        if let Some(m) = catalogs.resolve(first, |h| ttdb.find(h).is_some_and(|(s, i)| s.readable(i))) {
+            look.textures[idx] = m.donor_hash;
+            if m.distance_sq > 0 {
+                look.skin_recolor = Some((m.donor_rgb, m.target_rgb));
+            }
+        }
+    }
+    // 2. If everything resolved to a real donor texture, no flat fallback is needed.
+    if !parts.iter().any(|(_, look)| look.tint.is_none() && primary_missing_or_unreadable(&look.textures)) {
+        return parts;
+    }
+    let mut decoded = HashMap::new();
     // Prefer the `head_*` face skin texture (skipping teeth/eyes/eyecaps/nails, which
     // can be larger than a 256x256 NPC head texture and would tint the body pink/grey).
     let mut best_head: Option<Arc<chomp_render::Image>> = None;
@@ -5058,9 +5100,35 @@ fn skin_fallback(lib: &Library, mut parts: Vec<(Vec<u32>, Look)>) -> Vec<(Vec<u3
         }
     }
     let Some(image) = best_head.or(best_any) else { return parts };
-    let n = (image.rgba.len() / 4).max(1) as u64;
-    let mean = |k: usize| (image.rgba.iter().skip(k).step_by(4).map(|&x| u64::from(x)).sum::<u64>() / n) as u8;
-    let skin = [mean(0), mean(1), mean(2)];
+    // Sample the lower-neck / cheek skin band (bottom 20% of the head texture, skipping dark
+    // shadows/lips/borders) so a missing body diffuse blends seamlessly into the neck collar.
+    let w = image.width as usize;
+    let h = image.height as usize;
+    let y0 = (h * 78) / 100;
+    let y1 = (h * 96) / 100;
+    let mut sum = [0u64; 3];
+    let mut count = 0u64;
+    for y in y0..y1 {
+        for x in (w / 4)..(w * 3 / 4) {
+            let k = (y * w + x) * 4;
+            if k + 2 < image.rgba.len() {
+                let (r, g, b) = (image.rgba[k], image.rgba[k + 1], image.rgba[k + 2]);
+                if r > 35 && g > 25 && b > 20 {
+                    sum[0] += u64::from(r);
+                    sum[1] += u64::from(g);
+                    sum[2] += u64::from(b);
+                    count += 1;
+                }
+            }
+        }
+    }
+    let skin = if count > 0 {
+        [(sum[0] / count) as u8, (sum[1] / count) as u8, (sum[2] / count) as u8]
+    } else {
+        let n = (image.rgba.len() / 4).max(1) as u64;
+        let mean = |k: usize| (image.rgba.iter().skip(k).step_by(4).map(|&x| u64::from(x)).sum::<u64>() / n) as u8;
+        [mean(0), mean(1), mean(2)]
+    };
     for (_, look) in &mut parts {
         if look.tint.is_none() && primary_missing_or_unreadable(&look.textures) {
             look.tint = Some(skin);
@@ -5072,7 +5140,7 @@ fn skin_fallback(lib: &Library, mut parts: Vec<(Vec<u32>, Look)>) -> Vec<(Vec<u3
 /// About how many hair strands a character is drawn with, all its grooms
 /// together, how wide one is and the colour hair is given (the game's
 /// own is not known yet).
-const HAIR_STRANDS: usize = 65_000;
+const HAIR_STRANDS: usize = 110_000;
 const HAIR_WIDTH: f32 = 0.00075;
 /// Segments a strand is drawn with, at most.
 const HAIR_SEGMENTS: usize = 28;
@@ -5092,14 +5160,49 @@ fn character_grooms(lib: &Library, parts: &[(Vec<u32>, Look)]) -> Vec<u32> {
     out
 }
 
+fn character_grooms_split(lib: &Library, parts: &[(Vec<u32>, Look)]) -> (Vec<u32>, Vec<u32>) {
+    let mut head = Vec::new();
+    let mut body = Vec::new();
+    for (lods, _) in parts {
+        let is_body_hair = lods.first().and_then(|&k| lib.assets.get(k as usize)).is_some_and(|a| {
+            let l = a.name.to_ascii_lowercase();
+            l.contains("bodyhair")
+                || l.contains("chesthair")
+                || l.contains("leghair")
+                || l.contains("armhair")
+                || l.contains("genitalhair")
+        });
+        let target = if is_body_hair { &mut body } else { &mut head };
+        for &g in lods.iter().find_map(|l| lib.grooms.get(l)).into_iter().flatten() {
+            if !target.contains(&g) {
+                target.push(g);
+            }
+        }
+    }
+    (head, body)
+}
+
 /// Grooms as one mesh: their guide strands and strands grown between them,
 /// as thin ribbons that face away from the middle of each groom's roots
 /// (a head's, an arm's). None when none can be read.
 fn hair_mesh(lib: &Library, grooms: &[u32]) -> Option<chomp_vfs::mesh::Mesh> {
+    hair_mesh_styled(lib, grooms, HAIR_STRANDS, HAIR_WIDTH, HAIR_COLOUR)
+}
+
+fn hair_mesh_styled(lib: &Library, grooms: &[u32], budget: usize, width: f32, colour: [u8; 3]) -> Option<chomp_vfs::mesh::Mesh> {
     use chomp_vfs::groom;
     let read: Vec<groom::Groom> = grooms.iter().filter_map(|&g| groom::parse(&decoded_resource(lib, lib.assets.get(g as usize)?).ok()?)).collect();
-    let guides: usize = read.iter().map(|g| g.strands.len()).sum();
-    if guides == 0 {
+    // Each groom's share of the budget follows the skin it covers, so hair
+    // is as dense across grooms whose guides are spaced differently (a
+    // sideburn's next to the crown's); a groom with tightly spaced guides
+    // over little skin (a brow) still gets a few strands per guide.
+    const GUIDES_PER_CM2: f32 = 6.0;
+    let shares: Vec<f32> = read
+        .iter()
+        .map(|g| (g.root_area() * 1e4).max(g.strands.len() as f32 / GUIDES_PER_CM2))
+        .collect();
+    let total: f32 = shares.iter().sum();
+    if total <= 0.0 {
         return None;
     }
     // Compute each groom's local centre from all grooms within 0.25 m of its
@@ -5134,11 +5237,11 @@ fn hair_mesh(lib: &Library, grooms: &[u32]) -> Option<chomp_vfs::mesh::Mesh> {
                 }
             }
             let centre = [0, 1, 2].map(|c| 0.5 * (bmin[c] + bmax[c]));
-            // The budget shared by the grooms' guides.
-            groom::Grown { strands: groom::grow(g, HAIR_STRANDS * g.strands.len() / guides, HAIR_SEGMENTS), centre, triangles: g.triangles.clone() }
+            let strands = (budget as f32 * shares[gi] / total) as usize;
+            groom::Grown { strands: groom::grow(g, strands, HAIR_SEGMENTS), centre, triangles: g.triangles.clone() }
         })
         .collect();
-    Some(groom::ribbons(&groups, HAIR_WIDTH, HAIR_COLOUR)).filter(|m| !m.indices.is_empty())
+    Some(groom::ribbons(&groups, width, colour)).filter(|m| !m.indices.is_empty())
 }
 
 /// `other`'s geometry and materials added to `m`'s.
@@ -5452,6 +5555,100 @@ fn vehicles_in_model_preview() {
             let mut rgba = frame.bgra;
             rgba.chunks_exact_mut(4).for_each(|p| p.swap(0, 2));
             image::save_buffer(dir.join(format!("{name}_{k}.png")), &rgba, frame.width, frame.height, image::ColorType::Rgba8).unwrap();
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires a local game installation, an output folder and a GPU"]
+fn characters_in_model_preview() {
+    // CHOMP_CHARACTERS: names, separated by commas; CHOMP_VERIFY_DIR: where
+    // each view, the material log and the GLB go. CHOMP_VIEWS: optional
+    // `yaw:pitch:zoom:pan_x:pan_y` views separated by `;`.
+    let install = chomp_vfs::open_install(std::env::var_os("CHOMP_GAME_ROOT").unwrap()).unwrap();
+    let captures = chomp_vfs::Captures::load(&chomp_vfs::Captures::default_dirs());
+    let index = chomp_vfs::index_with_saved_names(&install, &captures);
+    let lib = Library::build(install, index);
+    let dir = std::path::PathBuf::from(std::env::var_os("CHOMP_VERIFY_DIR").unwrap());
+    std::fs::create_dir_all(&dir).unwrap();
+    let views: Vec<[f32; 5]> = std::env::var("CHOMP_VIEWS")
+        .unwrap_or_else(|_| "0:0.05:1:0:0;0:0.05:0.16:0:0.78".into())
+        .split(';')
+        .map(|v| {
+            let n: Vec<f32> = v.split(':').map(|x| x.parse().unwrap()).collect();
+            [n[0], n[1], n[2], n[3], n[4]]
+        })
+        .collect();
+    let ttdb = lib.ttdb.unopened();
+    let mut viewer = chomp_render::Viewer::new();
+    for name in std::env::var("CHOMP_CHARACTERS").unwrap().split(',') {
+        let row = (lib.first_assembly as usize..lib.assets.len()).find(|&k| lib.assets[k].name.as_ref() == name).unwrap_or_else(|| panic!("no assembly {name}")) as u32;
+        let c = lib.character_of(row).unwrap_or_else(|| panic!("{name} is no character"));
+        let parts = character_parts(&lib, c);
+        let mut log = String::new();
+        for &k in &c.compositions {
+            let a = &lib.assets[k as usize];
+            let worn = decoded_resource(&lib, a).map(|d| chomp_vfs::characters::outfit_with_decorations(&d, None).0.len());
+            log += &format!("composition {} {} {} worn {worn:?}\n", a.name, a.dir, a.format);
+        }
+        log += &format!("ped {:?}\n", c.ped);
+        for (lods, look) in &parts {
+            let Some(a) = lods.first().map(|&l| &lib.assets[l as usize]) else { continue };
+            log += &format!("part {} ({}) tint {:?} decorations {}\n", a.name, a.dir, look.tint, look.decorations.len());
+            for &h in look.textures.iter().chain(&look.decorations) {
+                let what = ttdb.find(h).map(|(s, i)| { let t = s.texture(i); format!("{}x{}x{} f{} readable {}", t.width, t.height, t.depth, t.format, s.readable(i)) });
+                log += &format!(" look {h:016x} {}\n", what.unwrap_or_else(|| "MISSING".into()));
+                if std::env::var_os("CHOMP_CHARACTER_TEXTURES").is_some() && let Some((s, i)) = ttdb.find(h) {
+                    let out = dir.join(format!("{name}_look_{h:016x}.png"));
+                    if !out.exists() && let Some(image) = decode_model_texture(s, i, 2048) {
+                        image::save_buffer(out, &image.rgba, image.width, image.height, image::ColorType::Rgba8).unwrap();
+                    }
+                }
+            }
+            let Ok(data) = decoded_resource(&lib, a) else { continue };
+            for d in glb_drawables(&data, a).unwrap_or_default() {
+                let Ok(m) = chomp_vfs::mesh::drawable_in(&data, a.size as usize, d) else { continue };
+                for (k, mat) in m.materials.iter().enumerate() {
+                    log += &format!(" material {k} shader {:08x} bucket {}\n", mat.shader_hash, mat.render_bucket);
+                    for (p, &h) in mat.texture_parameters.iter().zip(&mat.textures) {
+                        let what = ttdb.find(h).map(|(s, i)| { let t = s.texture(i); format!("{}x{}x{} f{} mips {}", t.width, t.height, t.depth, t.format, t.mips) });
+                        log += &format!("  t {p:08x} {h:016x} {}\n", what.unwrap_or_default());
+                        if std::env::var_os("CHOMP_CHARACTER_TEXTURES").is_some() && let Some((s, i)) = ttdb.find(h) {
+                            let out = dir.join(format!("{name}_{p:08x}_{h:016x}.png"));
+                            if !out.exists() && let Some(image) = decode_model_texture(s, i, 2048) {
+                                image::save_buffer(out, &image.rgba, image.width, image.height, image::ColorType::Rgba8).unwrap();
+                            }
+                        }
+                    }
+                    for (p, v) in &mat.constants {
+                        log += &format!("  c {p:08x} {:?}\n", v.iter().map(|w| f32::from_bits(*w)).collect::<Vec<_>>());
+                    }
+                }
+            }
+        }
+        std::fs::write(dir.join(format!("{name}.txt")), log).unwrap();
+        let (model, _) = load_assembly(&lib, lib.assembly(row).unwrap()).unwrap();
+        let id = viewer.show(Arc::new(model));
+        for (k, &[yaw, pitch, zoom, px, py]) in views.iter().enumerate() {
+            viewer.view(chomp_render::View { width: 1280, height: 1280, yaw, pitch, zoom, pan: [px, py], ..Default::default() });
+            let deadline = std::time::Instant::now() + Duration::from_secs(90);
+            let frame = loop {
+                if let Some(f) = viewer.take_frame().filter(|f| f.model == id && f.view.yaw == yaw && f.view.zoom == zoom && f.view.pan == [px, py]) { break f; }
+                assert!(std::time::Instant::now() < deadline && viewer.error().is_none(), "{:?}", viewer.error());
+                std::thread::sleep(Duration::from_millis(8));
+            };
+            let mut rgba = frame.bgra;
+            rgba.chunks_exact_mut(4).for_each(|p| p.swap(0, 2));
+            image::save_buffer(dir.join(format!("{name}_{k}.png")), &rgba, frame.width, frame.height, image::ColorType::Rgba8).unwrap();
+        }
+        if std::env::var_os("CHOMP_CHARACTER_GLB").is_some() {
+            let all: Vec<Asset> = parts.iter().flat_map(|p| p.0.iter().map(|&l| lib.assets[l as usize].clone())).collect();
+            let pieces = finest(&lib, &all, &parts.iter().map(|p| p.0.len()).collect::<Vec<_>>());
+            let skeleton = character_skeleton(&lib, name, &pieces).or_else(|| crate::animation_playback::human_reference(&lib).map(|x| x.0));
+            let hair = hair_mesh(&lib, &character_grooms(&lib, &parts));
+            let (glb, missing) = encode_glb(&lib, name, &pieces, skeleton, true, &parts.iter().map(|p| p.1.clone()).collect::<Vec<_>>(), hair).unwrap();
+            println!("{name}: GLB {} bytes, missing {missing:?}", glb.len());
+            std::fs::write(dir.join(format!("{name}.glb")), &glb).unwrap();
         }
     }
 }
@@ -6241,8 +6438,12 @@ pub(crate) fn preview_color_texture(
             image::RgbaImage::from_pixel(width, height, image::Rgba([r, g, b, 255]))
         }
     };
-    // The Xbox bake samples sRGB color views and composites premultiplied
-    // linear RGB. Write straight sRGB again for the exported base-color PNG.
+    // The game's decoration bake (`PS_BakeDecorations`) samples sRGB colour
+    // views and composites its layers in linear RGB; the result tints the skin
+    // as ink under it, so a layer's colour multiplies the skin by its coverage:
+    // a dark teal ink darkens the skin most in red, as the captures show,
+    // instead of painting teal over it. Straight sRGB is written back for the
+    // exported base-colour PNG; the skin's own alpha is kept.
     let linear: [f32; 256] = std::array::from_fn(|value| {
         let srgb = value as f32 / 255.0;
         if srgb <= 0.04045 { srgb / 12.92 } else { ((srgb + 0.055) / 1.055).powf(2.4) }
@@ -6252,12 +6453,10 @@ pub(crate) fn preview_color_texture(
             if src[3] == 0 {
                 continue;
             }
-            let src_alpha = f32::from(src[3]) / 255.0;
-            let dst_weight = (1.0 - src_alpha) * f32::from(dst[3]) / 255.0;
-            let alpha = src_alpha + dst_weight;
+            let coverage = f32::from(src[3]) / 255.0;
             for channel in 0..3 {
-                let value = (linear[usize::from(src[channel])] * src_alpha
-                    + linear[usize::from(dst[channel])] * dst_weight) / alpha;
+                let ink = 1.0 - coverage + coverage * linear[usize::from(src[channel])];
+                let value = linear[usize::from(dst[channel])] * ink;
                 let srgb = if value <= 0.0031308 {
                     value * 12.92
                 } else {
@@ -6265,7 +6464,6 @@ pub(crate) fn preview_color_texture(
                 };
                 dst[channel] = (255.0 * srgb).round() as u8;
             }
-            dst[3] = (255.0 * alpha).round() as u8;
         }
     }
     Some(Arc::new(chomp_render::Image { width, height, rgba: color.into_raw() }))

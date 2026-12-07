@@ -105,6 +105,21 @@ pub fn parse(b: &[u8]) -> Option<Groom> {
     Some(Groom { strands, triangles })
 }
 
+impl Groom {
+    /// The area its root triangles cover, in the model's units squared;
+    /// 0 without triangles.
+    pub fn root_area(&self) -> f32 {
+        self.triangles
+            .iter()
+            .filter_map(|t| {
+                let [a, b, c] = t.map(|g| self.strands.get(g as usize).and_then(|s| s.points.first().copied()));
+                let n = cross(sub(b?, a?), sub(c?, a?));
+                Some(0.5 * (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt())
+            })
+            .sum()
+    }
+}
+
 fn dist(a: [f32; 3], b: [f32; 3]) -> f32 {
     ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
 }
@@ -311,11 +326,15 @@ pub fn ribbons(groups: &[Grown], width: f32, tint: [u8; 3]) -> mesh::Mesh {
                 continue;
             }
             strand_id = strand_id.wrapping_add(1);
-            // Deterministic per-strand brightness jitter (0.76..1.24) so packed
-            // strands separate visually instead of merging into a flat sheet.
-            let h = strand_id.wrapping_mul(0x9e37_79b9);
-            let jitter = 0.76 + ((h >> 24) as f32 / 255.0) * 0.48;
-            let shade = (jitter * 215.0).round().clamp(140.0, 255.0) as u8;
+            // Deterministic per-strand melanin hue & brightness variation so packed
+            // strands separate visually into natural fibers instead of a flat sheet.
+            let h1 = strand_id.wrapping_mul(0x9e37_79b9);
+            let h2 = strand_id.wrapping_mul(0x85eb_ca6b);
+            let lum = 0.72 + ((h1 >> 24) as f32 / 255.0) * 0.52;
+            let warm = ((h2 >> 24) as f32 / 255.0 - 0.5) * 0.14;
+            let sr = ((lum + warm) * 212.0).round().clamp(125.0, 255.0) as u8;
+            let sg = (lum * 208.0).round().clamp(120.0, 255.0) as u8;
+            let sb = ((lum - warm * 0.8) * 204.0).round().clamp(115.0, 255.0) as u8;
             let guide_n = root_normals.get(si).copied().and_then(|acc| {
                 let len = (acc[0] * acc[0] + acc[1] * acc[1] + acc[2] * acc[2]).sqrt();
                 (len > 1e-9).then(|| acc.map(|x| x / len))
@@ -326,13 +345,18 @@ pub fn ribbons(groups: &[Grown], width: f32, tint: [u8; 3]) -> mesh::Mesh {
                 let along = sub(s.points[(p + 1).min(n - 1)], s.points[p.saturating_sub(1)]);
                 let out = guide_n.unwrap_or_else(|| normalize(sub(here, g.centre)));
                 let side = normalize(cross(along, out));
+                let v = p as f32 / (n - 1) as f32;
+                // Root-to-tip ambient occlusion baked into alpha (darker near scalp roots).
+                let ao = (115.0 + 140.0 * v.sqrt()).round().clamp(115.0, 255.0) as u8;
                 // Thinner toward the tip.
-                let half = width * 0.5 * (1.0 - 0.7 * p as f32 / (n - 1) as f32);
+                let half = width * 0.5 * (1.0 - 0.7 * v);
                 for sign in [-1.0, 1.0] {
                     m.positions.push([0, 1, 2].map(|c| here[c] + lift * out[c] + sign * half * side[c]));
-                    m.normals.push(out);
-                    m.uvs.push([(sign + 1.0) * 0.5, p as f32 / (n - 1) as f32]);
-                    m.world_tints.push([shade, shade, shade, 255]);
+                    // Cylindrical cross-section normal rounding so each ribbon shades like a round fiber.
+                    let cyl_n = normalize([0, 1, 2].map(|c| out[c] + sign * 0.42 * side[c]));
+                    m.normals.push(cyl_n);
+                    m.uvs.push([(sign + 1.0) * 0.5, v]);
+                    m.world_tints.push([sr, sg, sb, ao]);
                 }
             }
             for p in 0..n as u32 - 1 {
@@ -409,5 +433,16 @@ mod tests {
         assert_eq!(g.triangles, vec![[0, 1, 1]]);
         let long = Strand { points: (0..9).map(|k| [0.0, 0.0, k as f32]).collect() };
         assert_eq!(long.even(4).points, (0..5).map(|k| [0.0, 0.0, 2.0 * k as f32]).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn root_area_sums_root_triangles() {
+        let root = |x: f32, y: f32| Strand { points: vec![[x, y, 0.0], [x, y, 0.01]] };
+        let square = Groom { strands: vec![root(0.0, 0.0), root(2.0, 0.0), root(2.0, 2.0), root(0.0, 2.0)], triangles: vec![[0, 1, 2], [0, 2, 3]] };
+        assert!((square.root_area() - 4.0).abs() < 1e-6);
+        // A guide number past the strands adds nothing.
+        let broken = Groom { triangles: vec![[0, 1, 9]], ..square.clone() };
+        assert_eq!(broken.root_area(), 0.0);
+        assert_eq!(Groom::default().root_area(), 0.0);
     }
 }

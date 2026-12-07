@@ -8406,6 +8406,7 @@ fn watkins_material_samples(
                 WorldSurface::Translucent => "translucent",
                 WorldSurface::ModelTranslucent => "model translucent",
                 WorldSurface::Coverage => "coverage",
+                WorldSurface::ModelHair => "model hair",
             };
             let mut slots = Vec::new();
             for &(parameter, raw_hash) in &material.candidates {

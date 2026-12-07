@@ -31,6 +31,103 @@ const WEAVE_SCALE: u32 = 0x3c72_fd1c;
 const FABRIC_ROUGHNESS: u32 = 0x2830_b00c;
 const ALL: u8 = 0xff;
 
+/// Ped texture catalog PSO root map (`Struct(0x2868_9f25)` values keyed by 64-bit texture hash).
+const SKIN_CATALOG_MAP: u32 = 0x4eeb_5ccd;
+/// Packed ABGR mean skin colour (`0xaa_bb_gg_rr`, stored in `f32` bits) on each catalog entry.
+const SKIN_ABGR: u32 = 0x8e92_61bb;
+
+/// Closest readable donor texture in the same ped body-part skin catalog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SkinMatch {
+    pub donor_hash: u64,
+    pub donor_rgb: [u8; 3],
+    pub target_rgb: [u8; 3],
+    pub distance_sq: u32,
+}
+
+/// Ped skin/body-part texture catalogs parsed from `0x4eeb_5ccd` PSOs.
+///
+/// Each catalog groups textures that share a body-part UV layout (e.g. upper
+/// body, lower body, face), pairing each 64-bit texture hash with its ABGR
+/// colour (`0x8e92_61bb`). When a variant's hash is absent from TTDB,
+/// [`SkinCatalogs::resolve`] locates the closest-colour readable texture from
+/// the same catalog.
+#[derive(Debug, Default)]
+pub struct SkinCatalogs {
+    catalogs: Vec<Vec<(u64, [u8; 3])>>,
+    by_hash: HashMap<u64, (usize, [u8; 3])>,
+}
+
+impl SkinCatalogs {
+    /// Parses a single decoded PSO if it is a ped skin texture catalog.
+    pub fn parse_catalog(data: &[u8]) -> Option<Vec<(u64, [u8; 3])>> {
+        let doc = Document::parse(data)?;
+        let fits = doc.structures.values().any(|s| s.fields.iter().any(|f| f.name == SKIN_CATALOG_MAP));
+        if !fits {
+            return None;
+        }
+        let root = doc.root()?;
+        let Value::Map(ms) = root.get(SKIN_CATALOG_MAP)? else { return None };
+        let mut out = Vec::with_capacity(ms.len());
+        for (k, v) in ms {
+            let Some(hash) = k.int() else { continue };
+            let bits = match v.get(SKIN_ABGR) {
+                Some(Value::Float(x)) => x.to_bits(),
+                Some(Value::Int(i)) => *i as u32,
+                _ => continue,
+            };
+            if bits >> 24 == 0 {
+                continue;
+            }
+            let rgb = [(bits & 0xff) as u8, ((bits >> 8) & 0xff) as u8, ((bits >> 16) & 0xff) as u8];
+            out.push((hash, rgb));
+        }
+        (!out.is_empty()).then_some(out)
+    }
+
+    /// Registers one parsed catalog.
+    pub fn add_catalog(&mut self, entries: Vec<(u64, [u8; 3])>) {
+        if entries.is_empty() {
+            return;
+        }
+        let idx = self.catalogs.len();
+        for &(hash, rgb) in &entries {
+            self.by_hash.entry(hash).or_insert((idx, rgb));
+        }
+        self.catalogs.push(entries);
+    }
+
+    /// Returns the catalog's packed colour for `hash`, if present.
+    pub fn colour(&self, hash: u64) -> Option<[u8; 3]> {
+        self.by_hash.get(&hash).map(|&(_, rgb)| rgb)
+    }
+
+    /// Finds the closest-colour readable texture in the same body-part catalog as `hash`.
+    pub fn resolve<F>(&self, hash: u64, mut is_readable: F) -> Option<SkinMatch>
+    where
+        F: FnMut(u64) -> bool,
+    {
+        let &(cat_idx, target_rgb) = self.by_hash.get(&hash)?;
+        let mut best: Option<SkinMatch> = None;
+        for &(cand_hash, cand_rgb) in &self.catalogs[cat_idx] {
+            if !is_readable(cand_hash) {
+                continue;
+            }
+            let dr = i32::from(target_rgb[0]) - i32::from(cand_rgb[0]);
+            let dg = i32::from(target_rgb[1]) - i32::from(cand_rgb[1]);
+            let db = i32::from(target_rgb[2]) - i32::from(cand_rgb[2]);
+            let dist_sq = (dr * dr + dg * dg + db * db) as u32;
+            if best.is_none_or(|b| dist_sq < b.distance_sq) {
+                best = Some(SkinMatch { donor_hash: cand_hash, donor_rgb: cand_rgb, target_rgb, distance_sq: dist_sq });
+                if dist_sq == 0 {
+                    break;
+                }
+            }
+        }
+        best
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Colour {
     pub name: u32,
@@ -223,5 +320,26 @@ mod tests {
         assert_eq!(p.colour(1, 0, 0), Some([0, 0, 0xff]));
         assert_eq!(p.colour(1, 0, 1), None);
         assert_eq!(p.colour(2, 0, 0), None);
+    }
+
+    #[test]
+    fn skin_catalog_resolves_closest_readable_donor_within_same_catalog() {
+        let mut sc = SkinCatalogs::default();
+        sc.add_catalog(vec![
+            (0x1111, [155, 121, 98]),
+            (0x2222, [190, 150, 130]),
+            (0x3333, [155, 121, 98]),
+        ]);
+        sc.add_catalog(vec![
+            (0x4444, [155, 121, 98]),
+        ]);
+        // Only 0x2222 and 0x3333 are readable in TTDB; 0x3333 is an exact match in catalog 0.
+        let m = sc.resolve(0x1111, |h| h == 0x2222 || h == 0x3333).unwrap();
+        assert_eq!(m.donor_hash, 0x3333);
+        assert_eq!(m.distance_sq, 0);
+        // When only 0x2222 is readable, it picks 0x2222 from catalog 0 (never crosses to catalog 1).
+        let m2 = sc.resolve(0x1111, |h| h == 0x2222 || h == 0x4444).unwrap();
+        assert_eq!(m2.donor_hash, 0x2222);
+        assert!(m2.distance_sq > 0);
     }
 }
