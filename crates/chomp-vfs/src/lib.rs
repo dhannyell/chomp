@@ -896,10 +896,20 @@ pub fn read_stored(file: &Path, offset: u64, stored: u64) -> std::io::Result<Vec
 /// run of chunks of at most 64 KiB once decoded, each a zlib stream or a
 /// literal block, each padded to 16 bytes. Anything else is stored as is.
 pub fn decode(raw: &[u8], size: u64) -> Result<Vec<u8>, rpf9::Error> {
+    decode_chunks(raw, size, false)
+}
+
+/// [`decode`]; with `prefix`, only the first `size` bytes are wanted and
+/// `raw` may stop in the middle of a chunk.
+fn decode_chunks(raw: &[u8], size: u64, prefix: bool) -> Result<Vec<u8>, rpf9::Error> {
     let fail = |s: String| Err(rpf9::Error(s));
     let zlib_at = is_zlib;
     if payload_start(raw) == 16 {
-        return decode_streams(&raw[16..], size);
+        let mut out = decode_streams(&raw[16..], size)?;
+        if prefix {
+            out.truncate(size as usize);
+        }
+        return Ok(out);
     }
     if !zlib_at(raw) {
         let n = (size as usize).min(raw.len());
@@ -911,6 +921,9 @@ pub fn decode(raw: &[u8], size: u64) -> Result<Vec<u8>, rpf9::Error> {
     let mut at = 0usize;
     while out.len() < size {
         if at >= raw.len() {
+            if prefix && !out.is_empty() {
+                return Ok(out);
+            }
             return fail(format!("end at +{at:#x}: {} bytes expanded, {size} expected", out.len()));
         }
         let before = out.len();
@@ -919,10 +932,22 @@ pub fn decode(raw: &[u8], size: u64) -> Result<Vec<u8>, rpf9::Error> {
             out.reserve(CHUNK + 1);
             loop {
                 let room = (before + CHUNK + 1).min(out.capacity());
-                let in_at = at + z.total_in() as usize;
+                let (i0, o0) = (z.total_in(), z.total_out());
+                let in_at = at + i0 as usize;
                 let st = z.decompress_vec(&raw[in_at..], &mut out, flate2::FlushDecompress::Finish);
                 match st {
                     Ok(flate2::Status::StreamEnd) => break,
+                    Ok(_) if prefix && out.len() >= size => {
+                        out.truncate(size);
+                        return Ok(out);
+                    }
+                    // Out of input mid-stream: more calls would change nothing.
+                    Ok(_) if z.total_in() == i0 && z.total_out() == o0 && out.len() < out.capacity() => {
+                        if prefix && !out.is_empty() {
+                            return Ok(out);
+                        }
+                        return fail(format!("block +{at:#x}: zlib stream does not end"));
+                    }
                     Ok(_) if out.len() - before > CHUNK || out.len() >= room && z.total_in() as usize + at >= raw.len() => {
                         return fail(format!("block +{at:#x}: zlib stream does not end"));
                     }
@@ -939,6 +964,10 @@ pub fn decode(raw: &[u8], size: u64) -> Result<Vec<u8>, rpf9::Error> {
             out.extend_from_slice(&raw[at..at + n]);
             n
         };
+        if prefix && (out.len() >= size || at + used >= raw.len()) {
+            out.truncate(size);
+            return Ok(out);
+        }
         let n = out.len() - before;
         if n == 0 || n > CHUNK || (out.len() < size && n != CHUNK) {
             return fail(format!("block +{at:#x}: {n} bytes expanded"));

@@ -408,7 +408,8 @@ pub fn read_entry_preview(
         layout.decode(raw, stored, size)
     } else {
         let span = stored.min(size.saturating_add(size / 4 + 64));
-        read_entry(file, offset, span, size, None)
+        let raw = read_stored(file, offset, span).map_err(|e| Error(e.to_string()))?;
+        crate::decode_chunks(&raw, size, true)
     }
 }
 
@@ -416,6 +417,29 @@ pub fn read_entry_preview(
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn previews_the_start_of_a_chunk_cut_short() {
+        // Noise barely compresses, so the bytes read stop inside the stream.
+        let mut x = 1u32;
+        let data: Vec<u8> = (0..65536)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                x as u8
+            })
+            .collect();
+        let mut zlib = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        zlib.write_all(&data).unwrap();
+        let raw = zlib.finish().unwrap();
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        file.write_all(&raw).unwrap();
+        let stored = raw.len() as u64;
+        let preview = read_entry_preview(file.path(), 0, stored, 4096, None).unwrap();
+        assert_eq!(preview, data[..4096]);
+        assert!(crate::decode(&raw[..5000], 65536).is_err());
+    }
 
     #[test]
     fn reads_literal_blocks_between_and_after_zlib_streams() {
