@@ -1,6 +1,7 @@
 //! What the screens show, built from the installation's index (chomp-vfs).
 
 use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 
 use gpui::SharedString;
 
@@ -129,6 +130,8 @@ pub struct Library {
     /// when a character references a skin texture hash absent from TTDB.
     skin_catalogs: std::sync::OnceLock<chomp_vfs::palettes::SkinCatalogs>,
     decoration_atlases: std::sync::OnceLock<Option<HashMap<u32, (u32, Vec<u64>)>>>,
+    /// Every part people can wear, by body rig, read when a character is first shown.
+    wardrobe: std::sync::OnceLock<crate::wardrobe::Wardrobe>,
     /// The vehicles' colours, found when a vehicle is first shown.
     recipe_tints: std::sync::OnceLock<Option<chomp_vfs::recipe_tints::RecipeTints>>,
     pub rigs: std::sync::OnceLock<Vec<(u32, std::collections::HashSet<u32>)>>,
@@ -175,19 +178,35 @@ impl Library {
             let psos: Vec<&Asset> = self.assets.iter()
                 .filter(|a| a.kind == AssetKind::Data && a.format.contains("PSO") && a.size < 2_000_000)
                 .collect();
+            let stamp = skin_catalog_cache_stamp(self, &psos);
+            let cache = skin_catalog_cache_file();
+            if let (Some(stamp), Some(path)) = (&stamp, &cache)
+                && let Some(catalogs) = load_skin_catalog_cache(path, stamp)
+            {
+                let mut out = chomp_vfs::palettes::SkinCatalogs::default();
+                for catalog in catalogs {
+                    out.add_catalog(catalog);
+                }
+                return out;
+            }
             let parsed: Vec<Vec<(u64, [u8; 3])>> = psos
                 .par_iter()
-                .filter_map(|a| {
-                    let data = a.read(&self.file_path(a)).ok()?;
-                    chomp_vfs::palettes::SkinCatalogs::parse_catalog(&data)
-                })
+                .filter_map(|a| skin_catalog_from_asset(self, a))
                 .collect();
             let mut out = chomp_vfs::palettes::SkinCatalogs::default();
-            for cat in parsed {
-                out.add_catalog(cat);
+            for catalog in &parsed {
+                out.add_catalog(catalog.clone());
+            }
+            if let (Some(stamp), Some(path)) = (&stamp, &cache) {
+                save_skin_catalog_cache(path, stamp, &parsed);
             }
             out
         })
+    }
+
+    /// Every part people can wear, by body rig and category.
+    pub fn wardrobe(&self) -> &crate::wardrobe::Wardrobe {
+        self.wardrobe.get_or_init(|| crate::wardrobe::Wardrobe::build(self))
     }
 
     /// Finds the decoration catalog by its metadata schema.
@@ -403,8 +422,103 @@ impl Library {
         }
         by_kind.sort_by_key(|&(_, n)| std::cmp::Reverse(n));
         let named = assets[..first_assembly as usize].iter().filter(|a| !is_hash_name(a)).count();
-        Self { install, assets, tree, bvh, characters, vehicles, grooms, assemblies, first_assembly, population_models, palettes: Default::default(), skin_catalogs: Default::default(), decoration_atlases: Default::default(), recipe_tints: Default::default(), rigs: Default::default(), subtitle_files, text_tables, movie_subtitles: Default::default(), index_ms: ix.millis, indexed, families, kind_counts: by_kind, named, archive_search, format_search, ttdb, mod_pictures: Default::default() }
+        Self { install, assets, tree, bvh, characters, vehicles, grooms, assemblies, first_assembly, population_models, palettes: Default::default(), skin_catalogs: Default::default(), decoration_atlases: Default::default(), wardrobe: Default::default(), recipe_tints: Default::default(), rigs: Default::default(), subtitle_files, text_tables, movie_subtitles: Default::default(), index_ms: ix.millis, indexed, families, kind_counts: by_kind, named, archive_search, format_search, ttdb, mod_pictures: Default::default() }
     }
+}
+
+/// The skin catalog in `asset`, if it is one. The whole entry is read: a
+/// PSO's layout cannot be relied on from its first bytes.
+fn skin_catalog_from_asset(lib: &Library, asset: &Asset) -> Option<Vec<(u64, [u8; 3])>> {
+    let data = asset.read(&lib.file_path(asset)).ok()?;
+    chomp_vfs::palettes::SkinCatalogs::parse_catalog(&data)
+}
+
+fn skin_catalog_cache_file() -> Option<std::path::PathBuf> {
+    Some(std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("chomp").join("skin-catalogs.bin"))
+}
+
+fn skin_catalog_cache_stamp(lib: &Library, psos: &[&Asset]) -> Option<String> {
+    use std::time::UNIX_EPOCH;
+
+    let mut hash = std::collections::hash_map::DefaultHasher::new();
+    // Bump this when the cache contents or catalog parser changes.
+    "chomp skin catalogs v2".hash(&mut hash);
+    lib.install.root.hash(&mut hash);
+    psos.len().hash(&mut hash);
+
+    let mut files: Vec<u32> = psos.iter().map(|a| a.file).collect();
+    files.sort_unstable();
+    files.dedup();
+    for file in files {
+        let relative = lib.install.archives.get(file as usize)?;
+        let path = lib.install.root.join(relative);
+        let metadata = std::fs::metadata(&path).ok()?;
+        metadata.len().hash(&mut hash);
+        metadata.modified().ok()?.duration_since(UNIX_EPOCH).ok()?.as_nanos().hash(&mut hash);
+        relative.hash(&mut hash);
+    }
+    for asset in psos {
+        asset.file.hash(&mut hash);
+        asset.offset.hash(&mut hash);
+        asset.stored.hash(&mut hash);
+        asset.size.hash(&mut hash);
+        asset.format.as_ref().hash(&mut hash);
+    }
+    Some(format!("chomp skin catalogs v2 {:016x}", hash.finish()))
+}
+
+fn load_skin_catalog_cache(path: &std::path::Path, stamp: &str) -> Option<Vec<Vec<(u64, [u8; 3])>>> {
+    let bytes = std::fs::read(path).ok()?;
+    let header_end = bytes.iter().position(|&b| b == b'\n')?;
+    if &bytes[..header_end] != stamp.as_bytes() {
+        return None;
+    }
+    let mut at = header_end + 1;
+    let count = cache_u32(&bytes, &mut at)? as usize;
+    if count > 100_000 {
+        return None;
+    }
+    let mut catalogs = Vec::with_capacity(count);
+    for _ in 0..count {
+        let entries = cache_u32(&bytes, &mut at)? as usize;
+        if entries > bytes.len().saturating_sub(at) / 11 {
+            return None;
+        }
+        let mut catalog = Vec::with_capacity(entries);
+        for _ in 0..entries {
+            let hash = u64::from_le_bytes(bytes.get(at..at + 8)?.try_into().ok()?);
+            at += 8;
+            let rgb = bytes.get(at..at + 3)?.try_into().ok()?;
+            at += 3;
+            catalog.push((hash, rgb));
+        }
+        catalogs.push(catalog);
+    }
+    (at == bytes.len()).then_some(catalogs)
+}
+
+fn cache_u32(bytes: &[u8], at: &mut usize) -> Option<u32> {
+    let value = u32::from_le_bytes(bytes.get(*at..*at + 4)?.try_into().ok()?);
+    *at += 4;
+    Some(value)
+}
+
+fn save_skin_catalog_cache(path: &std::path::Path, stamp: &str, catalogs: &[Vec<(u64, [u8; 3])>]) {
+    let Some(parent) = path.parent() else { return };
+    if std::fs::create_dir_all(parent).is_err() {
+        return;
+    }
+    let mut bytes = stamp.as_bytes().to_vec();
+    bytes.push(b'\n');
+    bytes.extend_from_slice(&(catalogs.len() as u32).to_le_bytes());
+    for catalog in catalogs {
+        bytes.extend_from_slice(&(catalog.len() as u32).to_le_bytes());
+        for &(hash, rgb) in catalog {
+            bytes.extend_from_slice(&hash.to_le_bytes());
+            bytes.extend_from_slice(&rgb);
+        }
+    }
+    let _ = std::fs::write(path, bytes);
 }
 
 /// Whether an entry shows as its hash: the index names those with the hash in

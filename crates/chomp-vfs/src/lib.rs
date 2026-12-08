@@ -19,6 +19,7 @@ pub mod gltf;
 pub mod groom;
 pub mod loctext;
 pub mod mesh;
+pub mod head_morph;
 pub mod ogg;
 pub mod ttdb;
 pub mod palettes;

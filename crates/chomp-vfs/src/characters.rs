@@ -196,6 +196,8 @@ pub struct PedRecord {
     pub hash: u32,
     pub catalog: u32,
     pub human: bool,
+    /// The fragment (rig) its row names: a human's is the body rig it shares.
+    pub fragment: u64,
 }
 
 #[derive(Debug, Default)]
@@ -205,12 +207,19 @@ pub struct Characters {
     by_item: HashMap<u32, u32>,
     /// Every catalog entry by its key: its name and drawables.
     by_key: HashMap<u64, (String, Vec<u32>)>,
+    /// Every catalog entry's tags, by its key.
+    tags_by_key: HashMap<u64, Vec<u32>>,
 }
 
 impl Characters {
     /// The character an entry is a part of.
     pub fn of(&self, item: u32) -> Option<&Character> {
         self.by_item.get(&item).map(|&c| &self.list[c as usize])
+    }
+
+    /// A catalog entry's tags (JOAATs), by its key.
+    pub fn tags(&self, key: u64) -> &[u32] {
+        self.tags_by_key.get(&key).map_or(&[], Vec::as_slice)
     }
 
     /// A catalog entry's name and drawables, by its key.
@@ -291,7 +300,7 @@ impl Characters {
                 Vec::new()
             };
             let character = &mut self.list[index];
-            character.ped = Some(PedRecord { hash, catalog, human });
+            character.ped = Some(PedRecord { hash, catalog, human, fragment: fragment.unwrap_or(0) });
             if let Some(plan) = plan {
                 character.compositions.retain(|&id| id != plan);
                 character.compositions.insert(0, plan);
@@ -437,8 +446,14 @@ impl Scan {
     pub(crate) fn finish(&self, ix: &Index, found: Vec<Entry>) -> Characters {
         let named: Vec<(String, Entry)> = found.into_iter().map(|e| (ix.items[e.lods[0] as usize].name.clone(), e)).collect();
         let by_key = named.iter().filter(|(_, e)| e.key != 0).map(|(n, e)| (e.key, (n.clone(), e.lods.clone()))).collect();
+        let tags_by_key = named.iter().filter(|(_, e)| e.key != 0).map(|(_, e)| {
+            let mut t: Vec<u32> = e.tags.iter().copied().collect();
+            t.sort_unstable();
+            (e.key, t)
+        }).collect();
         let mut out = group(named);
         out.by_key = by_key;
+        out.tags_by_key = tags_by_key;
         let by_hash: HashMap<u32, usize> = out.list.iter().enumerate().filter(|(_, c)| !c.pool).map(|(k, c)| (crate::rpf9::joaat(&c.name), k)).collect();
         for (k, i) in ix.items.iter().enumerate() {
             if let Some(&c) = i.hash.and_then(|h| by_hash.get(&h)) {
@@ -483,11 +498,28 @@ pub struct Worn {
     pub hides: Vec<(u32, [u8; 32])>,
     /// The colour palette its slot names (see [`crate::palettes`]); 0: none.
     pub palette: u32,
+    /// The tint its slot names: a palette of the character settings'
+    /// (see [`crate::palettes::TintPalettes`]) and an index into it per
+    /// layer. None when the slot names no tint palette.
+    pub tint: Option<SlotTint>,
     /// The slot category that decoration presets target.
     pub category: u32,
     /// Textures its record puts in place of the drawable's own (a skin's
     /// colour, normals), by hash.
     pub textures: Vec<u64>,
+}
+
+/// A slot's tint: its palette and the colour index of each of three layers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SlotTint {
+    pub palette: u32,
+    pub indices: [u8; 3],
+}
+
+fn slot_tint(v: &Value) -> Option<SlotTint> {
+    let int = |n: u32| v.get(n).and_then(Value::int).unwrap_or(0);
+    let palette = int(TINT_PALETTE) as u32;
+    (palette != 0).then(|| SlotTint { palette, indices: TINT_INDICES.map(|n| int(n) as u8) })
 }
 
 /// What a slot's record says, in one state.
@@ -577,6 +609,7 @@ pub fn outfit_with_decorations(data: &[u8], requested: Option<u32>) -> (Vec<Worn
         records: Vec<Record>,
         first_person: bool,
         palette: u32,
+        tint: Option<SlotTint>,
         category: u32,
         decorations: Vec<u32>,
     }
@@ -646,6 +679,7 @@ pub fn outfit_with_decorations(data: &[u8], requested: Option<u32>) -> (Vec<Worn
                     records,
                     first_person,
                     palette: int(v, PALETTE) as u32,
+                    tint: slot_tint(v),
                     category: int(v, DECORATION_CATEGORY) as u32,
                     decorations,
                 });
@@ -666,10 +700,11 @@ pub fn outfit_with_decorations(data: &[u8], requested: Option<u32>) -> (Vec<Worn
     let mut decorations = Vec::new();
     let mut seen = HashSet::new();
     let mut stack: Vec<(u32, u32)> = selected.1.iter().rev().copied().collect();
-    let resolve_state = |slot_id: u32, state: u32| -> (Record, bool, u32, u32, Option<&Vec<u32>>, Vec<u32>) {
+    let resolve_state = |slot_id: u32, state: u32| -> (Record, bool, u32, Option<SlotTint>, u32, Option<&Vec<u32>>, Vec<u32>) {
         let mut got = Record::default();
         let mut got_fp = false;
         let mut palette = 0;
+        let mut tint = None;
         let mut category = 0;
         let mut selected_decorations = None;
         let mut triggered = Vec::new();
@@ -679,6 +714,9 @@ pub fn outfit_with_decorations(data: &[u8], requested: Option<u32>) -> (Vec<Worn
             got_fp |= entry.first_person;
             if palette == 0 {
                 palette = entry.palette;
+            }
+            if tint.is_none() {
+                tint = entry.tint;
             }
             if category == 0 {
                 category = entry.category;
@@ -703,7 +741,7 @@ pub fn outfit_with_decorations(data: &[u8], requested: Option<u32>) -> (Vec<Worn
             }
             slot = entry.overrides;
         }
-        (got, got_fp, palette, category, selected_decorations, triggered)
+        (got, got_fp, palette, tint, category, selected_decorations, triggered)
     };
     let mut triggered_states: HashSet<u32> = HashSet::new();
     while let Some((id, state)) = stack.pop() {
@@ -716,7 +754,7 @@ pub fn outfit_with_decorations(data: &[u8], requested: Option<u32>) -> (Vec<Worn
         }
         // The slot's record in that state; what it leaves out, the slot it
         // overrides gives.
-        let (got, got_fp, palette, category, selected_decorations, triggered) = resolve_state(id, state);
+        let (got, got_fp, palette, tint, category, selected_decorations, triggered) = resolve_state(id, state);
         if !got_fp {
             triggered_states.extend(triggered);
             if let Some(presets) = selected_decorations {
@@ -728,7 +766,7 @@ pub fn outfit_with_decorations(data: &[u8], requested: Option<u32>) -> (Vec<Worn
             }
         }
         if got.key != 0 && !worn.iter().any(|w| w.key == got.key) {
-            worn.push(Worn { key: got.key, slot: id, state, first_person: got_fp, group: got.group, hides: got.hides, palette, category, textures: got.textures });
+            worn.push(Worn { key: got.key, slot: id, state, first_person: got_fp, group: got.group, hides: got.hides, palette, tint, category, textures: got.textures });
         }
     }
     // Apply clothing-triggered state transitions (`0x8369_8d93`): e.g. pants/shorts
@@ -752,7 +790,7 @@ pub fn outfit_with_decorations(data: &[u8], requested: Option<u32>) -> (Vec<Worn
                 slot = entry.overrides;
             }
             if let Some(new_state) = matched_state {
-                let (got, _, _, _, _, _) = resolve_state(w.slot, new_state);
+                let (got, _, _, _, _, _, _) = resolve_state(w.slot, new_state);
                 if got.key != 0 {
                     w.key = got.key;
                     w.state = new_state;
@@ -777,6 +815,12 @@ pub fn outfit_with_decorations(data: &[u8], requested: Option<u32>) -> (Vec<Worn
 /// composition, including barbershop/wardrobe slots not referenced by the
 /// default outfit.
 pub fn category_options(data: &[u8], wanted_category: u32) -> Vec<Worn> {
+    slot_options(data).into_iter().filter(|w| w.category == wanted_category).collect()
+}
+
+/// Every distinct non-first-person part any slot of a `0x71` composition
+/// declares, of every category, in its default state.
+pub fn slot_options(data: &[u8]) -> Vec<Worn> {
     use crate::pso::{Field, Structure};
     const DEFAULT_STATE: u32 = 0x44e2_1c90;
     let Some(mut doc) = Document::resident(data) else { return Vec::new() };
@@ -790,6 +834,7 @@ pub fn category_options(data: &[u8], wanted_category: u32) -> Vec<Worn> {
         records: Vec<Record>,
         first_person: bool,
         palette: u32,
+        tint: Option<SlotTint>,
         category: u32,
     }
     fn walk<'v>(v: &'v Value, out: &mut Vec<&'v Value>) {
@@ -850,6 +895,7 @@ pub fn category_options(data: &[u8], wanted_category: u32) -> Vec<Worn> {
             records,
             first_person,
             palette: int(v, PALETTE) as u32,
+            tint: slot_tint(v),
             category: int(v, DECORATION_CATEGORY) as u32,
         });
     }
@@ -859,6 +905,7 @@ pub fn category_options(data: &[u8], wanted_category: u32) -> Vec<Worn> {
         let mut got = Record::default();
         let mut got_fp = false;
         let mut palette = 0;
+        let mut tint = None;
         let mut category = 0;
         let mut slot = id;
         for _ in 0..16 {
@@ -866,6 +913,9 @@ pub fn category_options(data: &[u8], wanted_category: u32) -> Vec<Worn> {
             got_fp |= entry.first_person;
             if palette == 0 {
                 palette = entry.palette;
+            }
+            if tint.is_none() {
+                tint = entry.tint;
             }
             if category == 0 {
                 category = entry.category;
@@ -892,7 +942,7 @@ pub fn category_options(data: &[u8], wanted_category: u32) -> Vec<Worn> {
             }
             slot = entry.overrides;
         }
-        if !got_fp && category == wanted_category && got.key != 0 && seen_keys.insert(got.key) {
+        if !got_fp && got.key != 0 && seen_keys.insert(got.key) {
             out.push(Worn {
                 key: got.key,
                 slot: id,
@@ -901,12 +951,31 @@ pub fn category_options(data: &[u8], wanted_category: u32) -> Vec<Worn> {
                 group: got.group,
                 hides: got.hides,
                 palette,
+                tint,
                 category,
                 textures: got.textures,
             });
         }
     }
     out
+}
+
+/// A slot category's name, read off its parts' names: the start of one of
+/// their words (or its plural) whose JOAAT is the category's.
+pub fn category_name<'a>(category: u32, names: impl IntoIterator<Item = &'a str>) -> Option<String> {
+    for name in names {
+        for word in name.split('_') {
+            for n in (1..=word.len()).rev() {
+                let Some(stem) = word.get(..n) else { continue };
+                for candidate in [stem.to_string(), format!("{stem}s"), format!("{stem}es")] {
+                    if crate::rpf9::joaat(&candidate) == category {
+                        return Some(candidate);
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Direct-UV colour layers from the decoration preset catalog, by preset ID.
@@ -1027,6 +1096,8 @@ const HIDES: u32 = 0x35ff_19d7;
 const ATTRIBUTES: u32 = 0x12f8_5293;
 const PALETTE: u32 = 0xe13e_baf8;
 const DECORATION_CATEGORY: u32 = 0xb536_67be;
+const TINT_PALETTE: u32 = 0x5ecf_9331;
+const TINT_INDICES: [u32; 3] = [0xc4d7_5d79, 0xf4fb_3dec, 0xab5d_2a85];
 /// A record's textures for its drawable: colour, normals, and a third.
 const TEXTURES: [u32; 3] = [0xead7_33fc, 0xd689_b17f, 0x9d10_00d8];
 /// joaat("isfpasset") and joaat("true"), an attribute and its value.
@@ -1141,6 +1212,14 @@ fn add_skin(out: &mut Characters, named: &[(String, Entry)]) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn category_names_come_from_part_names_checked_by_hash() {
+        let hats = crate::rpf9::joaat("hats");
+        assert_eq!(category_name(hats, ["x_hatfedora_a1_000", "hatbucket_b1_000"]).as_deref(), Some("hats"));
+        assert_eq!(category_name(crate::rpf9::joaat("hair"), ["hairbob_a1_000"]).as_deref(), Some("hair"));
+        assert_eq!(category_name(hats, ["shoes_a1_000"]), None);
+    }
+
     use super::*;
 
     fn entry(lod: u32, prefix: &str) -> Entry {

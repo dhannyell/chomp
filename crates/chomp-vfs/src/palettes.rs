@@ -278,6 +278,79 @@ impl Palettes {
     }
 }
 
+// The character settings' tint palettes: entries of an id and a colour list.
+const TINT_ID: u32 = 0x6677_1820;
+const TINT_COLOURS: u32 = 0x0867_6a67;
+
+/// The tint palettes a character's outfit slots name
+/// ([`crate::characters::SlotTint`]): each a list of up to 256 ARGB
+/// colours, which a slot indexes once per layer. A palette with no
+/// colours tints nothing.
+#[derive(Debug, Default)]
+pub struct TintPalettes {
+    palettes: HashMap<u32, Vec<u32>>,
+}
+
+impl TintPalettes {
+    /// Reads a decoded PSO, when it holds tint palettes (its layout has a
+    /// structure of an id and a colour list).
+    pub fn parse(data: &[u8]) -> Option<Self> {
+        let doc = Document::parse(data)?;
+        let types: Vec<u32> = doc
+            .structures
+            .iter()
+            .filter(|(_, s)| s.fields.iter().any(|f| f.name == TINT_ID) && s.fields.iter().any(|f| f.name == TINT_COLOURS))
+            .map(|(&t, _)| t)
+            .collect();
+        if types.is_empty() {
+            return None;
+        }
+        let mut out = TintPalettes::default();
+        fn walk(v: &Value, types: &[u32], out: &mut HashMap<u32, Vec<u32>>) {
+            match v {
+                Value::Struct(t, fields) => {
+                    if types.contains(t) {
+                        if let Some(id) = v.get(TINT_ID).and_then(Value::int) {
+                            let colours = v.get(TINT_COLOURS).map(Value::list).unwrap_or_default().iter().filter_map(|c| match c {
+                                Value::Float(x) => Some(x.to_bits()),
+                                Value::Int(i) => Some(*i as u32),
+                                _ => None,
+                            });
+                            out.insert(id as u32, colours.collect());
+                        }
+                    }
+                    fields.iter().for_each(|(_, x)| walk(x, types, out));
+                }
+                Value::List(l) => l.iter().for_each(|x| walk(x, types, out)),
+                Value::Map(m) => m.iter().for_each(|(_, x)| walk(x, types, out)),
+                _ => {}
+            }
+        }
+        walk(&doc.root()?, &types, &mut out.palettes);
+        (!out.palettes.is_empty()).then_some(out)
+    }
+
+    pub fn len(&self) -> usize {
+        self.palettes.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.palettes.is_empty()
+    }
+
+    /// A palette's colours (ARGB), in index order.
+    pub fn colours(&self, palette: u32) -> Option<&[u32]> {
+        self.palettes.get(&palette).map(Vec::as_slice)
+    }
+
+    /// The colour at `index` of a palette, RGB; none past its end or where
+    /// the entry is transparent.
+    pub fn colour(&self, palette: u32, index: u8) -> Option<[u8; 3]> {
+        let argb = *self.palettes.get(&palette)?.get(index as usize)?;
+        (argb >> 24 != 0).then(|| [(argb >> 16) as u8, (argb >> 8) as u8, argb as u8])
+    }
+}
+
 fn float_param(v: &Value) -> Option<FloatParam> {
     let value = match v.get(VALUE)? {
         Value::Float(x) => *x,
@@ -320,6 +393,19 @@ mod tests {
         assert_eq!(p.colour(1, 0, 0), Some([0, 0, 0xff]));
         assert_eq!(p.colour(1, 0, 1), None);
         assert_eq!(p.colour(2, 0, 0), None);
+    }
+
+    #[test]
+    fn tint_index_reads_its_palette_entry() {
+        let mut t = TintPalettes::default();
+        t.palettes.insert(5, vec![0xff1f_1f1f, 0x00ff_0000, 0xffda_b7be]);
+        t.palettes.insert(6, Vec::new());
+        assert_eq!(t.colour(5, 0), Some([0x1f, 0x1f, 0x1f]));
+        assert_eq!(t.colour(5, 1), None);
+        assert_eq!(t.colour(5, 2), Some([0xda, 0xb7, 0xbe]));
+        assert_eq!(t.colour(5, 3), None);
+        assert_eq!(t.colour(6, 0), None);
+        assert_eq!(t.colour(7, 0), None);
     }
 
     #[test]
