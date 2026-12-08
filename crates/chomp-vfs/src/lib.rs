@@ -17,6 +17,7 @@ mod entry_payload;
 pub mod encode;
 pub mod gltf;
 pub mod groom;
+pub mod hair_colour;
 pub mod loctext;
 pub mod mesh;
 pub mod head_morph;

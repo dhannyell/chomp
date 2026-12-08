@@ -134,6 +134,8 @@ pub struct Library {
     wardrobe: std::sync::OnceLock<crate::wardrobe::Wardrobe>,
     /// The vehicles' colours, found when a vehicle is first shown.
     recipe_tints: std::sync::OnceLock<Option<chomp_vfs::recipe_tints::RecipeTints>>,
+    /// The hair colour documents, found when a character is first shown.
+    hair_colours: std::sync::OnceLock<chomp_vfs::hair_colour::HairColours>,
     pub rigs: std::sync::OnceLock<Vec<(u32, std::collections::HashSet<u32>)>>,
     pub index_ms: f64,
     pub indexed: usize,
@@ -235,6 +237,26 @@ impl Library {
                 })
             })
             .as_ref()
+    }
+
+    /// The hair colours: the two RBF documents that define them, told apart
+    /// from the others by what they hold. Both are large for RBF, so the
+    /// biggest are looked at first.
+    pub fn hair_colours(&self) -> &chomp_vfs::hair_colour::HairColours {
+        self.hair_colours.get_or_init(|| {
+            let mut docs: Vec<&Asset> = self.assets.iter().filter(|a| a.format.contains("RBF0")).collect();
+            docs.sort_by_key(|a| std::cmp::Reverse(a.size));
+            let mut colours = chomp_vfs::hair_colour::HairColours::default();
+            for a in docs {
+                if colours.is_complete() {
+                    break;
+                }
+                if let Ok(data) = a.read(&self.file_path(a)) {
+                    colours.add(&data);
+                }
+            }
+            colours
+        })
     }
 
     /// The assembly an asset stands for.
@@ -422,7 +444,7 @@ impl Library {
         }
         by_kind.sort_by_key(|&(_, n)| std::cmp::Reverse(n));
         let named = assets[..first_assembly as usize].iter().filter(|a| !is_hash_name(a)).count();
-        Self { install, assets, tree, bvh, characters, vehicles, grooms, assemblies, first_assembly, population_models, palettes: Default::default(), skin_catalogs: Default::default(), decoration_atlases: Default::default(), wardrobe: Default::default(), recipe_tints: Default::default(), rigs: Default::default(), subtitle_files, text_tables, movie_subtitles: Default::default(), index_ms: ix.millis, indexed, families, kind_counts: by_kind, named, archive_search, format_search, ttdb, mod_pictures: Default::default() }
+        Self { install, assets, tree, bvh, characters, vehicles, grooms, assemblies, first_assembly, population_models, palettes: Default::default(), skin_catalogs: Default::default(), decoration_atlases: Default::default(), wardrobe: Default::default(), recipe_tints: Default::default(), hair_colours: Default::default(), rigs: Default::default(), subtitle_files, text_tables, movie_subtitles: Default::default(), index_ms: ix.millis, indexed, families, kind_counts: by_kind, named, archive_search, format_search, ttdb, mod_pictures: Default::default() }
     }
 }
 

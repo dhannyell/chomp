@@ -18,14 +18,21 @@
 //! the next record's) cites its grooms by hash64, at 4-byte steps.
 
 use crate::{mesh, Index};
+use crate::hair_colour::Gradient;
+use std::sync::Arc;
 use std::collections::HashMap;
 
 const VIRTUAL: u64 = 0x5000_0000;
 
 /// One guide strand: its points from root to tip.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct Strand {
     pub points: Vec<[f32; 3]>,
+    /// Which of its hair colour's four gradients it takes.
+    pub shade: u8,
+    /// The length its gradient is spread over: its own, or the longest the
+    /// groom allows.
+    pub span: f32,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -67,6 +74,9 @@ pub struct Groom {
     /// Per guide (the array at +0x00): its second byte is how far from
     /// their clump's middle strands start, in millimetres.
     pub guide_info: Vec<u32>,
+    /// Per guide (the array at +0x0c): three bytes, the running shares of
+    /// the first three of the four hair colour gradients, out of 255.
+    pub shades: Vec<[u8; 3]>,
 }
 
 fn u16_at(b: &[u8], at: usize) -> Option<u16> {
@@ -123,7 +133,7 @@ pub fn parse(b: &[u8]) -> Option<Groom> {
             }
         }
         length += pts.windows(2).map(|w| dist(w[0], w[1])).sum::<f32>();
-        strands.push(Strand { points: pts });
+        strands.push(Strand { points: pts, shade: 0, span: 0.0 });
     }
     // Strands are continuous: a few millimetres between points.
     let segments: usize = strands.iter().map(|s| s.points.len().saturating_sub(1)).sum();
@@ -154,7 +164,7 @@ pub fn parse(b: &[u8]) -> Option<Groom> {
                 .collect()
         })
         .unwrap_or_default();
-    let lengths = array(0x30, guides, 2)
+    let lengths: Vec<f32> = array(0x30, guides, 2)
         .map(|d| {
             d.chunks_exact(2)
                 .map(|c| f16(u16::from_le_bytes([c[0], c[1]])))
@@ -168,6 +178,19 @@ pub fn parse(b: &[u8]) -> Option<Groom> {
                 .collect()
         })
         .unwrap_or_default();
+    let shades: Vec<[u8; 3]> = array(0x0c, guides, 4)
+        .map(|d| d.chunks_exact(4).map(|c| [c[0], c[1], c[2]]).collect())
+        .unwrap_or_default();
+    // The guides as stored are not drawn by the game: each takes a shade by
+    // its own shares and a roll from its number.
+    let longest = lengths.iter().copied().fold(0.0f32, f32::max);
+    let flags = u32_at(b, t + 0x50)?;
+    for (g, s) in strands.iter_mut().enumerate() {
+        if let Some(&shares) = shades.get(g) {
+            s.shade = shade_of(shares.map(|x| x as f32 / 255.0), unit(pcg(g as u32).1));
+        }
+        s.span = span_of(&s.points, flags, longest);
+    }
     let mut profile = [0u8; 16];
     profile.copy_from_slice(b.get(t + 0x90..t + 0xa0)?);
     Some(Groom {
@@ -179,14 +202,29 @@ pub fn parse(b: &[u8]) -> Option<Groom> {
         lengths,
         variation: u32_at(b, t + 0x60)?,
         seed: u32_at(b, t + 0x7c)?,
-        flags: u32_at(b, t + 0x50)?,
+        flags,
         kind: b.get(0x12d).copied().unwrap_or(0),
         clump_seed: u32_at(b, t + 0x80)?,
         clump_variation: u32_at(b, t + 0x64)?,
         strand_variation: u32_at(b, t + 0x68)?,
         profile,
         guide_info,
+        shades,
     })
+}
+
+/// The gradient a roll in [0, 1) picks: as many as the running shares it
+/// has reached.
+fn shade_of(shares: [f32; 3], roll: f32) -> u8 {
+    shares.iter().filter(|&&s| roll >= s).count() as u8
+}
+
+/// What a strand's gradient is spread over. Reading bit 0 of the groom's
+/// flags as "its own length" is inferred: the game's draw record has such a
+/// bit, and otherwise divides by the groom's longest length.
+fn span_of(points: &[[f32; 3]], flags: u32, longest: f32) -> f32 {
+    let own = points.windows(2).map(|w| dist(w[0], w[1])).sum();
+    if flags & 1 != 0 || longest <= 0.0 { own } else { longest }
 }
 
 impl Groom {
@@ -405,6 +443,7 @@ pub fn grow(groom: &Groom, scale: f32) -> Vec<Strand> {
         return groom.strands.clone();
     }
     let mut out = Vec::new();
+    let longest = groom.lengths.iter().copied().fold(0.0f32, f32::max);
     for set in 0..2u32 {
         let clumped = set == 1;
         // Clumped strands around guides pick a guide, the rest a triangle.
@@ -433,7 +472,8 @@ pub fn grow(groom: &Groom, scale: f32) -> Vec<Strand> {
                 (0..3).map(|k| w[k] * v(corners[k])).sum::<f32>()
             };
             let info = |g: usize, byte: u32| groom.guide_info.get(g).map_or(0, |i| (i >> (8 * byte)) & 255) as f32;
-            let (w, length, start) = if !clumped {
+            // `own` seeds what is drawn for this strand alone.
+            let (w, length, start, own) = if !clumped {
                 let seed = 961u32
                     .wrapping_mul(which as u32)
                     .wrapping_add(groom.seed.wrapping_mul(566_029))
@@ -444,7 +484,7 @@ pub fn grow(groom: &Groom, scale: f32) -> Vec<Strand> {
                     groom.variation,
                     unit(pcg(seed).1),
                 );
-                (w, length, None)
+                (w, length, None, seed)
             } else {
                 let cs = groom.clump_seed.wrapping_mul(658_489);
                 // The clump: its seed, where its middle strand grows and how
@@ -489,7 +529,17 @@ pub fn grow(groom: &Groom, scale: f32) -> Vec<Strand> {
                         [f32::from_bits(DISC[2 * k]), f32::from_bits(DISC[2 * k + 1])],
                         radius,
                     )),
+                    strand.wrapping_add(next),
                 )
+            };
+            // The gradient: the third number of the strand's generator
+            // against the corners' shares, blended as the guides are.
+            let shade = if groom.shades.len() == guides {
+                let shares = [0, 1, 2].map(|i| blend(&w, &|g| groom.shades[g][i] as f32 / 255.0));
+                let third = pcg(pcg(pcg(own).0).0).1;
+                shade_of(shares, unit(third))
+            } else {
+                0
             };
             // Point by point: each step goes where the blended guides do, no
             // further than the length left; steps under a millimetre are dropped.
@@ -541,7 +591,8 @@ pub fn grow(groom: &Groom, scale: f32) -> Vec<Strand> {
             }
             // Tips that stop short repeat their last point, as stored guides do.
             points.dedup();
-            out.push(Strand { points });
+            let span = span_of(&points, groom.flags, longest);
+            out.push(Strand { points, shade, span });
         }
     }
     out
@@ -557,6 +608,20 @@ fn profile(p: &[u8; 16], t: f32) -> f32 {
 }
 
 impl Strand {
+    /// How far along its gradient each point is, 0 to 1.
+    fn along(&self) -> Vec<f32> {
+        let mut far = 0.0f32;
+        let mut last = self.points.first().copied().unwrap_or_default();
+        self.points
+            .iter()
+            .map(|&p| {
+                far += dist(last, p);
+                last = p;
+                if self.span > 0.0 { (far / self.span).min(1.0) } else { 0.0 }
+            })
+            .collect()
+    }
+
     /// The strand with `segments` segments, its points spread evenly along
     /// it (as it is when it has fewer than two points).
     pub fn even(&self, segments: usize) -> Strand {
@@ -581,7 +646,7 @@ impl Strand {
                 [0, 1, 2].map(|c| p[k][c] + t * (p[k + 1][c] - p[k][c]))
             })
             .collect();
-        Strand { points }
+        Strand { points, shade: self.shade, span: self.span }
     }
 }
 
@@ -591,27 +656,39 @@ pub struct Grown {
     pub strands: Vec<Strand>,
     pub centre: [f32; 3],
     pub triangles: Vec<[u16; 3]>,
+    /// The groom's hair colour, when the character names one.
+    pub colour: Option<Arc<Gradient>>,
 }
 
 /// The grooms' guide strands as they are stored, as line segments: every
-/// point of every guide, nothing grown, resampled or widened. The texture
-/// coordinate's v runs from the root (0) to the tip (1). One material, with
-/// no colour (the data names none).
-pub fn guides(grooms: &[Groom]) -> mesh::Mesh {
+/// point of every guide, in order, the repeats past a short guide's tip
+/// included, so that each guide of a groom has the same number of points as
+/// in the game; nothing grown, resampled or widened. The texture
+/// coordinate's v runs from the first point (0) to the last (1). One
+/// material; the strands of a groom with a colour (`colours`, one per
+/// groom) carry it per vertex.
+pub fn guides(grooms: &[Groom], colours: &[Option<Arc<Gradient>>]) -> mesh::Mesh {
     let mut m = mesh::Mesh::default();
-    for s in grooms
-        .iter()
-        .flat_map(|g| &g.strands)
-        .filter(|s| s.points.len() >= 2)
-    {
-        let first = m.positions.len() as u32;
-        let last = (s.points.len() - 1) as f32;
-        for (p, &point) in s.points.iter().enumerate() {
-            m.positions.push(point);
-            m.uvs.push([0.0, p as f32 / last]);
-        }
-        for p in 0..s.points.len() as u32 - 1 {
-            m.indices.extend_from_slice(&[first + p, first + p + 1]);
+    let mut tints = Vec::new();
+    for (gi, g) in grooms.iter().enumerate() {
+        let colour = colours.get(gi).and_then(Option::as_deref);
+        let stored = g.per_guide >= 2 && g.rest.len() == g.strands.len() * g.per_guide;
+        for (k, s) in g.strands.iter().enumerate() {
+            let points = if stored { &g.rest[k * g.per_guide..(k + 1) * g.per_guide] } else { &s.points[..] };
+            if points.len() < 2 {
+                continue;
+            }
+            let first = m.positions.len() as u32;
+            let last = (points.len() - 1) as f32;
+            let along = Strand { points: points.to_vec(), shade: s.shade, span: s.span }.along();
+            for (p, &point) in points.iter().enumerate() {
+                m.positions.push(point);
+                m.uvs.push([0.0, p as f32 / last]);
+                tints.push(colour.map_or([255; 4], |c| opaque(c.at(s.shade, along[p]))));
+            }
+            for p in 0..points.len() as u32 - 1 {
+                m.indices.extend_from_slice(&[first + p, first + p + 1]);
+            }
         }
     }
     let count = m.positions.len();
@@ -621,7 +698,7 @@ pub fn guides(grooms: &[Groom]) -> mesh::Mesh {
         vec![[0.0; 2]; count],
         vec![[0.0; 2]; count],
     ];
-    m.world_tints = vec![[255; 4]; count];
+    m.world_tints = tints;
     m.joints = vec![[0; 8]; count];
     m.weights = vec![[0; 8]; count];
     m.regions = vec![0; count];
@@ -641,10 +718,13 @@ pub fn guides(grooms: &[Groom]) -> mesh::Mesh {
 /// Strands as flat ribbons `width` wide, each lying across the direction
 /// away from its group's centre, facing out. Root triangles (`g.triangles`)
 /// are the invisible guide-interpolation mesh and are used only to orient
-/// guide strand normals, never emitted as solid geometry. One material with
-/// the colour `tint`.
+/// guide strand normals, never emitted as solid geometry. One material: with
+/// the colour `tint`, or white when any group has a colour of its own, which
+/// its vertices then carry (those of the other groups carry `tint`).
 pub fn ribbons(groups: &[Grown], width: f32, tint: [u8; 3]) -> mesh::Mesh {
     let mut m = mesh::Mesh::default();
+    let coloured = groups.iter().any(|g| g.colour.is_some());
+    let (tint, plain) = if coloured { ([255; 3], opaque(tint)) } else { (tint, [255; 4]) };
     for g in groups {
         // Compute smooth outward normals on the guide roots from g.triangles
         // (without emitting the interpolation triangles as solid geometry).
@@ -680,6 +760,7 @@ pub fn ribbons(groups: &[Grown], width: f32, tint: [u8; 3]) -> mesh::Mesh {
                 (len > 1e-9).then(|| acc.map(|x| x / len))
             });
             let first = m.positions.len() as u32;
+            let drawn = s.along();
             for p in 0..n {
                 let here = s.points[p];
                 let along = sub(s.points[(p + 1).min(n - 1)], s.points[p.saturating_sub(1)]);
@@ -694,7 +775,7 @@ pub fn ribbons(groups: &[Grown], width: f32, tint: [u8; 3]) -> mesh::Mesh {
                     let cyl_n = normalize([0, 1, 2].map(|c| out[c] + sign * 0.42 * side[c]));
                     m.normals.push(cyl_n);
                     m.uvs.push([(sign + 1.0) * 0.5, v]);
-                    m.world_tints.push([255; 4]);
+                    m.world_tints.push(g.colour.as_ref().map_or(plain, |c| opaque(c.at(s.shade, drawn[p]))));
                 }
             }
             for p in 0..n as u32 - 1 {
@@ -714,6 +795,10 @@ pub fn ribbons(groups: &[Grown], width: f32, tint: [u8; 3]) -> mesh::Mesh {
     m
 }
 
+fn opaque([r, g, b]: [u8; 3]) -> [u8; 4] {
+    [r, g, b, 255]
+}
+
 fn sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
     [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
 }
@@ -730,6 +815,18 @@ fn normalize(v: [f32; 3]) -> [f32; 3] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shades_and_spans() {
+        // Four equal shares, and a word that only ever gives the last.
+        let even = [64, 128, 191].map(|x| x as f32 / 255.0);
+        assert_eq!([0.0, 0.3, 0.6, 0.9].map(|r| shade_of(even, r)), [0, 1, 2, 3]);
+        assert_eq!(shade_of([0.0; 3], 0.0), 3);
+        assert_eq!(shade_of([1.0; 3], 0.999), 0);
+        let line = [[0.0; 3], [0.0, 0.0, 1.0], [0.0, 0.0, 3.0]];
+        assert_eq!(span_of(&line, 1, 6.0), 3.0);
+        assert_eq!(span_of(&line, 0, 6.0), 6.0);
+    }
 
     #[test]
     fn halves() {
@@ -761,7 +858,7 @@ mod tests {
         assert_eq!(g.strands.len(), 2);
         assert_eq!(g.strands[0].points, vec![[0.0, 0.0, 0.5], [0.0, 0.0, f16(0x37d7)]]);
         assert_eq!(g.strands[1].points.len(), 3);
-        let m = ribbons(&[Grown { strands: g.strands.clone(), centre: [0.0, 1.0, 0.0], triangles: Vec::new() }], 0.01, [1, 2, 3]);
+        let m = ribbons(&[Grown { strands: g.strands.clone(), centre: [0.0, 1.0, 0.0], triangles: Vec::new(), colour: None }], 0.01, [1, 2, 3]);
         assert_eq!(m.positions.len(), 10);
         assert_eq!(m.indices.len(), 18);
         // A ribbon faces away from the centre.
@@ -769,7 +866,7 @@ mod tests {
         let n = cross(sub(b, a), sub(c, a));
         assert!(n[1] < 0.0);
         assert_eq!(g.triangles, vec![[0, 1, 1]]);
-        let long = Strand { points: (0..9).map(|k| [0.0, 0.0, k as f32]).collect() };
+        let long = Strand { points: (0..9).map(|k| [0.0, 0.0, k as f32]).collect(), ..Default::default() };
         assert_eq!(long.even(4).points, (0..5).map(|k| [0.0, 0.0, 2.0 * k as f32]).collect::<Vec<_>>());
     }
 
@@ -777,6 +874,7 @@ mod tests {
     fn root_area_sums_root_triangles() {
         let root = |x: f32, y: f32| Strand {
             points: vec![[x, y, 0.0], [x, y, 0.01]],
+            ..Default::default()
         };
         let square = Groom {
             strands: vec![
@@ -799,12 +897,15 @@ mod tests {
     fn guides_keep_every_stored_point_as_lines() {
         let a = Strand {
             points: vec![[0.0, 0.0, 0.0], [0.0, 0.0, 0.01], [0.0, 0.0, 0.02]],
+            ..Default::default()
         };
         let b = Strand {
             points: vec![[1.0, 0.0, 0.0], [1.0, 0.0, 0.01]],
+            ..Default::default()
         };
         let lone = Strand {
             points: vec![[5.0, 0.0, 0.0]],
+            ..Default::default()
         };
         let m = guides(&[
             Groom {
@@ -815,7 +916,16 @@ mod tests {
                 strands: vec![b.clone()],
                 ..Default::default()
             },
-        ]);
+        ], &[]);
+        // A guide shorter than its groom's points keeps the repeats of its tip.
+        let tip = [0.0, 0.0, 1.0];
+        let short = Groom {
+            strands: vec![Strand { points: vec![[0.0; 3], tip], ..Default::default() }],
+            rest: vec![[0.0; 3], tip, tip],
+            per_guide: 3,
+            ..Default::default()
+        };
+        assert_eq!(guides(&[short], &[]).positions, vec![[0.0; 3], tip, tip]);
         // Exactly the stored points, in order; a strand of one point has no segment.
         assert_eq!(m.positions, [a.points, b.points].concat());
         assert_eq!(m.indices, vec![0, 1, 1, 2, 3, 4]);
@@ -841,7 +951,7 @@ mod tests {
             .collect();
         let strands = rest
             .chunks(5)
-            .map(|c| Strand { points: c.to_vec() })
+            .map(|c| Strand { points: c.to_vec(), ..Default::default() })
             .collect();
         // Low f16: 1.0 (all variation), high: 0.5 (down to half).
         let g = Groom {
@@ -895,7 +1005,7 @@ mod tests {
             .iter()
             .flat_map(|&[x, y]| (0..5).map(move |k| [x, y, 0.01 * k as f32]))
             .collect();
-        let strands = rest.chunks(5).map(|c| Strand { points: c.to_vec() }).collect();
+        let strands = rest.chunks(5).map(|c| Strand { points: c.to_vec(), ..Default::default() }).collect();
         // Clumped only (second byte), clumps of 2 mm (the table spans a
         // square, so up to √2 of that off), no profile: strands
         // stay off their middle all the way.

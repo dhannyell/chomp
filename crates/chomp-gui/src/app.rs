@@ -2020,7 +2020,7 @@ impl Chomp {
         let pieces: Vec<Asset> = parts.iter().flat_map(|p| p.0.iter().filter_map(|&l| lib.assets.get(l as usize).cloned())).collect();
         let groups: Vec<usize> = parts.iter().map(|p| p.0.iter().filter(|&&l| (l as usize) < lib.assets.len()).count()).collect();
         let looks: Vec<Look> = parts.iter().map(|p| p.1.clone()).collect();
-        let grooms = character_grooms(&lib, &parts);
+        let grooms = (character_grooms(&lib, &parts), groom_colours(&lib, &parts));
         let file = format!("{}.glb", c.name);
         let a = lib.assets[id as usize].clone();
         let mut named = a.clone();
@@ -2045,7 +2045,7 @@ impl Chomp {
     /// With `groups` (a whole character), `pieces` holds each part's levels
     /// of detail, `groups` how many each and how each looks (the body
     /// regions hidden in it, its hue); the finest of each is written, as its own object.
-    fn write_glb(lib: Arc<Library>, a: Asset, pieces: Vec<Asset>, skeleton_id: Option<u32>, groups: Option<(Vec<usize>, Vec<Look>)>, grooms: Option<Vec<u32>>, variant: VehicleVariantChoice, dest: std::path::PathBuf, cx: &mut Context<Self>) {
+    fn write_glb(lib: Arc<Library>, a: Asset, pieces: Vec<Asset>, skeleton_id: Option<u32>, groups: Option<(Vec<usize>, Vec<Look>)>, grooms: Option<(Vec<u32>, GroomColours)>, variant: VehicleVariantChoice, dest: std::path::PathBuf, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
             let out = dest.clone();
             let result = cx.background_executor().spawn(async move {
@@ -2056,7 +2056,7 @@ impl Chomp {
                 };
                 let looks = groups.map(|g| g.1).unwrap_or_default();
                 let skeleton_id = if separate { character_skeleton(&lib, &a.name, &pieces).or(skeleton_id) } else { skeleton_id };
-                let (bytes, missing) = encode_glb_with_variant(&lib, &a.name, &pieces, skeleton_id, separate, &looks, grooms.and_then(|g| hair_guides(&lib, &g)), variant)?;
+                let (bytes, missing) = encode_glb_with_variant(&lib, &a.name, &pieces, skeleton_id, separate, &looks, grooms.and_then(|(g, colours)| hair_guides(&lib, &g, &colours)), variant)?;
                 if let Some(d) = out.parent() {
                     std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
                 }
@@ -4800,13 +4800,13 @@ fn character_parts_for_selection(
     selected_outfit: Option<(u32, u32)>,
     chosen: &HashMap<u32, SlotOverride>,
 ) -> Vec<(Vec<u32>, Look)> {
-    use chomp_vfs::characters::outfit_with_decorations;
+    use chomp_vfs::characters::{hair_presets, outfit_with_decorations};
     let mut raw_outfit = if let Some((comp, outfit)) = selected_outfit {
         lib.assets
             .get(comp as usize)
             .and_then(|a| decoded_resource(lib, a).ok())
-            .map(|data| outfit_with_decorations(&data, Some(outfit)))
-            .filter(|o| !o.0.is_empty())
+            .map(|data| (outfit_with_decorations(&data, Some(outfit)), hair_presets(&data, Some(outfit))))
+            .filter(|o| !o.0.0.is_empty())
     } else {
         None
     };
@@ -4816,16 +4816,16 @@ fn character_parts_for_selection(
             .iter()
             .filter_map(|&k| lib.assets.get(k as usize))
             .filter_map(|a| decoded_resource(lib, a).ok())
-            .map(|d| outfit_with_decorations(&d, None))
-            .find(|o| !o.0.is_empty());
+            .map(|d| (outfit_with_decorations(&d, None), hair_presets(&d, None)))
+            .find(|o| !o.0.0.is_empty());
     }
-    if let Some((mut worn, presets)) = raw_outfit {
+    if let Some(((mut worn, presets), hair)) = raw_outfit {
         let mut categories: Vec<_> = chosen.iter().collect();
         categories.sort_by_key(|c| *c.0);
         for (&category, choice) in categories {
             apply_slot_override(&mut worn, category, choice);
         }
-        let parts = worn_parts(lib, (worn, presets));
+        let parts = worn_parts(lib, (worn, presets), &hair);
         if !parts.is_empty() {
             return parts;
         }
@@ -4835,7 +4835,7 @@ fn character_parts_for_selection(
 
 /// One part alone, as the wardrobe picker shows it.
 fn piece_model(lib: &Library, worn: &chomp_vfs::characters::Worn) -> Result<chomp_render::Model, String> {
-    let parts = worn_parts(lib, (vec![worn.clone()], Vec::new()));
+    let parts = worn_parts(lib, (vec![worn.clone()], Vec::new()), &HashMap::new());
     if parts.is_empty() {
         return Err(tr("No part could be read").into());
     }
@@ -4904,10 +4904,11 @@ fn parts_model_with_shape(lib: &Library, parts: &[(Vec<u32>, Look)], head_shape:
     // much finer strands (~0.18 mm) and a softer lighter colour instead of thick dark lines.
     let hair_mat_start = m.materials.len();
     let (head_grooms, body_grooms) = character_grooms_split(lib, parts);
-    if let Some(hair) = hair_mesh_styled(lib, &head_grooms, HAIR_STRANDS, HAIR_WIDTH, HAIR_COLOUR) {
+    let colours = groom_colours(lib, parts);
+    if let Some(hair) = hair_mesh_styled(lib, &head_grooms, &colours, HAIR_STRANDS, HAIR_WIDTH, HAIR_COLOUR) {
         append(&mut m, hair);
     }
-    if let Some(body_hair) = hair_mesh_styled(lib, &body_grooms, 8_000, 0.00012, [0x96, 0x76, 0x5c]) {
+    if let Some(body_hair) = hair_mesh_styled(lib, &body_grooms, &colours, 8_000, 0.00012, [0x96, 0x76, 0x5c]) {
         append(&mut m, body_hair);
     }
     // Read per-material subsurface scattering strength and shader classification
@@ -5438,6 +5439,8 @@ struct Look {
     tint: Option<[u8; 3]>,
     fabric: Option<chomp_vfs::palettes::Fabric>,
     skin_recolor: Option<([u8; 3], [u8; 3])>,
+    /// The hair colour the outfit gives this part's kind of hair.
+    hair: Option<Arc<chomp_vfs::hair_colour::Gradient>>,
 }
 
 /// A character's parts, each as its drawables and how it looks: its
@@ -5446,15 +5449,15 @@ struct Look {
 #[cfg(test)]
 fn character_parts(lib: &Library, c: &chomp_vfs::characters::Character) -> Vec<(Vec<u32>, Look)> {
     use chomp_vfs::characters::outfit_with_decorations;
-    let worn = c.compositions.iter().filter_map(|&k| lib.assets.get(k as usize)).filter_map(|a| decoded_resource(lib, a).ok()).map(|d| outfit_with_decorations(&d, None)).find(|o| !o.0.is_empty()).unwrap_or_default();
-    let parts = worn_parts(lib, worn);
+    let (worn, hair) = c.compositions.iter().filter_map(|&k| lib.assets.get(k as usize)).filter_map(|a| decoded_resource(lib, a).ok()).map(|d| (outfit_with_decorations(&d, None), chomp_vfs::characters::hair_presets(&d, None))).find(|o| !o.0.0.is_empty()).unwrap_or_default();
+    let parts = worn_parts(lib, worn, &hair);
     if parts.is_empty() {
         return c.parts.iter().map(|p| (p.lods.clone(), Look::default())).collect();
     }
     parts
 }
 
-fn worn_parts(lib: &Library, (worn, presets): (Vec<chomp_vfs::characters::Worn>, Vec<u32>)) -> Vec<(Vec<u32>, Look)> {
+fn worn_parts(lib: &Library, (worn, presets): (Vec<chomp_vfs::characters::Worn>, Vec<u32>), hair: &HashMap<u32, u32>) -> Vec<(Vec<u32>, Look)> {
     let decorations: Vec<_> = (!presets.is_empty()).then(|| lib.decoration_atlases()).flatten()
         .into_iter().flat_map(|catalog| presets.iter().filter_map(|id| catalog.get(id))).collect();
     // The first-person body stands in for the full one; it is not worn too.
@@ -5475,13 +5478,14 @@ fn worn_parts(lib: &Library, (worn, presets): (Vec<chomp_vfs::characters::Worn>,
                 return None;
             }
             // Hair, brow, lash and beard cards that only carry the 16x16 neutral grey placeholder
-            // (0x1ae2616f99a5e7ae) expect melanin tint from the hair shader; tint them with HAIR_COLOUR.
+            // (0x1ae2616f99a5e7ae) expect the hair shader's colour; tint them with the preset's.
             const HAIR_PLACEHOLDER: u64 = 0x1ae2_616f_99a5_e7ae;
             let uses_hair_placeholder = w.textures.first().copied() == Some(HAIR_PLACEHOLDER);
             let mut tint = palettes.and_then(|p| p.tint(w.palette));
+            let hair = hair.get(&w.category).and_then(|&preset| lib.hair_colours().gradient(preset)).map(Arc::new);
             let textures = if uses_hair_placeholder {
                 if tint.is_none() {
-                    tint = Some(HAIR_COLOUR);
+                    tint = Some(hair.as_ref().map_or(HAIR_COLOUR, |g| g.middle()));
                 }
                 Vec::new()
             } else {
@@ -5490,7 +5494,7 @@ fn worn_parts(lib: &Library, (worn, presets): (Vec<chomp_vfs::characters::Worn>,
             let decorations = decorations.iter().filter(|(category, _)| *category == w.category)
                 .flat_map(|(_, textures)| textures.iter().copied()).collect();
             let fabric = palettes.and_then(|p| p.fabric(w.palette));
-            let look = Look { hidden: hides.get(&w.group).copied().filter(|_| w.group != 0), textures, decorations, tint, fabric, skin_recolor: None };
+            let look = Look { hidden: hides.get(&w.group).copied().filter(|_| w.group != 0), textures, decorations, tint, fabric, skin_recolor: None, hair };
             Some((lods, look))
         })
         .collect();
@@ -5600,8 +5604,8 @@ fn skin_fallback(lib: &Library, mut parts: Vec<(Vec<u32>, Look)>) -> Vec<(Vec<u3
 }
 
 /// About how many hair strands a character is drawn with, all its grooms
-/// together, how wide one is and the colour hair is given (the game's
-/// own is not known yet).
+/// together, how wide one is and the colour hair is given when its outfit
+/// names none.
 const HAIR_STRANDS: usize = 300_000;
 const HAIR_WIDTH: f32 = 0.00075;
 const HAIR_COLOUR: [u8; 3] = [0x33, 0x24, 0x1a];
@@ -5619,6 +5623,20 @@ fn character_grooms(lib: &Library, parts: &[(Vec<u32>, Look)]) -> Vec<u32> {
     }
     out
 }
+
+/// The colour of each groom of the parts that have one.
+fn groom_colours(lib: &Library, parts: &[(Vec<u32>, Look)]) -> GroomColours {
+    let mut out = GroomColours::new();
+    for (lods, look) in parts {
+        let Some(colour) = &look.hair else { continue };
+        for &g in lods.iter().find_map(|l| lib.grooms.get(l)).into_iter().flatten() {
+            out.entry(g).or_insert_with(|| colour.clone());
+        }
+    }
+    out
+}
+
+type GroomColours = HashMap<u32, Arc<chomp_vfs::hair_colour::Gradient>>;
 
 fn character_grooms_split(lib: &Library, parts: &[(Vec<u32>, Look)]) -> (Vec<u32>, Vec<u32>) {
     let mut head = Vec::new();
@@ -5647,21 +5665,26 @@ fn character_grooms_split(lib: &Library, parts: &[(Vec<u32>, Look)]) -> (Vec<u32
 /// (a head's, an arm's). None when none can be read.
 #[cfg(test)]
 fn hair_mesh(lib: &Library, grooms: &[u32]) -> Option<chomp_vfs::mesh::Mesh> {
-    hair_mesh_styled(lib, grooms, HAIR_STRANDS, HAIR_WIDTH, HAIR_COLOUR)
+    hair_mesh_styled(lib, grooms, &GroomColours::new(), HAIR_STRANDS, HAIR_WIDTH, HAIR_COLOUR)
+}
+
+/// The grooms that can be read, each with its colour.
+fn read_grooms(lib: &Library, grooms: &[u32], colours: &GroomColours) -> (Vec<chomp_vfs::groom::Groom>, Vec<Option<Arc<chomp_vfs::hair_colour::Gradient>>>) {
+    grooms.iter().filter_map(|&g| Some((chomp_vfs::groom::parse(&decoded_resource(lib, lib.assets.get(g as usize)?).ok()?)?, colours.get(&g).cloned()))).unzip()
 }
 
 /// A character's grooms for export: their guide strands exactly as stored,
 /// as lines (what modding tools take as hair curves). Nothing is grown:
 /// the full hair is the game's own work at run time. None when none can be
 /// read.
-fn hair_guides(lib: &Library, grooms: &[u32]) -> Option<chomp_vfs::mesh::Mesh> {
-    let read: Vec<chomp_vfs::groom::Groom> = grooms.iter().filter_map(|&g| chomp_vfs::groom::parse(&decoded_resource(lib, lib.assets.get(g as usize)?).ok()?)).collect();
-    Some(chomp_vfs::groom::guides(&read)).filter(|m| !m.indices.is_empty())
+fn hair_guides(lib: &Library, grooms: &[u32], colours: &GroomColours) -> Option<chomp_vfs::mesh::Mesh> {
+    let (read, colours) = read_grooms(lib, grooms, colours);
+    Some(chomp_vfs::groom::guides(&read, &colours)).filter(|m| !m.indices.is_empty())
 }
 
-fn hair_mesh_styled(lib: &Library, grooms: &[u32], budget: usize, width: f32, colour: [u8; 3]) -> Option<chomp_vfs::mesh::Mesh> {
+fn hair_mesh_styled(lib: &Library, grooms: &[u32], colours: &GroomColours, budget: usize, width: f32, colour: [u8; 3]) -> Option<chomp_vfs::mesh::Mesh> {
     use chomp_vfs::groom;
-    let read: Vec<groom::Groom> = grooms.iter().filter_map(|&g| groom::parse(&decoded_resource(lib, lib.assets.get(g as usize)?).ok()?)).collect();
+    let (read, colours) = read_grooms(lib, grooms, colours);
     // As many strands as the game grows, fewer in step past the budget.
     let expected: usize = read.iter().map(|g| g.expected()).sum();
     if expected == 0 {
@@ -5700,7 +5723,7 @@ fn hair_mesh_styled(lib: &Library, grooms: &[u32], budget: usize, width: f32, co
                 }
             }
             let centre = [0, 1, 2].map(|c| 0.5 * (bmin[c] + bmax[c]));
-            groom::Grown { strands: groom::grow(g, scale), centre, triangles: g.triangles.clone() }
+            groom::Grown { strands: groom::grow(g, scale), centre, triangles: g.triangles.clone(), colour: colours[gi].clone() }
         })
         .collect();
     Some(groom::ribbons(&groups, width, colour)).filter(|m| !m.indices.is_empty())
@@ -6119,7 +6142,7 @@ fn characters_in_model_preview() {
             let all: Vec<Asset> = parts.iter().flat_map(|p| p.0.iter().map(|&l| lib.assets[l as usize].clone())).collect();
             let pieces = finest(&lib, &all, &parts.iter().map(|p| p.0.len()).collect::<Vec<_>>());
             let skeleton = character_skeleton(&lib, name, &pieces).or_else(|| crate::animation_playback::human_reference(&lib).map(|x| x.0));
-            let hair = hair_guides(&lib, &character_grooms(&lib, &parts));
+            let hair = hair_guides(&lib, &character_grooms(&lib, &parts), &groom_colours(&lib, &parts));
             let (glb, missing) = encode_glb(&lib, name, &pieces, skeleton, true, &parts.iter().map(|p| p.1.clone()).collect::<Vec<_>>(), hair).unwrap();
             println!("{name}: GLB {} bytes, missing {missing:?}", glb.len());
             std::fs::write(dir.join(format!("{name}.glb")), &glb).unwrap();

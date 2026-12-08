@@ -283,6 +283,7 @@ static ERRORS: &[(&str, &str)] = &[
     ("not RBF0", "não é RBF0"),
     ("closing tag without an element at {}", "fechamento sem elemento em {}"),
     ("{} elements not closed", "{} elementos sem fechamento"),
+    ("empty document", "documento vazio"),
     ("missing RPF9 header", "cabeçalho RPF9 ausente"),
     ("unknown index layout", "layout de índice desconhecido"),
     ("directory out of bounds", "diretório fora dos limites"),

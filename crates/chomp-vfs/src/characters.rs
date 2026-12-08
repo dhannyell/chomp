@@ -470,6 +470,8 @@ impl Scan {
 
 // Layouts the resident PSO uses but does not describe.
 const OUTFIT: u32 = 0xa9d5_7751;
+/// Slot attribute of a hair colour: the category coloured, then the preset.
+const HAIR_COLOUR_PRESET: u32 = 0xb28c_2b3f;
 const MEMBER: u32 = 0x67e5_4cb2;
 const ID: u32 = 1;
 const MEMBERS: u32 = 2;
@@ -596,6 +598,18 @@ pub fn outfit_ids(data: &[u8]) -> Vec<u32> {
 
 /// The selected drawables and the decoration presets of the same outfit.
 pub fn outfit_with_decorations(data: &[u8], requested: Option<u32>) -> (Vec<Worn>, Vec<u32>) {
+    let (worn, decorations, _) = resolve_outfit(data, requested);
+    (worn, decorations)
+}
+
+/// The hair colour preset (see [`crate::hair_colour`]) the outfit gives each
+/// kind of hair, by the slot category it colours. The default outfit when
+/// `requested` is none.
+pub fn hair_presets(data: &[u8], requested: Option<u32>) -> HashMap<u32, u32> {
+    resolve_outfit(data, requested).2
+}
+
+fn resolve_outfit(data: &[u8], requested: Option<u32>) -> (Vec<Worn>, Vec<u32>, HashMap<u32, u32>) {
     use crate::pso::{Field, Structure};
     let Some(mut doc) = Document::resident(data) else { return Default::default() };
     let field = |name, offset, kind, aux, reference| Field { name, offset, kind, sub: 0, aux, reference };
@@ -612,6 +626,8 @@ pub fn outfit_with_decorations(data: &[u8], requested: Option<u32>) -> (Vec<Worn
         tint: Option<SlotTint>,
         category: u32,
         decorations: Vec<u32>,
+        /// The category it colours and the preset, when it is a hair colour.
+        hair: Option<(u32, u32)>,
     }
     let mut slots: HashMap<u32, Slot> = HashMap::new();
     let mut outfits: Vec<(u32, Vec<(u32, u32)>)> = Vec::new();
@@ -674,7 +690,14 @@ pub fn outfit_with_decorations(data: &[u8], requested: Option<u32>) -> (Vec<Worn
                     .into_iter().flat_map(|(_, values)| values.list())
                     .filter_map(|value| value.int().and_then(|n| u32::try_from(n).ok()))
                     .filter(|&n| n != 0).collect();
+                let hair = v.get(ATTRIBUTES).map(Value::map).unwrap_or_default().iter()
+                    .find(|(k, _)| k.int() == Some(u64::from(HAIR_COLOUR_PRESET)))
+                    .and_then(|(_, values)| match values.list() {
+                        [target, preset, ..] => Some((target.int()? as u32, preset.int()? as u32)),
+                        _ => None,
+                    });
                 slots.insert(int(v, SLOT_ID) as u32, Slot {
+                    hair,
                     overrides: int(v, OVERRIDES) as u32,
                     records,
                     first_person,
@@ -698,6 +721,7 @@ pub fn outfit_with_decorations(data: &[u8], requested: Option<u32>) -> (Vec<Worn
     let by_id: HashMap<u32, &[(u32, u32)]> = outfits.iter().map(|o| (o.0, o.1.as_slice())).collect();
     let mut worn: Vec<Worn> = Vec::new();
     let mut decorations = Vec::new();
+    let mut hair = HashMap::new();
     let mut seen = HashSet::new();
     let mut stack: Vec<(u32, u32)> = selected.1.iter().rev().copied().collect();
     let resolve_state = |slot_id: u32, state: u32| -> (Record, bool, u32, Option<SlotTint>, u32, Option<&Vec<u32>>, Vec<u32>) {
@@ -751,6 +775,16 @@ pub fn outfit_with_decorations(data: &[u8], requested: Option<u32>) -> (Vec<Worn
         if let Some(members) = by_id.get(&id) {
             stack.extend(members.iter().rev().copied());
             continue;
+        }
+        // A colour slot wears nothing: it names a preset for another category.
+        let mut slot = id;
+        for _ in 0..16 {
+            let Some(entry) = slots.get(&slot) else { break };
+            if let Some((target, preset)) = entry.hair {
+                hair.entry(target).or_insert(preset);
+                break;
+            }
+            slot = entry.overrides;
         }
         // The slot's record in that state; what it leaves out, the slot it
         // overrides gives.
@@ -807,7 +841,7 @@ pub fn outfit_with_decorations(data: &[u8], requested: Option<u32>) -> (Vec<Worn
             }
         }
     }
-    (worn, decorations)
+    (worn, decorations, hair)
 }
 
 /// Lists every distinct non-first-person part of `wanted_category` (e.g.

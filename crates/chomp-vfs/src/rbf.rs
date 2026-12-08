@@ -149,6 +149,84 @@ pub fn to_xml(b: &[u8]) -> Result<String, Error> {
     Ok(out)
 }
 
+/// An element of a document read as a tree.
+#[derive(Debug, Default)]
+pub struct Node {
+    pub name: String,
+    /// Attributes and, for a leaf, its value under `value`, as [`to_xml`] writes them.
+    pub attributes: Vec<(String, String)>,
+    /// The element's inline payload, as stored (text, or a packed array).
+    pub data: Vec<u8>,
+    pub children: Vec<Node>,
+}
+
+impl Node {
+    pub fn child(&self, name: &str) -> Option<&Node> {
+        self.children.iter().find(|c| c.name == name)
+    }
+
+    pub fn attribute(&self, name: &str) -> Option<&str> {
+        self.attributes.iter().find(|a| a.0 == name).map(|a| a.1.as_str())
+    }
+
+    /// The inline payload as text.
+    pub fn text(&self) -> std::borrow::Cow<'_, str> {
+        let end = self.data.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
+        String::from_utf8_lossy(&self.data[..end])
+    }
+}
+
+/// The document's root element, with everything under it.
+pub fn tree(b: &[u8]) -> Result<Node, Error> {
+    if !is_rbf(b) {
+        return Err(Error("not RBF0".into()));
+    }
+    let mut r = Reader { b, at: 4, wide: false, names: Vec::new() };
+    if b.get(4..6) == Some(&[0xfb, 0xff]) {
+        r.wide = true;
+        r.at = 8;
+    }
+    let mut top = Node::default();
+    let mut stack: Vec<Node> = Vec::new();
+    while r.at < b.len() {
+        let t = r.u16()?;
+        match t {
+            0xffff => {
+                let node = stack.pop().ok_or_else(|| Error(format!("closing tag without an element at {:#x}", r.at)))?;
+                stack.last_mut().unwrap_or(&mut top).children.push(node);
+            }
+            0xfffd => {
+                let n = r.u32()? as usize;
+                let data = r.take(n)?;
+                if let Some(open) = stack.last_mut() {
+                    open.data.extend_from_slice(data);
+                }
+            }
+            _ => {
+                let (ty, idx) = (t >> 12, (t & 0xfff) as usize);
+                let mut node = Node { name: r.name(idx)?, ..Node::default() };
+                if ty == 0 {
+                    r.u32()?;
+                    for _ in 0..r.u16()? {
+                        let a = r.u16()?;
+                        let name = r.name((a & 0xfff) as usize)?;
+                        let value = r.value(a >> 12)?;
+                        node.attributes.push((name, value));
+                    }
+                    stack.push(node);
+                } else {
+                    node.attributes.push(("value".into(), r.value(ty)?));
+                    stack.last_mut().unwrap_or(&mut top).children.push(node);
+                }
+            }
+        }
+    }
+    if !stack.is_empty() {
+        return Err(Error(format!("{} elements not closed", stack.len())));
+    }
+    top.children.into_iter().next().ok_or_else(|| Error("empty document".into()))
+}
+
 #[cfg(test)]
 mod tests {
     fn name(out: &mut Vec<u8>, token: u16, s: &str) {
