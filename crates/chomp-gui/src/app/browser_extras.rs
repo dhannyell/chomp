@@ -670,8 +670,10 @@ impl Chomp {
         {
             row("In the world", if w.count(id) == 1 { tr("1 placement").to_string() } else { trf("{} placements", &[&group(w.count(id) as usize)]) });
         }
+        if let Some(uses) = self.uses_of(id) {
+            row("Uses", trf("{} entries", &[&group(uses.len())]));
+        }
         if let Some(r) = &self.refs {
-            row("Uses", trf("{} entries", &[&group(r.uses(id).len())]));
             row("Used by", trf("{} entries", &[&group(r.used_by(id).len())]));
         }
         rows

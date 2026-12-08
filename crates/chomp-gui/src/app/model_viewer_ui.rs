@@ -1002,8 +1002,8 @@ impl Chomp {
         let dictionary = self
             .lib
             .as_ref()
-            .zip(self.refs.as_ref())
-            .and_then(|(lib, refs)| refs.uses(m.id).iter().copied().find(|&k| lib.assets.get(k as usize).is_some_and(|a| a.kind == AssetKind::Texture)));
+            .zip(self.uses_of(m.id))
+            .and_then(|(lib, uses)| uses.iter().copied().find(|&k| lib.assets.get(k as usize).is_some_and(|a| a.kind == AssetKind::Texture)));
         let mut title = div()
             .flex()
             .items_center()

@@ -374,6 +374,11 @@ pub struct Chomp {
     tex_channel: channels_ui::Channel,
     /// Which entries cite which, once found.
     refs: Option<Arc<chomp_vfs::refs::Refs>>,
+    refs_job: Option<Arc<chomp_vfs::refs::Job>>,
+    /// Stored bytes the full scan has read so far.
+    refs_done: Arc<std::sync::atomic::AtomicU64>,
+    /// What the selected entry cites, read from it alone.
+    entry_uses: Option<(u32, Vec<u32>)>,
     refs_busy: bool,
     /// The text inside the entries, once read (cached per archive file).
     text: Option<Arc<chomp_vfs::textindex::TextIndex>>,
@@ -531,6 +536,9 @@ impl Chomp {
             tex_channel: channels_ui::Channel::Rgba,
             refs: None,
             refs_busy: false,
+            refs_job: None,
+            refs_done: Default::default(),
+            entry_uses: None,
             text: None,
             text_busy: false,
             text_hits: HashMap::new(),
@@ -684,6 +692,7 @@ impl Chomp {
                         this.anim_rig = None;
                         this.sync_mod_pictures();
                         this.refs = None;
+                        this.entry_uses = None;
                         this.start_refs(job, cx);
                         this.world_pos = None;
                         this.start_world_pos(world, cx);
@@ -722,13 +731,57 @@ impl Chomp {
         .detach();
     }
 
-    /// Finds which entries cite which, off the UI thread (cached after the first time).
+    /// Loads which entries cite which, if an earlier scan left them cached.
     fn start_refs(&mut self, job: chomp_vfs::refs::Job, cx: &mut Context<Self>) {
         let lib = self.lib.clone();
+        let job = Arc::new(job);
+        self.refs_job = Some(job.clone());
         self.refs_busy = true;
+        self.refs_done = Default::default();
+        cx.spawn(async move |this, cx| {
+            let refs = cx.background_executor().spawn(async move { job.cached() }).await;
+            this.update(cx, |this, cx| {
+                if this.lib.as_ref().map(Arc::as_ptr) != lib.as_ref().map(Arc::as_ptr) {
+                    return;
+                }
+                this.refs_busy = false;
+                this.refs = refs.map(Arc::new);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Finds which entries cite which, off the UI thread: asked for, as it
+    /// reads the game's data through.
+    fn build_refs(&mut self, cx: &mut Context<Self>) {
+        let Some(job) = self.refs_job.clone().filter(|_| !self.refs_busy) else { return };
+        let lib = self.lib.clone();
+        self.refs_busy = true;
+        self.refs_done = Default::default();
+        let done = self.refs_done.clone();
+        // Repaints the progress while the scan runs.
+        let watched = done.clone();
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(250)).await;
+                let running = this.update(cx, |this, cx| {
+                    let running = this.refs_busy && Arc::ptr_eq(&this.refs_done, &watched);
+                    if running {
+                        cx.notify();
+                    }
+                    running
+                });
+                if !running.unwrap_or(false) {
+                    break;
+                }
+            }
+        })
+        .detach();
         cx.spawn(async move |this, cx| {
             let t = Instant::now();
-            let refs = cx.background_executor().spawn(async move { job.run() }).await;
+            let refs = cx.background_executor().spawn(async move { job.build(&done) }).await;
             this.update(cx, |this, cx| {
                 if this.lib.as_ref().map(Arc::as_ptr) != lib.as_ref().map(Arc::as_ptr) {
                     return;
@@ -1558,6 +1611,7 @@ impl Chomp {
             self.renderer = None;
             return;
         };
+        self.find_uses(id, generation, cx);
         // An assembly has no bytes of its own: it is shown put together.
         if lib.assembly(id).is_some() {
             self.start_model(id, lib, cx);
@@ -1590,6 +1644,30 @@ impl Chomp {
             .ok();
         })
         .detach();
+    }
+
+    /// Reads what entry `id` cites, while the full relations are not there.
+    fn find_uses(&mut self, id: u32, generation: u64, cx: &mut Context<Self>) {
+        let Some(job) = self.refs_job.clone().filter(|_| self.refs.is_none()) else { return };
+        cx.spawn(async move |this, cx| {
+            let uses = cx.background_executor().spawn(async move { job.uses_of(id) }).await;
+            this.update(cx, |this, cx| {
+                if this.preview_generation == generation {
+                    this.entry_uses = Some((id, uses));
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// What entry `id` cites, if known.
+    fn uses_of(&self, id: u32) -> Option<&[u32]> {
+        match &self.refs {
+            Some(r) => Some(r.uses(id)),
+            None => self.entry_uses.as_ref().filter(|u| u.0 == id).map(|u| u.1.as_slice()),
+        }
     }
 
     fn clear_media(&mut self) {
@@ -3844,13 +3922,10 @@ impl Chomp {
         if let Some(asm) = self.current_id().and_then(|id| self.lib.as_ref()?.assembly(id)) {
             return trf("Relations {}", &[&short_count(asm.parts.len() + asm.plans.len())]).into();
         }
-        match (&self.refs, self.current_id()) {
-            (Some(r), Some(id)) => {
-                let n = r.used_by(id).len() + r.uses(id).len();
-                if n > 0 { trf("Relations {}", &[&short_count(n)]).into() } else { tr("Relations").into() }
-            }
-            _ => tr("Relations").into(),
-        }
+        let n = self.current_id().map_or(0, |id| {
+            self.refs.as_ref().map_or(0, |r| r.used_by(id).len()) + self.uses_of(id).map_or(0, <[u32]>::len)
+        });
+        if n > 0 { trf("Relations {}", &[&short_count(n)]).into() } else { tr("Relations").into() }
     }
 
     /// Where the entry is used and what it uses, from the hashes the game's
@@ -3862,13 +3937,21 @@ impl Chomp {
         let assembly = lib.assembly(id);
         let linked: Vec<u32> = lib.bvh.get(&id).copied().into_iter().collect();
         let linked_title = if bvh_ui::is_bvh(&lib.assets[id as usize]) { tr("Linked model") } else { tr("Linked BVH") };
-        let waiting = (self.refs.is_none() && assembly.is_none()).then(|| if self.refs_busy { tr("Finding the relations between files… (only the first time is slow)") } else { tr("Relations unavailable") });
-        let note = |msg: &'static str| div().p(px(12.)).text_size(px(12.)).text_color(t.text_faint).child(msg);
-        if let Some(msg) = waiting
-            && linked.is_empty()
-        {
-            return frame.child(note(msg)).into_any_element();
-        }
+        // Who uses the entry takes the full scan: offered, then its progress.
+        let search = (self.refs.is_none() && assembly.is_none() && self.refs_job.is_some()).then(|| {
+            let note = |msg: SharedString| div().text_size(px(12.)).text_color(t.text_faint).child(msg);
+            let total = self.refs_job.as_ref().map_or(0, |j| j.bytes());
+            let read = self.refs_done.load(Ordering::Relaxed);
+            let body = div().flex().flex_col().items_start().gap(px(6.)).m(px(10.));
+            if !self.refs_busy {
+                body.child(ui::button(t, "find-used-by", tr("Find what uses this entry"), Variant::Secondary)
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.build_refs(cx))))
+                    .child(note(tr("The first search reads all the game's data; the result is kept.").into()))
+            } else {
+                let percent = (read * 100).checked_div(total).unwrap_or(0).min(100);
+                body.child(note(trf("Reading file relations… {}%", &[&percent]).into()))
+            }
+        });
         const MAX: usize = 300;
         let section = |title: &str, items: &[u32], key: &'static str, cx: &mut Context<Self>| {
             div()
@@ -3908,10 +3991,9 @@ impl Chomp {
                     .pb(px(10.))
                     .children((!linked.is_empty()).then(|| section(linked_title, &linked, "linked", cx)))
                     .children(assembly.map(|asm| div().flex().flex_col().child(section(tr("Parts"), &asm.parts, "parts", cx)).child(section(tr("Compositions"), &asm.plans, "plans", cx))))
-                    .children(waiting.map(note))
-                    .children(self.refs.as_ref().filter(|_| assembly.is_none()).map(|refs| {
-                        div().flex().flex_col().child(section(tr("Used by"), refs.used_by(id), "used-by", cx)).child(section(tr("Uses"), refs.uses(id), "uses", cx))
-                    })),
+                    .children(search)
+                    .children(self.refs.as_ref().filter(|_| assembly.is_none()).map(|refs| section(tr("Used by"), refs.used_by(id), "used-by", cx)))
+                    .children(self.uses_of(id).filter(|_| assembly.is_none()).map(|uses| section(tr("Uses"), uses, "uses", cx))),
             )
             .into_any_element()
     }
