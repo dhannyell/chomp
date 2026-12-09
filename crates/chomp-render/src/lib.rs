@@ -1934,8 +1934,8 @@ fn shaded(i: VOut, front: bool, cutout_cutoff: f32) -> vec4<f32> {
         let char_min_rough = select(select(0.88, 0.64, is_skin), 0.88, is_hair);
         let eff_roughness = select(roughness, max(roughness, char_min_rough), is_character);
         let eff_f0 = select(spec_f0, select(0.024, 0.028, is_skin), is_character);
-        // Strand hair gets root-to-tip shading along uv.y so dense strands show depth instead of a flat shell.
-        var strand_base = select(base_color, base_color * mix(0.45, 1.28, clamp(i.uv.y, 0.0, 1.0)), is_hair);
+        // The base colour is the data's, root to tip: nothing is added to it here.
+        var strand_base = base_color;
         // Ped cloth (`0xd5ed50f4`) carries its palette preset's tileable fabric weave (`0xd2b598e5`, R channel) in `layer3`.
         let is_cloth_weave = is_character && !is_skin && !is_hair && detail.b.w < 0.5 && detail.a.y > 0.5;
         if (is_cloth_weave) {
@@ -2010,8 +2010,10 @@ fn shaded(i: VOut, front: bool, cutout_cutoff: f32) -> vec4<f32> {
             // Backlit grazing rim transmission (TT) for sunlit hair silhouette.
             let rim_tt = pow(1.0 - ndotv, 2.4) * (0.30 + 0.70 * max(dot(n, l_key) * 0.5 + 0.5, 0.0));
             let tip_w = mix(0.20, 1.0, clamp(i.uv.y, 0.0, 1.0));
-            let warm_tint = strand_base * 1.85 + vec3<f32>(0.075, 0.045, 0.022);
-            hair_sheen = (vec3<f32>(0.42, 0.37, 0.31) * lobe_r + warm_tint * (lobe_trt + rim_tt * 0.58)) * tip_w * ao;
+            // The sheen follows the strand's colour: only the primary lobe keeps a
+            // little of its own, or dark hair would turn the colour of the light.
+            let warm_tint = strand_base * 0.7;
+            hair_sheen = (vec3<f32>(0.42, 0.37, 0.31) * lobe_r * 0.08 + warm_tint * (lobe_r + lobe_trt + rim_tt * 0.58)) * tip_w * ao;
         }
         var env_spec = studio_env * fresnel_env * ao * env_scale;
         // Clearcoat sheen on smooth/glossy surfaces (car paint, lacquered trim), disabled on characters.

@@ -34,8 +34,7 @@ pub struct ModelProfiles {
 fn outfit_aliases(ix: &Index) -> HashMap<u32, HashMap<u32, u32>> {
     let root = ix.items.iter().filter(|i| i.format.contains("PSO") && i.hash == Some(OUTFIT_TABLE)).find_map(|item| {
         let file = ix.root.join(&ix.files[item.file as usize]);
-        let raw = crate::read_stored(&file, item.offset, item.stored).ok()?;
-        let data = crate::decode(&raw, item.size).ok()?;
+        let data = item.read(&file).ok()?;
         Document::parse(&data)?.root().filter(|root| root.type_name() == Some(OUTFIT_ROOT))
     });
     let Some(root) = root else { return HashMap::new() };
@@ -62,8 +61,7 @@ pub fn find(ix: &Index) -> HashMap<u32, ModelProfiles> {
             || item.hash == Some(path_hash) || item.hash64 == Some(path_hash64))
     }) {
         let file = ix.root.join(&ix.files[item.file as usize]);
-        let Some(data) = crate::read_stored(&file, item.offset, item.stored).ok()
-            .and_then(|raw| crate::decode(&raw, item.size).ok()) else { continue };
+        let Some(data) = item.read(&file).ok() else { continue };
         let Some(root) = Document::parse(&data).and_then(|doc| doc.root()) else { continue };
         if root.type_name() != Some(ROOT) {
             continue;

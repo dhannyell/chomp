@@ -46,6 +46,7 @@ mod settings_ui;
 mod subs_ui;
 mod texture_export_ui;
 mod thumbnails;
+mod wardrobe_ui;
 
 actions!(chomp, [SelectPrev, SelectNext, PageUp, PageDown, FocusSearch, Escape, Open, Replace, Extract, FindInGame, HistoryBack, HistoryForward, TogglePlay, ToggleFullscreen, WorldFullscreen, WorldMap, WorldFrame, WorldIsolate, WorldTree, WorldVisual, PrevSound, NextSound, ToggleRail, ToggleTree, WorldStats]);
 
@@ -283,6 +284,8 @@ pub struct Chomp {
     /// (started on the first model, kept for the next ones).
     model: Option<ModelView>,
     renderer: Option<chomp_render::Viewer>,
+    /// Draws the wardrobe's pictures of parts, apart from the shown model.
+    piece_renderer: Option<chomp_render::Viewer>,
     /// Skeleton and model picked for animations; the human reference stands
     /// in for what was not.
     anim_ref: [Option<u32>; 2],
@@ -371,6 +374,11 @@ pub struct Chomp {
     tex_channel: channels_ui::Channel,
     /// Which entries cite which, once found.
     refs: Option<Arc<chomp_vfs::refs::Refs>>,
+    refs_job: Option<Arc<chomp_vfs::refs::Job>>,
+    /// Stored bytes the full scan has read so far.
+    refs_done: Arc<std::sync::atomic::AtomicU64>,
+    /// What the selected entry cites, read from it alone.
+    entry_uses: Option<(u32, Vec<u32>)>,
     refs_busy: bool,
     /// The text inside the entries, once read (cached per archive file).
     text: Option<Arc<chomp_vfs::textindex::TextIndex>>,
@@ -457,6 +465,7 @@ impl Chomp {
             pane_box: Default::default(),
             model: None,
             renderer: None,
+            piece_renderer: None,
             anim_ref: [None; 2],
             anim_setup: false,
             anim_rig: None,
@@ -527,6 +536,9 @@ impl Chomp {
             tex_channel: channels_ui::Channel::Rgba,
             refs: None,
             refs_busy: false,
+            refs_job: None,
+            refs_done: Default::default(),
+            entry_uses: None,
             text: None,
             text_busy: false,
             text_hits: HashMap::new(),
@@ -680,6 +692,7 @@ impl Chomp {
                         this.anim_rig = None;
                         this.sync_mod_pictures();
                         this.refs = None;
+                        this.entry_uses = None;
                         this.start_refs(job, cx);
                         this.world_pos = None;
                         this.start_world_pos(world, cx);
@@ -718,13 +731,57 @@ impl Chomp {
         .detach();
     }
 
-    /// Finds which entries cite which, off the UI thread (cached after the first time).
+    /// Loads which entries cite which, if an earlier scan left them cached.
     fn start_refs(&mut self, job: chomp_vfs::refs::Job, cx: &mut Context<Self>) {
         let lib = self.lib.clone();
+        let job = Arc::new(job);
+        self.refs_job = Some(job.clone());
         self.refs_busy = true;
+        self.refs_done = Default::default();
+        cx.spawn(async move |this, cx| {
+            let refs = cx.background_executor().spawn(async move { job.cached() }).await;
+            this.update(cx, |this, cx| {
+                if this.lib.as_ref().map(Arc::as_ptr) != lib.as_ref().map(Arc::as_ptr) {
+                    return;
+                }
+                this.refs_busy = false;
+                this.refs = refs.map(Arc::new);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Finds which entries cite which, off the UI thread: asked for, as it
+    /// reads the game's data through.
+    fn build_refs(&mut self, cx: &mut Context<Self>) {
+        let Some(job) = self.refs_job.clone().filter(|_| !self.refs_busy) else { return };
+        let lib = self.lib.clone();
+        self.refs_busy = true;
+        self.refs_done = Default::default();
+        let done = self.refs_done.clone();
+        // Repaints the progress while the scan runs.
+        let watched = done.clone();
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(250)).await;
+                let running = this.update(cx, |this, cx| {
+                    let running = this.refs_busy && Arc::ptr_eq(&this.refs_done, &watched);
+                    if running {
+                        cx.notify();
+                    }
+                    running
+                });
+                if !running.unwrap_or(false) {
+                    break;
+                }
+            }
+        })
+        .detach();
         cx.spawn(async move |this, cx| {
             let t = Instant::now();
-            let refs = cx.background_executor().spawn(async move { job.run() }).await;
+            let refs = cx.background_executor().spawn(async move { job.build(&done) }).await;
             this.update(cx, |this, cx| {
                 if this.lib.as_ref().map(Arc::as_ptr) != lib.as_ref().map(Arc::as_ptr) {
                     return;
@@ -1327,10 +1384,11 @@ impl Preview {
     fn load(path: std::path::PathBuf, a: &Asset, limit: u64) -> Self {
         let want = a.size.min(limit);
         let whole = want == a.size;
-        let raw_len = if whole { a.stored } else { a.stored.min(want + want / 4 + 64) };
-        let decoded = chomp_vfs::read_stored(&path, a.offset, raw_len)
-            .map_err(|e| e.to_string())
-            .and_then(|raw| chomp_vfs::decode(&raw, want).map_err(|e| tr_error(&e.0)));
+        let decoded = if whole {
+            a.read(&path)
+        } else {
+            chomp_vfs::read_entry_preview(&path, a.offset, a.stored, want, a.encoding.as_deref())
+        }.map_err(|e| tr_error(&e.0));
         match decoded {
             Ok(b) => {
                 let table = if whole && a.format.contains("localized text") { chomp_vfs::loctext::parse(&b).filter(|e| !e.is_empty()) } else { None };
@@ -1385,6 +1443,29 @@ impl Preview {
             Err(e) => Self { bytes: Default::default(), whole: false, lines: None, note: None, error: Some(e.into()), picture: None, textures: None },
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires the local Xbox 1.0.2.1 game installation"]
+fn previews_encrypted_main_colortable() {
+    let mut install = chomp_vfs::open_install(std::env::var_os("CHOMP_GAME_ROOT").unwrap()).unwrap();
+    install.archives.retain(|path| {
+        matches!(path.to_str(), Some("anim.rpf" | "common.rpf" | "data.rpf"))
+    });
+    let index = chomp_vfs::index_with_saved_names(&install, &chomp_vfs::Captures::default());
+    let lib = Library::build(install, index);
+    let hash = chomp_vfs::rpf9::hash64("data/ui/loose/main_colortable");
+    let asset = lib.assets.iter().find(|a| a.hash64 == Some(hash)).expect("main_colortable indexed");
+    assert!(asset.format.contains("PSO metadata"));
+    let path = lib.file_path(asset);
+    let preview = Preview::load(path.clone(), asset, PREVIEW_BYTES);
+    assert!(preview.whole, "{:?}", preview.error);
+    assert_eq!(preview.bytes.len(), 48_232);
+    assert!(preview.lines.as_ref().unwrap().iter().any(|line| line.starts_with("PSIN")));
+    let exported = asset.read(&path).unwrap();
+    assert_eq!(&*preview.bytes, &exported);
+    assert!(chomp_vfs::pso::Document::parse(&exported).unwrap().root().is_some());
 }
 
 /// A PSO file's sections, one per line.
@@ -1530,6 +1611,7 @@ impl Chomp {
             self.renderer = None;
             return;
         };
+        self.find_uses(id, generation, cx);
         // An assembly has no bytes of its own: it is shown put together.
         if lib.assembly(id).is_some() {
             self.start_model(id, lib, cx);
@@ -1562,6 +1644,30 @@ impl Chomp {
             .ok();
         })
         .detach();
+    }
+
+    /// Reads what entry `id` cites, while the full relations are not there.
+    fn find_uses(&mut self, id: u32, generation: u64, cx: &mut Context<Self>) {
+        let Some(job) = self.refs_job.clone().filter(|_| self.refs.is_none()) else { return };
+        cx.spawn(async move |this, cx| {
+            let uses = cx.background_executor().spawn(async move { job.uses_of(id) }).await;
+            this.update(cx, |this, cx| {
+                if this.preview_generation == generation {
+                    this.entry_uses = Some((id, uses));
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// What entry `id` cites, if known.
+    fn uses_of(&self, id: u32) -> Option<&[u32]> {
+        match &self.refs {
+            Some(r) => Some(r.uses(id)),
+            None => self.entry_uses.as_ref().filter(|u| u.0 == id).map(|u| u.1.as_slice()),
+        }
     }
 
     fn clear_media(&mut self) {
@@ -1638,7 +1744,7 @@ impl Chomp {
         cx.spawn(async move |this, cx| {
             let a = lib.assets[id as usize].clone();
             let path = lib.file_path(&a);
-            let source = cx.background_executor().spawn(async move { Source::open(&path, a.offset, a.stored, a.size) }).await;
+            let source = cx.background_executor().spawn(async move { Source::open(&path, &a) }).await;
             let ok = this
                 .update(cx, |this, cx| {
                     if this.preview_generation != generation {
@@ -1733,7 +1839,7 @@ impl Chomp {
         cx.spawn(async move |this, cx| {
             let a = lib.assets[id as usize].clone();
             let path = lib.file_path(&a);
-            let bank = cx.background_executor().spawn(async move { sound::Bank::open(&path, a.offset, a.stored, a.size) }).await;
+            let bank = cx.background_executor().spawn(async move { sound::Bank::open(&path, &a) }).await;
             this.update(cx, |this, cx| {
                 let Some(s) = this.sounds.as_mut().filter(|s| s.id == id) else { return };
                 match bank {
@@ -1904,19 +2010,17 @@ impl Chomp {
         // The character's rig is looked for when writing (see write_glb).
         let skeleton_id = self.anim_ref[0].or_else(|| crate::animation_playback::human_reference(&lib).map(|x| x.0));
         // Each part's finest drawable is picked when writing (using the active outfit, hair & beard variation when selected).
-        let (selected_outfit, selected_hair, selected_beard) = self
+        let (selected_outfit, chosen) = self
             .model
             .as_ref()
             .filter(|m| m.id == id)
             .and_then(|m| m.character_variants.as_ref())
-            .map_or((None, SlotOverride::Default, SlotOverride::Default), |cv| {
-                (cv.selected_outfit(), cv.selected_hair(), cv.selected_beard())
-            });
-        let parts = character_parts_for_selection(&lib, c, selected_outfit, &selected_hair, &selected_beard);
+            .map_or((None, HashMap::new()), |cv| (cv.selected_outfit(), cv.chosen.clone()));
+        let parts = character_parts_for_selection(&lib, c, selected_outfit, &chosen);
         let pieces: Vec<Asset> = parts.iter().flat_map(|p| p.0.iter().filter_map(|&l| lib.assets.get(l as usize).cloned())).collect();
         let groups: Vec<usize> = parts.iter().map(|p| p.0.iter().filter(|&&l| (l as usize) < lib.assets.len()).count()).collect();
         let looks: Vec<Look> = parts.iter().map(|p| p.1.clone()).collect();
-        let grooms = character_grooms(&lib, &parts);
+        let grooms = (character_grooms(&lib, &parts), groom_colours(&lib, &parts));
         let file = format!("{}.glb", c.name);
         let a = lib.assets[id as usize].clone();
         let mut named = a.clone();
@@ -1941,7 +2045,7 @@ impl Chomp {
     /// With `groups` (a whole character), `pieces` holds each part's levels
     /// of detail, `groups` how many each and how each looks (the body
     /// regions hidden in it, its hue); the finest of each is written, as its own object.
-    fn write_glb(lib: Arc<Library>, a: Asset, pieces: Vec<Asset>, skeleton_id: Option<u32>, groups: Option<(Vec<usize>, Vec<Look>)>, grooms: Option<Vec<u32>>, variant: VehicleVariantChoice, dest: std::path::PathBuf, cx: &mut Context<Self>) {
+    fn write_glb(lib: Arc<Library>, a: Asset, pieces: Vec<Asset>, skeleton_id: Option<u32>, groups: Option<(Vec<usize>, Vec<Look>)>, grooms: Option<(Vec<u32>, GroomColours)>, variant: VehicleVariantChoice, dest: std::path::PathBuf, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
             let out = dest.clone();
             let result = cx.background_executor().spawn(async move {
@@ -1952,7 +2056,7 @@ impl Chomp {
                 };
                 let looks = groups.map(|g| g.1).unwrap_or_default();
                 let skeleton_id = if separate { character_skeleton(&lib, &a.name, &pieces).or(skeleton_id) } else { skeleton_id };
-                let (bytes, missing) = encode_glb_with_variant(&lib, &a.name, &pieces, skeleton_id, separate, &looks, grooms.and_then(|g| hair_guides(&lib, &g)), variant)?;
+                let (bytes, missing) = encode_glb_with_variant(&lib, &a.name, &pieces, skeleton_id, separate, &looks, grooms.and_then(|(g, colours)| hair_guides(&lib, &g, &colours)), variant)?;
                 if let Some(d) = out.parent() {
                     std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
                 }
@@ -2021,7 +2125,7 @@ impl Chomp {
             let r = cx
                 .background_executor()
                 .spawn(async move {
-                    let source = Source::open(&path, a.offset, a.stored, a.size)?;
+                    let source = Source::open(&path, &a)?;
                     mp4::export(&source, &out, &progress)
                 })
                 .await;
@@ -2054,8 +2158,7 @@ impl Chomp {
             let r = cx
                 .background_executor()
                 .spawn(async move {
-                    let raw = chomp_vfs::read_stored(&path, a.offset, a.stored).map_err(|e| tr_error(&e.to_string()))?;
-                    let data = chomp_vfs::decode(&raw, a.size).map_err(|e| tr_error(&e.0))?;
+                    let data = a.read(&path).map_err(|e| tr_error(&e.0))?;
                     if let Some(d) = out.parent() {
                         std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
                     }
@@ -3819,13 +3922,10 @@ impl Chomp {
         if let Some(asm) = self.current_id().and_then(|id| self.lib.as_ref()?.assembly(id)) {
             return trf("Relations {}", &[&short_count(asm.parts.len() + asm.plans.len())]).into();
         }
-        match (&self.refs, self.current_id()) {
-            (Some(r), Some(id)) => {
-                let n = r.used_by(id).len() + r.uses(id).len();
-                if n > 0 { trf("Relations {}", &[&short_count(n)]).into() } else { tr("Relations").into() }
-            }
-            _ => tr("Relations").into(),
-        }
+        let n = self.current_id().map_or(0, |id| {
+            self.refs.as_ref().map_or(0, |r| r.used_by(id).len()) + self.uses_of(id).map_or(0, <[u32]>::len)
+        });
+        if n > 0 { trf("Relations {}", &[&short_count(n)]).into() } else { tr("Relations").into() }
     }
 
     /// Where the entry is used and what it uses, from the hashes the game's
@@ -3837,13 +3937,21 @@ impl Chomp {
         let assembly = lib.assembly(id);
         let linked: Vec<u32> = lib.bvh.get(&id).copied().into_iter().collect();
         let linked_title = if bvh_ui::is_bvh(&lib.assets[id as usize]) { tr("Linked model") } else { tr("Linked BVH") };
-        let waiting = (self.refs.is_none() && assembly.is_none()).then(|| if self.refs_busy { tr("Finding the relations between files… (only the first time is slow)") } else { tr("Relations unavailable") });
-        let note = |msg: &'static str| div().p(px(12.)).text_size(px(12.)).text_color(t.text_faint).child(msg);
-        if let Some(msg) = waiting
-            && linked.is_empty()
-        {
-            return frame.child(note(msg)).into_any_element();
-        }
+        // Who uses the entry takes the full scan: offered, then its progress.
+        let search = (self.refs.is_none() && assembly.is_none() && self.refs_job.is_some()).then(|| {
+            let note = |msg: SharedString| div().text_size(px(12.)).text_color(t.text_faint).child(msg);
+            let total = self.refs_job.as_ref().map_or(0, |j| j.bytes());
+            let read = self.refs_done.load(Ordering::Relaxed);
+            let body = div().flex().flex_col().items_start().gap(px(6.)).m(px(10.));
+            if !self.refs_busy {
+                body.child(ui::button(t, "find-used-by", tr("Find what uses this entry"), Variant::Secondary)
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.build_refs(cx))))
+                    .child(note(tr("The first search reads all the game's data; the result is kept.").into()))
+            } else {
+                let percent = (read * 100).checked_div(total).unwrap_or(0).min(100);
+                body.child(note(trf("Reading file relations… {}%", &[&percent]).into()))
+            }
+        });
         const MAX: usize = 300;
         let section = |title: &str, items: &[u32], key: &'static str, cx: &mut Context<Self>| {
             div()
@@ -3883,10 +3991,9 @@ impl Chomp {
                     .pb(px(10.))
                     .children((!linked.is_empty()).then(|| section(linked_title, &linked, "linked", cx)))
                     .children(assembly.map(|asm| div().flex().flex_col().child(section(tr("Parts"), &asm.parts, "parts", cx)).child(section(tr("Compositions"), &asm.plans, "plans", cx))))
-                    .children(waiting.map(note))
-                    .children(self.refs.as_ref().filter(|_| assembly.is_none()).map(|refs| {
-                        div().flex().flex_col().child(section(tr("Used by"), refs.used_by(id), "used-by", cx)).child(section(tr("Uses"), refs.uses(id), "uses", cx))
-                    })),
+                    .children(search)
+                    .children(self.refs.as_ref().filter(|_| assembly.is_none()).map(|refs| section(tr("Used by"), refs.used_by(id), "used-by", cx)))
+                    .children(self.uses_of(id).filter(|_| assembly.is_none()).map(|uses| section(tr("Uses"), uses, "uses", cx))),
             )
             .into_any_element()
     }
@@ -4229,33 +4336,25 @@ pub(super) enum SlotOverride {
     None,
 }
 
-#[derive(Clone)]
-pub(super) struct CharacterSlotOption {
-    pub label: String,
-    pub choice: SlotOverride,
-}
-
 pub(super) struct CharacterVariants {
     pub options: Vec<CharacterOutfitOption>,
     pub idx: usize,
-    pub hair_options: Vec<CharacterSlotOption>,
-    pub hair_idx: usize,
-    pub beard_options: Vec<CharacterSlotOption>,
-    pub beard_idx: usize,
+    /// What can be worn, by category: the character's own parts first, then
+    /// every other part of its body rig.
+    pub wardrobe: Vec<crate::wardrobe::Category>,
+    /// The category shown in the picker.
+    pub shelf: usize,
+    /// The part picked for each category changed from the outfit's.
+    pub chosen: HashMap<u32, SlotOverride>,
+    /// Pictures of parts, by catalog key, and whether some are being drawn.
+    pub previews: std::collections::VecDeque<(u64, Option<Arc<RenderImage>>)>,
+    pub previews_busy: bool,
     pub busy: bool,
 }
 
 impl CharacterVariants {
     pub fn selected_outfit(&self) -> Option<(u32, u32)> {
         self.options.get(self.idx).and_then(|o| o.outfit)
-    }
-
-    pub fn selected_hair(&self) -> SlotOverride {
-        self.hair_options.get(self.hair_idx).map_or(SlotOverride::Default, |h| h.choice.clone())
-    }
-
-    pub fn selected_beard(&self) -> SlotOverride {
-        self.beard_options.get(self.beard_idx).map_or(SlotOverride::Default, |b| b.choice.clone())
     }
 }
 
@@ -4337,8 +4436,7 @@ fn is_scene(a: &Asset) -> bool {
 
 /// An asset's decoded resource.
 fn decoded_resource(lib: &Library, a: &Asset) -> Result<Vec<u8>, String> {
-    let raw = chomp_vfs::read_stored(&lib.file_path(a), a.offset, a.stored).map_err(|e| e.to_string())?;
-    chomp_vfs::decode(&raw, a.size).map_err(|e| e.0)
+    a.read(&lib.file_path(a)).map_err(|e| e.0)
 }
 
 /// Where the drawables to export are: the one the viewer shows, or every one
@@ -4362,8 +4460,13 @@ fn glb_drawables(data: &[u8], a: &Asset) -> Result<Vec<usize>, String> {
 /// clothes hide, normals that face away repaired, and none for a lone
 /// triangle among other pieces (a placeholder for hair and brows drawn by
 /// other means, not a surface).
-fn shown_mesh(data: &[u8], size: usize, drawable: usize, look: &Look, among_others: bool) -> Result<Option<chomp_vfs::mesh::Mesh>, String> {
+fn shown_mesh(data: &[u8], size: usize, drawable: usize, look: &Look, among_others: bool, shape: Option<(&chomp_vfs::body_shape::Moves, &chomp_vfs::body_shape::Moves)>) -> Result<Option<chomp_vfs::mesh::Mesh>, String> {
     let mut mesh = chomp_vfs::mesh::drawable_in(data, size, drawable)?;
+    if let Some((own, body)) = shape {
+        let palettes: Vec<_> = chomp_vfs::mesh::layout_in(data, size, drawable)?.iter()
+            .map(|l| chomp_vfs::animation::model_bone_palette(data, l.model).unwrap_or_default()).collect();
+        chomp_vfs::body_shape::apply(&mut mesh, &palettes, own, body);
+    }
     if let Some(h) = look.hidden {
         mesh.hide_regions(&h);
     }
@@ -4407,6 +4510,25 @@ fn shown_mesh(data: &[u8], size: usize, drawable: usize, look: &Look, among_othe
     split_decorated_sheets(&mut mesh);
     mesh.repair_normals();
     Ok((!(among_others && mesh.indices.len() <= 3)).then_some(mesh))
+}
+
+/// Find the character's uniquely named head shape without guessing among
+/// multiple variants. Unsupported or missing resources leave the preview alone.
+fn character_head_shape(lib: &Library, c: &chomp_vfs::characters::Character) -> Option<(Vec<u8>, usize)> {
+    let prefix = format!("{}_head_", c.name.to_ascii_lowercase());
+    let mut hashes: Vec<u64> = c.parts.iter().filter_map(|part| {
+        let asset = lib.assets.get(*part.lods.first()? as usize)?;
+        let name = asset.name.to_ascii_lowercase();
+        (name.starts_with(&prefix) && name.ends_with("_full") && !name.contains("_eyes_"))
+            .then_some(asset.hash64?)
+    }).collect();
+    hashes.sort_unstable();
+    hashes.dedup();
+    if hashes.len() != 1 { return None; }
+    let mut shapes = lib.assets.iter().filter(|a| a.hash64 == Some(hashes[0]) && a.format.contains("resource 0x67 "));
+    let shape = shapes.next()?;
+    if shapes.next().is_some() { return None; }
+    Some((decoded_resource(lib, shape).ok()?, shape.size as usize))
 }
 
 /// The body's decoration atlases lay it out on the second UV set (the head's
@@ -4516,7 +4638,7 @@ fn split_decorated_sheets(mesh: &mut chomp_vfs::mesh::Mesh) {
 
 /// Formats a ped hair/beard drawable name (e.g. `player_story000_00_hairponytail_fr1_000_wavy_l08_...`
 /// or `cs_jason_beardstubble_mr1_000_straight_l04_m_full`) into a compact UI label.
-fn format_slot_label(drawable_name: &str, prefix: &str) -> String {
+pub(crate) fn format_slot_label(drawable_name: &str, prefix: &str) -> String {
     let lower = drawable_name.to_ascii_lowercase();
     let tokens: Vec<&str> = lower.split('_').collect();
     let Some(hi) = tokens.iter().position(|t| t.starts_with(prefix) && t.len() > prefix.len()) else {
@@ -4551,70 +4673,8 @@ fn format_slot_label(drawable_name: &str, prefix: &str) -> String {
     out
 }
 
-fn collect_slot_options(
-    lib: &Library,
-    comp_ids: &[u32],
-    category: u32,
-    prefix: &str,
-    default_label: &str,
-    none_label: &str,
-) -> Vec<CharacterSlotOption> {
-    let mut seen_keys: std::collections::HashSet<u64> = std::collections::HashSet::new();
-    let mut entries: Vec<CharacterSlotOption> = Vec::new();
-    for &comp_id in comp_ids {
-        let Some(asset) = lib.assets.get(comp_id as usize) else { continue };
-        if !asset.format.starts_with("resource 0x71 ") {
-            continue;
-        }
-        let Ok(data) = decoded_resource(lib, asset) else { continue };
-        for w in chomp_vfs::characters::category_options(&data, category) {
-            if !seen_keys.insert(w.key) {
-                continue;
-            }
-            let Some((_, lods)) = lib.characters.entry(w.key) else { continue };
-            let Some(dname) = lods.first().and_then(|&k| lib.assets.get(k as usize)).map(|a| a.name.as_ref()) else {
-                continue;
-            };
-            if dname.to_ascii_lowercase().contains("scextrahiddenpoly") {
-                continue;
-            }
-            entries.push(CharacterSlotOption {
-                label: format_slot_label(dname, prefix),
-                choice: SlotOverride::Use(w),
-            });
-        }
-    }
-    if entries.is_empty() {
-        return Vec::new();
-    }
-    entries.sort_by(|a, b| a.label.cmp(&b.label));
-    let mut label_counts: HashMap<String, usize> = HashMap::new();
-    for entry in &entries {
-        *label_counts.entry(entry.label.clone()).or_default() += 1;
-    }
-    let mut label_seen: HashMap<String, usize> = HashMap::new();
-    for entry in &mut entries {
-        if label_counts.get(&entry.label).copied().unwrap_or(0) > 1 {
-            let n = label_seen.entry(entry.label.clone()).or_default();
-            *n += 1;
-            entry.label = format!("{} ({n})", entry.label);
-        }
-    }
-    let mut out = Vec::with_capacity(entries.len() + 2);
-    out.push(CharacterSlotOption {
-        label: default_label.to_string(),
-        choice: SlotOverride::Default,
-    });
-    out.extend(entries);
-    out.push(CharacterSlotOption {
-        label: none_label.to_string(),
-        choice: SlotOverride::None,
-    });
-    out
-}
-
-/// An assembly put together as one model, in its parts' shared space: a
-/// character in its default outfit, a vehicle's body.
+/// What a character can be shown in: its outfits, and the parts its body
+/// rig can wear, by category.
 fn build_character_variants(lib: &Library, id: u32) -> Option<CharacterVariants> {
     let mut options = Vec::new();
     let mut seen: std::collections::HashSet<(u32, u32)> = std::collections::HashSet::new();
@@ -4642,7 +4702,8 @@ fn build_character_variants(lib: &Library, id: u32) -> Option<CharacterVariants>
         }
     }
     // 2. Native outfits declared directly inside the character's 0x71 composition(s).
-    if let Some(c) = lib.character_of(id) {
+    let character = lib.character_of(id);
+    if let Some(c) = character {
         let mut comp_outfit_num = 0usize;
         for &comp_id in &c.compositions {
             if !comp_ids.contains(&comp_id) {
@@ -4668,23 +4729,37 @@ fn build_character_variants(lib: &Library, id: u32) -> Option<CharacterVariants>
             }
         }
     }
-    // 3. Hairstyles (`CATEGORY_HAIR`) and beards (`CATEGORY_BEARD`) declared in the character's composition(s).
-    let hair_options = collect_slot_options(
-        lib,
-        &comp_ids,
-        chomp_vfs::characters::CATEGORY_HAIR,
-        "hair",
-        tr("Default hair"),
-        tr("No hair"),
-    );
-    let beard_options = collect_slot_options(
-        lib,
-        &comp_ids,
-        chomp_vfs::characters::CATEGORY_BEARD,
-        "beard",
-        tr("Default beard"),
-        tr("No beard"),
-    );
+    // 3. What can be worn: the parts its own compositions offer, and every
+    // part of its body rig (what shops and barbers have).
+    let own: Vec<chomp_vfs::characters::Worn> = comp_ids
+        .iter()
+        .filter_map(|&k| lib.assets.get(k as usize))
+        .filter(|a| a.format.starts_with("resource 0x71 "))
+        .filter_map(|a| decoded_resource(lib, a).ok())
+        .flat_map(|data| chomp_vfs::characters::slot_options(&data))
+        .collect();
+    let own_keys: HashSet<u64> = own.iter().map(|w| w.key).collect();
+    let wardrobe_lib = lib.wardrobe();
+    let rig = character.and_then(|c| wardrobe_lib.rig_of(c)).or_else(|| comp_ids.iter().find_map(|&k| lib.characters.of(k).and_then(|c| wardrobe_lib.rig_of(c))));
+    let mut parts: HashMap<u64, chomp_vfs::characters::Worn> = HashMap::new();
+    for w in own {
+        parts.entry(w.key).or_insert(w);
+    }
+    for category in rig.map(|r| wardrobe_lib.categories(r)).unwrap_or_default() {
+        for p in &category.pieces {
+            parts.entry(p.worn.key).or_insert_with(|| p.worn.clone());
+        }
+    }
+    let mut wardrobe = crate::wardrobe::shelves(lib, parts.into_values());
+    for category in &mut wardrobe {
+        for p in &mut category.pieces {
+            p.own = own_keys.contains(&p.worn.key);
+        }
+        // Stable: each group keeps its order by label.
+        category.pieces.sort_by_key(|p| !p.own);
+    }
+    // Parts that only fill the body in (no choice to make) are left out.
+    wardrobe.retain(|c| c.pieces.len() > 1 || c.id == chomp_vfs::characters::CATEGORY_HAIR || c.id == chomp_vfs::characters::CATEGORY_BEARD);
     if options.len() > 1 {
         options.insert(
             0,
@@ -4696,10 +4771,19 @@ fn build_character_variants(lib: &Library, id: u32) -> Option<CharacterVariants>
     } else {
         options.clear();
     }
-    if options.len() <= 1 && hair_options.len() <= 1 && beard_options.len() <= 1 {
+    if options.len() <= 1 && wardrobe.is_empty() {
         return None;
     }
-    Some(CharacterVariants { options, idx: 0, hair_options, hair_idx: 0, beard_options, beard_idx: 0, busy: false })
+    Some(CharacterVariants {
+        options,
+        idx: 0,
+        wardrobe,
+        shelf: 0,
+        chosen: HashMap::new(),
+        previews: Default::default(),
+        previews_busy: false,
+        busy: false,
+    })
 }
 
 fn apply_slot_override(worn: &mut Vec<chomp_vfs::characters::Worn>, category: u32, choice: &SlotOverride) {
@@ -4719,16 +4803,15 @@ fn character_parts_for_selection(
     lib: &Library,
     c: &chomp_vfs::characters::Character,
     selected_outfit: Option<(u32, u32)>,
-    selected_hair: &SlotOverride,
-    selected_beard: &SlotOverride,
+    chosen: &HashMap<u32, SlotOverride>,
 ) -> Vec<(Vec<u32>, Look)> {
-    use chomp_vfs::characters::outfit_with_decorations;
+    use chomp_vfs::characters::{hair_presets, outfit_with_decorations};
     let mut raw_outfit = if let Some((comp, outfit)) = selected_outfit {
         lib.assets
             .get(comp as usize)
             .and_then(|a| decoded_resource(lib, a).ok())
-            .map(|data| outfit_with_decorations(&data, Some(outfit)))
-            .filter(|o| !o.0.is_empty())
+            .map(|data| (outfit_with_decorations(&data, Some(outfit)), hair_presets(&data, Some(outfit))))
+            .filter(|o| !o.0.0.is_empty())
     } else {
         None
     };
@@ -4738,13 +4821,16 @@ fn character_parts_for_selection(
             .iter()
             .filter_map(|&k| lib.assets.get(k as usize))
             .filter_map(|a| decoded_resource(lib, a).ok())
-            .map(|d| outfit_with_decorations(&d, None))
-            .find(|o| !o.0.is_empty());
+            .map(|d| (outfit_with_decorations(&d, None), hair_presets(&d, None)))
+            .find(|o| !o.0.0.is_empty());
     }
-    if let Some((mut worn, presets)) = raw_outfit {
-        apply_slot_override(&mut worn, chomp_vfs::characters::CATEGORY_HAIR, selected_hair);
-        apply_slot_override(&mut worn, chomp_vfs::characters::CATEGORY_BEARD, selected_beard);
-        let parts = worn_parts(lib, (worn, presets));
+    if let Some(((mut worn, presets), hair)) = raw_outfit {
+        let mut categories: Vec<_> = chosen.iter().collect();
+        categories.sort_by_key(|c| *c.0);
+        for (&category, choice) in categories {
+            apply_slot_override(&mut worn, category, choice);
+        }
+        let parts = worn_parts(lib, (worn, presets), &hair);
         if !parts.is_empty() {
             return parts;
         }
@@ -4752,16 +4838,26 @@ fn character_parts_for_selection(
     c.parts.iter().map(|p| (p.lods.clone(), Look::default())).collect()
 }
 
+/// One part alone, as the wardrobe picker shows it.
+fn piece_model(lib: &Library, worn: &chomp_vfs::characters::Worn) -> Result<chomp_render::Model, String> {
+    let parts = worn_parts(lib, (vec![worn.clone()], Vec::new()), &HashMap::new());
+    if parts.is_empty() {
+        return Err(tr("No part could be read").into());
+    }
+    parts_model(lib, &parts).map(|m| m.0)
+}
+
+/// An assembly put together as one model, in its parts' shared space: a
+/// character in its default outfit, a vehicle's body.
 fn load_assembly(lib: &Library, asm: &chomp_vfs::assembly::Assembly) -> Result<(chomp_render::Model, Vec<ModelTex>), String> {
-    load_assembly_outfit(lib, asm, None, &SlotOverride::Default, &SlotOverride::Default)
+    load_assembly_outfit(lib, asm, None, &HashMap::new())
 }
 
 fn load_assembly_outfit(
     lib: &Library,
     asm: &chomp_vfs::assembly::Assembly,
     selected: Option<(u32, u32)>,
-    hair: &SlotOverride,
-    beard: &SlotOverride,
+    chosen: &HashMap<u32, SlotOverride>,
 ) -> Result<(chomp_render::Model, Vec<ModelTex>), String> {
     let c = match asm.source {
         chomp_vfs::assembly::Source::Character(c) => c,
@@ -4771,19 +4867,71 @@ fn load_assembly_outfit(
         }
     };
     let c = lib.characters.list.get(c as usize).ok_or("Character not found")?;
-    let parts = character_parts_for_selection(lib, c, selected, hair, beard);
+    let parts = character_parts_for_selection(lib, c, selected, chosen);
+    parts_model_with_shape(lib, &parts, character_head_shape(lib, c), Some((c, selected)))
+}
+
+/// The shape records and body skeleton for the same outfit as the preview.
+fn character_body_shape_inputs(lib: &Library, c: &chomp_vfs::characters::Character, selected: Option<(u32, u32)>) -> Option<(Vec<(u32, bool)>, Vec<chomp_vfs::animation::Bone>)> {
+    let from = |id: u32, outfit: Option<u32>| {
+        let a = lib.assets.get(id as usize)?;
+        let bytes = decoded_resource(lib, a).ok()?;
+        if chomp_vfs::characters::outfit_with_decorations(&bytes, outfit).0.is_empty() { return None; }
+        Some(chomp_vfs::characters::body_shapes(&bytes, outfit))
+    };
+    let records = selected.and_then(|(id, outfit)| from(id, Some(outfit)))
+        .or_else(|| c.compositions.iter().find_map(|&id| from(id, None)))?;
+    if records.is_empty() { return None; }
+    let ped = c.ped.filter(|p| p.human && p.fragment != 0)?;
+    let skeleton = lib.assets.iter().filter(|a| a.hash64 == Some(ped.fragment) && a.format.contains("fragment"))
+        .find_map(|a| crate::animation_playback::skeleton(&decoded_resource(lib, a).ok()?).ok())?;
+    Some((records, skeleton))
+}
+
+/// Worn parts as one model, with their hair grown.
+fn parts_model(lib: &Library, parts: &[(Vec<u32>, Look)]) -> Result<(chomp_render::Model, Vec<ModelTex>), String> {
+    parts_model_with_shape(lib, parts, None, None)
+}
+
+fn parts_model_with_shape(lib: &Library, parts: &[(Vec<u32>, Look)], head_shape: Option<(Vec<u8>, usize)>, character: Option<(&chomp_vfs::characters::Character, Option<(u32, u32)>)>) -> Result<(chomp_render::Model, Vec<ModelTex>), String> {
     let all: Vec<Asset> = parts.iter().flat_map(|p| p.0.iter().filter_map(|&l| lib.assets.get(l as usize).cloned())).collect();
     let groups: Vec<usize> = parts.iter().map(|p| p.0.iter().filter(|&&l| (l as usize) < lib.assets.len()).count()).collect();
     let pieces = finest(lib, &all, &groups);
+    let decoded: Vec<_> = pieces.iter().enumerate().filter_map(|(piece, a)| {
+        let data = decoded_resource(lib, a).ok()?;
+        let drawables = glb_drawables(&data, a).ok()?;
+        Some((piece, a, data, drawables))
+    }).collect();
+    let mut shape_drawables = Vec::new();
+    let mut shape_owner = Vec::new();
+    let shape = character.and_then(|(c, selected)| {
+        let (records, skeleton) = character_body_shape_inputs(lib, c, selected)?;
+        let resources = lib.body_shapes();
+        let numbers = resources.data.numbers(&records);
+        if numbers.values().all(|v| *v == 0.0) { return None; }
+        for (piece, a, data, drawables) in &decoded {
+            let original = parts.get(*piece).and_then(|p| p.0.first()).and_then(|id| lib.assets.get(*id as usize)).and_then(|asset| asset.hash64);
+            let hash = original.filter(|&h| !resources.data.rigs(h).is_empty()).or(a.hash64).unwrap_or(0);
+            for &drawable in drawables {
+                shape_owner.push((*piece, drawable));
+                shape_drawables.push((hash, chomp_vfs::body_shape::own_bones(data, drawable)));
+            }
+        }
+        Some(chomp_vfs::body_shape::pose(&resources.data, &skeleton, &shape_drawables, &numbers, |entry| resources.record(entry)))
+    });
     let mut meshes: Vec<chomp_vfs::mesh::Mesh> = Vec::new();
     let mut mesh_fabrics: Vec<Option<chomp_vfs::palettes::Fabric>> = Vec::new();
     let mut mesh_skin_recolors: Vec<Option<([u8; 3], [u8; 3])>> = Vec::new();
-    for (piece, a) in pieces.iter().enumerate() {
-        let Ok(data) = decoded_resource(lib, a) else { continue };
+    for (piece, a, data, drawables) in &decoded {
         let first = meshes.len();
-        let look = parts.get(piece).map_or_else(Look::default, |p| p.1.clone());
-        for drawable in glb_drawables(&data, a).unwrap_or_default() {
-            let Ok(Some(mesh)) = shown_mesh(&data, a.size as usize, drawable, &look, pieces.len() > 1) else { continue };
+        let look = parts.get(*piece).map_or_else(Look::default, |p| p.1.clone());
+        for &drawable in drawables {
+            let moves = shape.as_ref().and_then(|s| shape_owner.iter().position(|x| *x == (*piece, drawable)).and_then(|i| s.own.get(i).map(|own| (own, &s.body))));
+            let Ok(Some(mut mesh)) = shown_mesh(data, a.size as usize, drawable, &look, pieces.len() > 1, moves) else { continue };
+            if a.name.to_ascii_lowercase().starts_with("head_mr1_base_")
+                && let Some((shape, size)) = &head_shape {
+                let _ = chomp_vfs::head_morph::apply(&mut mesh, shape, *size);
+            }
             if !meshes[first..].iter().any(|m| m.positions == mesh.positions && m.indices == mesh.indices) {
                 mesh_fabrics.extend(std::iter::repeat(look.fabric).take(mesh.materials.len()));
                 mesh_skin_recolors.extend(std::iter::repeat(look.skin_recolor).take(mesh.materials.len()));
@@ -4799,11 +4947,12 @@ fn load_assembly_outfit(
     // Split head/facial grooms from body hair (arm/chest/leg) so body hair uses
     // much finer strands (~0.18 mm) and a softer lighter colour instead of thick dark lines.
     let hair_mat_start = m.materials.len();
-    let (head_grooms, body_grooms) = character_grooms_split(lib, &parts);
-    if let Some(hair) = hair_mesh_styled(lib, &head_grooms, HAIR_STRANDS, HAIR_WIDTH, HAIR_COLOUR) {
+    let (head_grooms, body_grooms) = character_grooms_split(lib, parts);
+    let colours = groom_colours(lib, parts);
+    if let Some(hair) = hair_mesh_styled(lib, &head_grooms, &colours, HAIR_STRANDS, HAIR_WIDTH, HAIR_COLOUR) {
         append(&mut m, hair);
     }
-    if let Some(body_hair) = hair_mesh_styled(lib, &body_grooms, 8_000, 0.00012, [0x96, 0x76, 0x5c]) {
+    if let Some(body_hair) = hair_mesh_styled(lib, &body_grooms, &colours, 8_000, 0.00012, [0x96, 0x76, 0x5c]) {
         append(&mut m, body_hair);
     }
     // Read per-material subsurface scattering strength and shader classification
@@ -4921,7 +5070,7 @@ fn encode_glb_with_variant(lib: &Library, name: &str, pieces: &[Asset], skeleton
         let fragment = a.format.contains("fragment");
         let first = meshes.len();
         for drawable in glb_drawables(&data, a)? {
-            let Some(mut mesh) = shown_mesh(&data, size, drawable, &looks.get(piece).cloned().unwrap_or_default(), pieces.len() > 1)? else { continue };
+            let Some(mut mesh) = shown_mesh(&data, size, drawable, &looks.get(piece).cloned().unwrap_or_default(), pieces.len() > 1, None)? else { continue };
             // A dictionary may point at the same model more than once.
             if meshes[first..].iter().any(|m| m.positions == mesh.positions && m.indices == mesh.indices) {
                 continue;
@@ -5092,6 +5241,61 @@ fn encode_glb_with_variant(lib: &Library, name: &str, pieces: &[Asset], skeleton
 }
 
 #[cfg(test)]
+#[test]
+#[ignore = "requires a local game installation and output path"]
+fn wardrobe_from_install() {
+    // CHOMP_CHARACTERS: assembly names, separated by commas; CHOMP_VERIFY_DIR:
+    // where pictures of some parts and of each character wearing others go.
+    let install = chomp_vfs::open_install(std::env::var_os("CHOMP_GAME_ROOT").unwrap()).unwrap();
+    let captures = chomp_vfs::Captures::load(&chomp_vfs::Captures::default_dirs());
+    let index = chomp_vfs::index_with_saved_names(&install, &captures);
+    let lib = Library::build(install, index);
+    let dir = std::path::PathBuf::from(std::env::var_os("CHOMP_VERIFY_DIR").unwrap());
+    std::fs::create_dir_all(&dir).unwrap();
+    let t = std::time::Instant::now();
+    lib.wardrobe();
+    println!("wardrobe in {:.1} s", t.elapsed().as_secs_f32());
+    let mut viewer = chomp_render::Viewer::new();
+    let mut draw = |model: chomp_render::Model, file: String, yaw: f32| {
+        let id = viewer.show(Arc::new(model));
+        viewer.view(chomp_render::View { width: 384, height: 384, yaw, ..Default::default() });
+        for _ in 0..2000 {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            if let Some(mut f) = viewer.take_frame().filter(|f| f.model == id) {
+                f.bgra.chunks_exact_mut(4).for_each(|p| p.swap(0, 2));
+                image::RgbaImage::from_raw(f.width, f.height, f.bgra).unwrap().save(dir.join(file)).unwrap();
+                return;
+            }
+        }
+        panic!("no frame for {file}");
+    };
+    for name in std::env::var("CHOMP_CHARACTERS").unwrap().split(',') {
+        let row = (lib.first_assembly as usize..lib.assets.len()).find(|&k| lib.assets[k].name.as_ref() == name).unwrap_or_else(|| panic!("no assembly {name}")) as u32;
+        let Some(cv) = build_character_variants(&lib, row) else {
+            println!("{name}: no wardrobe");
+            continue;
+        };
+        for c in &cv.wardrobe {
+            let own = c.pieces.iter().filter(|p| p.own).count();
+            println!("{name}: {} {} parts ({own} own), first {:?}", c.label, c.pieces.len(), c.pieces.iter().take(3).map(|p| &p.label).collect::<Vec<_>>());
+        }
+        let hair = cv.wardrobe.iter().find(|c| c.id == chomp_vfs::characters::CATEGORY_HAIR).expect("hair");
+        assert!(hair.pieces.len() > 50, "{name}: only {} hairstyles", hair.pieces.len());
+        let mut chosen = HashMap::new();
+        for c in cv.wardrobe.iter().take(4) {
+            let p = c.pieces.iter().rfind(|p| !p.own).unwrap_or(&c.pieces[0]);
+            let t = std::time::Instant::now();
+            let model = piece_model(&lib, &p.worn).unwrap();
+            println!("{name}: {} · {} in {} ms", c.label, p.name, t.elapsed().as_millis());
+            draw(model, format!("{name}_{}_{}.png", c.label, p.label.replace(['/', '·', ' '], "_")), -std::f32::consts::FRAC_PI_2);
+            chosen.insert(c.id, SlotOverride::Use(p.worn.clone()));
+        }
+        let asm = lib.assembly(row).unwrap();
+        let (model, _) = load_assembly_outfit(&lib, asm, None, &chosen).unwrap();
+        draw(model, format!("{name}_dressed.png"), -std::f32::consts::FRAC_PI_2);
+    }
+}
+
 #[test]
 #[ignore = "requires a local game installation and output path"]
 fn export_character_glb_from_install() {
@@ -5279,6 +5483,8 @@ struct Look {
     tint: Option<[u8; 3]>,
     fabric: Option<chomp_vfs::palettes::Fabric>,
     skin_recolor: Option<([u8; 3], [u8; 3])>,
+    /// The hair colour the outfit gives this part's kind of hair.
+    hair: Option<Arc<chomp_vfs::hair_colour::Gradient>>,
 }
 
 /// A character's parts, each as its drawables and how it looks: its
@@ -5287,15 +5493,15 @@ struct Look {
 #[cfg(test)]
 fn character_parts(lib: &Library, c: &chomp_vfs::characters::Character) -> Vec<(Vec<u32>, Look)> {
     use chomp_vfs::characters::outfit_with_decorations;
-    let worn = c.compositions.iter().filter_map(|&k| lib.assets.get(k as usize)).filter_map(|a| decoded_resource(lib, a).ok()).map(|d| outfit_with_decorations(&d, None)).find(|o| !o.0.is_empty()).unwrap_or_default();
-    let parts = worn_parts(lib, worn);
+    let (worn, hair) = c.compositions.iter().filter_map(|&k| lib.assets.get(k as usize)).filter_map(|a| decoded_resource(lib, a).ok()).map(|d| (outfit_with_decorations(&d, None), chomp_vfs::characters::hair_presets(&d, None))).find(|o| !o.0.0.is_empty()).unwrap_or_default();
+    let parts = worn_parts(lib, worn, &hair);
     if parts.is_empty() {
         return c.parts.iter().map(|p| (p.lods.clone(), Look::default())).collect();
     }
     parts
 }
 
-fn worn_parts(lib: &Library, (worn, presets): (Vec<chomp_vfs::characters::Worn>, Vec<u32>)) -> Vec<(Vec<u32>, Look)> {
+fn worn_parts(lib: &Library, (worn, presets): (Vec<chomp_vfs::characters::Worn>, Vec<u32>), hair: &HashMap<u32, u32>) -> Vec<(Vec<u32>, Look)> {
     let decorations: Vec<_> = (!presets.is_empty()).then(|| lib.decoration_atlases()).flatten()
         .into_iter().flat_map(|catalog| presets.iter().filter_map(|id| catalog.get(id))).collect();
     // The first-person body stands in for the full one; it is not worn too.
@@ -5316,13 +5522,14 @@ fn worn_parts(lib: &Library, (worn, presets): (Vec<chomp_vfs::characters::Worn>,
                 return None;
             }
             // Hair, brow, lash and beard cards that only carry the 16x16 neutral grey placeholder
-            // (0x1ae2616f99a5e7ae) expect melanin tint from the hair shader; tint them with HAIR_COLOUR.
+            // (0x1ae2616f99a5e7ae) expect the hair shader's colour; tint them with the preset's.
             const HAIR_PLACEHOLDER: u64 = 0x1ae2_616f_99a5_e7ae;
             let uses_hair_placeholder = w.textures.first().copied() == Some(HAIR_PLACEHOLDER);
             let mut tint = palettes.and_then(|p| p.tint(w.palette));
+            let hair = hair.get(&w.category).and_then(|&preset| lib.hair_colours().gradient(preset)).map(Arc::new);
             let textures = if uses_hair_placeholder {
                 if tint.is_none() {
-                    tint = Some(HAIR_COLOUR);
+                    tint = Some(hair.as_ref().map_or(HAIR_COLOUR, |g| g.middle()));
                 }
                 Vec::new()
             } else {
@@ -5331,7 +5538,7 @@ fn worn_parts(lib: &Library, (worn, presets): (Vec<chomp_vfs::characters::Worn>,
             let decorations = decorations.iter().filter(|(category, _)| *category == w.category)
                 .flat_map(|(_, textures)| textures.iter().copied()).collect();
             let fabric = palettes.and_then(|p| p.fabric(w.palette));
-            let look = Look { hidden: hides.get(&w.group).copied().filter(|_| w.group != 0), textures, decorations, tint, fabric, skin_recolor: None };
+            let look = Look { hidden: hides.get(&w.group).copied().filter(|_| w.group != 0), textures, decorations, tint, fabric, skin_recolor: None, hair };
             Some((lods, look))
         })
         .collect();
@@ -5441,8 +5648,8 @@ fn skin_fallback(lib: &Library, mut parts: Vec<(Vec<u32>, Look)>) -> Vec<(Vec<u3
 }
 
 /// About how many hair strands a character is drawn with, all its grooms
-/// together, how wide one is and the colour hair is given (the game's
-/// own is not known yet).
+/// together, how wide one is and the colour hair is given when its outfit
+/// names none.
 const HAIR_STRANDS: usize = 300_000;
 const HAIR_WIDTH: f32 = 0.00075;
 const HAIR_COLOUR: [u8; 3] = [0x33, 0x24, 0x1a];
@@ -5460,6 +5667,20 @@ fn character_grooms(lib: &Library, parts: &[(Vec<u32>, Look)]) -> Vec<u32> {
     }
     out
 }
+
+/// The colour of each groom of the parts that have one.
+fn groom_colours(lib: &Library, parts: &[(Vec<u32>, Look)]) -> GroomColours {
+    let mut out = GroomColours::new();
+    for (lods, look) in parts {
+        let Some(colour) = &look.hair else { continue };
+        for &g in lods.iter().find_map(|l| lib.grooms.get(l)).into_iter().flatten() {
+            out.entry(g).or_insert_with(|| colour.clone());
+        }
+    }
+    out
+}
+
+type GroomColours = HashMap<u32, Arc<chomp_vfs::hair_colour::Gradient>>;
 
 fn character_grooms_split(lib: &Library, parts: &[(Vec<u32>, Look)]) -> (Vec<u32>, Vec<u32>) {
     let mut head = Vec::new();
@@ -5488,21 +5709,26 @@ fn character_grooms_split(lib: &Library, parts: &[(Vec<u32>, Look)]) -> (Vec<u32
 /// (a head's, an arm's). None when none can be read.
 #[cfg(test)]
 fn hair_mesh(lib: &Library, grooms: &[u32]) -> Option<chomp_vfs::mesh::Mesh> {
-    hair_mesh_styled(lib, grooms, HAIR_STRANDS, HAIR_WIDTH, HAIR_COLOUR)
+    hair_mesh_styled(lib, grooms, &GroomColours::new(), HAIR_STRANDS, HAIR_WIDTH, HAIR_COLOUR)
+}
+
+/// The grooms that can be read, each with its colour.
+fn read_grooms(lib: &Library, grooms: &[u32], colours: &GroomColours) -> (Vec<chomp_vfs::groom::Groom>, Vec<Option<Arc<chomp_vfs::hair_colour::Gradient>>>) {
+    grooms.iter().filter_map(|&g| Some((chomp_vfs::groom::parse(&decoded_resource(lib, lib.assets.get(g as usize)?).ok()?)?, colours.get(&g).cloned()))).unzip()
 }
 
 /// A character's grooms for export: their guide strands exactly as stored,
 /// as lines (what modding tools take as hair curves). Nothing is grown:
 /// the full hair is the game's own work at run time. None when none can be
 /// read.
-fn hair_guides(lib: &Library, grooms: &[u32]) -> Option<chomp_vfs::mesh::Mesh> {
-    let read: Vec<chomp_vfs::groom::Groom> = grooms.iter().filter_map(|&g| chomp_vfs::groom::parse(&decoded_resource(lib, lib.assets.get(g as usize)?).ok()?)).collect();
-    Some(chomp_vfs::groom::guides(&read)).filter(|m| !m.indices.is_empty())
+fn hair_guides(lib: &Library, grooms: &[u32], colours: &GroomColours) -> Option<chomp_vfs::mesh::Mesh> {
+    let (read, colours) = read_grooms(lib, grooms, colours);
+    Some(chomp_vfs::groom::guides(&read, &colours)).filter(|m| !m.indices.is_empty())
 }
 
-fn hair_mesh_styled(lib: &Library, grooms: &[u32], budget: usize, width: f32, colour: [u8; 3]) -> Option<chomp_vfs::mesh::Mesh> {
+fn hair_mesh_styled(lib: &Library, grooms: &[u32], colours: &GroomColours, budget: usize, width: f32, colour: [u8; 3]) -> Option<chomp_vfs::mesh::Mesh> {
     use chomp_vfs::groom;
-    let read: Vec<groom::Groom> = grooms.iter().filter_map(|&g| groom::parse(&decoded_resource(lib, lib.assets.get(g as usize)?).ok()?)).collect();
+    let (read, colours) = read_grooms(lib, grooms, colours);
     // As many strands as the game grows, fewer in step past the budget.
     let expected: usize = read.iter().map(|g| g.expected()).sum();
     if expected == 0 {
@@ -5541,7 +5767,7 @@ fn hair_mesh_styled(lib: &Library, grooms: &[u32], budget: usize, width: f32, co
                 }
             }
             let centre = [0, 1, 2].map(|c| 0.5 * (bmin[c] + bmax[c]));
-            groom::Grown { strands: groom::grow(g, scale), centre, triangles: g.triangles.clone() }
+            groom::Grown { strands: groom::grow(g, scale), centre, triangles: g.triangles.clone(), colour: colours[gi].clone() }
         })
         .collect();
     Some(groom::ribbons(&groups, width, colour)).filter(|m| !m.indices.is_empty())
@@ -5564,6 +5790,7 @@ fn append(m: &mut chomp_vfs::mesh::Mesh, other: chomp_vfs::mesh::Mesh) {
     }
     m.joints.extend(other.joints);
     m.weights.extend(other.weights);
+    m.morph_indices.extend(other.morph_indices);
     m.regions.extend(other.regions);
     m.indices.extend(other.indices.iter().map(|i| i + base));
     m.parts.extend(other.parts.into_iter().map(|p| chomp_vfs::mesh::Part { start: p.start + start, shader: p.shader + shader, ..p }));
@@ -5688,8 +5915,7 @@ fn load_model_level_with(
     level: usize,
     choice: VehicleVariantChoice,
 ) -> Result<(chomp_render::Model, Vec<ModelTex>, Vec<usize>, Option<VehicleVariants>), String> {
-    let raw = chomp_vfs::read_stored(&lib.file_path(a), a.offset, a.stored).map_err(|e| e.to_string())?;
-    let b = chomp_vfs::decode(&raw, a.size).map_err(|e| tr_error(&e.0))?;
+    let b = a.read(&lib.file_path(a)).map_err(|e| tr_error(&e.0))?;
     let fragment = a.format.contains("fragment");
     let levels = chomp_vfs::mesh::drawable_levels(&b, a.size as usize, fragment);
     let m = chomp_vfs::mesh::drawable_level(&b, a.size as usize, fragment, level).map_err(|e| tr_error(&e))?;
@@ -5960,7 +6186,7 @@ fn characters_in_model_preview() {
             let all: Vec<Asset> = parts.iter().flat_map(|p| p.0.iter().map(|&l| lib.assets[l as usize].clone())).collect();
             let pieces = finest(&lib, &all, &parts.iter().map(|p| p.0.len()).collect::<Vec<_>>());
             let skeleton = character_skeleton(&lib, name, &pieces).or_else(|| crate::animation_playback::human_reference(&lib).map(|x| x.0));
-            let hair = hair_guides(&lib, &character_grooms(&lib, &parts));
+            let hair = hair_guides(&lib, &character_grooms(&lib, &parts), &groom_colours(&lib, &parts));
             let (glb, missing) = encode_glb(&lib, name, &pieces, skeleton, true, &parts.iter().map(|p| p.1.clone()).collect::<Vec<_>>(), hair).unwrap();
             println!("{name}: GLB {} bytes, missing {missing:?}", glb.len());
             std::fs::write(dir.join(format!("{name}.glb")), &glb).unwrap();
@@ -7085,6 +7311,8 @@ impl Chomp {
             seek: Default::default(),
         });
         cx.spawn(async move |this, cx| {
+            let variants_lib = lib.clone();
+            let character = !reference && matches!(lib.assembly(source).map(|a| &a.source), Some(chomp_vfs::assembly::Source::Character(_)));
             let a = lib.assets[source as usize].clone();
             let billboard = a.name.contains("_bbd_");
             let decoded = cx.background_executor().spawn(async move {
@@ -7095,8 +7323,7 @@ impl Chomp {
                             load_model_level_with(&lib, body, 0, VehicleVariantChoice::default()).map(|(m, u, l, vv)| (m, u, l, vv, None))
                         }
                         chomp_vfs::assembly::Source::Character(_) => {
-                            let cv = build_character_variants(&lib, source);
-                            load_assembly(&lib, asm).map(|(model, used)| (model, used, Vec::new(), None, cv))
+                            load_assembly(&lib, asm).map(|(model, used)| (model, used, Vec::new(), None, None))
                         }
                     },
                     None => load_model_level_with(&lib, &a, 0, VehicleVariantChoice::default()).map(|(m, u, l, vv)| (m, u, l, vv, None)),
@@ -7128,12 +7355,31 @@ impl Chomp {
                         }
                         Err(e) => m.info = Some(Err(e.into())),
                     }
+                    this.request_piece_previews(cx);
                     cx.notify();
                     ok
                 })
                 .unwrap_or(false);
             if !ok {
                 return;
+            }
+            // Global wardrobe construction can read every character's
+            // composition. Let the requested model appear first.
+            if character {
+                let variant_area = area.clone();
+                let _ = this.update(cx, |_, cx| {
+                    cx.spawn(async move |this, cx| {
+                        let variants = cx.background_executor().spawn(async move {
+                            build_character_variants(&variants_lib, source)
+                        }).await;
+                        let _ = this.update(cx, |this, cx| {
+                            let Some(model) = this.model.as_mut().filter(|m| Rc::ptr_eq(&m.area, &variant_area)) else { return };
+                            model.character_variants = variants;
+                            this.request_piece_previews(cx);
+                            cx.notify();
+                        });
+                    }).detach();
+                });
             }
             loop {
                 cx.background_executor().timer(std::time::Duration::from_millis(8)).await;

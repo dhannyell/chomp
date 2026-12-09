@@ -20,7 +20,7 @@ use std::path::PathBuf;
 use rayon::prelude::*;
 
 use crate::world_map::{PlacementKind, all_archetype_assets, placements};
-use crate::{Index, decode, read_stored};
+use crate::{EntryEncoding, Index, read_entry};
 
 /// Maps bigger than this are not read.
 const LIMIT: u64 = 64 << 20;
@@ -36,6 +36,7 @@ struct Entry {
     offset: u64,
     stored: u64,
     size: u64,
+    encoding: Option<std::sync::Arc<EntryEncoding>>,
     map: bool,
     types: bool,
     model: bool,
@@ -86,6 +87,7 @@ impl Job {
                 offset: i.offset,
                 stored: i.stored,
                 size: i.size,
+                encoding: i.encoding.clone(),
                 map: is_map(&i.format, &i.name) && i.size <= LIMIT,
                 types: is_types(&i.format, i.size, i.stored),
                 model: is_model(&i.format),
@@ -96,7 +98,7 @@ impl Job {
         Job {
             root: ix.root.clone(),
             files: ix.files.clone(),
-            stamp: format!("chomp world v2 items={} files={} maps={maps} mix={mix:016x}", items.len(), ix.files.len()),
+            stamp: format!("chomp world v4 items={} files={} maps={maps} mix={mix:016x}", items.len(), ix.files.len()),
             items,
         }
     }
@@ -122,8 +124,7 @@ impl Job {
             .filter(|i| i.types)
             .map(|i| {
                 let path = self.root.join(&self.files[i.file as usize]);
-                let Ok(raw) = read_stored(&path, i.offset, i.stored) else { return Vec::new() };
-                let Ok(d) = decode(&raw, i.size) else { return Vec::new() };
+                let Ok(d) = read_entry(&path, i.offset, i.stored, i.size, i.encoding.as_deref()) else { return Vec::new() };
                 all_archetype_assets(&d, i.size as usize)
             })
             .collect();
@@ -142,8 +143,7 @@ impl Job {
             .filter(|i| i.map)
             .map(|i| {
                 let path = self.root.join(&self.files[i.file as usize]);
-                let Ok(raw) = read_stored(&path, i.offset, i.stored) else { return Vec::new() };
-                let Ok(d) = decode(&raw, i.size) else { return Vec::new() };
+                let Ok(d) = read_entry(&path, i.offset, i.stored, i.size, i.encoding.as_deref()) else { return Vec::new() };
                 let Some(list) = placements(&d, i.size as usize) else { return Vec::new() };
                 tally(&lookup, list.iter().filter(|p| matches!(p.kind, PlacementKind::Entity | PlacementKind::Interior)).map(|p| (p.model, p.name, p.position)))
             })

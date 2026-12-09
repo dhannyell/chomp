@@ -105,6 +105,7 @@ pub fn assemble(pieces: Vec<Mesh>) -> Result<Mesh, String> {
         }
         out.joints.extend(piece.joints);
         out.weights.extend(piece.weights);
+        out.morph_indices.extend(piece.morph_indices);
         let slots = out.parts.iter().map(|p| usize::from(p.shader) + 1).max().unwrap_or(0);
         out.materials.extend(piece.materials);
         out.materials.resize_with(slots.max(out.materials.len()), Default::default);

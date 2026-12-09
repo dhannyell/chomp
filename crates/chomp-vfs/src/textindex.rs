@@ -13,9 +13,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use rayon::prelude::*;
 
-use crate::{Index, Kind, decode, loctext, rbf, read_stored};
+use crate::{EntryEncoding, Index, Kind, loctext, rbf, read_entry as read_payload};
 
-const VERSION: u32 = 1;
+const VERSION: u32 = 3;
 /// Data payloads read for text, at most; the strings tables are read whole.
 const LIMIT: u64 = 4 << 20;
 const LOC_LIMIT: u64 = 64 << 20;
@@ -35,6 +35,7 @@ struct Entry {
     stored: u64,
     size: u64,
     source: Source,
+    encoding: Option<std::sync::Arc<EntryEncoding>>,
 }
 
 /// One archive file's share of the job.
@@ -88,7 +89,9 @@ impl Job {
             } else {
                 continue;
             };
-            by_file[i.file as usize].push(Entry { item: k as u32, offset: i.offset, stored: i.stored, size: i.size, source });
+            by_file[i.file as usize].push(Entry {
+                item: k as u32, offset: i.offset, stored: i.stored, size: i.size, source, encoding: i.encoding.clone(),
+            });
         }
         let parts: Vec<Part> = by_file
             .into_iter()
@@ -162,8 +165,7 @@ fn cache_name(file: &Path) -> String {
 
 /// The lines of one entry: (key, text), the key 0 outside the strings tables.
 fn read_entry(file: &Path, e: &Entry) -> Vec<(u32, String)> {
-    let Ok(raw) = read_stored(file, e.offset, e.stored) else { return Vec::new() };
-    let Ok(b) = decode(&raw, e.size) else { return Vec::new() };
+    let Ok(b) = read_payload(file, e.offset, e.stored, e.size, e.encoding.as_deref()) else { return Vec::new() };
     if e.source == Source::Strings {
         if let Some(entries) = loctext::parse(&b) {
             return entries.into_iter().take(LINES).map(|x| (x.key, clip(&x.text.replace(['\n', '\r'], " ")))).filter(|l| !l.1.is_empty()).collect();

@@ -181,12 +181,9 @@ fn small_video(path: &Path, asset: &Asset) -> Option<RgbaImage> {
     }))
 }
 
-fn small_texture(path: &Path, asset: &Asset) -> Option<RgbaImage> {
-    if asset.size > PAYLOAD as u64 || asset.stored > INPUT {
-        return None;
-    }
+fn small_texture_payload(path: &Path, asset: &Asset) -> Option<Vec<u8>> {
     let raw = chomp_vfs::read_stored(path, asset.offset, asset.stored).ok()?;
-    let data = if raw.len() >= 18 && raw[..16] == [0; 16] && raw[16] == 0x78 {
+    if raw.len() >= 18 && raw[..16] == [0; 16] && raw[16] == 0x78 {
         let mut out = Vec::new();
         let mut at = 16;
         while out.len() < PAYLOAD && raw.get(at) == Some(&0x78) {
@@ -201,9 +198,20 @@ fn small_texture(path: &Path, asset: &Asset) -> Option<RgbaImage> {
             }
             at += used.next_multiple_of(16);
         }
-        out
+        Some(out)
     } else {
-        chomp_vfs::decode(&raw, asset.size).ok()?
+        chomp_vfs::decode(&raw, asset.size).ok()
+    }
+}
+
+fn small_texture(path: &Path, asset: &Asset) -> Option<RgbaImage> {
+    if asset.size > PAYLOAD as u64 || asset.stored > INPUT {
+        return None;
+    }
+    let data = if asset.encoding.is_some() {
+        asset.read(path).ok()?
+    } else {
+        small_texture_payload(path, asset)?
     };
     for tex in texture::dictionary(&data, asset.size as usize)
         .ok()?

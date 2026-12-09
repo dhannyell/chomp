@@ -21,12 +21,11 @@ pub struct Bank {
 }
 
 impl Bank {
-    pub fn open(file: &std::path::Path, offset: u64, stored: u64, size: u64) -> Result<Self, String> {
-        if size > MAX_BANK {
-            return Err(trf("sound bank too big to open ({} MB)", &[&(size >> 20)]));
+    pub fn open(file: &std::path::Path, asset: &crate::data::Asset) -> Result<Self, String> {
+        if asset.size > MAX_BANK {
+            return Err(trf("sound bank too big to open ({} MB)", &[&(asset.size >> 20)]));
         }
-        let raw = chomp_vfs::read_stored(file, offset, stored).map_err(|e| tr_error(&e.to_string()))?;
-        let bytes = chomp_vfs::decode(&raw, size).map_err(|e| tr_error(&e.0))?;
+        let bytes = asset.read(file).map_err(|e| tr_error(&e.0))?;
         let bank = awc::parse(&bytes).map_err(|e| tr_error(&e.0))?;
         if bank.sounds.is_empty() {
             return Err(trf("bank without sounds ({} streams)", &[&bank.streams.len()]));

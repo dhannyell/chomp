@@ -87,6 +87,8 @@ pub struct Mesh {
     /// [`Part::bones`], and their weights, which add up to 255.
     pub joints: Vec<[u8; 8]>,
     pub weights: Vec<[u8; 8]>,
+    /// Encoded head deformation index (slot 8, word 2, high 16 bits).
+    pub morph_indices: Vec<u16>,
     /// The body region of each position (slot 13, format 0x26, its first
     /// byte; 0 when the geometry has none): what clothes hide by
     /// ([`crate::characters`]). A triangle's corners share one.
@@ -470,6 +472,12 @@ pub struct Part {
 }
 
 impl Mesh {
+    /// Rebuild smooth normals after changing vertex positions.
+    pub fn recalculate_normals(&mut self) {
+        self.normals.clear();
+        let indices = self.indices.clone();
+        face_normals(self, 0, &indices);
+    }
     /// Drops the triangles in the regions `hidden` has bits for (bit `b`
     /// hides region `b + 1`). Returns how many were dropped.
     pub fn hide_regions(&mut self, hidden: &[u8; 32]) -> usize {
@@ -562,6 +570,7 @@ impl Mesh {
         }
         keep(&mut self.joints, &used);
         keep(&mut self.weights, &used);
+        keep(&mut self.morph_indices, &used);
         keep(&mut self.regions, &used);
         if !self.vehicle_slots.is_empty() {
             self.vehicle_slots.resize(n, NO_VEHICLE_SLOT);
@@ -1188,6 +1197,10 @@ fn geometry(r: &Res, at: usize, shader: u16, mesh: &mut Mesh, map_materials: boo
         }
         mesh.joints.push(j);
         mesh.weights.push(w);
+        let morph = slot(8).filter(|&(_, f)| f == 0x8c)
+            .and_then(|(at, _)| r.u32(at + 16 * i + 8))
+            .map_or(0, |v| (v >> 16) as u16);
+        mesh.morph_indices.push(morph);
     }
     let region = slot(13).filter(|&(at, f)| f == 0x26 && need(at, 4).is_ok());
     for i in 0..nverts {

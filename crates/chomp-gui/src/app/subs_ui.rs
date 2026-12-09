@@ -35,8 +35,7 @@ fn pick<'a>(tracks: &'a Tracks, chosen: Option<&SharedString>) -> Option<&'a (Sh
 
 fn read(lib: &Library, id: u32) -> Option<Vec<u8>> {
     let a = &lib.assets[id as usize];
-    let raw = chomp_vfs::read_stored(&lib.file_path(a), a.offset, a.stored).ok()?;
-    chomp_vfs::decode(&raw, a.size).ok()
+    a.read(&lib.file_path(a)).ok()
 }
 
 /// The subtitles of the video `a`; empty when the game has none for it.

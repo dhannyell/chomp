@@ -4,9 +4,11 @@
 use std::collections::HashMap;
 use std::fs::File;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use sha2::{Digest, Sha256};
 
+use crate::EntryEncoding;
 use crate::rpf9::{self, HEADER, Header, Row};
 use crate::toc_profile::{Image, Profile};
 use crate::{Install, TocProfile, read_exact_at, read_toc};
@@ -20,33 +22,128 @@ struct Schedule {
     final_substitutions: Box<[u8; 4096]>,
 }
 
-pub(crate) struct Cipher {
+struct Tables {
     substitutions: Box<[u8; 4096]>,
-    tables: Vec<[u32; 256]>,
+    rounds: Vec<[u32; 256]>,
+}
+
+impl Tables {
+    fn load(image: &Image<'_>, substitutions: usize, rounds: usize) -> Option<Self> {
+        Some(Self {
+            substitutions: Box::new(image.data(substitutions, 4096)?.try_into().ok()?),
+            rounds: image.data(rounds, 16 * 1024)?.chunks_exact(1024)
+                .map(|table| std::array::from_fn(|i| u32_at(table, 4 * i)))
+                .collect(),
+        })
+    }
+
+    fn initial_words(&self, input: [u8; BLOCK], schedule: &Schedule) -> [u32; 4] {
+        std::array::from_fn(|column| {
+            u32::from_be_bytes(std::array::from_fn(|row| {
+                let i = 4 * column + row;
+                self.substitutions[256 * i + input[i] as usize]
+            })) ^ schedule.words[column]
+        })
+    }
+}
+
+pub(crate) struct PayloadCipher {
+    tables: Tables,
+    schedules: Arc<HashMap<u32, Schedule>>,
+}
+
+impl PayloadCipher {
+    pub(crate) fn apply(
+        &self, key: u32, iv: [u8; BLOCK], [head, encrypted, skip, tail]: [u64; 4],
+        data: &mut [u8], payload_len: usize,
+    ) -> Option<()> {
+        let schedule = self.schedules.get(&key)?;
+        let iv = u128::from_be_bytes(iv);
+        let prefix = data.len() as u64;
+        let mut span = |start: u64, end: u64| {
+            let mut at = start;
+            let end = end.min(data.len() as u64);
+            while at < end {
+                let block = at / BLOCK as u64;
+                let keystream = self.block(iv.wrapping_add(block.into()).to_be_bytes(), schedule);
+                let block_start = block * BLOCK as u64;
+                let stop = end.min(block_start + BLOCK as u64);
+                for i in at..stop {
+                    data[i as usize] ^= keystream[(i - block_start) as usize];
+                }
+                at = stop;
+            }
+        };
+        let len = payload_len as u64;
+        let head = head.min(len);
+        let tail_start = len.saturating_sub(tail).max(head);
+        span(0, head);
+        let mut at = head;
+        while encrypted > 0 && at < tail_start.min(prefix) {
+            let end = at.saturating_add(encrypted);
+            span(at, end.min(tail_start));
+            at = end.saturating_add(skip);
+        }
+        span(tail_start, len);
+        Some(())
+    }
+
+    fn block(&self, input: [u8; BLOCK], schedule: &Schedule) -> [u8; BLOCK] {
+        let mut words = self.tables.initial_words(input, schedule);
+        let byte = |word: u32, row: usize| ((word >> (24 - 8 * row)) & 255) as usize;
+        for keys in schedule.words[4..].chunks_exact(4) {
+            words = std::array::from_fn(|column| {
+                let mut word = keys[column];
+                for row in 0..4 {
+                    let table = &self.tables.rounds[(4 * column + 5 * row) % 16];
+                    word ^= table[byte(words[(column + row) % 4], row)];
+                }
+                word
+            });
+        }
+        std::array::from_fn(|i| {
+            let (column, row) = (i / 4, i % 4);
+            schedule.final_substitutions[256 * i + byte(words[(column + row) % 4], row)]
+        })
+    }
+}
+
+pub(crate) struct Cipher {
+    tables: Tables,
     schedules: HashMap<u32, Schedule>,
+    pub(crate) payload: Option<Arc<PayloadCipher>>,
     iv: [u8; BLOCK],
     bootstrap: u32,
 }
 
 impl Cipher {
     pub(crate) fn load(install: &Install) -> (Option<Self>, TocProfile) {
-        let mut paths = Vec::new();
-        if let Ok(entries) = std::fs::read_dir(&install.root) {
-            paths.extend(entries.flatten().map(|entry| entry.path()).filter(|path| {
-                path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
-            }));
-        }
-        paths.sort_unstable();
         let mut status = TocProfile::MissingExecutable;
-        for executable in paths.into_iter().filter(|path| path.is_file()) {
-            match Self::load_from(&executable, install) {
-                Ok((cipher, source)) => return (Some(cipher), source),
-                Err(TocProfile::SamplesRejected) => status = TocProfile::SamplesRejected,
-                Err(other) if status == TocProfile::MissingExecutable => status = other,
-                Err(_) => {}
+        let mut toc_only = None;
+        let mut folders = std::collections::VecDeque::from([install.root.clone()]);
+        while let Some(folder) = folders.pop_front() {
+            let Ok(entries) = std::fs::read_dir(folder) else { continue };
+            let mut entries: Vec<_> = entries.flatten().collect();
+            entries.sort_unstable_by_key(|entry| entry.file_name());
+            for entry in entries {
+                let Ok(kind) = entry.file_type() else { continue };
+                let path = entry.path();
+                if kind.is_dir() {
+                    folders.push_back(path);
+                } else if kind.is_file() && path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("exe")) {
+                    match Self::load_from(&path, install) {
+                        Ok((cipher, source)) if cipher.payload.is_some() => return (Some(cipher), source),
+                        Ok(found) => {
+                            toc_only.get_or_insert(found);
+                        }
+                        Err(TocProfile::SamplesRejected) => status = TocProfile::SamplesRejected,
+                        Err(other) if status == TocProfile::MissingExecutable => status = other,
+                        Err(_) => {}
+                    }
+                }
             }
         }
-        (None, status)
+        toc_only.map_or((None, status), |(cipher, source)| (Some(cipher), source))
     }
 
     fn load_from(executable: &Path, install: &Install) -> Result<(Self, TocProfile), TocProfile> {
@@ -56,43 +153,46 @@ impl Cipher {
         let path = cache_path(&hash);
         if let Some(path) = &path
             && let Ok(data) = std::fs::read_to_string(path)
-            && let Some(profile) = Profile::decode(&data)
-            && let Some(cipher) = Self::from_profile(&image, profile)
+            && let Some(mut profile) = Profile::decode(&data)
+            && let Some((mut cipher, schedules)) = Self::from_profile(&image, profile)
             && cipher.validates(install)
         {
+            if cipher.payload.is_none()
+                && let Some((rva, payload)) = cipher.discover_payload(&image, install, schedules)
+            {
+                profile.forward = Some(rva);
+                cipher.payload = Some(payload);
+                save_profile(Some(path), profile);
+            }
             return Ok((cipher, TocProfile::Cached));
         }
 
         let mut outcome = TocProfile::Unrecognized;
-        for profile in image.profiles() {
-            let Some(cipher) = Self::from_profile(&image, profile) else {
+        for mut profile in image.profiles() {
+            let Some((mut cipher, schedules)) = Self::from_profile(&image, profile) else {
                 continue;
             };
             outcome = TocProfile::SamplesRejected;
             if cipher.validates(install) {
-                if let Some(path) = path.as_ref().filter(|p| {
-                    p.parent()
-                        .is_some_and(|p| std::fs::create_dir_all(p).is_ok())
-                }) {
-                    let _ = std::fs::write(path, profile.encode());
+                if let Some((rva, payload)) = cipher.discover_payload(&image, install, schedules) {
+                    profile.forward = Some(rva);
+                    cipher.payload = Some(payload);
                 }
+                save_profile(path.as_deref(), profile);
                 return Ok((cipher, TocProfile::Discovered));
             }
         }
         Err(outcome)
     }
 
-    fn from_profile(image: &Image<'_>, profile: Profile) -> Option<Self> {
+    fn from_profile(image: &Image<'_>, profile: Profile) -> Option<(Self, Arc<HashMap<u32, Schedule>>)> {
         if !(2..=256).contains(&profile.records) {
             return None;
         }
-        let substitutions = image.data(profile.substitutions, 4096)?.try_into().ok()?;
-        let mut tables = Vec::with_capacity(16);
-        for table in image.data(profile.rounds, 16 * 1024)?.chunks_exact(1024) {
-            tables.push(std::array::from_fn(|i| u32_at(table, 4 * i)));
-        }
+        let tables = Tables::load(image, profile.substitutions, profile.rounds)?;
 
         let mut schedules = HashMap::new();
+        let mut forward_schedules = HashMap::new();
         for entry in image
             .data(profile.directory, profile.records * KEY_RECORD_SIZE)?
             .chunks_exact(KEY_RECORD_SIZE)
@@ -101,24 +201,85 @@ impl Cipher {
                 continue;
             }
             let rva = usize::try_from(u64_at(entry, 8).checked_sub(image.base)?).ok()?;
-            let context = image.data(rva.checked_add(4)?, SCHEDULE_SIZE)?;
+            let context = image.data(rva, SCHEDULE_SIZE + 4)?;
+            let target = match u32_at(context, 0) {
+                0x4e3b_9b8e => &mut schedules,
+                0x2718_ce5d => &mut forward_schedules,
+                _ => continue,
+            };
+            let context = &context[4..];
             let schedule = Schedule {
                 words: std::array::from_fn(|i| u32_at(context, 4 * i)),
                 final_substitutions: Box::new(context[0xf0..].try_into().ok()?),
             };
-            schedules.insert(u32_at(entry, 4), schedule);
+            target.insert(u32_at(entry, 4), schedule);
         }
         if !schedules.contains_key(&profile.bootstrap) {
             return None;
         }
         let iv = image.data(profile.iv, BLOCK)?.try_into().ok()?;
-        Some(Self {
-            substitutions: Box::new(substitutions),
+        let forward_schedules = Arc::new(forward_schedules);
+        let payload = profile.forward
+            .and_then(|rva| Tables::load(image, rva, rva.checked_add(4096)?))
+            .map(|tables| Arc::new(PayloadCipher { tables, schedules: forward_schedules.clone() }));
+        Some((Self {
             tables,
             schedules,
+            payload,
             iv,
             bootstrap: profile.bootstrap,
+        }, forward_schedules))
+    }
+
+    fn discover_payload(
+        &self, image: &Image<'_>, install: &Install, schedules: Arc<HashMap<u32, Schedule>>,
+    ) -> Option<(usize, Arc<PayloadCipher>)> {
+        if schedules.is_empty() {
+            return None;
+        }
+        let banks: Vec<_> = image.table_banks().into_iter().filter_map(|rva| {
+            let tables = Tables::load(image, rva, rva.checked_add(4096)?)?;
+            Some((rva, Arc::new(PayloadCipher { tables, schedules: schedules.clone() })))
+        }).collect();
+        if banks.is_empty() {
+            return None;
+        }
+        install.archives.iter().find_map(|path| {
+            let file = File::open(install.root.join(path)).ok()?;
+            self.verify_payload_bank(&file, 0, file.metadata().ok()?.len(), crate::MAX_DEPTH, &banks)
         })
+    }
+
+    fn verify_payload_bank(
+        &self, file: &File, base: u64, len: u64, depth: u32, banks: &[(usize, Arc<PayloadCipher>)],
+    ) -> Option<(usize, Arc<PayloadCipher>)> {
+        let mut h = [0; HEADER];
+        if len < HEADER as u64 || !read_exact_at(file, &mut h, base) || !rpf9::is_rpf9(&h) {
+            return None;
+        }
+        let unsigned = rpf9::is_unsigned(&h);
+        let n = if unsigned { rpf9::index_size(&h) } else { Self::encrypted_len(&h)? };
+        let mut toc = read_toc(file, base, len, n)?;
+        if !unsigned {
+            self.decrypt(&mut toc, &h)?;
+        }
+        let rows = rpf9::parse(&toc).ok()?;
+        let entries = rows.iter().filter(|row| {
+            row.has_location && row.offset >= rpf9::index_size(&h) as u64
+                && row.offset.checked_add(row.stored).is_some_and(|end| end <= len)
+        });
+        for row in entries.clone().filter(|r| r.file_cipher.is_some() && r.chunk_table.is_some()) {
+            for (rva, cipher) in banks {
+                if EntryEncoding::validates_cipher(row, &toc, file, base + row.offset, cipher) {
+                    return Some((*rva, cipher.clone()));
+                }
+            }
+        }
+        if depth == 0 {
+            return None;
+        }
+        entries.filter(|r| r.file_cipher.is_none() && r.chunk_table.is_none() && !r.raw_deflate)
+            .find_map(|r| self.verify_payload_bank(file, base + r.offset, r.stored, depth - 1, banks))
     }
 
     fn validates(&self, install: &Install) -> bool {
@@ -239,15 +400,9 @@ impl Cipher {
     }
 
     fn block(&self, input: [u8; BLOCK], schedule: &Schedule) -> [u8; BLOCK] {
-        let word = |i: usize| {
-            u32::from_be_bytes(std::array::from_fn(|j| {
-                let byte = 4 * i + j;
-                self.substitutions[256 * byte + input[byte] as usize]
-            })) ^ schedule.words[i]
-        };
         let byte = |word: u32, shift: u32| ((word >> (8 * shift)) & 255) as usize;
-        let [mut a, mut b, mut c, mut d] = [word(0), word(1), word(2), word(3)];
-        let t = &self.tables;
+        let [mut a, mut b, mut c, mut d] = self.tables.initial_words(input, schedule);
+        let t = &self.tables.rounds;
         for k in schedule.words[4..].chunks_exact(4) {
             [a, b, c, d] = [
                 t[10][byte(c, 1)] ^ t[13][byte(d, 2)] ^ t[0][byte(a, 3)] ^ t[7][byte(b, 0)] ^ k[0],
@@ -275,6 +430,12 @@ impl Cipher {
             byte(a, 0),
         ];
         std::array::from_fn(|i| schedule.final_substitutions[256 * i + selected[i]])
+    }
+}
+
+fn save_profile(path: Option<&Path>, profile: Profile) {
+    if let Some(path) = path.filter(|p| p.parent().is_some_and(|p| std::fs::create_dir_all(p).is_ok())) {
+        let _ = std::fs::write(path, profile.encode());
     }
 }
 
@@ -332,6 +493,44 @@ mod tests {
         if let Some(invalid) = std::env::var_os("CHOMP_TEST_INVALID_EXECUTABLE") {
             assert!(Cipher::load_from(Path::new(&invalid), &install).is_err());
         }
+    }
+
+    #[test]
+    #[ignore = "requires the local Xbox 1.0.2.1 executable and archives"]
+    fn discovers_relocated_payload_tables() {
+        let root = std::env::var_os("CHOMP_GAME_ROOT").unwrap();
+        let executable = std::env::var_os("CHOMP_TEST_EXECUTABLE").unwrap();
+        let install = crate::open_install(root).unwrap();
+        let mut bytes = std::fs::read(executable).unwrap();
+        let image = Image::parse(&bytes).unwrap();
+        let (cipher, schedules) = image.profiles().into_iter()
+            .filter_map(|p| Cipher::from_profile(&image, p))
+            .find(|(cipher, _)| cipher.validates(&install)).unwrap();
+        let (original, _) = cipher.discover_payload(&image, &install, schedules.clone()).unwrap();
+        const BANK_SIZE: usize = 4096 + 16 * 1024;
+        let table = image.data(original, BANK_SIZE).unwrap();
+        let original_at = table.as_ptr() as usize - bytes.as_ptr() as usize;
+        let table = table.to_vec();
+
+        // Place the bank past the original image data in a new read-only PE section.
+        let nt = u32_at(&bytes, 0x3c) as usize;
+        let count = u16::from_le_bytes(bytes[nt + 6..nt + 8].try_into().unwrap());
+        let opt = u16::from_le_bytes(bytes[nt + 20..nt + 22].try_into().unwrap()) as usize;
+        let section = nt + 24 + opt + usize::from(count) * 40;
+        let end = bytes.len();
+        let relocated = u32_at(&bytes, nt + 24 + 56);
+        bytes[nt + 6..nt + 8].copy_from_slice(&(count + 1).to_le_bytes());
+        bytes[original_at..original_at + BANK_SIZE].fill(0);
+        bytes[section..section + 40].fill(0);
+        bytes[section + 12..section + 16].copy_from_slice(&relocated.to_le_bytes());
+        bytes[section + 16..section + 20].copy_from_slice(&(BANK_SIZE as u32).to_le_bytes());
+        bytes[section + 20..section + 24].copy_from_slice(&(end as u32).to_le_bytes());
+        bytes.extend_from_slice(&table);
+
+        let image = Image::parse(&bytes).unwrap();
+        assert_ne!(original, relocated as usize);
+        let (detected, _) = cipher.discover_payload(&image, &install, schedules).unwrap();
+        assert_eq!(detected, relocated as usize);
     }
 
     #[test]

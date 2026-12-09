@@ -5,80 +5,150 @@
 //! every data payload for those hashes gives, for any entry, where it is
 //! used and what it uses, names or not.
 //!
-//! A full scan reads every data payload up to 4 MB (some 35 s cold), so the
-//! result is cached beside the names, keyed by the index it was built from.
+//! A full scan reads gigabytes (every data payload up to 4 MB, formats that
+//! cite nothing aside), so it only runs when someone asks who uses an entry
+//! ([`Job::build`]) and its result is cached beside the names, keyed by the
+//! index it was built from. What one entry cites needs only that entry
+//! ([`Job::uses_of`]). The scan runs on threads of its own: whatever the user
+//! opens meanwhile does not wait behind it.
 
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::path::PathBuf;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use rayon::prelude::*;
 
-use crate::{Index, Kind, decode, read_stored};
+use crate::{EntryEncoding, Index, Kind, read_entry};
 
 /// What a scan needs of the index, so the index itself can go.
 pub struct Job {
     root: PathBuf,
     files: Vec<PathBuf>,
-    items: Vec<(Option<u64>, u32, u64, u64, u64, bool)>,
+    items: Vec<Entry>,
     stamp: String,
+    by64: OnceLock<HashMap<u64, u32>>,
+    bytes: u64,
+}
+
+struct Entry {
+    hash: Option<u64>,
+    file: u32,
+    offset: u64,
+    stored: u64,
+    size: u64,
+    scan: bool,
+    encoding: Option<std::sync::Arc<EntryEncoding>>,
 }
 
 /// Payloads read for references, at most.
 const LIMIT: u64 = 4 << 20;
 
+/// Formats seen to cite no entry at all, though they are most of the bytes:
+/// geometry, collision, navigation and animation data. Exact labels, so
+/// another version of a format is still read.
+const CITE_NOTHING: [&str; 7] = [
+    "resource 0x6 v15",
+    "resource 0x4e v7",
+    "resource 0x72 v10",
+    "resource · BVH v6",
+    "resource · clip dictionary v1",
+    "resource · navmesh v1",
+    "resource · navmesh v6",
+];
+
 impl Job {
     pub fn new(ix: &Index) -> Self {
-        let items: Vec<_> = ix.items.iter().map(|i| (i.hash64, i.file, i.offset, i.stored, i.size, matches!(i.kind, Kind::Data) && i.size <= LIMIT)).collect();
-        let mix = items.iter().fold(0u64, |a, i| a.rotate_left(5) ^ i.0.unwrap_or(0) ^ i.2);
+        let items: Vec<_> = ix.items.iter().map(|i| Entry {
+            hash: i.hash64, file: i.file, offset: i.offset, stored: i.stored, size: i.size,
+            scan: matches!(i.kind, Kind::Data) && i.size <= LIMIT && !CITE_NOTHING.contains(&i.format.as_str()),
+            encoding: i.encoding.clone(),
+        }).collect();
+        let mix = items.iter().fold(0u64, |a, i| a.rotate_left(5) ^ i.hash.unwrap_or(0) ^ i.offset);
+        let bytes = items.iter().filter(|i| i.scan).map(|i| i.stored).sum();
         Job {
             root: ix.root.clone(),
             files: ix.files.clone(),
-            stamp: format!("chomp refs v1 items={} files={} mix={mix:016x}", items.len(), ix.files.len()),
+            stamp: format!("chomp refs v4 items={} files={} mix={mix:016x}", items.len(), ix.files.len()),
             items,
+            by64: OnceLock::new(),
+            bytes,
         }
     }
 
     /// The references, from the cache when it matches, else scanned (and cached).
-    pub fn run(self) -> Refs {
-        let file = cache_file();
-        if let Some(pairs) = file.as_ref().and_then(|f| load(f, &self.stamp)) {
-            return Refs::new(self.items.len(), pairs);
+    pub fn run(&self) -> Refs {
+        self.cached().unwrap_or_else(|| self.build(&AtomicU64::new(0)))
+    }
+
+    /// The cached references, if they are of this index.
+    pub fn cached(&self) -> Option<Refs> {
+        let pairs = load(&cache_file()?, &self.stamp)?;
+        Some(Refs::new(self.items.len(), pairs))
+    }
+
+    /// The stored bytes a scan reads.
+    pub fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    /// The entries `item` cites, as a scan would find them, reading only it.
+    pub fn uses_of(&self, item: u32) -> Vec<u32> {
+        match self.items.get(item as usize) {
+            Some(i) if i.scan => self.cites(item, i),
+            _ => Vec::new(),
         }
-        let pairs = self.scan();
-        if let Some(f) = &file {
+    }
+
+    /// Scans everything and caches the result; `done` counts the stored bytes
+    /// read, up to [`Job::bytes`].
+    pub fn build(&self, done: &AtomicU64) -> Refs {
+        // Half the cores; the rest stay free for the interface.
+        let threads = std::thread::available_parallelism().map_or(1, |n| (n.get() / 2).max(1));
+        let pairs = match rayon::ThreadPoolBuilder::new().num_threads(threads).build() {
+            Ok(pool) => pool.install(|| self.scan(done)),
+            Err(_) => self.scan(done),
+        };
+        if let Some(f) = &cache_file() {
             let _ = save(f, &self.stamp, &pairs);
         }
         Refs::new(self.items.len(), pairs)
     }
 
     /// (citing entry, cited entry) pairs.
-    fn scan(&self) -> Vec<(u32, u32)> {
-        let by64: HashMap<u64, u32> = self.items.iter().enumerate().filter_map(|(k, i)| Some((i.0?, k as u32))).collect();
+    fn scan(&self, done: &AtomicU64) -> Vec<(u32, u32)> {
         self.items
             .par_iter()
             .enumerate()
-            .filter(|(_, i)| i.5)
-            .flat_map_iter(|(k, &(_, file, offset, stored, size, _))| {
-                let mut out = Vec::new();
-                let path = self.root.join(&self.files[file as usize]);
-                let Ok(raw) = read_stored(&path, offset, stored) else { return out };
-                let Ok(d) = decode(&raw, size) else { return out };
-                let mut seen = HashSet::new();
-                // Hashes sit 4-aligned at least; small values are counts and offsets.
-                for w in d.windows(8).step_by(4) {
-                    let v = u64::from_le_bytes(w.try_into().unwrap());
-                    if v > u32::MAX as u64 {
-                        if let Some(&t) = by64.get(&v) {
-                            if t != k as u32 && seen.insert(t) {
-                                out.push((k as u32, t));
-                            }
-                        }
-                    }
-                }
-                out
+            .filter(|(_, i)| i.scan)
+            .flat_map_iter(|(k, i)| {
+                let cited = self.cites(k as u32, i);
+                done.fetch_add(i.stored, Ordering::Relaxed);
+                cited.into_iter().map(move |t| (k as u32, t))
             })
             .collect()
+    }
+
+    /// The entries whose path hash entry `k` holds.
+    fn cites(&self, k: u32, i: &Entry) -> Vec<u32> {
+        let by64 = self.by64.get_or_init(|| self.items.iter().enumerate().filter_map(|(k, i)| Some((i.hash?, k as u32))).collect());
+        let mut out = Vec::new();
+        let path = self.root.join(&self.files[i.file as usize]);
+        let Ok(d) = read_entry(&path, i.offset, i.stored, i.size, i.encoding.as_deref()) else { return out };
+        let mut seen = HashSet::new();
+        // Hashes sit 4-aligned at least; small values are counts and offsets.
+        for w in d.windows(8).step_by(4) {
+            let v = u64::from_le_bytes(w.try_into().unwrap());
+            if v > u32::MAX as u64
+                && let Some(&t) = by64.get(&v)
+                && t != k
+                && seen.insert(t)
+            {
+                out.push(t);
+            }
+        }
+        out
     }
 }
 

@@ -8,16 +8,20 @@ pub mod animation;
 pub mod animscene;
 pub mod assembly;
 pub mod awc;
+pub mod body_shape;
 pub mod bvh;
 pub mod catalogs;
 pub mod characters;
 pub mod dds;
 mod payload_cache;
+mod entry_payload;
 pub mod encode;
 pub mod gltf;
 pub mod groom;
+pub mod hair_colour;
 pub mod loctext;
 pub mod mesh;
+pub mod head_morph;
 pub mod ogg;
 pub mod ttdb;
 pub mod palettes;
@@ -26,6 +30,7 @@ pub mod population;
 pub mod pso;
 pub mod recipe_tints;
 pub mod rbf;
+pub mod rig;
 pub mod world_map;
 pub mod worldpos;
 pub mod refs;
@@ -51,6 +56,7 @@ use rayon::prelude::*;
 
 use rpf9::{HEADER, Header};
 use toc_cipher::Cipher;
+pub use entry_payload::{EntryEncoding, read_entry, read_entry_preview};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TocProfile { Cached, Discovered, MissingExecutable, Unrecognized, SamplesRejected }
@@ -420,6 +426,13 @@ pub struct Item {
     pub kind: Kind,
     /// What the payload says it is: container and inner magic.
     pub format: String,
+    pub encoding: Option<std::sync::Arc<EntryEncoding>>,
+}
+
+impl Item {
+    pub fn read(&self, file: &Path) -> Result<Vec<u8>, rpf9::Error> {
+        read_entry(file, self.offset, self.stored, self.size, self.encoding.as_deref())
+    }
 }
 
 pub struct Index {
@@ -691,7 +704,12 @@ impl Walker<'_> {
                 (None, None, None) => format!("#{i}"),
             };
             let at = base + r.offset;
-            let (mut kind, mut format, nested) = self.formats.classify(f, at, r.stored);
+            let encoding = EntryEncoding::from_row(r, &toc, self.cipher.and_then(|c| c.payload.as_ref()));
+            let encoded_stream = r.file_cipher.is_some() || (r.raw_deflate && r.chunk_table.is_none());
+            let (mut kind, mut format, nested) = match encoding.as_ref().filter(|_| encoded_stream) {
+                Some(encoding) => encoding.classify(f, at, r.stored),
+                None => self.formats.classify(f, at, r.stored),
+            };
             if r.tag != 0 && format.ends_with("00000000") {
                 (kind, format) = resource(r.tag, r.flags);
             }
@@ -713,7 +731,8 @@ impl Walker<'_> {
                     self.pending = 0;
                 }
             }
-            self.items.push(Item { name, hash: r.hash, hash64: r.hash64, archive: me, file: self.file, offset: at, stored: r.stored, size: r.size, kind, format });
+            let size = if encoded_stream { r.decoded_size } else { r.size };
+            self.items.push(Item { name, hash: r.hash, hash64: r.hash64, archive: me, file: self.file, offset: at, stored: r.stored, size, kind, format, encoding });
         }
     }
 }
@@ -795,7 +814,10 @@ fn sniff(f: &File, at: u64, stored: u64) -> (Kind, String, bool) {
     if n < 4 || !read_exact_at(f, &mut buf[..n], at) {
         return (Kind::Data, "empty".into(), false);
     }
-    let b = &buf[..n];
+    sniff_bytes(&buf[..n])
+}
+
+fn sniff_bytes(b: &[u8]) -> (Kind, String, bool) {
     let b = &b[payload_start(b)..];
     if rpf9::is_rpf9(b) {
         return (Kind::Archive, "RPF9".into(), true);
@@ -878,10 +900,20 @@ pub fn read_stored(file: &Path, offset: u64, stored: u64) -> std::io::Result<Vec
 /// run of chunks of at most 64 KiB once decoded, each a zlib stream or a
 /// literal block, each padded to 16 bytes. Anything else is stored as is.
 pub fn decode(raw: &[u8], size: u64) -> Result<Vec<u8>, rpf9::Error> {
+    decode_chunks(raw, size, false)
+}
+
+/// [`decode`]; with `prefix`, only the first `size` bytes are wanted and
+/// `raw` may stop in the middle of a chunk.
+fn decode_chunks(raw: &[u8], size: u64, prefix: bool) -> Result<Vec<u8>, rpf9::Error> {
     let fail = |s: String| Err(rpf9::Error(s));
     let zlib_at = is_zlib;
     if payload_start(raw) == 16 {
-        return decode_streams(&raw[16..], size);
+        let mut out = decode_streams(&raw[16..], size)?;
+        if prefix {
+            out.truncate(size as usize);
+        }
+        return Ok(out);
     }
     if !zlib_at(raw) {
         let n = (size as usize).min(raw.len());
@@ -893,6 +925,9 @@ pub fn decode(raw: &[u8], size: u64) -> Result<Vec<u8>, rpf9::Error> {
     let mut at = 0usize;
     while out.len() < size {
         if at >= raw.len() {
+            if prefix && !out.is_empty() {
+                return Ok(out);
+            }
             return fail(format!("end at +{at:#x}: {} bytes expanded, {size} expected", out.len()));
         }
         let before = out.len();
@@ -901,10 +936,22 @@ pub fn decode(raw: &[u8], size: u64) -> Result<Vec<u8>, rpf9::Error> {
             out.reserve(CHUNK + 1);
             loop {
                 let room = (before + CHUNK + 1).min(out.capacity());
-                let in_at = at + z.total_in() as usize;
+                let (i0, o0) = (z.total_in(), z.total_out());
+                let in_at = at + i0 as usize;
                 let st = z.decompress_vec(&raw[in_at..], &mut out, flate2::FlushDecompress::Finish);
                 match st {
                     Ok(flate2::Status::StreamEnd) => break,
+                    Ok(_) if prefix && out.len() >= size => {
+                        out.truncate(size);
+                        return Ok(out);
+                    }
+                    // Out of input mid-stream: more calls would change nothing.
+                    Ok(_) if z.total_in() == i0 && z.total_out() == o0 && out.len() < out.capacity() => {
+                        if prefix && !out.is_empty() {
+                            return Ok(out);
+                        }
+                        return fail(format!("block +{at:#x}: zlib stream does not end"));
+                    }
                     Ok(_) if out.len() - before > CHUNK || out.len() >= room && z.total_in() as usize + at >= raw.len() => {
                         return fail(format!("block +{at:#x}: zlib stream does not end"));
                     }
@@ -921,6 +968,10 @@ pub fn decode(raw: &[u8], size: u64) -> Result<Vec<u8>, rpf9::Error> {
             out.extend_from_slice(&raw[at..at + n]);
             n
         };
+        if prefix && (out.len() >= size || at + used >= raw.len()) {
+            out.truncate(size);
+            return Ok(out);
+        }
         let n = out.len() - before;
         if n == 0 || n > CHUNK || (out.len() < size && n != CHUNK) {
             return fail(format!("block +{at:#x}: {n} bytes expanded"));
@@ -991,7 +1042,7 @@ fn harvest_file() -> Option<PathBuf> {
 
 /// What the cache was built from: entries and archive files.
 fn harvest_stamp(ix: &Index) -> String {
-    format!("# chomp harvest v1 items={} files={}", ix.items.len(), ix.files.len())
+    format!("# chomp harvest v3 items={} files={}", ix.items.len(), ix.files.len())
 }
 
 fn printable_runs(b: &[u8], out: &mut HashSet<String>) {
@@ -1082,7 +1133,7 @@ pub fn harvest_names(ix: &Index) -> Vec<String> {
         .filter(|i| i.size <= LIMIT && !matches!(i.kind, Kind::Archive | Kind::Video | Kind::Audio))
         .fold(HashSet::new, |mut keep, i| {
             let path = ix.root.join(&ix.files[i.file as usize]);
-            if let Ok(data) = read_stored(&path, i.offset, i.stored).map_err(|e| e.to_string()).and_then(|raw| decode(&raw, i.size).map_err(|e| e.0)) {
+            if let Ok(data) = i.read(&path) {
                 let mut s = HashSet::new();
                 printable_runs(&data, &mut s);
                 hits(s, &mut keep);

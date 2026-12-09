@@ -18,8 +18,9 @@ pub enum Source {
 
 impl Source {
     /// Maps `len` bytes at `offset` of `file`; plain stored payloads only.
-    pub fn open(file: &std::path::Path, offset: u64, stored: u64, size: u64) -> Result<Self, String> {
-        if stored >= size && size >= 3 && let Ok(len) = usize::try_from(size) {
+    pub fn open(file: &std::path::Path, asset: &crate::data::Asset) -> Result<Self, String> {
+        let (offset, stored, size) = (asset.offset, asset.stored, asset.size);
+        if asset.encoding.is_none() && stored >= size && size >= 3 && let Ok(len) = usize::try_from(size) {
             let f = std::fs::File::open(file).map_err(|e| e.to_string())?;
             let in_file = offset.checked_add(size).is_some_and(|end| f.metadata().is_ok_and(|m| end <= m.len()));
             if in_file {
@@ -30,8 +31,7 @@ impl Source {
                 }
             }
         }
-        let raw = chomp_vfs::read_stored(file, offset, stored).map_err(|e| tr_error(&e.to_string()))?;
-        chomp_vfs::decode(&raw, size).map(Self::Owned).map_err(|e| tr_error(&e.0))
+        asset.read(file).map(Self::Owned).map_err(|e| tr_error(&e.0))
     }
 
     pub fn bytes(&self) -> &[u8] {

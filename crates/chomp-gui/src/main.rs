@@ -16,6 +16,7 @@ mod sound;
 mod theme;
 #[allow(dead_code)]
 mod ui;
+mod wardrobe;
 mod win_chrome;
 
 use gpui::{App, Application, Bounds, TitlebarOptions, WindowBounds, WindowOptions, prelude::*, px, size};
