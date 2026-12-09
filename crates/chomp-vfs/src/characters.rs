@@ -472,6 +472,9 @@ impl Scan {
 const OUTFIT: u32 = 0xa9d5_7751;
 /// Slot attribute of a hair colour: the category coloured, then the preset.
 const HAIR_COLOUR_PRESET: u32 = 0xb28c_2b3f;
+/// A body shape slot's value record: one region's, or the whole body's.
+const SHAPE_REGION: u32 = 0x6b3f_b5a6;
+const SHAPE_WHOLE: u32 = 0x3631_3cc7;
 const MEMBER: u32 = 0x67e5_4cb2;
 const ID: u32 = 1;
 const MEMBERS: u32 = 2;
@@ -598,7 +601,7 @@ pub fn outfit_ids(data: &[u8]) -> Vec<u32> {
 
 /// The selected drawables and the decoration presets of the same outfit.
 pub fn outfit_with_decorations(data: &[u8], requested: Option<u32>) -> (Vec<Worn>, Vec<u32>) {
-    let (worn, decorations, _) = resolve_outfit(data, requested);
+    let (worn, decorations, ..) = resolve_outfit(data, requested);
     (worn, decorations)
 }
 
@@ -609,7 +612,15 @@ pub fn hair_presets(data: &[u8], requested: Option<u32>) -> HashMap<u32, u32> {
     resolve_outfit(data, requested).2
 }
 
-fn resolve_outfit(data: &[u8], requested: Option<u32>) -> (Vec<Worn>, Vec<u32>, HashMap<u32, u32>) {
+/// The value records (see [`crate::body_shape`]) that give the outfit its
+/// body's shape, each with whether it is for the whole body rather than one
+/// region. The default outfit when `requested` is none.
+pub fn body_shapes(data: &[u8], requested: Option<u32>) -> Vec<(u32, bool)> {
+    resolve_outfit(data, requested).3
+}
+
+#[allow(clippy::type_complexity)]
+fn resolve_outfit(data: &[u8], requested: Option<u32>) -> (Vec<Worn>, Vec<u32>, HashMap<u32, u32>, Vec<(u32, bool)>) {
     use crate::pso::{Field, Structure};
     let Some(mut doc) = Document::resident(data) else { return Default::default() };
     let field = |name, offset, kind, aux, reference| Field { name, offset, kind, sub: 0, aux, reference };
@@ -628,6 +639,7 @@ fn resolve_outfit(data: &[u8], requested: Option<u32>) -> (Vec<Worn>, Vec<u32>, 
         decorations: Vec<u32>,
         /// The category it colours and the preset, when it is a hair colour.
         hair: Option<(u32, u32)>,
+        shape: Option<(u32, bool)>,
     }
     let mut slots: HashMap<u32, Slot> = HashMap::new();
     let mut outfits: Vec<(u32, Vec<(u32, u32)>)> = Vec::new();
@@ -696,7 +708,17 @@ fn resolve_outfit(data: &[u8], requested: Option<u32>) -> (Vec<Worn>, Vec<u32>, 
                         [target, preset, ..] => Some((target.int()? as u32, preset.int()? as u32)),
                         _ => None,
                     });
+                let shape = v.get(ATTRIBUTES).map(Value::map).unwrap_or_default().iter()
+                    .find_map(|(k, values)| {
+                        let whole = match k.int().map(|k| k as u32) {
+                            Some(SHAPE_REGION) => false,
+                            Some(SHAPE_WHOLE) => true,
+                            _ => return None,
+                        };
+                        Some((values.list().first()?.int()? as u32, whole))
+                    });
                 slots.insert(int(v, SLOT_ID) as u32, Slot {
+                    shape,
                     hair,
                     overrides: int(v, OVERRIDES) as u32,
                     records,
@@ -722,6 +744,7 @@ fn resolve_outfit(data: &[u8], requested: Option<u32>) -> (Vec<Worn>, Vec<u32>, 
     let mut worn: Vec<Worn> = Vec::new();
     let mut decorations = Vec::new();
     let mut hair = HashMap::new();
+    let mut shapes = Vec::new();
     let mut seen = HashSet::new();
     let mut stack: Vec<(u32, u32)> = selected.1.iter().rev().copied().collect();
     let resolve_state = |slot_id: u32, state: u32| -> (Record, bool, u32, Option<SlotTint>, u32, Option<&Vec<u32>>, Vec<u32>) {
@@ -786,6 +809,18 @@ fn resolve_outfit(data: &[u8], requested: Option<u32>) -> (Vec<Worn>, Vec<u32>, 
             }
             slot = entry.overrides;
         }
+        // Nor does a body shape slot: it names a value record.
+        let mut slot = id;
+        for _ in 0..16 {
+            let Some(entry) = slots.get(&slot) else { break };
+            if let Some(shape) = entry.shape {
+                if !shapes.contains(&shape) {
+                    shapes.push(shape);
+                }
+                break;
+            }
+            slot = entry.overrides;
+        }
         // The slot's record in that state; what it leaves out, the slot it
         // overrides gives.
         let (got, got_fp, palette, tint, category, selected_decorations, triggered) = resolve_state(id, state);
@@ -841,7 +876,7 @@ fn resolve_outfit(data: &[u8], requested: Option<u32>) -> (Vec<Worn>, Vec<u32>, 
             }
         }
     }
-    (worn, decorations, hair)
+    (worn, decorations, hair, shapes)
 }
 
 /// Lists every distinct non-first-person part of `wanted_category` (e.g.

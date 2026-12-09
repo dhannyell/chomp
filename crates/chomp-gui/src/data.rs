@@ -137,6 +137,7 @@ pub struct Library {
     /// The hair colour documents, found when a character is first shown.
     hair_colours: std::sync::OnceLock<chomp_vfs::hair_colour::HairColours>,
     pub rigs: std::sync::OnceLock<Vec<(u32, std::collections::HashSet<u32>)>>,
+    body_shapes: std::sync::OnceLock<BodyShapeResources>,
     pub index_ms: f64,
     pub indexed: usize,
     /// Format families, most common first.
@@ -151,6 +152,17 @@ pub struct Library {
     pub ttdb: chomp_vfs::ttdb::Database,
     /// The mod's pictures by texture hash: the 3D view shows these instead.
     pub mod_pictures: std::sync::Mutex<std::collections::HashMap<u64, std::path::PathBuf>>,
+}
+
+/// Metadata and compiled rig records used by character body shape previews.
+pub struct BodyShapeResources {
+    pub data: chomp_vfs::body_shape::ShapeData,
+    records: HashMap<(String, String), Vec<u8>>,
+}
+impl BodyShapeResources {
+    pub fn record(&self, entry: &chomp_vfs::body_shape::RigEntry) -> Option<&[u8]> {
+        self.records.get(&(entry.dictionary.to_ascii_lowercase(), entry.path.clone())).map(Vec::as_slice)
+    }
 }
 
 impl Library {
@@ -256,6 +268,36 @@ impl Library {
                 }
             }
             colours
+        })
+    }
+
+    /// Load the body-shape documents and rig dictionaries once per installation.
+    pub fn body_shapes(&self) -> &BodyShapeResources {
+        use rayon::prelude::*;
+        self.body_shapes.get_or_init(|| {
+            let docs: Vec<&Asset> = self.assets.iter().filter(|a| {
+                let dir = a.dir.to_ascii_lowercase();
+                (a.format.contains("PSO") && (dir == "packs.rpf" || dir == "anim.rpf" || dir.starts_with("anim.rpf/") || dir.starts_with("anim-entry-")))
+                    || (a.format.contains("RBF0") && dir == "anim.rpf")
+            }).collect();
+            let mut data = chomp_vfs::body_shape::ShapeData::default();
+            let matches: Vec<_> = docs.par_iter().filter_map(|a| {
+                let bytes = a.read(&self.file_path(a)).ok()?;
+                chomp_vfs::body_shape::may_define(&bytes).then_some(bytes)
+            }).collect();
+            for bytes in matches { data.add(&bytes); }
+            let mut records = HashMap::new();
+            for a in self.assets.iter().filter(|a| a.format.contains("rig v")) {
+                let Ok(bytes) = a.read(&self.file_path(a)) else { continue };
+                let Ok(dict) = chomp_vfs::animation::dictionary(&bytes) else { continue };
+                let name = dict.name.to_ascii_lowercase();
+                for (path, range) in chomp_vfs::rig::dictionary(&bytes) {
+                    if let Some(record) = bytes.get(range) {
+                        records.entry((name.clone(), path)).or_insert_with(|| record.to_vec());
+                    }
+                }
+            }
+            BodyShapeResources { data, records }
         })
     }
 
@@ -444,7 +486,7 @@ impl Library {
         }
         by_kind.sort_by_key(|&(_, n)| std::cmp::Reverse(n));
         let named = assets[..first_assembly as usize].iter().filter(|a| !is_hash_name(a)).count();
-        Self { install, assets, tree, bvh, characters, vehicles, grooms, assemblies, first_assembly, population_models, palettes: Default::default(), skin_catalogs: Default::default(), decoration_atlases: Default::default(), wardrobe: Default::default(), recipe_tints: Default::default(), hair_colours: Default::default(), rigs: Default::default(), subtitle_files, text_tables, movie_subtitles: Default::default(), index_ms: ix.millis, indexed, families, kind_counts: by_kind, named, archive_search, format_search, ttdb, mod_pictures: Default::default() }
+        Self { install, assets, tree, bvh, characters, vehicles, grooms, assemblies, first_assembly, population_models, palettes: Default::default(), skin_catalogs: Default::default(), decoration_atlases: Default::default(), wardrobe: Default::default(), recipe_tints: Default::default(), hair_colours: Default::default(), rigs: Default::default(), body_shapes: Default::default(), subtitle_files, text_tables, movie_subtitles: Default::default(), index_ms: ix.millis, indexed, families, kind_counts: by_kind, named, archive_search, format_search, ttdb, mod_pictures: Default::default() }
     }
 }
 
