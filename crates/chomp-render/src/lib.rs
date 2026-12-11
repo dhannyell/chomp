@@ -78,6 +78,27 @@ pub struct MaterialDetail {
     pub no_clearcoat: bool,
     /// Strand-hair shading (root-to-tip darkening along `uv.y` and soft matte specular).
     pub is_hair: bool,
+    /// A ped garment coloured by region, as the game's `ped_standard_muv` does.
+    pub garment: Option<GarmentRegions>,
+}
+
+/// A ped garment's colour by region (the game's `ped_standard_muv`): its ID
+/// map's R numbers each texel's region (`min(7, 63 · R)`); the G channel of
+/// the region's fabric, at the region's tiling, picks a point `g` on the
+/// region's c0, c1, c2 gradient (c0 to c1 below one half, c1 to c2 above),
+/// and c1's alpha mixes that colour over `g` as grey.
+#[derive(Clone)]
+pub struct GarmentRegions {
+    /// Linear RGBA.
+    pub id_map: Arc<WorldTexture>,
+    /// The regions' fabric textures, linear, one array layer each.
+    pub fabrics: Option<Arc<DetailAtlas>>,
+    /// Per region: c0, c1, c2 as ARGB (sRGB colour); 0 for none.
+    pub stops: [[u32; 3]; 8],
+    /// Per region: its fabric's layer in `fabrics` (none: negative) and
+    /// the fabric's UV from the garment's (`u' = uv[0] · (u, v, 1)`, `v'`
+    /// likewise). Without a fabric, `g` is one half: the colour is c1.
+    pub fabric: [(i32, [[f32; 3]; 2]); 8],
 }
 
 /// Self-illuminated surface layer (`standard_emissive_layer` and variants).
@@ -155,6 +176,13 @@ struct DetailU {
     k: [f32; 4],
     /// Emissive: linear RGB tint in XYZ, calibrated HDR strength in W (`> 0` enables).
     emissive: [f32; 4],
+    /// Garment regions: x = 1 when present.
+    garment: [f32; 4],
+    /// Per region c0, c1, c2 (ARGB), packed four to a vector.
+    garment_stops: [[u32; 4]; 6],
+    /// Per region its fabric UV's U row with the fabric layer in W, then
+    /// its V row.
+    garment_uv: [[f32; 4]; 16],
 }
 
 impl DetailU {
@@ -180,6 +208,16 @@ impl DetailU {
                 f32::from(u8::from(m.is_hair)),
             ],
             emissive: m.emissive.as_ref().map_or([0.; 4], |e| [e.color[0], e.color[1], e.color[2], e.strength]),
+            garment: [f32::from(u8::from(m.garment.is_some())), 0., 0., 0.],
+            garment_stops: m.garment.as_ref().map_or([[0; 4]; 6], |g| {
+                let flat: Vec<u32> = g.stops.iter().flatten().copied().collect();
+                std::array::from_fn(|v| std::array::from_fn(|k| flat[v * 4 + k]))
+            }),
+            garment_uv: std::array::from_fn(|k| {
+                let Some((layer, uv)) = m.garment.as_ref().map(|g| g.fabric[k / 2]) else { return [0., 0., 0., -1.] };
+                let row = uv[k % 2];
+                [row[0], row[1], row[2], if k % 2 == 0 { layer as f32 } else { 0. }]
+            }),
         }
     }
 }
@@ -1386,11 +1424,19 @@ struct DetailU {
     j: vec4<f32>,
     k: vec4<f32>,
     emissive: vec4<f32>,
+    // Garment regions (`ped_standard_muv`): x = 1 when present; per region
+    // c0, c1, c2 (ARGB); per region its fabric UV's U row with the fabric
+    // layer (< 0: none) in W, then its V row.
+    garment: vec4<f32>,
+    garment_stops: array<vec4<u32>, 6>,
+    garment_uv: array<vec4<f32>, 16>,
 }
 @group(1) @binding(11) var detail_atlas: texture_2d_array<f32>;
 @group(1) @binding(12) var<uniform> detail: DetailU;
 // 4-layer masks, array layer per layer: G roughness, B height, A tint mask.
 @group(1) @binding(13) var layer_masks: texture_2d_array<f32>;
+// A garment's region ID map (R); garments keep their fabrics in `layer_masks`.
+@group(1) @binding(14) var garment_id: texture_2d<f32>;
 @group(2) @binding(0) var sun_depth: texture_depth_2d_array;
 @group(2) @binding(1) var sun_sampler: sampler_comparison;
 struct VOut { @builtin(position) pos: vec4<f32>, @location(0) n: vec3<f32>, @location(1) uv: vec2<f32>, @location(2) tint: vec3<f32>, @location(3) world: vec3<f32>, @location(4) weights: vec4<f32>, @location(5) lookup_uv: vec2<f32>, @location(6) ao: f32 };
@@ -1703,6 +1749,34 @@ fn distance_haze(world: vec3<f32>) -> f32 {
     return clamp(base + overcast_haze, 0.0, 0.94) * u.fog_color.w;
 }
 
+fn garment_stop(k: u32) -> vec4<f32> {
+    let c = detail.garment_stops[k / 4u][k % 4u];
+    return vec4<f32>(f32((c >> 16u) & 255u), f32((c >> 8u) & 255u), f32(c & 255u), f32(c >> 24u)) / 255.0;
+}
+
+// The game's `ped_standard_muv` colour: the ID map's region, then that
+// region's gradient at its fabric's G. Linear.
+fn garment_albedo(uv: vec2<f32>, tx: vec2<f32>, ty: vec2<f32>) -> vec3<f32> {
+    // Region numbers must not be filtered: read the nearest texel.
+    let size = vec2<i32>(textureDimensions(garment_id, 0));
+    let at = clamp(vec2<i32>(floor(fract(uv) * vec2<f32>(size))), vec2<i32>(0), size - 1);
+    let region = min(7u, u32(63.0 * textureLoad(garment_id, at, 0).r));
+    let ur = detail.garment_uv[region * 2u];
+    let vr = detail.garment_uv[region * 2u + 1u];
+    var g = 0.5;
+    if (ur.w >= 0.0) {
+        let at = vec2<f32>(dot(ur.xyz, vec3<f32>(uv, 1.0)), dot(vr.xyz, vec3<f32>(uv, 1.0)));
+        let dx = vec2<f32>(dot(ur.xy, tx), dot(vr.xy, tx));
+        let dy = vec2<f32>(dot(ur.xy, ty), dot(vr.xy, ty));
+        g = textureSampleGrad(layer_masks, smp, at, i32(ur.w), dx, dy).g;
+    }
+    let c0 = garment_stop(region * 3u);
+    let c1 = garment_stop(region * 3u + 1u);
+    let c2 = garment_stop(region * 3u + 2u);
+    let colour = select(mix(c1.rgb, c2.rgb, 2.0 * g - 1.0), mix(c0.rgb, c1.rgb, 2.0 * g), g < 0.5);
+    return srgb_to_linear(mix(vec3<f32>(g), colour, c1.a));
+}
+
 fn shaded(i: VOut, front: bool, cutout_cutoff: f32) -> vec4<f32> {
     if (u.isolate_min.w > 0.5 && (any(i.world < u.isolate_min.xyz) || any(i.world > u.isolate_max.xyz))) { discard; }
     let geom_n = normalize(i.n);
@@ -1797,6 +1871,10 @@ fn shaded(i: VOut, front: bool, cutout_cutoff: f32) -> vec4<f32> {
             return vec4<f32>(0.0, 0.0, 0.0, alpha);
         }
         albedo = t.rgb;
+        if (detail.garment.x > 0.5) {
+            albedo = garment_albedo(i.uv, tx, ty);
+            vertex_color = vec3<f32>(1.0);
+        }
         var detail_value = 0.5;
         // Dirt needs the second UV set, which the terrain vertex stream
         // carries and marks with weight alpha.
@@ -1937,8 +2015,10 @@ fn shaded(i: VOut, front: bool, cutout_cutoff: f32) -> vec4<f32> {
         // The base colour is the data's, root to tip: nothing is added to it here.
         var strand_base = base_color;
         // Ped cloth (`0xd5ed50f4`) carries its palette preset's tileable fabric weave (`0xd2b598e5`, R channel) in `layer3`.
-        let is_cloth_weave = is_character && !is_skin && !is_hair && detail.b.w < 0.5 && detail.a.y > 0.5;
-        if (is_cloth_weave) {
+        // A garment drawn by region has its fabric in its albedo already.
+        let is_garment = detail.garment.x > 0.5;
+        let is_cloth_weave = is_character && !is_skin && !is_hair && ((detail.b.w < 0.5 && detail.a.y > 0.5) || is_garment);
+        if (is_cloth_weave && !is_garment) {
             let wuv = i.uv * detail.a.yz;
             let uv_foot = max(length(tx * detail.a.y), length(ty * detail.a.z));
             // `uv_foot` is the pixel's footprint in weave tiles (256 texels): the
@@ -3155,7 +3235,7 @@ struct MeshUploader {
 impl MeshUploader {
     /// A part's look: a color, times the texture when one is given.
     fn tint(&self, color: [f32; 3], texture: Option<&wgpu::TextureView>) -> wgpu::BindGroup {
-        self.material(color, texture, None, None, None, None, None, None)
+        self.material(color, texture, None, None, None, None, None, None, None)
     }
 
     /// A 4-layer material's masks on this device, uploaded once while used.
@@ -3199,6 +3279,7 @@ impl MeshUploader {
         pbr_map: Option<&wgpu::TextureView>,
         detail: Option<(&DetailU, Option<&wgpu::TextureView>, Option<&wgpu::TextureView>, Option<&wgpu::TextureView>)>,
         layer_masks: Option<&wgpu::TextureView>,
+        garment_id: Option<&wgpu::TextureView>,
     ) -> wgpu::BindGroup {
         use wgpu::util::DeviceExt;
         let detail_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -3247,6 +3328,7 @@ impl MeshUploader {
                 wgpu::BindGroupEntry { binding: 11, resource: wgpu::BindingResource::TextureView(&atlas) },
                 wgpu::BindGroupEntry { binding: 12, resource: detail_buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 13, resource: wgpu::BindingResource::TextureView(layer_masks.unwrap_or(&self.empty_atlas)) },
+                wgpu::BindGroupEntry { binding: 14, resource: wgpu::BindingResource::TextureView(garment_id.unwrap_or(&self.white)) },
             ],
         })
     }
@@ -3380,10 +3462,16 @@ impl MeshUploader {
                     if let Some(pm) = &pbr_map {
                         part_pbrs.insert(mat, pm.clone());
                     }
+                    let garment = layers.is_none()
+                        .then(|| m.details.get(mat as usize).and_then(Option::as_ref).and_then(|d| d.garment.as_ref()))
+                        .flatten()
+                        .filter(|g| g.id_map.width > 0 && g.id_map.height > 0);
+                    let garment_id = garment.map(|g| view_of_world(&g.id_map, false));
                     let layer_masks = layers.as_ref()
                         .and(m.details.get(mat as usize).and_then(Option::as_ref))
                         .and_then(|d| d.layers.as_ref())
-                        .map(|l| self.layer_masks_view(&l.masks));
+                        .map(|l| self.layer_masks_view(&l.masks))
+                        .or_else(|| garment.and_then(|g| g.fabrics.as_ref()).map(|f| self.layer_masks_view(f)));
                     let detail = if layers.is_some() {
                         m.details.get(mat as usize).and_then(Option::as_ref)
                             .filter(|d| d.layers.is_some())
@@ -3414,6 +3502,7 @@ impl MeshUploader {
                         pbr_map.as_deref(),
                         detail.as_ref().map(|(d, m, dirt, em)| (d, m.as_deref(), dirt.as_deref(), em.as_deref())),
                         layer_masks.as_deref(),
+                        garment_id.as_deref(),
                     )
                 });
                 (self.tint(material_color(mat), None), textured)
@@ -4005,6 +4094,7 @@ impl Gpu {
                     ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
                     count: None,
                 },
+                tex_entry(14),
                 wgpu::BindGroupLayoutEntry {
                     binding: 13,
                     visibility: wgpu::ShaderStages::FRAGMENT,
@@ -4631,7 +4721,7 @@ impl Gpu {
             let normal_map = mesh.part_normals.get(&material).map(|v| v.as_ref());
             let pbr_map = mesh.part_pbrs.get(&material).map(|v| v.as_ref());
             let detail = mesh.part_details.get(&material).map(|(d, m, dirt, em)| (d, m.as_deref(), dirt.as_deref(), em.as_deref()));
-            let bg = self.uploader.material([1., 1., 1.], Some(&view), None, None, normal_map, pbr_map, detail, None);
+            let bg = self.uploader.material([1., 1., 1.], Some(&view), None, None, normal_map, pbr_map, detail, None, None);
             mesh.world_textures.insert(material, (bg, view));
         } else {
             mesh.world_textures.remove(&material);

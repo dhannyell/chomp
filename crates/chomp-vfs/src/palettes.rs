@@ -1,13 +1,15 @@
 //! Clothing colours. Ped garments carry no colour texture: their hue comes
 //! from palettes, which an outfit's slots name (see
-//! [`crate::characters::Worn::palette`]). A palette lists, per variant (8),
-//! a preset, and its own colours; a preset holds more colours and its
-//! print textures. A colour parameter is a name, an ARGB value, a layer and
-//! the variant it applies to (all when 0xff).
+//! [`crate::characters::Worn::palette`]). A garment's ID map splits it into
+//! up to eight regions; a palette lists, per region, a preset, and its own
+//! colours; a preset holds more colours and its fabric textures. A colour
+//! parameter is a name, an ARGB value, a stop (`layer` in the data) and the
+//! region it applies to (all when 0xff).
 //!
-//! What is not known yet: which variant a ped wears, and which of a
-//! texture's mask channels picks each layer. [`Palettes::tint`] gives
-//! variant 0's first layer, a fair whole-garment hue.
+//! The game's garment shader (`ped_standard_muv`) colours a texel from its
+//! region's three main colours: the G channel of the region's fabric
+//! texture picks a point on the c0, c1, c2 gradient, and c1's alpha mixes
+//! that colour over the fabric's grey ([`Palettes::regions`]).
 
 use crate::pso::{Document, Value};
 use std::collections::HashMap;
@@ -16,6 +18,8 @@ use std::collections::HashMap;
 const PRESETS: u32 = 0x4a1e_bc36;
 const COLOURS: u32 = 0xfc24_d9c5;
 const FLOATS: u32 = 0x1652_fce8;
+/// Whole-number parameters, laid out as the floats.
+const INTS: u32 = 0x9f6b_5b03;
 const TEXTURES: u32 = 0x0f20_8402;
 const NAME: u32 = 0xacec_22be;
 const VALUE: u32 = 0xf4e5_3011;
@@ -25,8 +29,15 @@ const VARIANT: u32 = 0xaade_b53e;
 const MAIN: u32 = 0xf574_261b;
 /// Tileable fabric weave/knit/rib texture per layer (0-2).
 const WEAVE_TEX: u32 = 0xd2b5_98e5;
-/// Fabric pattern UV scale multiplier per layer.
-const WEAVE_SCALE: u32 = 0x3c72_fd1c;
+// A fabric texture's UV transform, per texture layer (as the game builds
+// it for `ped_standard_muv`): flips, then scale, offset, and a rotation
+// about the centre. Two-component ones hold U at layer 2k and V at 2k + 1.
+/// Bit 0 flips V, bit 1 flips U.
+const FABRIC_UV_FLAGS: u32 = 0x5930_3da7;
+const FABRIC_UV_SCALE: u32 = 0x5bb2_0a63;
+const FABRIC_UV_OFFSET: u32 = 0xb364_3800;
+/// Radians.
+const FABRIC_UV_ROTATION: u32 = 0x3c72_fd1c;
 /// Fabric base roughness per layer.
 const FABRIC_ROUGHNESS: u32 = 0x2830_b00c;
 const ALL: u8 = 0xff;
@@ -152,12 +163,46 @@ pub struct TexParam {
     pub variant: u8,
 }
 
+/// How many regions a garment's ID map tells apart.
+pub const REGIONS: usize = 8;
+
+/// One region of a garment: its three main colours, ARGB (0 where it has
+/// none), and its fabric.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Region {
+    pub stops: [u32; 3],
+    pub fabric: Option<Fabric>,
+}
+
 /// Fabric weave texture and shading parameters resolved from a garment's palette/preset.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Fabric {
     pub weave_tex: u64,
-    pub tiling: f32,
+    /// The texture's UV from the garment's: `u' = uv[0] · (u, v, 1)`,
+    /// `v' = uv[1] · (u, v, 1)`.
+    pub uv: [[f32; 3]; 2],
     pub roughness: f32,
+}
+
+impl Fabric {
+    /// How many times the texture repeats along U and V.
+    pub fn tiling(&self) -> [f32; 2] {
+        [self.uv[0][0].hypot(self.uv[1][0]), self.uv[0][1].hypot(self.uv[1][1])]
+    }
+}
+
+/// A fabric UV transform from its parts, composed in the game's order:
+/// flips, scale, offset, then rotation about (0.5, 0.5).
+pub fn fabric_uv(flags: u32, scale: [f32; 2], offset: [f32; 2], rotation: f32) -> [[f32; 3]; 2] {
+    let fu = if flags & 2 != 0 { -1.0 } else { 1.0 };
+    let fv = if flags & 1 != 0 { -1.0 } else { 1.0 };
+    let (su, sv) = (fu * scale[0], fv * scale[1]);
+    let (ou, ov) = (offset[0] - 0.5, offset[1] - 0.5);
+    let (sin, cos) = rotation.sin_cos();
+    [
+        [su * cos, sv * sin, ou * cos + ov * sin + 0.5],
+        [-su * sin, sv * cos, -ou * sin + ov * cos + 0.5],
+    ]
 }
 
 #[derive(Debug, Default)]
@@ -189,7 +234,7 @@ impl Palettes {
             for (key, v) in map.map() {
                 let Some(key) = key.int() else { continue };
                 let colours = v.get(COLOURS).map(Value::list).unwrap_or_default().iter().filter_map(colour).collect();
-                let floats: Vec<FloatParam> = v.get(FLOATS).map(Value::list).unwrap_or_default().iter().filter_map(float_param).collect();
+                let floats: Vec<FloatParam> = [FLOATS, INTS].iter().flat_map(|&l| v.get(l).map(Value::list).unwrap_or_default()).filter_map(float_param).collect();
                 let textures: Vec<TexParam> = v.get(TEXTURES).map(Value::list).unwrap_or_default().iter().filter_map(tex_param).collect();
                 match v.get(PRESETS) {
                     Some(p) => {
@@ -225,28 +270,51 @@ impl Palettes {
         self.palettes.is_empty()
     }
 
-    /// A main colour of a palette: its own for the variant, then its own
-    /// for all variants, then the variant's preset's. RGB.
-    pub fn colour(&self, palette: u32, variant: u8, layer: u8) -> Option<[u8; 3]> {
+    /// A main colour of a palette's region, ARGB: its own for the region,
+    /// then its own for all regions, then the region's preset's. A
+    /// transparent entry is no colour.
+    pub fn argb(&self, palette: u32, region: u8, stop: u8) -> Option<u32> {
         let (presets, own) = self.palettes.get(&palette)?;
-        let pick = |list: &[Colour], v: u8| list.iter().find(|c| c.name == MAIN && c.layer == layer && c.variant == v && c.argb >> 24 != 0).map(|c| c.argb);
-        let preset = presets.get(variant as usize).and_then(|p| self.presets.get(p));
-        let argb = pick(own, variant)
+        let pick = |list: &[Colour], v: u8| list.iter().find(|c| c.name == MAIN && c.layer == stop && c.variant == v && c.argb >> 24 != 0).map(|c| c.argb);
+        let preset = presets.get(region as usize).and_then(|p| self.presets.get(p));
+        pick(own, region)
             .or_else(|| pick(own, ALL))
-            .or_else(|| preset.and_then(|p| pick(p, variant).or_else(|| pick(p, ALL))))?;
+            .or_else(|| preset.and_then(|p| pick(p, region).or_else(|| pick(p, ALL))))
+    }
+
+    /// [`Palettes::argb`] as RGB.
+    pub fn colour(&self, palette: u32, region: u8, stop: u8) -> Option<[u8; 3]> {
+        let argb = self.argb(palette, region, stop)?;
         Some([(argb >> 16) as u8, (argb >> 8) as u8, argb as u8])
     }
 
-    /// The hue a garment is drawn with until variants and layers are
-    /// known: variant 0's first layer.
+    /// One hue for a whole garment, where its regions cannot be drawn:
+    /// region 0's first stop.
     pub fn tint(&self, palette: u32) -> Option<[u8; 3]> {
         self.colour(palette, 0, 0)
     }
 
-    /// The fabric weave texture and shading parameters of variant 0, layer 0.
+    /// A palette's regions, in ID map order: each one's three main colours
+    /// (ARGB, 0 where it has none) and fabric. None when no region has a
+    /// colour.
+    pub fn regions(&self, palette: u32) -> Option<[Region; REGIONS]> {
+        let regions: [Region; REGIONS] = std::array::from_fn(|r| Region {
+            stops: std::array::from_fn(|stop| self.argb(palette, r as u8, stop as u8).unwrap_or(0)),
+            fabric: self.fabric_of(palette, r as u8),
+        });
+        regions.iter().any(|r| r.stops.iter().any(|&c| c != 0)).then_some(regions)
+    }
+
+    /// The fabric weave texture and shading parameters of region 0.
     pub fn fabric(&self, palette: u32) -> Option<Fabric> {
+        self.fabric_of(palette, 0)
+    }
+
+    /// A region's fabric: the palette's own for the region, then for all
+    /// regions, then the region's preset's.
+    pub fn fabric_of(&self, palette: u32, region: u8) -> Option<Fabric> {
         let (presets, _) = self.palettes.get(&palette)?;
-        let preset_id = presets.first().copied();
+        let preset_id = presets.get(region as usize).copied();
         let pick_tex = |list: &[TexParam], v: u8| {
             list.iter()
                 .find(|t| t.name == WEAVE_TEX && t.layer == 0 && t.variant == v && t.hash != 0)
@@ -254,27 +322,33 @@ impl Palettes {
         };
         let own_t = self.palette_textures.get(&palette).map(Vec::as_slice).unwrap_or(&[]);
         let pre_t = preset_id.and_then(|p| self.preset_textures.get(&p)).map(Vec::as_slice).unwrap_or(&[]);
-        let weave_tex = pick_tex(own_t, 0)
+        let weave_tex = pick_tex(own_t, region)
             .or_else(|| pick_tex(own_t, ALL))
-            .or_else(|| pick_tex(pre_t, 0))
+            .or_else(|| pick_tex(pre_t, region))
             .or_else(|| pick_tex(pre_t, ALL))?;
-        let pick_f = |name: u32| {
+        let pick_at = |name: u32, layer: u8| {
             let find = |list: &[FloatParam], v: u8| {
                 list.iter()
-                    .find(|f| f.name == name && (f.layer == 0 || f.layer == ALL) && f.variant == v)
+                    .find(|f| f.name == name && (f.layer == layer || f.layer == ALL) && f.variant == v)
                     .map(|f| f.value)
             };
             let own_f = self.palette_floats.get(&palette).map(Vec::as_slice).unwrap_or(&[]);
             let pre_f = preset_id.and_then(|p| self.preset_floats.get(&p)).map(Vec::as_slice).unwrap_or(&[]);
-            find(own_f, 0)
+            find(own_f, region)
                 .or_else(|| find(own_f, ALL))
-                .or_else(|| find(pre_f, 0))
+                .or_else(|| find(pre_f, region))
                 .or_else(|| find(pre_f, ALL))
         };
-        let scale = pick_f(WEAVE_SCALE).filter(|v| v.is_finite() && *v > 0.0).unwrap_or(2.0);
-        let tiling = (scale * 6.0).clamp(6.0, 28.0);
+        let pick_f = |name: u32| pick_at(name, 0);
+        // Layer 0's transform; a part it lacks leaves the UV as it is.
+        let finite = |v: f32| v.is_finite().then_some(v);
+        let flags = pick_f(FABRIC_UV_FLAGS).map_or(0, f32::to_bits);
+        let scale = [0, 1].map(|l| pick_at(FABRIC_UV_SCALE, l).and_then(finite).unwrap_or(1.0));
+        let offset = [0, 1].map(|l| pick_at(FABRIC_UV_OFFSET, l).and_then(finite).unwrap_or(0.0));
+        let rotation = pick_f(FABRIC_UV_ROTATION).and_then(finite).unwrap_or(0.0);
+        let uv = fabric_uv(flags, scale, offset, rotation);
         let roughness = pick_f(FABRIC_ROUGHNESS).filter(|v| v.is_finite() && *v > 0.0).unwrap_or(0.88).clamp(0.72, 0.98);
-        Some(Fabric { weave_tex, tiling, roughness })
+        Some(Fabric { weave_tex, uv, roughness })
     }
 }
 
@@ -393,6 +467,35 @@ mod tests {
         assert_eq!(p.colour(1, 0, 0), Some([0, 0, 0xff]));
         assert_eq!(p.colour(1, 0, 1), None);
         assert_eq!(p.colour(2, 0, 0), None);
+    }
+
+    #[test]
+    fn fabric_uv_flips_scales_offsets_then_turns_about_the_centre() {
+        let at = |m: [[f32; 3]; 2], u: f32, v: f32| [m[0][0] * u + m[0][1] * v + m[0][2], m[1][0] * u + m[1][1] * v + m[1][2]];
+        let near = |a: [f32; 2], b: [f32; 2]| (a[0] - b[0]).abs() < 1e-5 && (a[1] - b[1]).abs() < 1e-5;
+        assert!(near(at(fabric_uv(0, [1., 1.], [0., 0.], 0.), 0.3, 0.7), [0.3, 0.7]));
+        assert!(near(at(fabric_uv(0, [40., 20.], [0.5, 0.25], 0.), 0.1, 0.1), [4.5, 2.25]));
+        // Flags: bit 0 flips V, bit 1 flips U.
+        assert!(near(at(fabric_uv(1, [1., 1.], [0., 0.], 0.), 0.3, 0.7), [0.3, -0.7]));
+        assert!(near(at(fabric_uv(2, [1., 1.], [0., 0.], 0.), 0.3, 0.7), [-0.3, 0.7]));
+        // A quarter turn about (0.5, 0.5): (1, 0.5) goes to (0.5, 0).
+        assert!(near(at(fabric_uv(0, [1., 1.], [0., 0.], std::f32::consts::FRAC_PI_2), 1.0, 0.5), [0.5, 0.0]));
+    }
+
+    #[test]
+    fn regions_read_each_regions_preset_and_own_stops() {
+        let mut p = Palettes::default();
+        p.presets.insert(7, vec![c(MAIN, 0xff10_2030, 0, ALL), c(MAIN, 0x8040_5060, 1, ALL), c(MAIN, 0xff70_8090, 2, ALL)]);
+        p.presets.insert(8, vec![c(MAIN, 0xffaa_bbcc, 1, ALL)]);
+        p.palettes.insert(1, (vec![7, 8, 7], vec![c(MAIN, 0xff00_00ff, 2, 2)]));
+        let r = p.regions(1).unwrap();
+        assert_eq!(r[0].stops, [0xff10_2030, 0x8040_5060, 0xff70_8090]);
+        assert_eq!(r[1].stops, [0, 0xffaa_bbcc, 0]);
+        // Region 2's own stop wins over its preset's.
+        assert_eq!(r[2].stops, [0xff10_2030, 0x8040_5060, 0xff00_00ff]);
+        // No preset: no colour.
+        assert_eq!(r[3].stops, [0, 0, 0]);
+        assert!(p.regions(2).is_none());
     }
 
     #[test]

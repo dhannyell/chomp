@@ -4921,6 +4921,7 @@ fn parts_model_with_shape(lib: &Library, parts: &[(Vec<u32>, Look)], head_shape:
     });
     let mut meshes: Vec<chomp_vfs::mesh::Mesh> = Vec::new();
     let mut mesh_fabrics: Vec<Option<chomp_vfs::palettes::Fabric>> = Vec::new();
+    let mut mesh_regions: Vec<Option<[chomp_vfs::palettes::Region; chomp_vfs::palettes::REGIONS]>> = Vec::new();
     let mut mesh_skin_recolors: Vec<Option<([u8; 3], [u8; 3])>> = Vec::new();
     for (piece, a, data, drawables) in &decoded {
         let first = meshes.len();
@@ -4934,6 +4935,7 @@ fn parts_model_with_shape(lib: &Library, parts: &[(Vec<u32>, Look)], head_shape:
             }
             if !meshes[first..].iter().any(|m| m.positions == mesh.positions && m.indices == mesh.indices) {
                 mesh_fabrics.extend(std::iter::repeat(look.fabric).take(mesh.materials.len()));
+                mesh_regions.extend(std::iter::repeat(look.regions).take(mesh.materials.len()));
                 mesh_skin_recolors.extend(std::iter::repeat(look.skin_recolor).take(mesh.materials.len()));
                 meshes.push(mesh);
             }
@@ -4975,6 +4977,7 @@ fn parts_model_with_shape(lib: &Library, parts: &[(Vec<u32>, Look)], head_shape:
             (sss, is_eye)
         })
         .collect();
+    let id_maps: Vec<Option<u64>> = m.materials.iter().map(chomp_vfs::mesh::Material::garment_id_map).collect();
     let (mut model, used) = render_model(lib, m, None);
     // Decode preset fabric weave textures (`0xd2b5_98e5` from the Palettes PSO) once per hash.
     let ttdb_cloth = lib.ttdb.unopened();
@@ -5017,10 +5020,13 @@ fn parts_model_with_shape(lib: &Library, parts: &[(Vec<u32>, Look)], head_shape:
                 *img = Arc::new(chomp_render::Image { width: img.width, height: img.height, rgba });
             }
         }
-        let fabric = mesh_fabrics.get(mi).copied().flatten();
+        let garment = mesh_regions.get(mi).copied().flatten()
+            .zip(id_maps.get(mi).copied().flatten())
+            .and_then(|(regions, id_map)| garment_regions(&ttdb_cloth, &regions, id_map, &mut decode_weave));
+        let fabric = mesh_fabrics.get(mi).copied().flatten().filter(|_| garment.is_none());
         let weave_tex = fabric.and_then(|f| decode_weave(f.weave_tex));
         let (tiling, albedo, mask) = if let (Some(fab), Some(tex)) = (fabric, weave_tex) {
-            ([fab.tiling, fab.tiling], -1.0, Some(tex))
+            (fab.tiling(), -1.0, Some(tex))
         } else {
             ([0.0, 0.0], 0.0, None)
         };
@@ -5038,10 +5044,91 @@ fn parts_model_with_shape(lib: &Library, parts: &[(Vec<u32>, Look)], head_shape:
             // Eyes too: the automotive clearcoat veils the iris in studio blue.
             no_clearcoat: true,
             is_hair,
+            garment,
             ..Default::default()
         });
     }
     Ok((model, used))
+}
+
+/// A garment's colour by region for the preview: its ID map, decoded
+/// whole (region numbers must not be averaged), and its regions' colours
+/// and fabrics. None when the ID map cannot be read.
+fn garment_regions(
+    ttdb: &chomp_vfs::ttdb::Database,
+    regions: &[chomp_vfs::palettes::Region; chomp_vfs::palettes::REGIONS],
+    id_map: u64,
+    decode_weave: &mut impl FnMut(u64) -> Option<Arc<chomp_render::WorldTexture>>,
+) -> Option<chomp_render::GarmentRegions> {
+    let (store, i) = ttdb.find(id_map)?;
+    let t = store.texture(i);
+    let image = decode_model_texture(store, i, u32::from(t.width.max(t.height)))?;
+    if image.width == 0 || image.height == 0 {
+        return None;
+    }
+    let id_map = Arc::new(chomp_render::WorldTexture::from_image(image));
+    // Each distinct fabric once, as one array layer.
+    let mut hashes: Vec<u64> = Vec::new();
+    let mut layers: Vec<Arc<chomp_render::WorldTexture>> = Vec::new();
+    let fabric = std::array::from_fn(|r| {
+        let Some(f) = regions[r].fabric else { return (-1, [[0.; 3]; 2]) };
+        if let Some(at) = hashes.iter().position(|&h| h == f.weave_tex) {
+            return (at as i32, f.uv);
+        }
+        let Some(tex) = decode_weave(f.weave_tex) else { return (-1, [[0.; 3]; 2]) };
+        hashes.push(f.weave_tex);
+        layers.push(tex);
+        ((layers.len() - 1) as i32, f.uv)
+    });
+    let fabrics = fabric_atlas(&layers).map(Arc::new);
+    // Without the atlas no region has a fabric.
+    let fabric = if fabrics.is_some() { fabric } else { [(-1, [[0.; 3]; 2]); 8] };
+    Some(chomp_render::GarmentRegions { id_map, fabrics, stops: regions.map(|r| r.stops), fabric })
+}
+
+/// Fabric textures as one linear array, at the largest one's size, with
+/// box-filtered mips.
+fn fabric_atlas(layers: &[Arc<chomp_render::WorldTexture>]) -> Option<chomp_render::DetailAtlas> {
+    let pixels = |t: &chomp_render::WorldTexture| match &t.data {
+        chomp_render::WorldTextureData::Rgba(rgba) => Some(rgba.clone()),
+        _ => None,
+    };
+    let side = layers.iter().map(|t| t.width.max(t.height)).max()?.next_power_of_two().max(1);
+    let mut level = Vec::with_capacity((side * side * 4) as usize * layers.len());
+    for t in layers {
+        let rgba = pixels(t)?;
+        if t.width == 0 || t.height == 0 {
+            return None;
+        }
+        for y in 0..side {
+            for x in 0..side {
+                let at = (((y * t.height / side) * t.width + x * t.width / side) * 4) as usize;
+                level.extend_from_slice(&rgba[at..at + 4]);
+            }
+        }
+    }
+    let count = layers.len() as u32;
+    let mut mips = vec![level];
+    let mut size = side;
+    while size > 1 {
+        let half = size / 2;
+        let above = mips.last().unwrap();
+        let mut next = Vec::with_capacity((half * half * 4 * count) as usize);
+        for layer in 0..count {
+            let plane = &above[(layer * size * size * 4) as usize..];
+            for y in 0..half {
+                for x in 0..half {
+                    for c in 0..4 {
+                        let texel = |dx: u32, dy: u32| u32::from(plane[(((2 * y + dy) * size + 2 * x + dx) * 4 + c) as usize]);
+                        next.push(((texel(0, 0) + texel(1, 0) + texel(0, 1) + texel(1, 1) + 2) / 4) as u8);
+                    }
+                }
+            }
+        }
+        mips.push(next);
+        size = half;
+    }
+    Some(chomp_render::DetailAtlas { width: side, height: side, layers: count, mips })
 }
 
 /// The .glb of `pieces` (one asset, or those picked for an assembly) and how
@@ -5482,6 +5569,8 @@ struct Look {
     decorations: Vec<u64>,
     tint: Option<[u8; 3]>,
     fabric: Option<chomp_vfs::palettes::Fabric>,
+    /// Its palette's regions, for garments drawn by region.
+    regions: Option<[chomp_vfs::palettes::Region; chomp_vfs::palettes::REGIONS]>,
     skin_recolor: Option<([u8; 3], [u8; 3])>,
     /// The hair colour the outfit gives this part's kind of hair.
     hair: Option<Arc<chomp_vfs::hair_colour::Gradient>>,
@@ -5538,7 +5627,8 @@ fn worn_parts(lib: &Library, (worn, presets): (Vec<chomp_vfs::characters::Worn>,
             let decorations = decorations.iter().filter(|(category, _)| *category == w.category)
                 .flat_map(|(_, textures)| textures.iter().copied()).collect();
             let fabric = palettes.and_then(|p| p.fabric(w.palette));
-            let look = Look { hidden: hides.get(&w.group).copied().filter(|_| w.group != 0), textures, decorations, tint, fabric, skin_recolor: None, hair };
+            let regions = palettes.and_then(|p| p.regions(w.palette));
+            let look = Look { hidden: hides.get(&w.group).copied().filter(|_| w.group != 0), textures, decorations, tint, fabric, regions, skin_recolor: None, hair };
             Some((lods, look))
         })
         .collect();

@@ -55,6 +55,10 @@ pub const UV_SLOTS: [usize; 4] = [3, 4, 14, 15];
 /// the vehicle shaders.
 pub const VEHICLE_PALETTE: u32 = 0x19df_25d7;
 
+/// The ped garment shader's ID map: its R channel numbers the texel's
+/// region, `min(7, 63 · R)` ([`crate::palettes::Region`]).
+pub const GARMENT_ID_MAP: u32 = 0x8adb_8480;
+
 /// Texture parameters whose sRGB textures are not a surface's base colour
 /// (`VEHICLE_PALETTE` and `0xcc155f4b` livery/damage overlay on vehicle shaders).
 pub const NOT_COLOUR: [u32; 2] = [VEHICLE_PALETTE, 0xcc15_5f4b];
@@ -248,6 +252,11 @@ impl Material {
     }
 
     /// Normal map texture hash from standard and multi-layer RAGE9 bump/normal sampler parameters.
+    /// A garment's region ID map ([`GARMENT_ID_MAP`]), when it has one.
+    pub fn garment_id_map(&self) -> Option<u64> {
+        self.texture_parameters.iter().zip(&self.textures).find(|(p, h)| **p == GARMENT_ID_MAP && **h != 0).map(|(_, h)| *h)
+    }
+
     pub fn normal_map(&self) -> Option<u64> {
         self.normal_map_candidates().next()
     }
