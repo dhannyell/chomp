@@ -275,11 +275,8 @@ impl Library {
     pub fn body_shapes(&self) -> &BodyShapeResources {
         use rayon::prelude::*;
         self.body_shapes.get_or_init(|| {
-            let docs: Vec<&Asset> = self.assets.iter().filter(|a| {
-                let dir = a.dir.to_ascii_lowercase();
-                (a.format.contains("PSO") && (dir == "packs.rpf" || dir == "anim.rpf" || dir.starts_with("anim.rpf/") || dir.starts_with("anim-entry-")))
-                    || (a.format.contains("RBF0") && dir == "anim.rpf")
-            }).collect();
+            // Wherever they are: what they hold says which they are.
+            let docs: Vec<&Asset> = self.assets.iter().filter(|a| a.format.contains("PSO") || a.format.contains("RBF0")).collect();
             let mut data = chomp_vfs::body_shape::ShapeData::default();
             let matches: Vec<_> = docs.par_iter().filter_map(|a| {
                 let bytes = a.read(&self.file_path(a)).ok()?;

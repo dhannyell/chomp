@@ -347,8 +347,8 @@ fn invert(m: Mat4) -> Option<Mat4> {
 }
 
 /// Moves a mesh's skinned vertices. `palettes` holds each part's bone name
-/// hashes. Bones that did not move are left out of a vertex's blend; one
-/// with none that did stays where it is. Returns how many moved.
+/// hashes. A bone with no move (none the rigs reach) keeps its share of a
+/// vertex where it is. Returns how many moved.
 pub fn apply(mesh: &mut crate::mesh::Mesh, palettes: &[Vec<u32>], own: &Moves, body: &Moves) -> usize {
     if palettes.len() != mesh.parts.len() {
         return 0;
@@ -367,23 +367,28 @@ pub fn apply(mesh: &mut crate::mesh::Mesh, palettes: &[Vec<u32>], own: &Moves, b
             let (Some(joints), Some(weights)) = (mesh.joints.get(v), mesh.weights.get(v)) else { continue };
             let mut sum = Mat4::ZERO;
             let mut total = 0.0;
+            let mut any = false;
             for k in 0..8 {
                 if weights[k] == 0 {
                     continue;
                 }
-                if let Some(Some(m)) = bones.get(joints[k] as usize) {
-                    let w = f32::from(weights[k]);
-                    sum += *m * w;
-                    total += w;
-                }
+                let w = f32::from(weights[k]);
+                let m = bones.get(joints[k] as usize).copied().flatten();
+                any |= m.is_some();
+                sum += m.unwrap_or(Mat4::IDENTITY) * w;
+                total += w;
             }
-            if total == 0.0 {
+            if !any || total == 0.0 {
                 continue;
             }
             let m = sum * (1.0 / total);
             mesh.positions[v] = m.transform_point3(Vec3::from(mesh.positions[v])).to_array();
+            // Normals take the inverse transpose, or a scaled bone tilts them.
             if let Some(n) = mesh.normals.get_mut(v) {
-                *n = m.transform_vector3(Vec3::from(*n)).normalize_or_zero().to_array();
+                let normal = glam::Mat3::from_mat4(m).inverse().transpose();
+                if normal.is_finite() {
+                    *n = (normal * Vec3::from(*n)).normalize_or_zero().to_array();
+                }
             }
             moved += 1;
         }
@@ -423,8 +428,25 @@ mod tests {
         mesh.joints = vec![[0, 1, 0, 0, 0, 0, 0, 0]; 3];
         mesh.weights = vec![[128, 127, 0, 0, 0, 0, 0, 0], [0, 255, 0, 0, 0, 0, 0, 0], [255, 0, 0, 0, 0, 0, 0, 0]];
         let body = Moves::from([(1, Mat4::from_translation(Vec3::X))]);
-        // Bone 2 is unknown: only bone 1 counts, and a vertex with neither stays.
+        // Bone 2 is unknown: its share stays put, and a vertex with only it stays.
         assert_eq!(apply(&mut mesh, &[vec![1, 2]], &Moves::new(), &body), 2);
-        assert_eq!(mesh.positions, [[1.0, 0.0, 0.0], [0.0; 3], [1.0, 0.0, 0.0]]);
+        assert!((mesh.positions[0][0] - 128.0 / 255.0).abs() < 1e-6);
+        assert_eq!(&mesh.positions[1..], [[0.0; 3], [1.0, 0.0, 0.0]]);
+    }
+
+    #[test]
+    fn normals_stay_square_to_a_stretched_surface() {
+        let mut mesh = crate::mesh::Mesh::default();
+        mesh.positions = vec![[0.0; 3]; 3];
+        mesh.normals = vec![[1.0, 1.0, 0.0]; 3];
+        mesh.indices = vec![0, 1, 2];
+        mesh.parts = vec![crate::mesh::Part { start: 0, count: 3, shader: 0, bones: 1 }];
+        mesh.joints = vec![[0; 8]; 3];
+        mesh.weights = vec![[255, 0, 0, 0, 0, 0, 0, 0]; 3];
+        // Twice as wide in X: the surface x + y = 0 becomes x/2 + y = 0.
+        let body = Moves::from([(1, Mat4::from_scale(Vec3::new(2.0, 1.0, 1.0)))]);
+        apply(&mut mesh, &[vec![1]], &Moves::new(), &body);
+        let want = Vec3::new(0.5, 1.0, 0.0).normalize();
+        assert!(Vec3::from(mesh.normals[0]).distance(want) < 1e-5);
     }
 }
