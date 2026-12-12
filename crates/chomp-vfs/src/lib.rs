@@ -32,6 +32,7 @@ pub mod pso;
 pub mod recipe_tints;
 pub mod rbf;
 pub mod rig;
+pub mod script;
 pub mod world_map;
 pub mod worldpos;
 pub mod refs;

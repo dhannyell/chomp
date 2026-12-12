@@ -1411,7 +1411,13 @@ impl Preview {
                         None => (None, None),
                     }
                 };
-                let (lines, note) = if a.format.contains("clip dictionary") {
+                let (lines, note) = if a.format.contains("· script") {
+                    match chomp_vfs::script::Script::read(&b).filter(|_| whole) {
+                        Some(s) => (Some(script_lines(&s, natives_near(&path).as_deref())), Some(tr("Script: the natives it calls, by hash").into())),
+                        None if !whole => (None, Some(tr("Load the complete file to list the natives it calls").into())),
+                        None => (lines, note),
+                    }
+                } else if a.format.contains("clip dictionary") {
                     if whole {
                         match chomp_vfs::animation::dictionary(&b) {
                             Ok(dict) => {
@@ -1443,6 +1449,21 @@ impl Preview {
             Err(e) => Self { bytes: Default::default(), whole: false, lines: None, note: None, error: Some(e.into()), picture: None, textures: None },
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires a local game installation"]
+fn previews_a_scripts_native_calls() {
+    let install = chomp_vfs::open_install(std::env::var_os("CHOMP_GAME_ROOT").unwrap()).unwrap();
+    let index = chomp_vfs::index_with_saved_names(&install, &chomp_vfs::Captures::default());
+    let lib = Library::build(install, index);
+    let asset = lib.assets.iter().filter(|a| a.format.contains("· script")).max_by_key(|a| a.size).expect("a script");
+    let preview = Preview::load(lib.file_path(asset), asset, FULL_BYTES);
+    let lines = preview.lines.expect("native calls listed");
+    eprintln!("{}", lines.iter().take(12).map(|l| l.to_string()).collect::<Vec<_>>().join("\n"));
+    assert!(lines.len() > 100, "{} lines", lines.len());
+    assert!(lines[3].len() >= 16 && u64::from_str_radix(&lines[3][..16], 16).is_ok(), "{}", lines[3]);
 }
 
 #[cfg(test)]
@@ -1505,6 +1526,47 @@ fn clip_line(l: &str) -> SharedString {
 }
 
 /// The lines, when the bytes read as text.
+/// The game's executable beside the archives, for the natives' hashes:
+/// the first folder up from the archive that holds one.
+fn natives_near(path: &std::path::Path) -> Option<Arc<chomp_vfs::script::Natives>> {
+    static NEAR: std::sync::OnceLock<std::sync::Mutex<HashMap<std::path::PathBuf, Option<Arc<chomp_vfs::script::Natives>>>>> = std::sync::OnceLock::new();
+    let mut near = NEAR.get_or_init(Default::default).lock().ok()?;
+    for dir in path.ancestors().skip(1) {
+        let found = near.entry(dir.to_path_buf()).or_insert_with(|| chomp_vfs::script::Natives::find(dir).map(Arc::new));
+        if found.is_some() {
+            return found.clone();
+        }
+    }
+    None
+}
+
+/// A script's native calls, one line per native: its hash (or, without the
+/// executable, where its handler is), the arguments it takes, what it
+/// returns and how often it is called.
+fn script_lines(s: &chomp_vfs::script::Script, natives: Option<&chomp_vfs::script::Natives>) -> Vec<SharedString> {
+    let mut count: HashMap<(u32, u8, u8), usize> = HashMap::new();
+    for c in s.calls() {
+        *count.entry((c.target, c.args, c.returns)).or_default() += 1;
+    }
+    let mut rows: Vec<(String, u8, u8, usize)> = count.into_iter().filter_map(|((target, args, returns), n)| {
+        let name = match natives {
+            Some(x) => format!("{:016x}", x.hash(target)?),
+            None if args <= 32 && returns <= 8 => format!("handler +{target:#x}"),
+            None => return None,
+        };
+        Some((name, args, returns, n))
+    }).collect();
+    rows.sort_by(|a, b| b.3.cmp(&a.3).then_with(|| a.0.cmp(&b.0)));
+    let calls: usize = rows.iter().map(|r| r.3).sum();
+    let mut out: Vec<SharedString> = vec![
+        trf("Script {} · {} bytes of code", &[&format!("{:08x}", s.name), &s.code.len()]).into(),
+        trf("{} calls to {} natives", &[&calls, &rows.len()]).into(),
+        "".into(),
+    ];
+    out.extend(rows.into_iter().map(|(name, args, returns, n)| SharedString::from(trf("{}  {} args → {}  ×{}", &[&name, &args, &returns, &n]))));
+    out
+}
+
 fn text_lines(b: &[u8]) -> Option<Vec<SharedString>> {
     let b = b.strip_prefix(b"\xef\xbb\xbf").unwrap_or(b);
     let head = &b[..b.len().min(4096)];
