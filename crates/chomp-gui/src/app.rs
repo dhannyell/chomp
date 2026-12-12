@@ -7079,52 +7079,63 @@ pub(crate) fn preview_color_texture(
         let srgb = value as f32 / 255.0;
         if srgb <= 0.04045 { srgb / 12.92 } else { ((srgb + 0.055) / 1.055).powf(2.4) }
     });
-    let source = decoration_lookup(&material.decoration_uvs, width, height);
-    for layer in layers {
-        let layer = image::RgbaImage::from_raw(layer.width, layer.height, layer.rgba.clone())?;
-        for (at, dst) in color.pixels_mut().enumerate() {
-            let src = match &source {
-                Some(source) => match source[at] {
-                    Some([u, v]) => sample_bilinear(&layer, u, v),
-                    None => continue,
-                },
-                None => sample_bilinear(
-                    &layer,
-                    (at as u32 % width) as f32 / width as f32 + 0.5 / width as f32,
-                    (at as u32 / width) as f32 / height as f32 + 0.5 / height as f32,
-                ),
-            };
-            if src[3] == 0 {
-                continue;
+    let to_srgb = |value: f32| if value <= 0.0031308 { value * 12.92 } else { 1.055 * value.powf(1.0 / 2.4) - 0.055 };
+    let ink = |dst: &mut [u8], src: [u8; 4]| {
+        if src[3] == 0 {
+            return;
+        }
+        let coverage = f32::from(src[3]) / 255.0;
+        for channel in 0..3 {
+            let ink = 1.0 - coverage + coverage * linear[usize::from(src[channel])];
+            dst[channel] = (255.0 * to_srgb(linear[usize::from(dst[channel])] * ink)).round() as u8;
+        }
+    };
+    use rayon::prelude::*;
+    match decoration_lookup(&material.decoration_uvs, width, height) {
+        // Only the texels the triangles reach take ink.
+        Some(texels) => {
+            for layer in layers {
+                let inked: Vec<(u32, [u8; 4])> = texels.par_iter().filter_map(|&(at, [u, v])| {
+                    let src = sample_bilinear(&layer, u, v);
+                    (src[3] != 0).then_some((at, src))
+                }).collect();
+                let rgba: &mut [u8] = &mut color;
+                for (at, src) in inked {
+                    let at = 4 * at as usize;
+                    ink(&mut rgba[at..at + 4], src);
+                }
             }
-            let coverage = f32::from(src[3]) / 255.0;
-            for channel in 0..3 {
-                let ink = 1.0 - coverage + coverage * linear[usize::from(src[channel])];
-                let value = linear[usize::from(dst[channel])] * ink;
-                let srgb = if value <= 0.0031308 {
-                    value * 12.92
-                } else {
-                    1.055 * value.powf(1.0 / 2.4) - 0.055
-                };
-                dst[channel] = (255.0 * srgb).round() as u8;
+        }
+        None => {
+            for layer in layers {
+                // Each texel alone: a row at a time, at once.
+                color.par_chunks_mut(4 * width as usize).enumerate().for_each(|(row, texels)| {
+                    for (x, dst) in texels.chunks_exact_mut(4).enumerate() {
+                        let src = sample_bilinear(&layer, (x as f32 + 0.5) / width as f32, (row as f32 + 0.5) / height as f32);
+                        ink(dst, src);
+                    }
+                });
             }
         }
     }
     Some(Arc::new(chomp_render::Image { width, height, rgba: color.into_raw() }))
 }
 
-/// For each texel of a `width` x `height` colour texture, where it lies on
-/// the decoration atlases (their UV): the triangles' second-set UV at the
-/// texel, from their first-set UV around it. Texels no triangle covers take
-/// a neighbour's, a few texels out, so filtering across UV seams finds ink;
-/// the rest stay bare. `None` when no triangles are known: the atlases then
-/// share the colour texture's UV.
-fn decoration_lookup(triangles: &[[[f32; 2]; 6]], width: u32, height: u32) -> Option<Vec<Option<[f32; 2]>>> {
+/// The texels of a `width` x `height` colour texture the triangles reach
+/// (row-major index), each with where it lies on the decoration atlases
+/// (their UV): the triangles' second-set UV at the texel, from their
+/// first-set UV around it. Texels just outside take a neighbour's, a few
+/// texels out, so filtering across UV seams finds ink; the rest stay bare.
+/// `None` when no triangles are known: the atlases then share the colour
+/// texture's UV.
+fn decoration_lookup(triangles: &[[[f32; 2]; 6]], width: u32, height: u32) -> Option<Vec<(u32, [f32; 2])>> {
     if triangles.is_empty() {
         return None;
     }
     let (w, h) = (width as usize, height as usize);
-    let mut out = vec![None; w * h];
+    // Where each texel's entry is, if it has one.
+    let mut slot = vec![u32::MAX; w * h];
+    let mut out: Vec<(u32, [f32; 2])> = Vec::new();
     for t in triangles {
         let p = [0, 1, 2].map(|k| [t[k][0] * width as f32, t[k][1] * height as f32]);
         let area = (p[1][0] - p[0][0]) * (p[2][1] - p[0][1]) - (p[2][0] - p[0][0]) * (p[1][1] - p[0][1]);
@@ -7141,39 +7152,57 @@ fn decoration_lookup(triangles: &[[[f32; 2]; 6]], width: u32, height: u32) -> Op
                 if b.iter().any(|&b| b < -1e-4) {
                     continue;
                 }
-                out[y * w + x] = Some([0, 1].map(|c| b[0] * t[3][c] + b[1] * t[4][c] + b[2] * t[5][c]));
+                let uv = [0, 1].map(|c| b[0] * t[3][c] + b[1] * t[4][c] + b[2] * t[5][c]);
+                let at = (y * w + x) as u32;
+                match slot[at as usize] {
+                    u32::MAX => {
+                        slot[at as usize] = out.len() as u32;
+                        out.push((at, uv));
+                    }
+                    k => out[k as usize].1 = uv,
+                }
             }
         }
     }
+    // Four rings out, each from the texels the last one reached.
+    let mut ring = 0..out.len();
     for _ in 0..4 {
-        let before = out.clone();
-        for y in 0..h {
-            for x in 0..w {
-                if before[y * w + x].is_some() {
-                    continue;
+        let end = out.len();
+        for k in ring {
+            let (at, uv) = out[k];
+            let (x, y) = (at as usize % w, at as usize / w);
+            let near = [(x.wrapping_sub(1), y), (x + 1, y), (x, y.wrapping_sub(1)), (x, y + 1)];
+            for (nx, ny) in near.into_iter().filter(|&(nx, ny)| nx < w && ny < h) {
+                let n = (ny * w + nx) as u32;
+                if slot[n as usize] == u32::MAX {
+                    slot[n as usize] = out.len() as u32;
+                    out.push((n, uv));
                 }
-                let near = [(x.wrapping_sub(1), y), (x + 1, y), (x, y.wrapping_sub(1)), (x, y + 1)];
-                out[y * w + x] = near.iter().filter(|&&(nx, ny)| nx < w && ny < h).find_map(|&(nx, ny)| before[ny * w + nx]);
             }
         }
+        ring = end..out.len();
     }
     Some(out)
 }
 
 /// The image at UV (`u`, `v`), filtered between its four nearest texels.
-fn sample_bilinear(image: &image::RgbaImage, u: f32, v: f32) -> image::Rgba<u8> {
-    let (w, h) = image.dimensions();
+fn sample_bilinear(image: &chomp_render::Image, u: f32, v: f32) -> [u8; 4] {
+    let (w, h) = (image.width, image.height);
     let x = (u * w as f32 - 0.5).clamp(0.0, (w - 1) as f32);
     let y = (v * h as f32 - 0.5).clamp(0.0, (h - 1) as f32);
     let (x0, y0) = (x.floor() as u32, y.floor() as u32);
     let (x1, y1) = ((x0 + 1).min(w - 1), (y0 + 1).min(h - 1));
     let (fx, fy) = (x - x0 as f32, y - y0 as f32);
-    let [a, b, c, d] = [(x0, y0), (x1, y0), (x0, y1), (x1, y1)].map(|(x, y)| image.get_pixel(x, y).0);
-    image::Rgba(std::array::from_fn(|k| {
+    let texel = |x: u32, y: u32| {
+        let at = 4 * (y * w + x) as usize;
+        image.rgba.get(at..at + 4).map_or([0; 4], |t| [t[0], t[1], t[2], t[3]])
+    };
+    let [a, b, c, d] = [(x0, y0), (x1, y0), (x0, y1), (x1, y1)].map(|(x, y)| texel(x, y));
+    std::array::from_fn(|k| {
         let top = a[k] as f32 + (b[k] as f32 - a[k] as f32) * fx;
         let bottom = c[k] as f32 + (d[k] as f32 - c[k] as f32) * fx;
         (top + (bottom - top) * fy).round() as u8
-    }))
+    })
 }
 
 fn undecorated_color_texture(

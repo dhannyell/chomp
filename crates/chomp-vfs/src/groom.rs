@@ -20,6 +20,7 @@
 use crate::{mesh, Index};
 use crate::hair_colour::Gradient;
 use std::sync::Arc;
+use rayon::prelude::*;
 use std::collections::HashMap;
 
 const VIRTUAL: u64 = 0x5000_0000;
@@ -462,9 +463,10 @@ pub fn grow(groom: &Groom, scale: f32) -> Vec<Strand> {
             (true, _) => 1,
         };
         let slots = weights.len() * weights.iter().copied().max().unwrap_or(0) as usize;
-        for id in 0..(slots as f32 * scale) as u32 {
+        // Each strand is drawn from its own number alone: grow them at once.
+        let grown: Vec<Strand> = (0..(slots as f32 * scale) as u32).into_par_iter().filter_map(|id| {
             let Some((which, hash, next)) = pick(id, weights.len(), salt, |t| weights[t] as f32 / top) else {
-                continue;
+                return None;
             };
             // The guides the strand blends and its weights on them.
             let corners = if around_guides { [which; 3] } else { groom.triangles[which].map(|g| g as usize) };
@@ -592,8 +594,9 @@ pub fn grow(groom: &Groom, scale: f32) -> Vec<Strand> {
             // Tips that stop short repeat their last point, as stored guides do.
             points.dedup();
             let span = span_of(&points, groom.flags, longest);
-            out.push(Strand { points, shade, span });
-        }
+            Some(Strand { points, shade, span })
+        }).collect();
+        out.extend(grown);
     }
     out
 }
@@ -750,39 +753,54 @@ pub fn ribbons(groups: &[Grown], width: f32, tint: [u8; 3]) -> mesh::Mesh {
         // the surface normal so outer eyebrow strands stay visible.
         let max_pts = g.strands.iter().map(|s| s.points.len()).max().unwrap_or(0);
         let lift = if max_pts <= 6 { 0.0009 } else { 0.0 };
-        for (si, s) in g.strands.iter().enumerate() {
-            let n = s.points.len();
-            if n < 2 {
-                continue;
-            }
-            let guide_n = root_normals.get(si).copied().and_then(|acc| {
-                let len = (acc[0] * acc[0] + acc[1] * acc[1] + acc[2] * acc[2]).sqrt();
-                (len > 1e-9).then(|| acc.map(|x| x / len))
-            });
-            let first = m.positions.len() as u32;
-            let drawn = s.along();
-            for p in 0..n {
-                let here = s.points[p];
-                let along = sub(s.points[(p + 1).min(n - 1)], s.points[p.saturating_sub(1)]);
-                let out = guide_n.unwrap_or_else(|| normalize(sub(here, g.centre)));
-                let side = normalize(cross(along, out));
-                let v = p as f32 / (n - 1) as f32;
-                // Thinner toward the tip.
-                let half = width * 0.5 * (1.0 - 0.7 * v);
-                for sign in [-1.0, 1.0] {
-                    m.positions.push([0, 1, 2].map(|c| here[c] + lift * out[c] + sign * half * side[c]));
-                    // Cylindrical cross-section normal rounding so each ribbon shades like a round fiber.
-                    let cyl_n = normalize([0, 1, 2].map(|c| out[c] + sign * 0.42 * side[c]));
-                    m.normals.push(cyl_n);
-                    m.uvs.push([(sign + 1.0) * 0.5, v]);
-                    m.world_tints.push(g.colour.as_ref().map_or(plain, |c| opaque(c.at(s.shade, drawn[p]))));
+        // Strands in chunks at once, each chunk its own run of vertices.
+        const CHUNK: usize = 2048;
+        let chunks: Vec<mesh::Mesh> = g.strands.par_chunks(CHUNK).enumerate().map(|(ci, strands)| {
+            let mut m = mesh::Mesh::default();
+            for (k, s) in strands.iter().enumerate() {
+                let si = ci * CHUNK + k;
+                let n = s.points.len();
+                if n < 2 {
+                    continue;
+                }
+                let guide_n = root_normals.get(si).copied().and_then(|acc| {
+                    let len = (acc[0] * acc[0] + acc[1] * acc[1] + acc[2] * acc[2]).sqrt();
+                    (len > 1e-9).then(|| acc.map(|x| x / len))
+                });
+                let first = m.positions.len() as u32;
+                let drawn = s.along();
+                for p in 0..n {
+                    let here = s.points[p];
+                    let along = sub(s.points[(p + 1).min(n - 1)], s.points[p.saturating_sub(1)]);
+                    let out = guide_n.unwrap_or_else(|| normalize(sub(here, g.centre)));
+                    let side = normalize(cross(along, out));
+                    let v = p as f32 / (n - 1) as f32;
+                    // Thinner toward the tip.
+                    let half = width * 0.5 * (1.0 - 0.7 * v);
+                    for sign in [-1.0, 1.0] {
+                        m.positions.push([0, 1, 2].map(|c| here[c] + lift * out[c] + sign * half * side[c]));
+                        // Cylindrical cross-section normal rounding so each ribbon shades like a round fiber.
+                        let cyl_n = normalize([0, 1, 2].map(|c| out[c] + sign * 0.42 * side[c]));
+                        m.normals.push(cyl_n);
+                        m.uvs.push([(sign + 1.0) * 0.5, v]);
+                        m.world_tints.push(g.colour.as_ref().map_or(plain, |c| opaque(c.at(s.shade, drawn[p]))));
+                    }
+                }
+                for p in 0..n as u32 - 1 {
+                    let a = first + 2 * p;
+                    // Wound to face out.
+                    m.indices.extend_from_slice(&[a, a + 1, a + 2, a + 1, a + 3, a + 2]);
                 }
             }
-            for p in 0..n as u32 - 1 {
-                let a = first + 2 * p;
-                // Wound to face out.
-                m.indices.extend_from_slice(&[a, a + 1, a + 2, a + 1, a + 3, a + 2]);
-            }
+            m
+        }).collect();
+        for c in chunks {
+            let base = m.positions.len() as u32;
+            m.positions.extend(c.positions);
+            m.normals.extend(c.normals);
+            m.uvs.extend(c.uvs);
+            m.world_tints.extend(c.world_tints);
+            m.indices.extend(c.indices.into_iter().map(|i| i + base));
         }
     }
     let count = m.positions.len();
