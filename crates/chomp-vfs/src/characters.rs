@@ -209,6 +209,9 @@ pub struct Characters {
     by_key: HashMap<u64, (String, Vec<u32>)>,
     /// Every catalog entry's tags, by its key.
     tags_by_key: HashMap<u64, Vec<u32>>,
+    /// The collision volumes (fragments) of parts, by the tag that names
+    /// them in a part's tags.
+    bounds: HashMap<u32, u32>,
 }
 
 impl Characters {
@@ -220,6 +223,12 @@ impl Characters {
     /// A catalog entry's tags (JOAATs), by its key.
     pub fn tags(&self, key: u64) -> &[u32] {
         self.tags_by_key.get(&key).map_or(&[], Vec::as_slice)
+    }
+
+    /// The fragments holding a catalog entry's collision volumes (what
+    /// strand hair rests against): those its tags name.
+    pub fn bounds(&self, key: u64) -> Vec<u32> {
+        self.tags(key).iter().filter_map(|t| self.bounds.get(t).copied()).collect()
     }
 
     /// A catalog entry's name and drawables, by its key.
@@ -420,30 +429,60 @@ fn reads(i: &crate::Item) -> bool {
 pub fn find(ix: &Index) -> Characters {
     let scan = Scan::new(ix);
     let found = crate::catalogs::each(ix, &crate::Count::default(), |k, root| scan.file(ix, k, root));
-    scan.finish(ix, found.into_iter().flatten().collect())
+    scan.finish(ix, found)
 }
 
 /// What finding characters needs while the catalogs are read.
 pub(crate) struct Scan {
     drawables: HashMap<u64, u32>,
+    fragments: HashMap<u64, u32>,
+}
+
+/// What one catalog gives: part entries, and collision volumes by tag.
+#[derive(Default)]
+pub(crate) struct Found {
+    entries: Vec<Entry>,
+    bounds: Vec<(u32, u32)>,
+}
+
+/// Maps whose values each name a fragment: collision volumes by tag.
+fn bounds(v: &Value, fragments: &HashMap<u64, u32>, out: &mut Vec<(u32, u32)>) {
+    match v {
+        Value::Struct(_, fields) => fields.iter().for_each(|(_, x)| bounds(x, fragments, out)),
+        Value::List(l) => l.iter().for_each(|x| bounds(x, fragments, out)),
+        Value::Map(m) => {
+            for (k, value) in m {
+                let Value::Struct(_, fields) = value else { continue };
+                let Some(tag) = k.int().filter(|&t| t <= u32::MAX as u64) else { continue };
+                if let Some(&f) = fields.iter().find_map(|(_, x)| fragments.get(&x.int()?)) {
+                    out.push((tag as u32, f));
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 impl Scan {
     pub(crate) fn new(ix: &Index) -> Self {
-        Self { drawables: ix.items.iter().enumerate().filter(|(_, i)| is_drawable(&i.format)).filter_map(|(k, i)| Some((i.hash64?, k as u32))).collect() }
+        let of = |pick: &dyn Fn(&str) -> bool| ix.items.iter().enumerate().filter(|(_, i)| pick(&i.format)).filter_map(|(k, i)| Some((i.hash64?, k as u32))).collect();
+        Self { drawables: of(&is_drawable), fragments: of(&|f: &str| f.contains("fragment")) }
     }
 
     /// The characters' entries in catalog `k`, whose root is `root`.
-    pub(crate) fn file(&self, ix: &Index, k: u32, root: &Value) -> Vec<Entry> {
-        let mut out = Vec::new();
+    pub(crate) fn file(&self, ix: &Index, k: u32, root: &Value) -> Found {
+        let mut out = Found::default();
         if reads(&ix.items[k as usize]) {
-            entries(root, &self.drawables, &mut out);
+            entries(root, &self.drawables, &mut out.entries);
+            bounds(root, &self.fragments, &mut out.bounds);
         }
         out
     }
 
     /// The characters from the entries of every catalog, in catalog order.
-    pub(crate) fn finish(&self, ix: &Index, found: Vec<Entry>) -> Characters {
+    pub(crate) fn finish(&self, ix: &Index, found: Vec<Found>) -> Characters {
+        let bounds: HashMap<u32, u32> = found.iter().flat_map(|f| f.bounds.iter().copied()).collect();
+        let found: Vec<Entry> = found.into_iter().flat_map(|f| f.entries).collect();
         let named: Vec<(String, Entry)> = found.into_iter().map(|e| (ix.items[e.lods[0] as usize].name.clone(), e)).collect();
         let by_key = named.iter().filter(|(_, e)| e.key != 0).map(|(n, e)| (e.key, (n.clone(), e.lods.clone()))).collect();
         let tags_by_key = named.iter().filter(|(_, e)| e.key != 0).map(|(_, e)| {
@@ -452,6 +491,7 @@ impl Scan {
             (e.key, t)
         }).collect();
         let mut out = group(named);
+        out.bounds = bounds;
         out.by_key = by_key;
         out.tags_by_key = tags_by_key;
         let by_hash: HashMap<u32, usize> = out.list.iter().enumerate().filter(|(_, c)| !c.pool).map(|(k, c)| (crate::rpf9::joaat(&c.name), k)).collect();
@@ -464,7 +504,64 @@ impl Scan {
                 }
             }
         }
+        out.link_wearers(ix);
         out
+    }
+}
+
+impl Characters {
+    /// Gives each set of parts with no composition of its own (a cutscene
+    /// character's clothes, named apart from who wears them) the
+    /// compositions that wear two or more of them, those wearing the most
+    /// first. Compositions are found as those the named ones are: resources
+    /// of the same layout.
+    fn link_wearers(&mut self, ix: &Index) {
+        use rayon::prelude::*;
+        let orphans: Vec<usize> = (0..self.list.len()).filter(|&c| !self.list[c].pool && self.list[c].compositions.is_empty()).collect();
+        let read = |i: &crate::Item| i.read(&ix.root.join(&ix.files[i.file as usize])).ok();
+        // The layouts of named compositions that do dress someone.
+        let named: Vec<&crate::Item> = self.list.iter().flat_map(|c| &c.compositions).map(|&k| &ix.items[k as usize]).collect();
+        let layouts: HashSet<&str> = named.par_iter()
+            .filter(|i| read(i).is_some_and(|data| !outfit(&data).is_empty()))
+            .map(|i| i.format.as_str())
+            .collect();
+        if orphans.is_empty() || layouts.is_empty() {
+            return;
+        }
+        let mut owner: HashMap<u32, usize> = HashMap::new();
+        for &c in &orphans {
+            for &lod in self.list[c].parts.iter().filter(|p| !p.shared).flat_map(|p| &p.lods) {
+                owner.insert(lod, c);
+            }
+        }
+        // Each composition with the orphans it wears parts of, and how many.
+        let worn: Vec<(u32, HashMap<usize, usize>)> = ix.items.par_iter().enumerate()
+            .filter(|(_, i)| layouts.contains(i.format.as_str()))
+            .filter_map(|(k, i)| {
+                let data = read(i)?;
+                let mut counts: HashMap<usize, usize> = HashMap::new();
+                let mut seen = HashSet::new();
+                for w in outfit(&data) {
+                    let Some((_, lods)) = self.entry(w.key) else { continue };
+                    if let Some(&c) = lods.iter().find_map(|l| owner.get(l)) {
+                        if seen.insert(w.key) {
+                            *counts.entry(c).or_default() += 1;
+                        }
+                    }
+                }
+                (!counts.is_empty()).then_some((k as u32, counts))
+            })
+            .collect();
+        let mut wearers: HashMap<usize, Vec<(usize, u32)>> = HashMap::new();
+        for (k, counts) in worn {
+            for (c, n) in counts.into_iter().filter(|&(_, n)| n >= 2) {
+                wearers.entry(c).or_default().push((n, k));
+            }
+        }
+        for (c, mut list) in wearers {
+            list.sort_by_key(|&(n, k)| (std::cmp::Reverse(n), k));
+            self.list[c].compositions = list.into_iter().map(|(_, k)| k).collect();
+        }
     }
 }
 

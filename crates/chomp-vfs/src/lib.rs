@@ -12,6 +12,7 @@ pub mod body_shape;
 pub mod bvh;
 pub mod catalogs;
 pub mod characters;
+pub mod collision;
 pub mod dds;
 mod payload_cache;
 mod entry_payload;
