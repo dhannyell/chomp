@@ -103,6 +103,8 @@ pub(in crate::app) struct WorldUi {
     pub(in crate::app) hide_terrain: bool,
     pub(in crate::app) hide_objects: bool,
     pub(in crate::app) hide_interiors: bool,
+    /// Shows the models scripts place, which no map file holds.
+    pub(in crate::app) show_scripted: bool,
     pub(in crate::app) hide_horizon: bool,
     filter_changed: Option<Instant>,
     pub(in crate::app) portals: bool,
@@ -138,6 +140,7 @@ impl WorldUi {
             hide_terrain: false,
             hide_objects: false,
             hide_interiors: false,
+            show_scripted: false,
             hide_horizon: false,
             filter_changed: None,
             portals: false,
@@ -501,6 +504,11 @@ impl Chomp {
             1 => ui.hide_objects = !ui.hide_objects,
             2 => ui.hide_interiors = !ui.hide_interiors,
             3 => ui.hide_horizon = !ui.hide_horizon,
+            4 => {
+                ui.show_scripted = !ui.show_scripted;
+                cx.notify();
+                return;
+            }
             _ => {
                 self.map_water = !self.map_water;
                 let _ = settings::set_bool_opt("map_water", self.map_water);
@@ -1280,11 +1288,12 @@ impl Chomp {
 
     fn layers_popover(&self, t: &Theme, cx: &mut Context<Self>) -> Stateful<Div> {
         let ui = &self.world_ui;
-        let layers: [(&'static str, bool, SharedString); 5] = [
+        let layers: [(&'static str, bool, SharedString); 6] = [
             ("layer-terrain", !ui.hide_terrain, tr("Terrain and roads").into()),
             ("layer-objects", !ui.hide_objects, tr("Placed objects").into()),
             ("layer-interiors", !ui.hide_interiors, tr("Interiors").into()),
             ("layer-horizon", !ui.hide_horizon, tr("Distant horizon").into()),
+            ("layer-scripted", ui.show_scripted, tr("Placed by scripts").into()),
             ("layer-water", self.map_water, tr("Water").into()),
         ];
         let row = |id: &'static str, on: bool, label: SharedString| {

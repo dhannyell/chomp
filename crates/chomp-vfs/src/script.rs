@@ -13,6 +13,11 @@
 //! arguments it takes and u8 how many values it returns. Scripts keep no
 //! table of natives: the call names its handler directly.
 //!
+//! Operand bytes 8 to 15 use the key with each byte XORed with 0x88.
+//!
+//! Scripts also place things: a model's 64-bit key pushed (handler 48,
+//! eight bytes), then soon after the place (handler 489, three f32).
+//!
 //! The words are not walked one by one (their lengths are the
 //! interpreter's), so a call is a native call word whose handler, checked
 //! in the executable, is one ([`Natives`]); without the executable the
@@ -27,6 +32,35 @@ const VIRTUAL: u64 = 0x5000_0000;
 const CALL: [u8; 2] = [0x1f, 0xcd];
 const KEY: [u8; 8] = [0x85, 0x94, 0xa7, 0xb6, 0xc1, 0xd0, 0xe3, 0xf2];
 const SCALE: u8 = 0x6d;
+/// What a word's handler is: `word * WORDS mod 2^16`.
+const WORDS: u16 = 0x3315;
+/// Handlers pushing a u64 and three f32.
+const PUSH_KEY: u16 = 48;
+const PUSH_PLACE: u16 = 489;
+/// Furthest a place follows its model's key.
+const PLACE_AFTER: usize = 24;
+
+/// A model a script places, and where.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Placement {
+    /// The model's 64-bit key (its name's hash).
+    pub model: u64,
+    pub position: [f32; 3],
+    /// Where in the code the key is pushed.
+    pub at: u32,
+}
+
+fn operand(c: &[u8], at: usize, len: usize) -> Option<Vec<u8>> {
+    let b = c.get(at..at + len)?;
+    Some(b.iter().enumerate().map(|(k, &v)| {
+        let key = if k < 8 { KEY[k] } else { KEY[k - 8] ^ 0x88 };
+        (v ^ key).wrapping_mul(SCALE)
+    }).collect())
+}
+
+fn handler(c: &[u8], at: usize) -> u16 {
+    u16::from_le_bytes([c[at], c[at + 1]]).wrapping_mul(WORDS)
+}
 
 /// A compiled script.
 #[derive(Debug, Clone)]
@@ -72,6 +106,24 @@ impl<'a> Script<'a> {
             i += 1;
         }
         out
+    }
+
+    /// The models the script places: each key pushed with a place pushed
+    /// soon after. Some keys are not models' (check them against the
+    /// index); places far outside any map are left out.
+    pub fn placements(&self) -> Vec<Placement> {
+        let c = self.code;
+        let places: Vec<(usize, [f32; 3])> = (0..c.len().saturating_sub(13)).filter(|&i| handler(c, i) == PUSH_PLACE).filter_map(|i| {
+            let o = operand(c, i + 2, 12)?;
+            let p: [f32; 3] = std::array::from_fn(|k| f32::from_le_bytes(o[4 * k..4 * k + 4].try_into().unwrap()));
+            (p.iter().all(|v| v.is_finite() && v.abs() < 20_000.) && (p[0].abs() > 1. || p[1].abs() > 1.)).then_some((i, p))
+        }).collect();
+        (0..c.len().saturating_sub(9)).filter(|&i| handler(c, i) == PUSH_KEY).filter_map(|i| {
+            let model = u64::from_le_bytes(operand(c, i + 2, 8)?.try_into().ok()?);
+            let next = places.partition_point(|&(at, _)| at <= i);
+            let &(_, position) = places.get(next).filter(|&&(at, _)| at - i <= PLACE_AFTER)?;
+            (model >> 32 != 0 && model as u32 != 0).then_some(Placement { model, position, at: i as u32 })
+        }).collect()
     }
 }
 
@@ -176,6 +228,24 @@ mod tests {
         let s = Script::read(&b).unwrap();
         assert_eq!(s.name, 0xabcd_1234);
         assert_eq!(s.calls(), vec![Call { at: 4, target: 0x03c1_2b60, args: 2, returns: 0 }]);
+    }
+
+    #[test]
+    fn a_made_up_script_places_a_model() {
+        let inv = (0..=u16::MAX).find(|&x| x.wrapping_mul(WORDS) == 1).unwrap();
+        let word = |h: u16| h.wrapping_mul(inv).to_le_bytes();
+        let enc = |o: &[u8]| -> Vec<u8> {
+            let s = (0..=255u8).find(|&x| x.wrapping_mul(SCALE) == 1).unwrap();
+            o.iter().enumerate().map(|(k, &v)| v.wrapping_mul(s) ^ if k < 8 { KEY[k] } else { KEY[k - 8] ^ 0x88 }).collect()
+        };
+        let mut code = Vec::new();
+        code.extend(word(PUSH_KEY));
+        code.extend(enc(&0xe525_fb69_0d0f_7922u64.to_le_bytes()));
+        code.extend(word(PUSH_PLACE));
+        let place: Vec<u8> = [186.304f32, -1640.814, 4.535].iter().flat_map(|v| v.to_le_bytes()).collect();
+        code.extend(enc(&place));
+        let s = Script { name: 0, code: &code };
+        assert_eq!(s.placements(), vec![Placement { model: 0xe525_fb69_0d0f_7922, position: [186.304, -1640.814, 4.535], at: 0 }]);
     }
 
     #[test]

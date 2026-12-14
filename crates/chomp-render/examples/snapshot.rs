@@ -22,6 +22,7 @@ fn main() {
     let db = chomp_vfs::ttdb::Database::new(&ix.root);
     let textures = m.materials.iter().map(|mat| color_texture(&db, &mat.textures)).collect();
     let model = chomp_render::Model {
+        hair: None,
         tints: m.world_tints,
         normal_maps: Vec::new(),
         pbr_maps: Vec::new(),

@@ -55,6 +55,12 @@ const TILE_GRASS_INSTANCES: usize = 80_000;
 /// High bit marking GPU tile IDs reserved for on-demand MLO interiors.
 pub(super) const INTERIOR_TILE_BIT: u64 = 1u64 << 63;
 pub(super) const HORIZON_TILE_ID: u64 = u64::MAX;
+/// The scene of models scripts place: an id no map cell or interior takes.
+pub(super) const SCRIPTED_TILE_ID: u64 = u64::MAX >> 1;
+/// Models scripts place this near the camera are shown…
+const SCRIPTED_RADIUS: f32 = 200.;
+/// …and read again once the camera has moved this far.
+const SCRIPTED_REFRESH: f32 = 60.;
 pub(super) const INTERIOR_LOAD_DISTANCE: f32 = 32.;
 pub(super) const INTERIOR_HUD_DISTANCE: f32 = 40.;
 pub(super) const INTERIOR_EVICT_DISTANCE: f32 = 48.;
@@ -2652,6 +2658,7 @@ fn read_world_area(
         terrain_layers: materials.terrain_layers,
         terrain_normals: materials.terrain_normals,
         terrain_vertices,
+        hair: Vec::new(),
         instances: WorldInstances {
             transforms,
             tints,
@@ -3204,6 +3211,9 @@ pub(super) struct TiledWorld {
     pub(super) horizon_center: Option<Vec2>,
     pub(super) horizon_loading: bool,
     pub(super) horizon_ready: bool,
+    /// Where the models scripts place were last read around, while shown.
+    pub(super) scripted_center: Option<Vec2>,
+    pub(super) scripted_loading: bool,
     /// Camera position each resident tile was read for; tiles follow the LOD
     /// rules from there (see `lod_rule_keeps`).
     pub(super) read_from: HashMap<TileKey, Vec3>,
@@ -3610,6 +3620,7 @@ pub(super) fn read_interior(
         terrain_layers: HashMap::new(),
         terrain_normals: HashMap::new(),
         terrain_vertices: Vec::new(),
+        hair: Vec::new(),
         instances: WorldInstances {
             transforms,
             tints,
@@ -3651,6 +3662,134 @@ pub(super) fn read_interior(
         portals,
         lights,
         current_room,
+    })
+}
+
+/// The models scripts place within [`SCRIPTED_RADIUS`] of `center`, as one
+/// scene. Scripts give a position and no rotation, so each stands upright.
+pub(super) fn read_scripted(lib: &Library, found: &[crate::data::ScriptedPlacement], center: Vec2) -> Result<WorldUpload, String> {
+    let mut by_asset = BTreeMap::<u32, Vec<Vec3>>::new();
+    for p in found.iter().filter(|p| Vec2::new(p.position[0], p.position[1]).distance(center) < SCRIPTED_RADIUS) {
+        by_asset.entry(p.asset).or_default().push(Vec3::from(p.position));
+    }
+    let mut mesh = WorldMeshBuf {
+        positions: Vec::new(),
+        normals: Vec::new(),
+        uvs: Vec::new(),
+        indices: Vec::new(),
+        parts: Vec::new(),
+        textures: Vec::new(),
+        normal_maps: Vec::new(),
+        pbr_maps: Vec::new(),
+        details: Vec::new(),
+    };
+    mesh.textures.resize(MAP_COLORS, None);
+    mesh.normal_maps.resize(MAP_COLORS, None);
+    mesh.pbr_maps.resize(MAP_COLORS, None);
+    mesh.details.resize(MAP_COLORS, None);
+    let world = |image: &Option<Arc<chomp_render::Image>>| {
+        image.as_ref().map(|i| Arc::new(WorldTexture::from_image(chomp_render::Image { width: i.width, height: i.height, rgba: i.rgba.clone() })))
+    };
+    let mut transforms = vec![WorldTransform::IDENTITY];
+    let mut tints = Vec::new();
+    let mut draws = Vec::new();
+    let mut hair_parts = Vec::new();
+    let (mut lo, mut hi) = (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY));
+    for (asset, spots) in by_asset {
+        let loaded = match lib.assembly(asset) {
+            Some(asm) => load_assembly(lib, asm),
+            None => load_model(lib, &lib.assets[asset as usize]),
+        };
+        let Ok((model, _)) = loaded else { continue };
+        let count = model.positions.len();
+        if count == 0 || model.parts.is_empty() {
+            continue;
+        }
+        let first = mesh.textures.len();
+        let materials = model.parts.iter().map(|p| p.2 as usize + 1).chain(model.hair.iter().map(|h| h.material as usize + 1)).max().unwrap_or(0);
+        if first + materials >= chomp_render::WORLD_BUILDING_MATERIAL as usize {
+            break;
+        }
+        for k in 0..materials {
+            mesh.textures.push(model.textures.get(k).and_then(world));
+            mesh.normal_maps.push(model.normal_maps.get(k).and_then(world));
+            mesh.pbr_maps.push(model.pbr_maps.get(k).and_then(world));
+            mesh.details.push(model.details.get(k).cloned().flatten());
+        }
+        let base = mesh.positions.len() as u32;
+        mesh.positions.extend_from_slice(&model.positions);
+        if model.normals.len() == count {
+            mesh.normals.extend_from_slice(&model.normals);
+        } else {
+            mesh.normals.extend(std::iter::repeat_n([0., 0., 1.], count));
+        }
+        if model.uvs.len() == count {
+            mesh.uvs.extend_from_slice(&model.uvs);
+        } else {
+            mesh.uvs.extend(std::iter::repeat_n([0.; 2], count));
+        }
+        if model.tints.len() == count {
+            tints.extend_from_slice(&model.tints);
+        } else {
+            tints.extend(std::iter::repeat_n([255; 4], count));
+        }
+        let vertices = base..mesh.positions.len() as u32;
+        let (min, max) = model.positions.iter().fold((Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY)), |(a, b), &p| (a.min(Vec3::from(p)), b.max(Vec3::from(p))));
+        let start = transforms.len() as u32;
+        for &spot in &spots {
+            transforms.push(WorldTransform { translation: spot.to_array(), ..WorldTransform::IDENTITY });
+            lo = lo.min(spot + min);
+            hi = hi.max(spot + max);
+        }
+        let instances = start..transforms.len() as u32;
+        if let Some(hair) = &model.hair {
+            hair_parts.push(chomp_render::WorldHair { hair: hair.clone(), material: (first + hair.material as usize) as u16, instances: instances.clone() });
+        }
+        for &(offset, n, material) in &model.parts {
+            let index = mesh.indices.len() as u32;
+            let offset = offset as usize;
+            mesh.indices.extend(model.indices[offset..offset + n as usize].iter().map(|i| i + base));
+            let material = (first + material as usize) as u16;
+            mesh.parts.push((index, n, material));
+            // Cut out where the colour texture is see-through: hair, lashes, lace.
+            let cutout = mesh.textures[material as usize].as_ref().is_some_and(|t| match &t.data {
+                chomp_render::WorldTextureData::Rgba(rgba) => rgba.chunks_exact(4).step_by(7).any(|p| p[3] < 128),
+                _ => false,
+            });
+            draws.push(WorldDraw {
+                instances: instances.clone(),
+                vertices: vertices.clone(),
+                visibility: None,
+                surface: if cutout { WorldSurface::Cutout } else { WorldSurface::Solid },
+            });
+        }
+    }
+    if draws.is_empty() && hair_parts.is_empty() {
+        return Err("No models scripts place nearby.".into());
+    }
+    let middle = (lo + hi) * 0.5;
+    Ok(WorldUpload {
+        geometry: Arc::new(WorldGeometry { positions: mesh.positions, indices: mesh.indices }),
+        normals: mesh.normals,
+        uvs: mesh.uvs,
+        parts: mesh.parts,
+        textures: mesh.textures,
+        normal_maps: mesh.normal_maps,
+        pbr_maps: mesh.pbr_maps,
+        details: mesh.details,
+        terrain_layers: HashMap::new(),
+        terrain_normals: HashMap::new(),
+        terrain_vertices: Vec::new(),
+        hair: hair_parts,
+        instances: WorldInstances {
+            transforms,
+            tints,
+            draws,
+            bounds: (middle, (hi - middle).length().max(1.)),
+            visibility_bounds: Some((lo - Vec3::splat(6.), hi + Vec3::splat(6.))),
+            cast_shadows: true,
+            clip_loaded_tiles: false,
+        },
     })
 }
 
@@ -4054,6 +4193,7 @@ pub(super) fn read_horizon(
         terrain_layers: HashMap::new(),
         terrain_normals: HashMap::new(),
         terrain_vertices: Vec::new(),
+        hair: Vec::new(),
         instances: WorldInstances {
             transforms,
             tints,
@@ -4456,6 +4596,8 @@ impl Chomp {
                                     horizon_center: None,
                                     horizon_loading: false,
                                     horizon_ready: false,
+                                    scripted_center: None,
+                                    scripted_loading: false,
                                     read_from: HashMap::new(),
                                     stale: HashSet::new(),
                                     epoch: 0,
@@ -4773,6 +4915,7 @@ impl Chomp {
         self.schedule_world_tile(now, cx);
         self.schedule_interiors(cx);
         self.schedule_horizon(cx);
+        self.schedule_scripted(cx);
         self.refresh_world_textures(now, cx);
         true
     }
@@ -5188,6 +5331,79 @@ impl Chomp {
                             }
                         }
                     }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Reads, once, where scripts place models.
+    pub(super) fn load_map_scripted(&mut self, cx: &mut Context<Self>) {
+        if self.map_scripted.is_some() || self.map_scripted_loading {
+            return;
+        }
+        let Some(lib) = self.lib.clone() else { return };
+        self.map_scripted_loading = true;
+        cx.spawn(async move |this, cx| {
+            let found = cx.background_executor().spawn(async move { lib.scripted_placements() }).await;
+            this.update(cx, |this, cx| {
+                this.map_scripted_loading = false;
+                this.map_scripted = Some(Arc::new(found));
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Shows the models scripts place near the camera while that layer is on.
+    fn schedule_scripted(&mut self, cx: &mut Context<Self>) {
+        let show = self.world_ui.show_scripted;
+        if show && self.map_scripted.is_none() {
+            self.load_map_scripted(cx);
+            return;
+        }
+        let (Some(w), Some(lib)) = (self.world.as_mut(), self.lib.clone()) else {
+            return;
+        };
+        let Some(tiled) = w.tiled.as_mut() else {
+            return;
+        };
+        if !show {
+            if tiled.scripted_center.take().is_some() {
+                w.viewer.as_ref().unwrap().world_tile(w.shown, SCRIPTED_TILE_ID, None);
+            }
+            return;
+        }
+        if !tiled.opening.is_empty() || tiled.scripted_loading {
+            return;
+        }
+        let (Some(found), Some(eye)) = (self.map_scripted.clone(), w.view.fly_eye.map(Vec3::from)) else {
+            return;
+        };
+        let center = eye.truncate();
+        if let Some(prev) = tiled.scripted_center
+            && prev.distance_squared(center) < SCRIPTED_REFRESH * SCRIPTED_REFRESH
+        {
+            return;
+        }
+        tiled.scripted_loading = true;
+        tiled.scripted_center = Some(center);
+        let area = w.area.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx.background_executor().spawn(async move { read_scripted(&lib, &found, center) }).await;
+            let _ = this.update(cx, |this, cx| {
+                let show = this.world_ui.show_scripted;
+                let Some(w) = this.world.as_mut().filter(|w| Rc::ptr_eq(&w.area, &area)) else {
+                    return;
+                };
+                let Some(tiled) = w.tiled.as_mut() else {
+                    return;
+                };
+                tiled.scripted_loading = false;
+                if show && tiled.scripted_center.is_some() {
+                    w.viewer.as_ref().unwrap().world_tile(w.shown, SCRIPTED_TILE_ID, result.ok());
                 }
                 cx.notify();
             });
@@ -5841,6 +6057,15 @@ impl Chomp {
         .detach();
     }
 
+    /// What a scripted pin under the pointer is: its model, where, and the
+    /// script that places it.
+    fn scripted_hover_label(&self) -> Option<String> {
+        let p = self.map_scripted.as_ref()?.get(self.map_scripted_hover.filter(|_| self.map_show_scripted)?)?;
+        let lib = self.lib.as_ref()?;
+        let name = |id: u32| lib.assets.get(id as usize).map(|a| a.name.to_string()).unwrap_or_default();
+        Some(trf("{} · {}, {}, {} · script {}", &[&name(p.asset), &format!("{:.1}", p.position[0]), &format!("{:.1}", p.position[1]), &format!("{:.1}", p.position[2]), &name(p.script)]))
+    }
+
     pub(super) fn cartography_screen(
         &self,
         w: &WorldView,
@@ -5852,7 +6077,11 @@ impl Chomp {
             .flex()
             .items_center()
             .justify_between()
-            .child(ui::display(t, tr("Map 2D"), 23.))
+            .child(
+                div().flex().items_center().gap(px(12.))
+                    .child(ui::display(t, tr("Map 2D"), 23.))
+                    .children(self.scripted_hover_label().map(|l| div().text_color(t.text_muted).child(l))),
+            )
             .child(
                 div()
                     .flex()
@@ -5871,6 +6100,26 @@ impl Chomp {
                         )
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.map_show_interiors = !this.map_show_interiors;
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        ui::button(
+                            t,
+                            "world-scripted-pins",
+                            if self.map_scripted_loading { tr("Reading scripts…") } else { tr("Scripted") },
+                            if self.map_show_scripted {
+                                Variant::Primary
+                            } else {
+                                Variant::Secondary
+                            },
+                        )
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.map_show_scripted = !this.map_show_scripted;
+                            this.map_scripted_hover = None;
+                            if this.map_show_scripted {
+                                this.load_map_scripted(cx);
+                            }
                             cx.notify();
                         })),
                     )
@@ -5949,6 +6198,12 @@ impl Chomp {
         } else {
             Vec::new()
         };
+        let scripted_pins: Vec<Vec2> = match (&self.map_scripted, self.map_show_scripted) {
+            (Some(found), true) => found.iter().map(|p| Vec2::new(p.position[0], p.position[1])).collect(),
+            _ => Vec::new(),
+        };
+        let scripted_hover = self.map_scripted_hover.filter(|_| self.map_show_scripted);
+        let scripted_marker = t.gold;
         let map_surface = canvas(
             move |bounds, window, _| {
                 area.set(bounds);
@@ -5976,6 +6231,19 @@ impl Chomp {
                             },
                             marker,
                         ));
+                    }
+                }
+                for (i, pin) in scripted_pins.iter().enumerate() {
+                    let p = point(
+                        layout.origin.x + px((pin.x - map.min.x) * scale),
+                        layout.origin.y + px((map.max.y - pin.y) * scale),
+                    );
+                    if bounds.contains(&p) {
+                        let r = if scripted_hover == Some(i) { 5. } else { 3. };
+                        window.paint_quad(gpui::fill(
+                            Bounds { origin: p - point(px(r), px(r)), size: gpui::size(px(2. * r), px(2. * r)) },
+                            scripted_marker,
+                        ).corner_radii(px(r)));
                     }
                 }
                 if let Some(player) = player {
@@ -6023,6 +6291,22 @@ impl Chomp {
                             return;
                         };
                         let Some(last) = w.map_drag else {
+                            let hover = this.map_scripted.as_ref().filter(|_| this.map_show_scripted).and_then(|found| {
+                                let tilted = w.map_tilt && w.map_zoom >= 6.;
+                                let area = w.map_area.get();
+                                let at = map_screen_to_world(map, area, w.map_center, w.map_zoom, tilted, e.position);
+                                let (_, scale) = map.layout(area, w.map_center, w.map_zoom);
+                                let reach = 8. / scale.max(1e-6);
+                                found.iter().enumerate()
+                                    .map(|(i, p)| (i, Vec2::new(p.position[0], p.position[1]).distance(at)))
+                                    .filter(|&(_, d)| d <= reach)
+                                    .min_by(|a, b| a.1.total_cmp(&b.1))
+                                    .map(|(i, _)| i)
+                            });
+                            if hover != this.map_scripted_hover {
+                                this.map_scripted_hover = hover;
+                                cx.notify();
+                            }
                             return;
                         };
                         if e.pressed_button != Some(gpui::MouseButton::Left) {
@@ -7934,6 +8218,9 @@ fn watkins_rendering_baseline() {
             &mut samples,
             &mut exported_textures,
         );
+        if std::env::var_os("CHOMP_CAPTURE_SCRIPTED_ONLY").is_some() {
+            continue;
+        }
         viewer.world_tile(scene, key.id(), Some(upload));
         let deadline = Instant::now() + Duration::from_secs(30);
         while viewer.take_uploaded_tile() != Some((scene, key.id())) {
@@ -7981,6 +8268,16 @@ fn watkins_rendering_baseline() {
             Err(err) => println!("Horizon unavailable: {err}"),
         }
     }
+    if std::env::var_os("CHOMP_CAPTURE_SCRIPTED").is_some() {
+        let upload = read_scripted(&lib, &lib.scripted_placements(), eye.truncate()).unwrap();
+        println!("Scripted: {} draws", upload.instances.draws.len());
+        viewer.world_tile(scene, SCRIPTED_TILE_ID, Some(upload));
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while viewer.take_uploaded_tile() != Some((scene, SCRIPTED_TILE_ID)) {
+            assert!(Instant::now() < deadline && viewer.error().is_none(), "{:?}", viewer.error());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
     let capture = |revision: f32, name: &str| {
         // Pan is ignored by the fly camera. This value forces a fresh draw.
         let request = View {
@@ -8014,6 +8311,9 @@ fn watkins_rendering_baseline() {
         }
     };
     let base_ms = capture(1., "watkins-base.png");
+    if std::env::var_os("CHOMP_CAPTURE_SCRIPTED_ONLY").is_some() {
+        return;
+    }
     let (_, focal) = tiles.iter().find(|(key, _)| *key == center).unwrap();
     let detail = nearby_textures(
         &focal.textures,
@@ -8443,3 +8743,70 @@ fn watkins_material_samples(
     }
 }
 
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires a local game installation"]
+fn builds_the_models_scripts_place() {
+    let install = chomp_vfs::open_install(std::env::var_os("CHOMP_GAME_ROOT").unwrap()).unwrap();
+    let index = chomp_vfs::index_with_saved_names(&install, &chomp_vfs::Captures::default());
+    let lib = Library::build(install, index);
+    let found = lib.scripted_placements();
+    let mermaid = found.iter().find(|p| lib.assets[p.asset as usize].name.contains("mermaid")).expect("a scripted mermaid");
+    let at = Vec2::new(mermaid.position[0], mermaid.position[1]);
+    let upload = read_scripted(&lib, &found, at).unwrap();
+    let (lo, hi) = upload.instances.visibility_bounds.unwrap();
+    eprintln!("{} vertices, {} draws, {} copies, bounds {lo} .. {hi}", upload.geometry.positions.len(), upload.instances.draws.len(), upload.instances.transforms.len() - 1);
+    let only = [mermaid.clone()];
+    let alone = read_scripted(&lib, &only, at).unwrap();
+    let (lo, hi) = alone.instances.visibility_bounds.unwrap();
+    eprintln!("mermaid alone: {} vertices, bounds {lo} .. {hi}", alone.geometry.positions.len());
+    for h in &alone.hair {
+        eprintln!("  hair: {} strands, {} grooms, copies {:?}", h.hair.strands.len(), h.hair.grooms.len(), h.instances);
+    }
+    assert!(!alone.hair.is_empty(), "the mermaid keeps her hair");
+    assert!(hi.z - lo.z > hi.x - lo.x - 1., "stands upright");
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires a local game installation"]
+fn uploads_each_model_scripts_place() {
+    let install = chomp_vfs::open_install(std::env::var_os("CHOMP_GAME_ROOT").unwrap()).unwrap();
+    let index = chomp_vfs::index_with_saved_names(&install, &chomp_vfs::Captures::default());
+    let lib = Library::build(install, index);
+    let found = lib.scripted_placements();
+    let mut seen = HashSet::new();
+    let mut viewer = Viewer::new();
+    let mut scene = viewer.show_world_tiles();
+    viewer.view(View { width: 64, height: 64, fly_eye: Some([0.; 3]), ..View::default() });
+    let mut failed = Vec::new();
+    for p in &found {
+        if !seen.insert(p.asset) {
+            continue;
+        }
+        let one = [p.clone()];
+        let at = Vec2::new(p.position[0], p.position[1]);
+        let Ok(upload) = read_scripted(&lib, &one, at) else { continue };
+        let tile = seen.len() as u64;
+        viewer.world_tile(scene, tile, Some(upload));
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            if let Some(e) = viewer.error() {
+                failed.push(format!("{} ({:?}): {e}", lib.assets[p.asset as usize].name, lib.assets[p.asset as usize].kind));
+                viewer = Viewer::new();
+                scene = viewer.show_world_tiles();
+                viewer.view(View { width: 64, height: 64, fly_eye: Some([0.; 3]), ..View::default() });
+                break;
+            }
+            if viewer.take_uploaded_tile() == Some((scene, tile)) {
+                viewer.world_tile(scene, tile, None);
+                break;
+            }
+            assert!(Instant::now() < deadline, "timed out on {}", lib.assets[p.asset as usize].name);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    eprintln!("{} models, {} failed:\n{}", seen.len(), failed.len(), failed.join("\n"));
+    assert!(failed.is_empty());
+}

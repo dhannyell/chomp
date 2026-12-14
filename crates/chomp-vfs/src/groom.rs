@@ -78,6 +78,9 @@ pub struct Groom {
     /// Per guide (the array at +0x0c): three bytes, the running shares of
     /// the first three of the four hair colour gradients, out of 255.
     pub shades: Vec<[u8; 3]>,
+    /// Per guide (the f16 pairs at +0x08): where its root lies on the
+    /// texture of the skin it grows from.
+    pub root_uvs: Vec<[f32; 2]>,
 }
 
 fn u16_at(b: &[u8], at: usize) -> Option<u16> {
@@ -182,6 +185,9 @@ pub fn parse(b: &[u8]) -> Option<Groom> {
     let shades: Vec<[u8; 3]> = array(0x0c, guides, 4)
         .map(|d| d.chunks_exact(4).map(|c| [c[0], c[1], c[2]]).collect())
         .unwrap_or_default();
+    let root_uvs = array(0x08, guides, 4)
+        .map(|d| d.chunks_exact(4).map(|c| [f16(u16::from_le_bytes([c[0], c[1]])), f16(u16::from_le_bytes([c[2], c[3]]))]).collect())
+        .unwrap_or_default();
     // The guides as stored are not drawn by the game: each takes a shade by
     // its own shares and a roll from its number.
     let longest = lengths.iter().copied().fold(0.0f32, f32::max);
@@ -211,6 +217,7 @@ pub fn parse(b: &[u8]) -> Option<Groom> {
         profile,
         guide_info,
         shades,
+        root_uvs,
     })
 }
 
@@ -432,19 +439,54 @@ fn vary(length: f32, variation: u32, roll: f32) -> f32 {
 /// coming back to it as the groom's profile says. Without triangles or the arrays this needs, the guides as
 /// they are.
 pub fn grow(groom: &Groom, scale: f32) -> Vec<Strand> {
-    let n = groom.per_guide;
-    let tris = groom.triangles.len();
-    let guides = groom.strands.len();
-    if tris == 0
-        || n < 2
-        || groom.density.len() != tris
-        || groom.lengths.len() != guides
-        || groom.rest.len() != guides * n
-    {
+    if !groom.grows() {
         return groom.strands.clone();
     }
+    let longest = groom.longest();
+    plan(groom, scale).par_iter().map(|p| follow(groom, p, longest)).collect()
+}
+
+/// Where one grown strand comes from: what is drawn for it from its number
+/// alone, before it follows its guides ([`follow`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Planned {
+    /// The guides it blends, by number, and its weights on them.
+    pub corners: [usize; 3],
+    pub weights: [f32; 3],
+    /// The most it may run.
+    pub length: f32,
+    /// A clumped strand's place on the clump's disc and the clump's radius.
+    pub clump: Option<([f32; 2], f32)>,
+    /// Which of its hair colour's four gradients it takes.
+    pub shade: u8,
+}
+
+impl Groom {
+    /// Whether strands grow between its guides, or it is drawn as its guides.
+    pub fn grows(&self) -> bool {
+        let n = self.per_guide;
+        let guides = self.strands.len();
+        !self.triangles.is_empty()
+            && n >= 2
+            && self.density.len() == self.triangles.len()
+            && self.lengths.len() == guides
+            && self.rest.len() == guides * n
+    }
+
+    /// The longest any strand may be.
+    pub fn longest(&self) -> f32 {
+        self.lengths.iter().copied().fold(0.0f32, f32::max)
+    }
+}
+
+/// The strands [`grow`] grows, in the same order, as they are drawn: none
+/// when the groom does not grow strands.
+pub fn plan(groom: &Groom, scale: f32) -> Vec<Planned> {
+    if !groom.grows() {
+        return Vec::new();
+    }
+    let guides = groom.strands.len();
     let mut out = Vec::new();
-    let longest = groom.lengths.iter().copied().fold(0.0f32, f32::max);
     for set in 0..2u32 {
         let clumped = set == 1;
         // Clumped strands around guides pick a guide, the rest a triangle.
@@ -464,7 +506,7 @@ pub fn grow(groom: &Groom, scale: f32) -> Vec<Strand> {
         };
         let slots = weights.len() * weights.iter().copied().max().unwrap_or(0) as usize;
         // Each strand is drawn from its own number alone: grow them at once.
-        let grown: Vec<Strand> = (0..(slots as f32 * scale) as u32).into_par_iter().filter_map(|id| {
+        let grown: Vec<Planned> = (0..(slots as f32 * scale) as u32).into_par_iter().filter_map(|id| {
             let Some((which, hash, next)) = pick(id, weights.len(), salt, |t| weights[t] as f32 / top) else {
                 return None;
             };
@@ -543,62 +585,70 @@ pub fn grow(groom: &Groom, scale: f32) -> Vec<Strand> {
             } else {
                 0
             };
-            // Point by point: each step goes where the blended guides do, no
-            // further than the length left; steps under a millimetre are dropped.
-            let at = |p: usize| -> [f32; 3] {
-                [0, 1, 2].map(|c| {
-                    (0..3)
-                        .map(|k| w[k] * groom.rest[corners[k] * n + p][c])
-                        .sum()
-                })
-            };
-            let mut prev = at(0);
-            let mut points = vec![prev];
-            let mut along = vec![0.0f32];
-            let mut used = 0.0f32;
-            for p in 1..n {
-                let here = at(p);
-                let step = sub(here, prev);
-                let span = dist(here, prev).max(f32::EPSILON);
-                let go = span.min((length - used).max(0.0));
-                let go = if go > 1.0 / 1024.0 { go } else { 0.0 };
-                used += go;
-                let last = *points.last().unwrap();
-                points.push([0, 1, 2].map(|c| last[c] + step[c] / span * go));
-                along.push(used);
-                prev = here;
-            }
-            // A clumped strand: off the middle across the root's direction, by
-            // as much as the profile leaves at each point.
-            if let Some(([x, y], radius)) = start {
-                let up = normalize(sub(at(n - 1), at(0)));
-                let u = normalize(cross(
-                    up,
-                    if up[1].abs() < 0.9 {
-                        [0.0, 1.0, 0.0]
-                    } else {
-                        [1.0, 0.0, 0.0]
-                    },
-                ));
-                let v = cross(up, u);
-                let off = [0, 1, 2].map(|c| (x * u[c] + y * v[c]) * radius);
-                for (point, &a) in points.iter_mut().zip(&along) {
-                    let left = 1.0
-                        - profile(&groom.profile, if length > 0.0 { a / length } else { 0.0 })
-                            / 255.0;
-                    for c in 0..3 {
-                        point[c] += off[c] * left;
-                    }
-                }
-            }
-            // Tips that stop short repeat their last point, as stored guides do.
-            points.dedup();
-            let span = span_of(&points, groom.flags, longest);
-            Some(Strand { points, shade, span })
+            Some(Planned { corners, weights: w, length, clump: start, shade })
         }).collect();
         out.extend(grown);
     }
     out
+}
+
+/// The points of a strand [`plan`] gives: each step goes where the blended
+/// guides do. `longest` is [`Groom::longest`].
+pub fn follow(groom: &Groom, planned: &Planned, longest: f32) -> Strand {
+    let n = groom.per_guide;
+    let Planned { corners, weights: w, length, clump: start, shade } = *planned;
+    // Point by point: each step goes where the blended guides do, no
+    // further than the length left; steps under a millimetre are dropped.
+    let at = |p: usize| -> [f32; 3] {
+        [0, 1, 2].map(|c| {
+            (0..3)
+                .map(|k| w[k] * groom.rest[corners[k] * n + p][c])
+                .sum()
+        })
+    };
+    let mut prev = at(0);
+    let mut points = vec![prev];
+    let mut along = vec![0.0f32];
+    let mut used = 0.0f32;
+    for p in 1..n {
+        let here = at(p);
+        let step = sub(here, prev);
+        let span = dist(here, prev).max(f32::EPSILON);
+        let go = span.min((length - used).max(0.0));
+        let go = if go > 1.0 / 1024.0 { go } else { 0.0 };
+        used += go;
+        let last = *points.last().unwrap();
+        points.push([0, 1, 2].map(|c| last[c] + step[c] / span * go));
+        along.push(used);
+        prev = here;
+    }
+    // A clumped strand: off the middle across the root's direction, by
+    // as much as the profile leaves at each point.
+    if let Some(([x, y], radius)) = start {
+        let up = normalize(sub(at(n - 1), at(0)));
+        let u = normalize(cross(
+            up,
+            if up[1].abs() < 0.9 {
+                [0.0, 1.0, 0.0]
+            } else {
+                [1.0, 0.0, 0.0]
+            },
+        ));
+        let v = cross(up, u);
+        let off = [0, 1, 2].map(|c| (x * u[c] + y * v[c]) * radius);
+        for (point, &a) in points.iter_mut().zip(&along) {
+            let left = 1.0
+                - profile(&groom.profile, if length > 0.0 { a / length } else { 0.0 })
+                    / 255.0;
+            for c in 0..3 {
+                point[c] += off[c] * left;
+            }
+        }
+    }
+    // Tips that stop short repeat their last point, as stored guides do.
+    points.dedup();
+    let span = span_of(&points, groom.flags, longest);
+    Strand { points, shade, span }
 }
 
 /// The profile at `t` along a strand (0 root, 1 tip): its 16 bytes spread

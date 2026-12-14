@@ -296,6 +296,7 @@ where
     let rest = skin::world_transforms(&local(&animation::bind_pose(&bones)), &parents)?;
     let textures = textures_for(&m.materials);
     let model = Arc::new(Model {
+        hair: None,
         tints: m.world_tints,
         normal_maps: Vec::new(),
         pbr_maps: Vec::new(),

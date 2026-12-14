@@ -99,6 +99,15 @@ pub struct Node {
     pub last: u32,
 }
 
+/// A model a script places in the world.
+#[derive(Clone, Debug)]
+pub struct ScriptedPlacement {
+    pub asset: u32,
+    pub position: [f32; 3],
+    /// The script that places it.
+    pub script: u32,
+}
+
 /// Everything the app knows about one installation.
 pub struct Library {
     pub install: Install,
@@ -168,6 +177,32 @@ impl BodyShapeResources {
 impl Library {
     pub fn file_path(&self, a: &Asset) -> std::path::PathBuf {
         self.install.root.join(&self.install.archives[a.file as usize])
+    }
+
+    /// The models the scripts place in the world (see
+    /// [`chomp_vfs::script::Script::placements`]): those whose key is an
+    /// asset's, a model or character before anything else of that key.
+    pub fn scripted_placements(&self) -> Vec<ScriptedPlacement> {
+        use rayon::prelude::*;
+        let mut by_key: HashMap<u64, u32> = HashMap::new();
+        for (id, a) in self.assets.iter().enumerate() {
+            let Some(h) = a.hash64 else { continue };
+            let rank = |a: &Asset| match a.kind { AssetKind::Character => 0, AssetKind::Model => 1, _ => 2 };
+            by_key.entry(h).and_modify(|e| if rank(a) < rank(&self.assets[*e as usize]) { *e = id as u32 }).or_insert(id as u32);
+        }
+        let scripts: Vec<u32> = (0..self.assets.len() as u32).filter(|&i| self.assets[i as usize].format.contains("· script")).collect();
+        let mut out: Vec<ScriptedPlacement> = scripts.par_iter().flat_map_iter(|&id| {
+            let a = &self.assets[id as usize];
+            let found = a.read(&self.file_path(a)).ok().map(|b| {
+                chomp_vfs::script::Script::read(&b).map(|s| s.placements()).unwrap_or_default().into_iter()
+                    .filter_map(|p| Some(ScriptedPlacement { asset: *by_key.get(&p.model)?, position: p.position, script: id }))
+                    .collect::<Vec<_>>()
+            });
+            found.unwrap_or_default()
+        }).collect();
+        out.sort_by(|a, b| (a.script, a.asset).cmp(&(b.script, b.asset)).then(a.position[0].total_cmp(&b.position[0])));
+        out.dedup_by(|a, b| a.asset == b.asset && a.position == b.position);
+        out
     }
 
     /// The clothing palettes: the PSO whose layout is theirs. It is among

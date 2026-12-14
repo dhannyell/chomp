@@ -94,7 +94,19 @@ impl HairColours {
         }
         Some(Gradient(out))
     }
+
+    /// The preset a character or creature with no preset of its own wears,
+    /// found by its asset's name: a preset of that very name, else its fur
+    /// in its usual variant, `Fur_<name>_Standard_00`. The other variants
+    /// (corpse, stray, dirt, ...) are picked by the game as it plays.
+    pub fn named(&self, name: &str) -> Option<Gradient> {
+        self.gradient(joaat(name)).or_else(|| self.gradient(joaat(&format!("{FUR}{name}{USUAL}"))))
+    }
 }
+
+/// How the fur presets are named around the creature's own name.
+const FUR: &str = "fur_";
+const USUAL: &str = "_standard_00";
 
 fn colour(item: &rbf::Node) -> Option<(u32, Colour)> {
     let mut stops = [[0.0; 3]; 4];
