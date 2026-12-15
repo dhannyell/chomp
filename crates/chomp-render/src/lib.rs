@@ -57,6 +57,11 @@ pub struct HairGroom {
     pub profile: [u32; 4],
     /// Four gradients of 16 sRGB colours each, as 0xBBGGRR.
     pub gradient: [u32; 64],
+    /// The root width and roughness of the strands taking each gradient,
+    /// from their fibre: 0 where it is not known (`width` then, and the
+    /// material's own roughness).
+    pub thickness: [f32; 4],
+    pub roughness: [f32; 4],
 }
 
 #[repr(C)]
@@ -169,7 +174,7 @@ fn grow_hair_on(device: &wgpu::Device, queue: &wgpu::Queue, pipeline: &wgpu::Com
         usage: wgpu::BufferUsages::STORAGE | extra, mapped_at_creation: false,
     });
     let widths = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("hair widths"), size: strands as u64 * 16,
+        label: Some("hair widths"), size: strands as u64 * 32,
         usage: wgpu::BufferUsages::STORAGE, mapped_at_creation: false,
     });
     let draw = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -222,7 +227,7 @@ pub fn grow_hair(hair: &Hair) -> Result<(usize, Vec<[f32; 4]>), String> {
 /// repeats dropped. Each point keeps its gradient colour and how far along
 /// the strand it is; points past the tip repeat it.
 const HAIR_GROW: &str = r#"
-struct Groom { first: u32, per_guide: u32, flags: u32, longest: f32, centre: vec3<f32>, width: f32, lift: f32, q0: u32, q1: u32, q2: u32, profile: vec4<u32>, gradient: array<vec4<u32>, 16> };
+struct Groom { first: u32, per_guide: u32, flags: u32, longest: f32, centre: vec3<f32>, width: f32, lift: f32, q0: u32, q1: u32, q2: u32, profile: vec4<u32>, gradient: array<vec4<u32>, 16>, thickness: vec4<f32>, roughness: vec4<f32> };
 struct Strand { groom: u32, c0: u32, c1: u32, c2: u32, w0: f32, w1: f32, w2: f32, length: f32, cx: f32, cy: f32, cr: f32, shade: u32 };
 struct Draw { points: u32, strands: u32, widen: f32, pad: u32 };
 @group(0) @binding(0) var<storage, read> grooms: array<Groom>;
@@ -334,7 +339,10 @@ fn grow(@builtin(global_invocation_id) id: vec3<u32>) {
         let packed = pack4x8unorm(vec4<f32>(colour(g, s.shade, t), f32(q) / last));
         grown[base + p] = vec4<f32>(here, bitcast<f32>(packed));
     }
-    widths[k] = vec4<f32>(g.centre, select(0.0, g.width, m > 0u));
+    let fibre = s.shade & 3u;
+    let width = select(g.width, g.thickness[fibre], g.thickness[fibre] > 0.0);
+    widths[2u * k] = vec4<f32>(g.centre, select(0.0, width, m > 0u));
+    widths[2u * k + 1u] = vec4<f32>(g.roughness[fibre], 0.0, 0.0, 0.0);
 }
 "#;
 
@@ -2245,6 +2253,11 @@ fn shaded(i: VOut, front: bool, cutout_cutoff: f32) -> vec4<f32> {
             }
         }
     }
+    // A hair strand of a known fibre is as rough as that fibre.
+    let fibre_roughness = select(0.0, i.weights.y, detail.k.w > 0.5);
+    if (fibre_roughness > 0.0) {
+        roughness = fibre_roughness;
+    }
 
     var base_color = albedo * vertex_color;
     if (dirt_amount > 0.0) {
@@ -2407,12 +2420,18 @@ fn shaded(i: VOut, front: bool, cutout_cutoff: f32) -> vec4<f32> {
             let t_r = normalize(strand_t - 0.08 * n);
             let tdoth_r = dot(t_r, h_vec);
             let sin_r = sqrt(max(1.0 - tdoth_r * tdoth_r, 0.0));
-            let lobe_r = pow(sin_r, 48.0) * 0.62;
+            // A known fibre's roughness sets how broad its lobes are (a
+            // lobe of width b is about pow(sin, 2 / b^2)), keeping the light
+            // they reflect; else they are those of a medium gloss hair.
+            let b_r = fibre_roughness * HAIR_LOBE_WIDTH;
+            let n_r = select(48.0, 2.0 / max(b_r * b_r, 1e-3), fibre_roughness > 0.0);
+            let n_trt = select(14.0, 0.5 / max(b_r * b_r, 1e-3), fibre_roughness > 0.0);
+            let lobe_r = pow(sin_r, n_r) * 0.62 * sqrt(n_r / 48.0);
             // Secondary lobe (TRT): shifted toward tip, warm melanin-tinted sheen.
             let t_trt = normalize(strand_t + 0.14 * n);
             let tdoth_trt = dot(t_trt, h_vec);
             let sin_trt = sqrt(max(1.0 - tdoth_trt * tdoth_trt, 0.0));
-            let lobe_trt = pow(sin_trt, 14.0) * 0.88;
+            let lobe_trt = pow(sin_trt, n_trt) * 0.88 * sqrt(n_trt / 14.0);
             // Backlit grazing rim transmission (TT) for sunlit hair silhouette.
             let rim_tt = pow(1.0 - ndotv, 2.4) * (0.30 + 0.70 * max(dot(n, l_key) * 0.5 + 0.5, 0.0));
             let tip_w = mix(0.20, 1.0, clamp(i.uv.y, 0.0, 1.0));
@@ -2498,10 +2517,14 @@ fn hair_cover(i: VOut, front: bool, share: f32) -> HairOut {
     return HairOut(vec4<f32>(c.rgb, 1.0), mask);
 }
 const HAIR_COVER: f32 = 0.65;
+// The primary lobe's width per unit of fibre roughness: a medium gloss
+// fibre (0.55) keeps the lobe of 48 the hair shading is tuned with.
+const HAIR_LOBE_WIDTH: f32 = 0.37;
 struct HairDraw { points: u32, strands: u32, widen: f32, pad: u32 };
 @group(3) @binding(0) var<storage, read> hair_points: array<vec4<f32>>;
 @group(3) @binding(1) var<uniform> hair_draw: HairDraw;
-// Per strand: the middle it grows away from, and its root width.
+// Per strand, two each: the middle it grows away from and its root width,
+// then its fibre's roughness (0: not known).
 @group(3) @binding(2) var<storage, read> hair_strands: array<vec4<f32>>;
 // One strand segment's ribbon: six corners, two triangles, across the
 // segment, narrowing toward the tip.
@@ -2522,7 +2545,8 @@ struct HairDraw { points: u32, strands: u32, widen: f32, pad: u32 };
     let b = hair_points[at + 1u];
     let here = select(a, b, tip);
     let packed = unpack4x8unorm(bitcast<u32>(here.w));
-    let info = hair_strands[strand];
+    let info = hair_strands[2u * strand];
+    let fibre_roughness = hair_strands[2u * strand + 1u].x;
     let pa = t + rotate(r, a.xyz * s);
     let pb = t + rotate(r, b.xyz * s);
     let center = select(pa, pb, tip);
@@ -2558,7 +2582,8 @@ struct HairDraw { points: u32, strands: u32, widen: f32, pad: u32 };
     o.n = normalize(out + sgn * 0.42 * side);
     o.uv = vec2<f32>((sgn + 1.0) * 0.5, v);
     // x: the share of its drawn width the strand covers.
-    o.weights = vec4<f32>(select(1.0, half / drawn, drawn > 0.0), 0.0, 0.0, 0.0);
+    // y: its fibre's roughness (0: not known).
+    o.weights = vec4<f32>(select(1.0, half / drawn, drawn > 0.0), fibre_roughness, 0.0, 0.0);
     o.lookup_uv = o.uv;
     o.tint = srgb_to_linear(packed.rgb) * srgb_to_linear(inst_tint.rgb);
     o.ao = inst_tint.a;

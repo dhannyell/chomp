@@ -350,11 +350,32 @@ fn invert(m: Mat4) -> Option<Mat4> {
 /// hashes. A bone with no move (none the rigs reach) keeps its share of a
 /// vertex where it is. Returns how many moved.
 pub fn apply(mesh: &mut crate::mesh::Mesh, palettes: &[Vec<u32>], own: &Moves, body: &Moves) -> usize {
+    let moves = vertex_moves(mesh, palettes, own, body);
+    let mut moved = 0;
+    for (v, m) in moves.iter().enumerate() {
+        let Some(m) = m else { continue };
+        mesh.positions[v] = m.transform_point3(Vec3::from(mesh.positions[v])).to_array();
+        // Normals take the inverse transpose, or a scaled bone tilts them.
+        if let Some(n) = mesh.normals.get_mut(v) {
+            let normal = glam::Mat3::from_mat4(*m).inverse().transpose();
+            if normal.is_finite() {
+                *n = (normal * Vec3::from(*n)).normalize_or_zero().to_array();
+            }
+        }
+        moved += 1;
+    }
+    moved
+}
+
+/// What [`apply`] does to each vertex: its bones' moves blended by its
+/// weights, None where none of its bones move (or the mesh's parts and
+/// `palettes` differ).
+pub fn vertex_moves(mesh: &crate::mesh::Mesh, palettes: &[Vec<u32>], own: &Moves, body: &Moves) -> Vec<Option<Mat4>> {
+    let mut out = vec![None; mesh.positions.len()];
     if palettes.len() != mesh.parts.len() {
-        return 0;
+        return out;
     }
     let mut done = vec![false; mesh.positions.len()];
-    let mut moved = 0;
     for (part, palette) in mesh.parts.iter().zip(palettes) {
         let bones: Vec<Option<Mat4>> = palette.iter().map(|h| own.get(h).or_else(|| body.get(h)).copied()).collect();
         let range = part.start as usize..(part.start + part.count) as usize;
@@ -378,22 +399,41 @@ pub fn apply(mesh: &mut crate::mesh::Mesh, palettes: &[Vec<u32>], own: &Moves, b
                 sum += m.unwrap_or(Mat4::IDENTITY) * w;
                 total += w;
             }
-            if !any || total == 0.0 {
-                continue;
+            if any && total > 0.0 {
+                out[v] = Some(sum * (1.0 / total));
             }
-            let m = sum * (1.0 / total);
-            mesh.positions[v] = m.transform_point3(Vec3::from(mesh.positions[v])).to_array();
-            // Normals take the inverse transpose, or a scaled bone tilts them.
-            if let Some(n) = mesh.normals.get_mut(v) {
-                let normal = glam::Mat3::from_mat4(m).inverse().transpose();
-                if normal.is_finite() {
-                    *n = (normal * Vec3::from(*n)).normalize_or_zero().to_array();
-                }
-            }
-            moved += 1;
         }
     }
-    moved
+    out
+}
+
+/// The moves that take a skeleton from rest to `posed` (a local transform
+/// per bone, as [`crate::animation::apply_frame`] leaves them), by bone
+/// name hash.
+pub fn pose_moves(skeleton: &[Bone], posed: &[crate::animation::LocalTransform]) -> Moves {
+    let rest: Vec<Mat4> = skeleton.iter().map(|b| Local { translation: b.translation, rotation: b.rotation, scale: b.scale }.matrix()).collect();
+    let now: Vec<Mat4> = posed.iter().map(|l| Local { translation: l.translation, rotation: l.rotation, scale: l.scale }.matrix()).collect();
+    let globals = |locals: &[Mat4]| {
+        let mut out: Vec<Option<Mat4>> = vec![None; skeleton.len()];
+        for i in 0..skeleton.len() {
+            let mut chain = vec![i];
+            while let Some(p) = skeleton[*chain.last().unwrap()].parent.filter(|&p| out[p].is_none() && chain.len() <= skeleton.len()) {
+                chain.push(p);
+            }
+            for &k in chain.iter().rev() {
+                let above = skeleton[k].parent.and_then(|p| out[p]).unwrap_or(Mat4::IDENTITY);
+                out[k] = Some(above * locals.get(k).copied().unwrap_or(Mat4::IDENTITY));
+            }
+        }
+        out
+    };
+    let (still, moved) = (globals(&rest), globals(&now));
+    let mut out: Moves = skeleton.iter().zip(still.iter().zip(&moved)).filter_map(|(b, (s, m))| Some((joaat(&b.name), (*m)? * invert((*s)?)?))).collect();
+    // Palettes name the skeleton's root by tag 0, not by its name's hash.
+    if let Some(root) = skeleton.iter().position(|b| b.parent.is_none()).and_then(|k| out.get(&joaat(&skeleton[k].name)).copied()) {
+        out.entry(0).or_insert(root);
+    }
+    out
 }
 
 #[cfg(test)]

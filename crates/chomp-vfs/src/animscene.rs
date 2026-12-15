@@ -21,9 +21,16 @@
 //!   (`cin@air_cater_ext_p1a1_t05` / `rs_camera_8`). Cameras are entities
 //!   named like their clip. A section may instead list other sections,
 //!   which then play together.
+//! - placements: an entity has a matrix, and so has an event that plays
+//!   clips. A ped stands at its clip's facing, then its mover, then the
+//!   event's matrix, the entity's and the scene's origin, in that order
+//!   ([`Scene::opening`]). The sections keep each entity's resulting place
+//!   and rotation, which this matches.
 //! - playback lists: the sections that play one after the other.
 //! - the scene's origin (a 4×4 matrix) and, for a scene made of scenes, the
 //!   joaat of the animscenes it plays.
+
+use glam::{Mat4, Vec4};
 
 use crate::pso::{Document, Value};
 
@@ -62,6 +69,9 @@ const CLIP_NAME: u32 = 0x24fc_8f24;
 const MODEL: u32 = 0x8a94_4233;
 /// Times by section id that some entities carry.
 const MARKERS: u32 = 0x8b37_02ed;
+/// Where an entity is put in the scene, and where an event puts it: each a
+/// structure holding [`MATRIX`].
+const PLACE: u32 = 0x03ef_d81f;
 const MARKER_TIME: u32 = 0x9132_2c71;
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -86,6 +96,8 @@ pub struct Entity {
     pub model: Option<u64>,
     /// Times by section id.
     pub markers: Vec<(u32, f32)>,
+    /// Where it is put in the scene, laid out as [`Scene::origin`].
+    pub place: Option<[f32; 16]>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -110,6 +122,8 @@ pub struct Event {
     pub clip_offset: f32,
     /// The clips it plays, in field order.
     pub clips: Vec<Clip>,
+    /// Where it puts the entity, laid out as [`Scene::origin`].
+    pub place: Option<[f32; 16]>,
     /// The events it groups.
     pub children: Vec<Event>,
 }
@@ -141,6 +155,16 @@ pub struct Cue {
     pub offset: f32,
 }
 
+/// How an entity is when the scene opens.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Opening {
+    pub clip: Clip,
+    /// Seconds into the clip.
+    pub offset: f32,
+    /// From where the clip's mover moves to the world.
+    pub place: Mat4,
+}
+
 impl Cue {
     /// Seconds into the clip at scene time `t`, while the cue plays.
     pub fn clip_time(&self, t: f32) -> Option<f32> {
@@ -160,10 +184,7 @@ pub fn parse(data: &[u8]) -> Option<Scene> {
     root.get(ENTITIES)?;
     Some(Scene {
         version: root.get(VERSION).and_then(Value::int).map(|v| v as u32),
-        origin: root.get(ORIGIN).and_then(|o| match o.get(MATRIX)? {
-            Value::Matrix(m) => Some(*m),
-            _ => None,
-        }),
+        origin: root.get(ORIGIN).and_then(matrix),
         entities: root.get(ENTITIES).map_or(&[][..], Value::map).iter().filter_map(|(k, v)| entity(k.int()? as u32, v)).collect(),
         sections: root
             .get(SECTIONS)
@@ -188,12 +209,29 @@ pub fn parse(data: &[u8]) -> Option<Scene> {
     })
 }
 
+/// The matrix a structure holds.
+fn matrix(v: &Value) -> Option<[f32; 16]> {
+    match v.get(MATRIX)? {
+        Value::Matrix(m) => Some(*m),
+        _ => None,
+    }
+}
+
+/// A stored matrix as glam has it: its axes and translation are the columns.
+/// The fourth of each is padding. None where it does not rotate.
+fn transform(m: &[f32; 16]) -> Option<Mat4> {
+    let c = |k: usize, w: f32| Vec4::new(m[4 * k], m[4 * k + 1], m[4 * k + 2], w);
+    let m = Mat4::from_cols(c(0, 0.), c(1, 0.), c(2, 0.), c(3, 1.));
+    (m.is_finite() && m.determinant().abs() > 1e-6).then_some(m)
+}
+
 fn entity(id: u32, v: &Value) -> Option<Entity> {
     Some(Entity {
         id,
         kind: v.type_name()?,
         model: v.get(MODEL).and_then(Value::int),
         markers: v.get(MARKERS).map_or(&[][..], Value::map).iter().filter_map(|(k, t)| Some((k.int()? as u32, t.get(MARKER_TIME)?.f32()?))).collect(),
+        place: v.get(PLACE).and_then(matrix),
     })
 }
 
@@ -221,6 +259,7 @@ fn event(v: &Value, base: f32, depth: usize) -> Option<Event> {
         end: base + v.get(END).and_then(Value::f32).unwrap_or(0.),
         clip_offset: v.get(CLIP_OFFSET).and_then(Value::f32).unwrap_or(0.),
         clips,
+        place: v.get(PLACE).and_then(matrix),
         children: v.get(GROUP).map(|g| events(g, start, depth + 1)).unwrap_or_default(),
     })
 }
@@ -335,6 +374,28 @@ impl Scene {
         out
     }
 
+    /// The first clip `entity` plays, and where the scene puts it then.
+    pub fn opening(&self, entity: u32) -> Option<Opening> {
+        fn first<'a>(events: &'a [Event], entity: u32, best: &mut Option<&'a Event>) {
+            for e in events {
+                if e.entity == Some(entity) && !e.clips.is_empty() && e.end > e.start && best.is_none_or(|b| e.start < b.start) {
+                    *best = Some(e);
+                }
+                first(&e.children, entity, best);
+            }
+        }
+        let event = self.sequence().into_iter().find_map(|(id, _)| {
+            let mut best = None;
+            for s in self.played(id) {
+                first(&s.events, entity, &mut best);
+            }
+            best
+        })?;
+        let own = self.entities.iter().find(|e| e.id == entity)?;
+        let at = |m: &Option<[f32; 16]>| m.as_ref().and_then(transform).unwrap_or(Mat4::IDENTITY);
+        Some(Opening { clip: event.clips[0], offset: event.clip_offset, place: at(&self.origin) * at(&own.place) * at(&event.place) })
+    }
+
     /// How long the scene plays, in seconds.
     pub fn length(&self) -> f32 {
         self.sequence().last().map_or(0., |&(id, start)| start + self.section_length(id))
@@ -350,6 +411,29 @@ mod tests {
         for (hash, word) in [(ENTITIES, "entities"), (SECTIONS, "sections"), (EVENTS, "events"), (ENTITY, "entity"), (MATRIX, "matrix"), (FILEPATH, "filepath"), (VERSION, "version")] {
             assert_eq!(crate::rpf9::joaat(word), hash, "{word}");
         }
+    }
+
+    #[test]
+    fn opens_where_event_entity_and_origin_put_it() {
+        let at = |x: f32, y: f32, z: f32| Some([1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., x, y, z, 0.]);
+        let clip = |name| Clip { dictionary: 1, name };
+        let event = |start, name| Event { entity: Some(7), start, end: start + 1., clips: vec![clip(name)], place: at(0., 0., 2.), ..Event::default() };
+        let mut s = Scene {
+            // A quarter turn about z, then a move.
+            origin: Some([0., 1., 0., 0., -1., 0., 0., 0., 0., 0., 1., 0., 10., 0., 0., 0.]),
+            entities: vec![Entity { id: 7, place: at(3., 0., 0.), ..Entity::default() }],
+            sections: vec![Section { id: 1, events: vec![event(1., 5), event(0., 4)], ..Section::default() }],
+            ..Scene::default()
+        };
+        let o = s.opening(7).unwrap();
+        assert_eq!(o.clip, clip(4));
+        assert!(o.place.transform_point3(glam::Vec3::ZERO).abs_diff_eq(glam::vec3(10., 3., 2.), 1e-5));
+        assert!(s.opening(8).is_none());
+        // Without matrices it stands at the world's origin.
+        s.origin = None;
+        s.entities[0].place = None;
+        s.sections[0].events.iter_mut().for_each(|e| e.place = None);
+        assert_eq!(s.opening(7).unwrap().place, Mat4::IDENTITY);
     }
 
     #[test]

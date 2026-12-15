@@ -10,6 +10,10 @@
 //! [`crate::groom::Strand::shade`]), run it root to tip by length and blend
 //! the two nearest texels. They then change that colour further (textures
 //! and other terms), which is not done here.
+//!
+//! Two more define what the strands are made of: materials (a fibre's
+//! thickness and roughness) and presets of four of those, one per gradient.
+//! Fur's are keyed like its colours, by the creature's name.
 
 use std::collections::HashMap;
 
@@ -20,10 +24,22 @@ pub const STEPS: usize = 16;
 
 const COLOURS: &str = "rage__crsmHairStrandColorDatabase";
 const PRESETS: &str = "rage__crsmHairStrandColorPresetDatabase";
+const MATERIALS: &str = "rage__crsmHairStrandMaterialDatabase";
+const MATERIAL_PRESETS: &str = "rage__crsmHairStrandMaterialPresetDatabase";
 
-/// A preset's four gradients, sRGB.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Gradient(pub [[[u8; 3]; STEPS]; 4]);
+/// What one kind of strand is made of.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Fibre {
+    /// Its width at the root, in metres.
+    pub thickness: f32,
+    /// How broad its highlights are, 0 (sharp) to 1.
+    pub roughness: f32,
+}
+
+/// A preset's four gradients, sRGB, and the fibres of the strands taking
+/// each, when its material preset is known.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Gradient(pub [[[u8; 3]; STEPS]; 4], pub Option<[Fibre; 4]>);
 
 impl Gradient {
     /// The colour of gradient `shade`, `along` (0 to 1) of the way.
@@ -52,13 +68,15 @@ struct Colour {
 pub struct HairColours {
     colours: HashMap<u32, Colour>,
     presets: HashMap<u32, [u32; 4]>,
+    materials: HashMap<u32, Fibre>,
+    material_presets: HashMap<u32, [u32; 4]>,
 }
 
 impl HairColours {
     /// Takes in a document, when it is one of the two.
     pub fn add(&mut self, data: &[u8]) -> bool {
         let head = &data[..data.len().min(96)];
-        if !rbf::is_rbf(data) || !head.windows(22).any(|w| w == b"rage__crsmHairStrandCo") {
+        if !rbf::is_rbf(data) || !head.windows(20).any(|w| w == b"rage__crsmHairStrand") {
             return false;
         }
         let Ok(root) = rbf::tree(data) else { return false };
@@ -70,16 +88,36 @@ impl HairColours {
             }
             PRESETS => {
                 let Some(list) = root.child("Presets") else { return false };
-                self.presets.extend(list.children.iter().filter_map(preset));
+                self.presets.extend(list.children.iter().filter_map(|i| preset(i, "Colors")));
+                true
+            }
+            MATERIALS => {
+                let Some(list) = root.child("Materials") else { return false };
+                self.materials.extend(list.children.iter().filter_map(material));
+                true
+            }
+            MATERIAL_PRESETS => {
+                let Some(list) = root.child("Presets") else { return false };
+                self.material_presets.extend(list.children.iter().filter_map(|i| preset(i, "Materials")));
                 true
             }
             _ => false,
         }
     }
 
-    /// Whether both documents have been taken in.
+    /// Whether all four documents have been taken in.
     pub fn is_complete(&self) -> bool {
-        !self.colours.is_empty() && !self.presets.is_empty()
+        !self.colours.is_empty() && !self.presets.is_empty() && !self.materials.is_empty() && !self.material_presets.is_empty()
+    }
+
+    /// The fibres of the material preset whose name hashes to `preset`.
+    pub fn fibres(&self, preset: u32) -> Option<[Fibre; 4]> {
+        let names = self.material_presets.get(&preset)?;
+        let mut out = [Fibre { thickness: 0.0, roughness: 0.0 }; 4];
+        for (f, name) in out.iter_mut().zip(names) {
+            *f = *self.materials.get(name)?;
+        }
+        Some(out)
     }
 
     /// The gradients of the preset whose name hashes to `preset`.
@@ -92,7 +130,7 @@ impl HairColours {
                 *texel = sample(c, i as f32 / (STEPS - 1) as f32);
             }
         }
-        Some(Gradient(out))
+        Some(Gradient(out, self.fibres(preset)))
     }
 
     /// The preset a character or creature with no preset of its own wears,
@@ -126,8 +164,13 @@ fn colour(item: &rbf::Node) -> Option<(u32, Colour)> {
     Some((joaat(item.attribute("key")?), Colour { stops, curve }))
 }
 
-fn preset(item: &rbf::Node) -> Option<(u32, [u32; 4])> {
-    let mut names = item.child("Colors")?.children.iter().map(|c| joaat(&c.text()));
+fn material(item: &rbf::Node) -> Option<(u32, Fibre)> {
+    let value = |n: &str| item.child(n)?.attribute("value")?.trim().parse::<f32>().ok();
+    Some((joaat(item.attribute("key")?), Fibre { thickness: value("Thickness")?, roughness: value("Roughness")? }))
+}
+
+fn preset(item: &rbf::Node, list: &str) -> Option<(u32, [u32; 4])> {
+    let mut names = item.child(list)?.children.iter().map(|c| joaat(&c.text()));
     let four = [names.next()?, names.next()?, names.next()?, names.next()?];
     Some((joaat(item.attribute("key")?), four))
 }

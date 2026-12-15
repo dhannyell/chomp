@@ -4947,9 +4947,101 @@ fn named_hair(lib: &Library, name: &str, mut parts: Vec<(Vec<u32>, Look)>) -> Ve
     parts
 }
 
+/// How a character's animscene has it when it opens: its bones' moves, and
+/// where it stands in the world.
+struct ScenePose {
+    moves: chomp_vfs::body_shape::Moves,
+    world: glam::Mat4,
+}
+
+/// Entity `entity` of the animscene `scene`, posed on `skeleton` by the first
+/// clip it plays there.
+fn scene_pose(lib: &Library, (scene, entity): (u32, u32), skeleton: &[chomp_vfs::animation::Bone]) -> Option<ScenePose> {
+    use chomp_vfs::animation::{self, root};
+    use glam::{Mat4, Quat, Vec3};
+    let opening = chomp_vfs::animscene::parse(&decoded_resource(lib, lib.assets.get(scene as usize)?).ok()?)?.opening(entity)?;
+    let bytes = decoded_resource(lib, lib.assets.iter().find(|a| a.hash == Some(opening.clip.dictionary) && a.format.contains("clip dictionary"))?).ok()?;
+    let dict = animation::dictionary(&bytes).ok()?;
+    let (key, t) = dict.clips.iter().find(|c| c.key == opening.clip.name)?.at(opening.offset)?;
+    let x = dict.animations.iter().find(|x| x.key == key)?;
+    let frame = (t / x.duration.max(1e-6) * x.frames.saturating_sub(1) as f32).round() as usize;
+    let f = animation::decode::frame(&bytes, x, frame.min(x.frames.saturating_sub(1) as usize) as _).ok()?;
+    let mut pose = animation::bind_pose(skeleton);
+    animation::apply_frame(skeleton, &x.tracks, &f, &mut pose).ok()?;
+    let turn = |kind| root::value(&x.tracks, &f, kind).map(Quat::from_array).filter(|q| q.length_squared() > 1e-6).map_or(Quat::IDENTITY, Quat::normalize);
+    // The root track is the root itself, from the facing: `apply_frame` sets
+    // it from the rest, which faces the other way, so that is taken back.
+    if let Some(k) = skeleton.iter().position(|b| b.parent.is_none() && b.name.eq_ignore_ascii_case("skel_root")) {
+        let rest = Quat::from_array(skeleton[k].rotation);
+        pose[k].rotation = (rest.conjugate() * Quat::from_array(pose[k].rotation)).normalize().to_array();
+    }
+    let at = root::vec3(&x.tracks, &f, root::MOVER_TRANSLATION).map_or(Vec3::ZERO, Vec3::from);
+    let mover = Mat4::from_rotation_translation(turn(root::MOVER_ROTATION), at) * Mat4::from_quat(turn(root::MOVER_FACING));
+    Some(ScenePose { moves: chomp_vfs::body_shape::pose_moves(skeleton, &pose), world: opening.place * mover })
+}
+
+/// A character as a script leaves it: its default outfit, as the animscene
+/// the script has it play poses it, when there is one.
+fn load_scripted_character(lib: &Library, c: &chomp_vfs::characters::Character, scene: Option<(u32, u32)>) -> Result<(chomp_render::Model, Vec<ModelTex>, Option<glam::Mat4>), String> {
+    // The fragment filed under the same key as its composition holds its
+    // skeleton.
+    let pose = scene.and_then(|scene| c.compositions.iter().filter_map(|&k| lib.assets.get(k as usize)).find_map(|comp| {
+        let key = comp.hash64?;
+        let skeleton = lib.assets.iter().filter(|a| a.hash64 == Some(key) && a.format.contains("fragment"))
+            .find_map(|a| crate::animation_playback::skeleton(&decoded_resource(lib, a).ok()?).ok())?;
+        scene_pose(lib, scene, &skeleton)
+    }));
+    let parts = character_parts_for_selection(lib, c, None, &HashMap::new());
+    let (model, tex) = parts_model_posed(lib, &parts, character_head_shape(lib, c), Some((c, None)), pose.as_ref().map(|p| &p.moves))?;
+    Ok((model, tex, pose.map(|p| p.world)))
+}
+
+/// Moves each guide strand of `hair` as the skin vertex nearest its root
+/// moved (`followed`: each vertex at rest and its move), and each groom's
+/// middle as the vertex nearest it.
+fn follow_skin(hair: &mut chomp_render::Hair, followed: &[([f32; 3], Option<glam::Mat4>)]) {
+    let points: Vec<([f32; 3], glam::Mat4)> = followed.iter().filter_map(|&(p, m)| Some((p, m?))).collect();
+    if points.is_empty() {
+        return;
+    }
+    // Vertices by cells of a few centimetres, looked through outward.
+    const CELL: f32 = 0.04;
+    let cell = |p: [f32; 3]| p.map(|v| (v / CELL).floor() as i32);
+    let mut grid: HashMap<[i32; 3], Vec<usize>> = HashMap::new();
+    for (k, (p, _)) in points.iter().enumerate() {
+        grid.entry(cell(*p)).or_default().push(k);
+    }
+    let nearest = |p: [f32; 3]| -> glam::Mat4 {
+        let c = cell(p);
+        let d = |q: &[f32; 3]| (0..3).map(|k| (q[k] - p[k]).powi(2)).sum::<f32>();
+        for ring in 1..4 {
+            let best = (-ring..=ring).flat_map(|x| (-ring..=ring).flat_map(move |y| (-ring..=ring).map(move |z| [c[0] + x, c[1] + y, c[2] + z])))
+                .filter_map(|k| grid.get(&k)).flatten()
+                .min_by(|&&a, &&b| d(&points[a].0).total_cmp(&d(&points[b].0)));
+            if let Some(&k) = best {
+                return points[k].1;
+            }
+        }
+        points.iter().min_by(|a, b| d(&a.0).total_cmp(&d(&b.0))).map_or(glam::Mat4::IDENTITY, |x| x.1)
+    };
+    let starts: Vec<usize> = hair.grooms.iter().map(|g| g.first as usize).chain(std::iter::once(hair.guides.len())).collect();
+    for (gi, g) in hair.grooms.iter_mut().enumerate() {
+        let per = (g.per_guide as usize).max(1);
+        for guide in hair.guides[starts[gi]..starts[gi + 1].max(starts[gi])].chunks_mut(per) {
+            let m = nearest([guide[0][0], guide[0][1], guide[0][2]]);
+            for p in guide {
+                let q = m.transform_point3(glam::Vec3::new(p[0], p[1], p[2]));
+                p[..3].copy_from_slice(&q.to_array());
+            }
+        }
+        g.centre = nearest(g.centre).transform_point3(glam::Vec3::from(g.centre)).to_array();
+    }
+}
+
 /// A character's skin as hair roots sit on it: per vertex, its place and
 /// texture coordinate, and the material it is drawn with (numbered across
 /// the meshes, as they are put together).
+#[derive(Default)]
 struct Skin {
     points: Vec<[f32; 3]>,
     uvs: Vec<[f32; 2]>,
@@ -4958,27 +5050,32 @@ struct Skin {
 
 impl Skin {
     fn of(meshes: &[chomp_vfs::mesh::Mesh]) -> Skin {
-        let mut skin = Skin { points: Vec::new(), uvs: Vec::new(), materials: Vec::new() };
+        let mut skin = Skin::default();
         let mut first = 0;
         for m in meshes {
-            let mut material = vec![usize::MAX; m.positions.len()];
-            for p in &m.parts {
-                for &v in m.indices.iter().skip(p.start as usize).take(p.count as usize) {
-                    if let Some(x) = material.get_mut(v as usize) {
-                        *x = first + p.shader as usize;
-                    }
-                }
-            }
-            for (k, &mat) in material.iter().enumerate() {
-                if mat != usize::MAX && let Some(&uv) = m.uvs.get(k) {
-                    skin.points.push(m.positions[k]);
-                    skin.uvs.push(uv);
-                    skin.materials.push(mat);
-                }
-            }
+            skin.add(m, first);
             first += m.materials.len();
         }
         skin
+    }
+
+    /// Takes in a mesh whose materials are numbered from `first`.
+    fn add(&mut self, m: &chomp_vfs::mesh::Mesh, first: usize) {
+        let mut material = vec![usize::MAX; m.positions.len()];
+        for p in &m.parts {
+            for &v in m.indices.iter().skip(p.start as usize).take(p.count as usize) {
+                if let Some(x) = material.get_mut(v as usize) {
+                    *x = first + p.shader as usize;
+                }
+            }
+        }
+        for (k, &mat) in material.iter().enumerate() {
+            if mat != usize::MAX && let Some(&uv) = m.uvs.get(k) {
+                self.points.push(m.positions[k]);
+                self.uvs.push(uv);
+                self.materials.push(mat);
+            }
+        }
     }
 
     /// The material of the skin nearest `p`.
@@ -5087,6 +5184,13 @@ fn parts_model(lib: &Library, parts: &[(Vec<u32>, Look)]) -> Result<(chomp_rende
 }
 
 fn parts_model_with_shape(lib: &Library, parts: &[(Vec<u32>, Look)], head_shape: Option<(Vec<u8>, usize)>, character: Option<(&chomp_vfs::characters::Character, Option<(u32, u32)>)>) -> Result<(chomp_render::Model, Vec<ModelTex>), String> {
+    parts_model_posed(lib, parts, head_shape, character, None)
+}
+
+/// [`parts_model_with_shape`], every part skinned to `pose` (bone moves
+/// from rest, by bone name hash) when given; the hair follows the skin
+/// under each guide's root.
+fn parts_model_posed(lib: &Library, parts: &[(Vec<u32>, Look)], head_shape: Option<(Vec<u8>, usize)>, character: Option<(&chomp_vfs::characters::Character, Option<(u32, u32)>)>, pose: Option<&chomp_vfs::body_shape::Moves>) -> Result<(chomp_render::Model, Vec<ModelTex>), String> {
     let all: Vec<Asset> = parts.iter().flat_map(|p| p.0.iter().filter_map(|&l| lib.assets.get(l as usize).cloned())).collect();
     let groups: Vec<usize> = parts.iter().map(|p| p.0.iter().filter(|&&l| (l as usize) < lib.assets.len()).count()).collect();
     let pieces = finest(lib, &all, &groups);
@@ -5097,7 +5201,7 @@ fn parts_model_with_shape(lib: &Library, parts: &[(Vec<u32>, Look)], head_shape:
     }).collect();
     let mut shape_drawables = Vec::new();
     let mut shape_owner = Vec::new();
-    let shape = character.and_then(|(c, selected)| {
+    let shape = character.filter(|_| pose.is_none()).and_then(|(c, selected)| {
         let (records, skeleton) = character_body_shape_inputs(lib, c, selected)?;
         let resources = lib.body_shapes();
         let numbers = resources.data.numbers(&records);
@@ -5116,12 +5220,28 @@ fn parts_model_with_shape(lib: &Library, parts: &[(Vec<u32>, Look)], head_shape:
     let mut mesh_fabrics: Vec<Option<chomp_vfs::palettes::Fabric>> = Vec::new();
     let mut mesh_regions: Vec<Option<[chomp_vfs::palettes::Region; chomp_vfs::palettes::REGIONS]>> = Vec::new();
     let mut mesh_skin_recolors: Vec<Option<([u8; 3], [u8; 3])>> = Vec::new();
+    // Posed: the parts at rest, and where each of their vertices went.
+    let mut rest = Skin::default();
+    let no_moves = chomp_vfs::body_shape::Moves::new();
+    let mut followed: Vec<([f32; 3], Option<glam::Mat4>)> = Vec::new();
     for (piece, a, data, drawables) in &decoded {
         let first = meshes.len();
         let look = parts.get(*piece).map_or_else(Look::default, |p| p.1.clone());
         for &drawable in drawables {
             let moves = shape.as_ref().and_then(|s| shape_owner.iter().position(|x| *x == (*piece, drawable)).and_then(|i| s.own.get(i).map(|own| (own, &s.body))));
+            let moves = moves.or(pose.map(|p| (&no_moves, p)));
             let Ok(Some(mut mesh)) = shown_mesh(data, a.size as usize, drawable, &look, pieces.len() > 1, moves) else { continue };
+            if let Some(pose) = pose {
+                // Where the skin was, for the hair to follow it.
+                let palettes: Vec<_> = chomp_vfs::mesh::layout_in(data, a.size as usize, drawable).map(|ls| ls.iter().map(|l| chomp_vfs::animation::model_bone_palette(data, l.model).unwrap_or_default()).collect()).unwrap_or_default();
+                if let (Ok(raw), Ok(Some(still))) = (chomp_vfs::mesh::drawable_in(data, a.size as usize, drawable), shown_mesh(data, a.size as usize, drawable, &look, pieces.len() > 1, None)) {
+                    let moved = chomp_vfs::body_shape::vertex_moves(&raw, &palettes, &no_moves, pose);
+                    if !meshes[first..].iter().any(|m| m.positions == mesh.positions && m.indices == mesh.indices) {
+                        rest.add(&still, meshes.iter().map(|m| m.materials.len()).sum());
+                        followed.extend(raw.positions.iter().copied().zip(moved));
+                    }
+                }
+            }
             if a.name.to_ascii_lowercase().starts_with("head_mr1_base_")
                 && let Some((shape, size)) = &head_shape {
                 let _ = chomp_vfs::head_morph::apply(&mut mesh, shape, *size);
@@ -5139,7 +5259,7 @@ fn parts_model_with_shape(lib: &Library, parts: &[(Vec<u32>, Look)], head_shape:
     }
     // Fur takes the colour of the skin it grows from: where each mesh's
     // vertices are, with their texture coordinates and materials.
-    let skin = parts.iter().any(|p| p.1.fur).then(|| Skin::of(&meshes));
+    let skin = parts.iter().any(|p| p.1.fur).then(|| if pose.is_some() { rest } else { Skin::of(&meshes) });
     let mut m = chomp_vfs::gltf::assemble(meshes)?;
     // Hair shares no surface with anything: put after, not assembled.
     // Split head/facial grooms from body hair (arm/chest/leg) so body hair uses
@@ -5181,6 +5301,9 @@ fn parts_model_with_shape(lib: &Library, parts: &[(Vec<u32>, Look)], head_shape:
     model.hair = hair.map(|(mut hair, grooms)| {
         if let Some(skin) = &skin {
             skin.colour(&mut hair, &grooms, &model.textures);
+        }
+        if pose.is_some() {
+            follow_skin(&mut hair, &followed);
         }
         Arc::new(hair)
     });
@@ -6121,6 +6244,8 @@ fn gpu_hair_and_grooms(lib: &Library, head: &[u32], body: &[u32], colours: &Groo
                 *stop = u32::from(r) | u32::from(g) << 8 | u32::from(b) << 16;
             }
             let profile: [u32; 4] = std::array::from_fn(|k| u32::from_le_bytes(g.profile[4 * k..4 * k + 4].try_into().unwrap()));
+            // Fur's strands are as thick and rough as its material preset says.
+            let fibres = gradients.get(gi).and_then(Option::as_ref).and_then(|c| c.1);
             hair.grooms.push(HairGroom {
                 first,
                 per_guide: per_guide as u32,
@@ -6134,6 +6259,8 @@ fn gpu_hair_and_grooms(lib: &Library, head: &[u32], body: &[u32], colours: &Groo
                 _pad: [0; 3],
                 profile,
                 gradient,
+                thickness: fibres.map_or([0.; 4], |f| f.map(|f| f.thickness)),
+                roughness: fibres.map_or([0.; 4], |f| f.map(|f| f.roughness)),
             });
             hair.strands.extend(strands);
             kept.push(g.clone());

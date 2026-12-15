@@ -106,6 +106,8 @@ pub struct ScriptedPlacement {
     pub position: [f32; 3],
     /// The script that places it.
     pub script: u32,
+    /// The animscene the script has it play, and which of its entities it is.
+    pub scene: Option<(u32, u32)>,
 }
 
 /// Everything the app knows about one installation.
@@ -191,12 +193,28 @@ impl Library {
             by_key.entry(h).and_modify(|e| if rank(a) < rank(&self.assets[*e as usize]) { *e = id as u32 }).or_insert(id as u32);
         }
         let scripts: Vec<u32> = (0..self.assets.len() as u32).filter(|&i| self.assets[i as usize].format.contains("· script")).collect();
+        let scenes: HashMap<u32, u32> = self.assets.iter().enumerate().filter(|(_, a)| a.format.contains("· animscene")).filter_map(|(i, a)| Some((a.hash?, i as u32))).collect();
+        // Furthest a scene puts a model from where its script does.
+        const SCENE_REACH: f32 = 5.;
         let mut out: Vec<ScriptedPlacement> = scripts.par_iter().flat_map_iter(|&id| {
             let a = &self.assets[id as usize];
             let found = a.read(&self.file_path(a)).ok().map(|b| {
-                chomp_vfs::script::Script::read(&b).map(|s| s.placements()).unwrap_or_default().into_iter()
-                    .filter_map(|p| Some(ScriptedPlacement { asset: *by_key.get(&p.model)?, position: p.position, script: id }))
-                    .collect::<Vec<_>>()
+                let Some(s) = chomp_vfs::script::Script::read(&b) else { return Vec::new() };
+                let placed: Vec<_> = s.placements().into_iter().filter_map(|p| Some((p.model, *by_key.get(&p.model)?, p.position))).collect();
+                if placed.is_empty() {
+                    return Vec::new();
+                }
+                // Where the scenes it names put their models.
+                let played: Vec<(u64, glam::Vec3, (u32, u32))> = s.hashes().iter().filter_map(|h| scenes.get(h)).filter_map(|&scene| {
+                    let a = &self.assets[scene as usize];
+                    let read = chomp_vfs::animscene::parse(&a.read(&self.file_path(a)).ok()?)?;
+                    Some(read.entities.iter().filter_map(|e| Some((e.model?, read.opening(e.id)?.place.w_axis.truncate(), (scene, e.id)))).collect::<Vec<_>>())
+                }).flatten().collect();
+                placed.into_iter().map(|(model, asset, position)| {
+                    let far = |at: &glam::Vec3| at.distance(glam::Vec3::from(position));
+                    let scene = played.iter().filter(|(m, at, _)| *m == model && far(at) < SCENE_REACH).min_by(|a, b| far(&a.1).total_cmp(&far(&b.1))).map(|p| p.2);
+                    ScriptedPlacement { asset, position, script: id, scene }
+                }).collect::<Vec<_>>()
             });
             found.unwrap_or_default()
         }).collect();

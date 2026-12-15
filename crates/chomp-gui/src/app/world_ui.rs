@@ -3666,11 +3666,12 @@ pub(super) fn read_interior(
 }
 
 /// The models scripts place within [`SCRIPTED_RADIUS`] of `center`, as one
-/// scene. Scripts give a position and no rotation, so each stands upright.
+/// scene. Scripts give a position and no rotation, so each stands upright,
+/// save the characters an animscene poses: they are where it puts them.
 pub(super) fn read_scripted(lib: &Library, found: &[crate::data::ScriptedPlacement], center: Vec2) -> Result<WorldUpload, String> {
-    let mut by_asset = BTreeMap::<u32, Vec<Vec3>>::new();
+    let mut by_asset = BTreeMap::<(u32, Option<(u32, u32)>), Vec<Vec3>>::new();
     for p in found.iter().filter(|p| Vec2::new(p.position[0], p.position[1]).distance(center) < SCRIPTED_RADIUS) {
-        by_asset.entry(p.asset).or_default().push(Vec3::from(p.position));
+        by_asset.entry((p.asset, p.scene)).or_default().push(Vec3::from(p.position));
     }
     let mut mesh = WorldMeshBuf {
         positions: Vec::new(),
@@ -3695,9 +3696,17 @@ pub(super) fn read_scripted(lib: &Library, found: &[crate::data::ScriptedPlaceme
     let mut draws = Vec::new();
     let mut hair_parts = Vec::new();
     let (mut lo, mut hi) = (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY));
-    for (asset, spots) in by_asset {
+    for ((asset, scene), spots) in by_asset {
+        let mut posed = None;
         let loaded = match lib.assembly(asset) {
-            Some(asm) => load_assembly(lib, asm),
+            Some(asm) => match asm.source {
+                chomp_vfs::assembly::Source::Character(c) => lib.characters.list.get(c as usize).ok_or_else(|| "Character not found".to_string()).and_then(|c| {
+                    let (model, tex, world) = super::load_scripted_character(lib, c, scene)?;
+                    posed = world;
+                    Ok((model, tex))
+                }),
+                _ => load_assembly(lib, asm),
+            },
             None => load_model(lib, &lib.assets[asset as usize]),
         };
         let Ok((model, _)) = loaded else { continue };
@@ -3736,10 +3745,20 @@ pub(super) fn read_scripted(lib: &Library, found: &[crate::data::ScriptedPlaceme
         let vertices = base..mesh.positions.len() as u32;
         let (min, max) = model.positions.iter().fold((Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY)), |(a, b), &p| (a.min(Vec3::from(p)), b.max(Vec3::from(p))));
         let start = transforms.len() as u32;
-        for &spot in &spots {
-            transforms.push(WorldTransform { translation: spot.to_array(), ..WorldTransform::IDENTITY });
-            lo = lo.min(spot + min);
-            hi = hi.max(spot + max);
+        // Copies of one scene's character would be the same one.
+        let places: Vec<glam::Mat4> = match posed {
+            Some(world) => vec![world],
+            None => spots.iter().map(|&s| glam::Mat4::from_translation(s)).collect(),
+        };
+        for place in places {
+            let (scale, rotation, translation) = place.to_scale_rotation_translation();
+            transforms.push(WorldTransform { translation: translation.to_array(), rotation: rotation.to_array(), scale: scale.to_array(), ..WorldTransform::IDENTITY });
+            for k in 0..8 {
+                let corner = Vec3::new(if k & 1 == 0 { min.x } else { max.x }, if k & 2 == 0 { min.y } else { max.y }, if k & 4 == 0 { min.z } else { max.z });
+                let p = place.transform_point3(corner);
+                lo = lo.min(p);
+                hi = hi.max(p);
+            }
         }
         let instances = start..transforms.len() as u32;
         if let Some(hair) = &model.hair {
@@ -8765,7 +8784,14 @@ fn builds_the_models_scripts_place() {
         eprintln!("  hair: {} strands, {} grooms, copies {:?}", h.hair.strands.len(), h.hair.grooms.len(), h.instances);
     }
     assert!(!alone.hair.is_empty(), "the mermaid keeps her hair");
-    assert!(hi.z - lo.z > hi.x - lo.x - 1., "stands upright");
+    // The scene the script plays puts each of the pair in its own place.
+    let pair: Vec<_> = found.iter().filter(|p| p.scene.is_some() && p.scene.map(|s| s.0) == mermaid.scene.map(|s| s.0)).collect();
+    assert_eq!(pair.len(), 2, "two models in the mermaid's scene");
+    let place = |p: &crate::data::ScriptedPlacement| {
+        let one = read_scripted(&lib, std::slice::from_ref(p), at).unwrap();
+        Vec3::from(one.instances.transforms[1].translation)
+    };
+    assert!(place(pair[0]).distance(place(pair[1])) > 0.5, "they stand apart");
 }
 
 #[cfg(test)]

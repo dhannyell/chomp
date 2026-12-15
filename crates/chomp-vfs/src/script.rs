@@ -18,6 +18,9 @@
 //! Scripts also place things: a model's 64-bit key pushed (handler 48,
 //! eight bytes), then soon after the place (handler 489, three f32).
 //!
+//! A name is pushed as its joaat (handler 46, four bytes): the animscene
+//! that poses what a script has placed, for one.
+//!
 //! The words are not walked one by one (their lengths are the
 //! interpreter's), so a call is a native call word whose handler, checked
 //! in the executable, is one ([`Natives`]); without the executable the
@@ -37,6 +40,8 @@ const WORDS: u16 = 0x3315;
 /// Handlers pushing a u64 and three f32.
 const PUSH_KEY: u16 = 48;
 const PUSH_PLACE: u16 = 489;
+/// The handler pushing a u32, as scripts name things by their joaat.
+const PUSH_HASH: u16 = 46;
 /// Furthest a place follows its model's key.
 const PLACE_AFTER: usize = 24;
 
@@ -106,6 +111,13 @@ impl<'a> Script<'a> {
             i += 1;
         }
         out
+    }
+
+    /// The u32 values the script pushes: the joaat of names among them, and
+    /// numbers (check them against the index).
+    pub fn hashes(&self) -> std::collections::HashSet<u32> {
+        let c = self.code;
+        (0..c.len().saturating_sub(5)).filter(|&i| handler(c, i) == PUSH_HASH).filter_map(|i| Some(u32::from_le_bytes(operand(c, i + 2, 4)?.try_into().ok()?))).collect()
     }
 
     /// The models the script places: each key pushed with a place pushed
@@ -245,6 +257,10 @@ mod tests {
         let place: Vec<u8> = [186.304f32, -1640.814, 4.535].iter().flat_map(|v| v.to_le_bytes()).collect();
         code.extend(enc(&place));
         let s = Script { name: 0, code: &code };
+        assert!(s.hashes().is_empty());
+        let mut named = word(PUSH_HASH).to_vec();
+        named.extend(enc(&0x1350_9fd6u32.to_le_bytes()));
+        assert!(Script { name: 0, code: &named }.hashes().contains(&0x1350_9fd6));
         assert_eq!(s.placements(), vec![Placement { model: 0xe525_fb69_0d0f_7922, position: [186.304, -1640.814, 4.535], at: 0 }]);
     }
 
