@@ -1,9 +1,12 @@
 //! Compiled scripts (resource type 0x59): the programs that drive missions,
-//! shops and the world. Read far enough to list the engine functions
-//! (natives) a script calls.
+//! shops and the world. [`ops`] lists their instructions.
 //!
 //! Header: 0x10 u32 the name's hash, 0xe8 the code (a virtual pointer),
-//! 0xf8 u32 its length.
+//! 0xf0 its data (the jumps of switches, the contents of arrays), 0xf8 u32
+//! the code's length, 0x144 u32 how many modules it uses and 0x148 where
+//! they are: 24 bytes each, u32 the script's name hash (0 for the script
+//! itself, the first), 0x10 and 0x14 u32 the first of its types and the one
+//! past its last, as this script numbers them.
 //!
 //! Code: each instruction opens with a u16 word; its handler is the one at
 //! `word * 0x3315 mod 2^16` in the interpreter's table. The operands that
@@ -21,18 +24,18 @@
 //! A name is pushed as its joaat (handler 46, four bytes): the animscene
 //! that poses what a script has placed, for one.
 //!
-//! The words are not walked one by one (their lengths are the
-//! interpreter's), so a call is a native call word whose handler, checked
-//! in the executable, is one ([`Natives`]); without the executable the
-//! counts must be plausible.
+//! A script that does not read to its end as instructions is searched for
+//! those words byte by byte instead.
+
+pub mod ops;
 
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
 const VIRTUAL: u64 = 0x5000_0000;
-/// The word of a native call.
-const CALL: [u8; 2] = [0x1f, 0xcd];
+/// The handler of a native call.
+const CALL: u16 = 139;
 const KEY: [u8; 8] = [0x85, 0x94, 0xa7, 0xb6, 0xc1, 0xd0, 0xe3, 0xf2];
 const SCALE: u8 = 0x6d;
 /// What a word's handler is: `word * WORDS mod 2^16`.
@@ -67,12 +70,29 @@ fn handler(c: &[u8], at: usize) -> u16 {
     u16::from_le_bytes([c[at], c[at + 1]]).wrapping_mul(WORDS)
 }
 
+fn u32_le(b: &[u8], at: usize) -> Option<u32> {
+    Some(u32::from_le_bytes(b.get(at..at.checked_add(4)?)?.try_into().ok()?))
+}
+
 /// A compiled script.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct Script<'a> {
     /// Hash of the script's name.
     pub name: u32,
     pub code: &'a [u8],
+    /// What the code reads beside itself, to the end of the file.
+    pub data: &'a [u8],
+    /// The scripts it uses, itself first.
+    pub modules: Vec<Module>,
+}
+
+/// A script another one uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Module {
+    /// Hash of its name, 0 for the script itself.
+    pub name: u32,
+    /// Its first type and the one past its last, as the user numbers them.
+    pub types: (u32, u32),
 }
 
 /// One call to a native.
@@ -88,36 +108,42 @@ pub struct Call {
 
 impl<'a> Script<'a> {
     pub fn read(b: &'a [u8]) -> Option<Self> {
-        let u32_at = |o: usize| Some(u32::from_le_bytes(b.get(o..o + 4)?.try_into().ok()?));
-        let code = u64::from_le_bytes(b.get(0xe8..0xf0)?.try_into().ok()?).checked_sub(VIRTUAL)? as usize;
-        let len = u32_at(0xf8)? as usize;
-        Some(Self { name: u32_at(0x10)?, code: b.get(code..code.checked_add(len)?)? })
+        let pointer = |o: usize| Some(u64::from_le_bytes(b.get(o..o + 8)?.try_into().ok()?).checked_sub(VIRTUAL)? as usize);
+        let code = pointer(0xe8)?;
+        let len = u32_le(b, 0xf8)? as usize;
+        let modules = pointer(0x148).zip(u32_le(b, 0x144)).map(|(first, count)| {
+            (0..(count as usize).min(256)).map_while(|k| {
+                let at = first.checked_add(24 * k)?;
+                Some(Module { name: u32_le(b, at)?, types: (u32_le(b, at + 0x10)?, u32_le(b, at + 0x14)?) })
+            }).collect()
+        }).unwrap_or_default();
+        Some(Self { name: u32_le(b, 0x10)?, code: b.get(code..code.checked_add(len)?)?, data: pointer(0xf0).and_then(|d| b.get(d..)).unwrap_or_default(), modules })
     }
 
-    /// Every native call word in the code, decoded. Some may be operand
-    /// bytes that happen to match: check them with [`Natives::hash`].
-    pub fn calls(&self) -> Vec<Call> {
+    /// Where the instructions run by `op` are, `len` the bytes of their
+    /// operands.
+    fn places_of(&self, op: &[u16], len: usize) -> Vec<(usize, u16)> {
         let c = self.code;
-        let mut out = Vec::new();
-        let mut i = 0;
-        while i + 8 <= c.len() {
-            if c[i..i + 2] == CALL {
-                let mut o = [0u8; 6];
-                for (k, v) in o.iter_mut().enumerate() {
-                    *v = (c[i + 2 + k] ^ KEY[k]).wrapping_mul(SCALE);
-                }
-                out.push(Call { at: i as u32, target: u32::from_le_bytes([o[0], o[1], o[2], o[3]]), args: o[4], returns: o[5] });
-            }
-            i += 1;
+        if self.is_readable() {
+            return self.instructions().filter(|i| op.contains(&i.op)).map(|i| (i.at as usize, i.op)).collect();
         }
-        out
+        (0..c.len().saturating_sub(len + 1)).map(|i| (i, handler(c, i))).filter(|(_, h)| op.contains(h)).collect()
+    }
+
+    /// Every native call in the code, decoded. In a script that does not
+    /// read as instructions some may be operand bytes that happen to match:
+    /// check them with [`Natives::hash`].
+    pub fn calls(&self) -> Vec<Call> {
+        self.places_of(&[CALL], 6).into_iter().filter_map(|(i, _)| {
+            let o = operand(self.code, i + 2, 6)?;
+            Some(Call { at: i as u32, target: u32_le(&o, 0)?, args: o[4], returns: o[5] })
+        }).collect()
     }
 
     /// The u32 values the script pushes: the joaat of names among them, and
     /// numbers (check them against the index).
     pub fn hashes(&self) -> std::collections::HashSet<u32> {
-        let c = self.code;
-        (0..c.len().saturating_sub(5)).filter(|&i| handler(c, i) == PUSH_HASH).filter_map(|i| Some(u32::from_le_bytes(operand(c, i + 2, 4)?.try_into().ok()?))).collect()
+        self.places_of(&[PUSH_HASH], 4).into_iter().filter_map(|(i, _)| u32_le(&operand(self.code, i + 2, 4)?, 0)).collect()
     }
 
     /// The models the script places: each key pushed with a place pushed
@@ -125,12 +151,13 @@ impl<'a> Script<'a> {
     /// index); places far outside any map are left out.
     pub fn placements(&self) -> Vec<Placement> {
         let c = self.code;
-        let places: Vec<(usize, [f32; 3])> = (0..c.len().saturating_sub(13)).filter(|&i| handler(c, i) == PUSH_PLACE).filter_map(|i| {
+        let found = self.places_of(&[PUSH_KEY, PUSH_PLACE], 8);
+        let places: Vec<(usize, [f32; 3])> = found.iter().filter(|f| f.1 == PUSH_PLACE).filter_map(|&(i, _)| {
             let o = operand(c, i + 2, 12)?;
             let p: [f32; 3] = std::array::from_fn(|k| f32::from_le_bytes(o[4 * k..4 * k + 4].try_into().unwrap()));
             (p.iter().all(|v| v.is_finite() && v.abs() < 20_000.) && (p[0].abs() > 1. || p[1].abs() > 1.)).then_some((i, p))
         }).collect();
-        (0..c.len().saturating_sub(9)).filter(|&i| handler(c, i) == PUSH_KEY).filter_map(|i| {
+        found.iter().filter(|f| f.1 == PUSH_KEY).filter_map(|&(i, _)| {
             let model = u64::from_le_bytes(operand(c, i + 2, 8)?.try_into().ok()?);
             let next = places.partition_point(|&(at, _)| at <= i);
             let &(_, position) = places.get(next).filter(|&&(at, _)| at - i <= PLACE_AFTER)?;
@@ -235,7 +262,7 @@ mod tests {
         b[0xf8..0xfc].copy_from_slice(&16u32.to_le_bytes());
         let mut op = 0x03c1_2b60u32.to_le_bytes().to_vec();
         op.extend([2, 0]);
-        b[0x184..0x186].copy_from_slice(&CALL);
+        b[0x184..0x186].copy_from_slice(&[0x1f, 0xcd]);
         b[0x186..0x18c].copy_from_slice(&encode(&op));
         let s = Script::read(&b).unwrap();
         assert_eq!(s.name, 0xabcd_1234);
@@ -256,11 +283,11 @@ mod tests {
         code.extend(word(PUSH_PLACE));
         let place: Vec<u8> = [186.304f32, -1640.814, 4.535].iter().flat_map(|v| v.to_le_bytes()).collect();
         code.extend(enc(&place));
-        let s = Script { name: 0, code: &code };
+        let s = Script { code: &code, ..Script::default() };
         assert!(s.hashes().is_empty());
         let mut named = word(PUSH_HASH).to_vec();
         named.extend(enc(&0x1350_9fd6u32.to_le_bytes()));
-        assert!(Script { name: 0, code: &named }.hashes().contains(&0x1350_9fd6));
+        assert!(Script { code: &named, ..Script::default() }.hashes().contains(&0x1350_9fd6));
         assert_eq!(s.placements(), vec![Placement { model: 0xe525_fb69_0d0f_7922, position: [186.304, -1640.814, 4.535], at: 0 }]);
     }
 
