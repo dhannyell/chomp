@@ -19,9 +19,338 @@ use std::sync::{Arc, Mutex, Weak};
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3, Vec4};
 
+/// Strand hair the GPU grows from its guides, as the game does: each
+/// strand follows the guides it blends once, when uploaded, and every frame
+/// each of its segments widens into a ribbon. No triangle
+/// is stored, and fewer strands, wider, are drawn the farther it is.
+/// Ribbons lie across their strand on the surface it grows from.
+pub struct Hair {
+    /// Every groom's guides' points, guide after guide (w unused).
+    pub guides: Vec<[f32; 4]>,
+    pub grooms: Vec<HairGroom>,
+    /// In an order where any first share of them is spread over the whole
+    /// groom, which is what is drawn from afar.
+    pub strands: Vec<HairStrand>,
+    /// The material the strands are shaded with.
+    pub material: u16,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub struct HairGroom {
+    /// Where its first guide's points start in [`Hair::guides`], and how
+    /// many points each guide has.
+    pub first: u32,
+    pub per_guide: u32,
+    /// Bit 0: a strand's gradient spreads over its own length, else over
+    /// `longest`. Bit 1: steps under a millimetre are kept (guides drawn
+    /// as they are stored).
+    pub flags: u32,
+    pub longest: f32,
+    /// The middle its strands grow away from, and their width at the root.
+    pub centre: [f32; 3],
+    pub width: f32,
+    /// How far strands are lifted off the skin, away from `centre`.
+    pub lift: f32,
+    pub _pad: [u32; 3],
+    /// The clump profile's 16 bytes.
+    pub profile: [u32; 4],
+    /// Four gradients of 16 sRGB colours each, as 0xBBGGRR.
+    pub gradient: [u32; 64],
+    /// The root width and roughness of the strands taking each gradient,
+    /// from their fibre: 0 where it is not known (`width` then, and the
+    /// material's own roughness).
+    pub thickness: [f32; 4],
+    pub roughness: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub struct HairStrand {
+    pub groom: u32,
+    /// The three guides it blends, by number within its groom.
+    pub corners: [u32; 3],
+    pub weights: [f32; 3],
+    /// The most it may run.
+    pub length: f32,
+    /// A clumped strand's place on its clump's disc, and the clump's radius
+    /// (0: not clumped).
+    pub clump: [f32; 3],
+    /// Bits 0-1: which of the groom's four gradients it takes. Bit 2: the
+    /// gradient is multiplied by the sRGB colour in bits 8-31 (red low),
+    /// as fur takes the colour of the skin under its root.
+    pub shade: u32,
+}
+
+impl HairStrand {
+    /// `shade` with gradient `gradient`, multiplied by `tint` when given.
+    pub fn shade_of(gradient: u8, tint: Option<[u8; 3]>) -> u32 {
+        let base = u32::from(gradient & 3);
+        tint.map_or(base, |[r, g, b]| base | 4 | u32::from(r) << 8 | u32::from(g) << 16 | u32::from(b) << 24)
+    }
+}
+
+/// Hair in a world scene: drawn with `material`, once per instance in
+/// `instances`.
+pub struct WorldHair {
+    pub hair: Arc<Hair>,
+    pub material: u16,
+    pub instances: std::ops::Range<u32>,
+}
+
+/// The most points a strand of [`Hair`] keeps.
+pub const HAIR_POINTS: usize = 128;
+/// Within this many metres every strand is drawn; beyond, a share falling
+/// with the square of the distance (as the area a head covers does).
+const HAIR_FULL_DETAIL: f32 = 3.;
+/// The fewest strands drawn of a head, however far.
+const HAIR_FEWEST: u32 = 1500;
+
+fn storage_entry(binding: u32, visibility: wgpu::ShaderStages, read_only: bool) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding, visibility,
+        ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only }, has_dynamic_offset: false, min_binding_size: None },
+        count: None,
+    }
+}
+
+fn hair_grow_pipeline(device: &wgpu::Device) -> (wgpu::ComputePipeline, wgpu::BindGroupLayout) {
+    let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("hair grow"),
+        entries: &[
+            storage_entry(0, wgpu::ShaderStages::COMPUTE, true),
+            storage_entry(1, wgpu::ShaderStages::COMPUTE, true),
+            storage_entry(2, wgpu::ShaderStages::COMPUTE, true),
+            storage_entry(3, wgpu::ShaderStages::COMPUTE, false),
+            storage_entry(4, wgpu::ShaderStages::COMPUTE, false),
+            wgpu::BindGroupLayoutEntry {
+                binding: 5, visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+                count: None,
+            },
+        ],
+    });
+    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("hair grow"),
+        source: wgpu::ShaderSource::Wgsl(HAIR_GROW.into()),
+    });
+    let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("hair grow"), bind_group_layouts: &[Some(&layout)], ..Default::default()
+    });
+    let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some("hair grow"), layout: Some(&pipeline_layout), module: &module,
+        entry_point: Some("grow"), compilation_options: Default::default(), cache: None,
+    });
+    (pipeline, layout)
+}
+
+struct Grown {
+    points: wgpu::Buffer,
+    widths: wgpu::Buffer,
+    draw: wgpu::Buffer,
+    strands: u32,
+    points_per: usize,
+}
+
+/// Grows `hair`'s strands into new buffers (readable back when `readable`).
+fn grow_hair_on(device: &wgpu::Device, queue: &wgpu::Queue, pipeline: &wgpu::ComputePipeline, layout: &wgpu::BindGroupLayout, hair: &Hair, readable: bool) -> Option<Grown> {
+    use wgpu::util::DeviceExt;
+    if hair.strands.is_empty() || hair.grooms.is_empty() {
+        return None;
+    }
+    let points = hair.grooms.iter().map(|g| g.per_guide as usize).max().unwrap_or(0).clamp(2, HAIR_POINTS);
+    // As many strands as one buffer of their points holds.
+    let room = device.limits().max_storage_buffer_binding_size as usize / (points * 16);
+    let strands = hair.strands.len().min(room) as u32;
+    let storage = |label, bytes: &[u8]| device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some(label), contents: bytes, usage: wgpu::BufferUsages::STORAGE,
+    });
+    let grooms = storage("hair grooms", bytemuck::cast_slice(&hair.grooms));
+    let strand_buf = storage("hair strands", bytemuck::cast_slice(&hair.strands[..strands as usize]));
+    let guides = storage("hair guides", bytemuck::cast_slice(if hair.guides.is_empty() { &[[0f32; 4]][..] } else { &hair.guides[..] }));
+    let extra = if readable { wgpu::BufferUsages::COPY_SRC } else { wgpu::BufferUsages::empty() };
+    let grown = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("hair points"), size: (strands as usize * points * 16) as u64,
+        usage: wgpu::BufferUsages::STORAGE | extra, mapped_at_creation: false,
+    });
+    let widths = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("hair widths"), size: strands as u64 * 32,
+        usage: wgpu::BufferUsages::STORAGE, mapped_at_creation: false,
+    });
+    let draw = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("hair draw"),
+        contents: bytemuck::bytes_of(&HairDraw { points: points as u32, strands, widen: 1., _pad: 0 }),
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+    });
+    fn entry(binding: u32, buffer: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_> {
+        wgpu::BindGroupEntry { binding, resource: buffer.as_entire_binding() }
+    }
+    let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("hair grow"), layout,
+        entries: &[entry(0, &grooms), entry(1, &strand_buf), entry(2, &guides), entry(3, &grown), entry(4, &widths), entry(5, &draw)],
+    });
+    let mut enc = device.create_command_encoder(&Default::default());
+    {
+        let mut pass = enc.begin_compute_pass(&Default::default());
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, &group, &[]);
+        pass.dispatch_workgroups(strands.div_ceil(64), 1, 1);
+    }
+    queue.submit([enc.finish()]);
+    Some(Grown { points: grown, widths, draw, strands, points_per: points })
+}
+
+/// `hair`'s strands as the GPU grows them: per strand, its points (past the
+/// tip repeating it) with the packed colour and place along it in w. For
+/// checking against the CPU.
+pub fn grow_hair(hair: &Hair) -> Result<(usize, Vec<[f32; 4]>), String> {
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).map_err(|e| e.to_string())?;
+    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor { required_limits: adapter.limits(), ..Default::default() })).map_err(|e| e.to_string())?;
+    let (pipeline, layout) = hair_grow_pipeline(&device);
+    let grown = grow_hair_on(&device, &queue, &pipeline, &layout, hair, true).ok_or("no strands")?;
+    let size = grown.points.size();
+    let read = device.create_buffer(&wgpu::BufferDescriptor { label: None, size, usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+    let mut enc = device.create_command_encoder(&Default::default());
+    enc.copy_buffer_to_buffer(&grown.points, 0, &read, 0, size);
+    queue.submit([enc.finish()]);
+    read.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+    device.poll(wgpu::PollType::wait_indefinitely()).map_err(|e| e.to_string())?;
+    let view = read.slice(..).get_mapped_range().map_err(|e| format!("{e:?}"))?;
+    let out = bytemuck::cast_slice(&view).to_vec();
+    Ok((grown.points_per, out))
+}
+
+/// Each strand follows the guides it blends, as `groom::follow` does on the
+/// CPU: step by step no further than its length left (steps under a
+/// millimetre dropped), off its clump's middle by what the profile leaves,
+/// repeats dropped. Each point keeps its gradient colour and how far along
+/// the strand it is; points past the tip repeat it.
+const HAIR_GROW: &str = r#"
+struct Groom { first: u32, per_guide: u32, flags: u32, longest: f32, centre: vec3<f32>, width: f32, lift: f32, q0: u32, q1: u32, q2: u32, profile: vec4<u32>, gradient: array<vec4<u32>, 16>, thickness: vec4<f32>, roughness: vec4<f32> };
+struct Strand { groom: u32, c0: u32, c1: u32, c2: u32, w0: f32, w1: f32, w2: f32, length: f32, cx: f32, cy: f32, cr: f32, shade: u32 };
+struct Draw { points: u32, strands: u32, widen: f32, pad: u32 };
+@group(0) @binding(0) var<storage, read> grooms: array<Groom>;
+@group(0) @binding(1) var<storage, read> strands: array<Strand>;
+@group(0) @binding(2) var<storage, read> guides: array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read_write> grown: array<vec4<f32>>;
+@group(0) @binding(4) var<storage, read_write> widths: array<vec4<f32>>;
+@group(0) @binding(5) var<uniform> draw: Draw;
+
+fn guide_at(g: Groom, s: Strand, p: u32) -> vec3<f32> {
+    let n = g.per_guide;
+    return s.w0 * guides[g.first + s.c0 * n + p].xyz
+        + s.w1 * guides[g.first + s.c1 * n + p].xyz
+        + s.w2 * guides[g.first + s.c2 * n + p].xyz;
+}
+fn unit(v: vec3<f32>) -> vec3<f32> {
+    let l = length(v);
+    return select(vec3<f32>(0.0, 0.0, 1.0), v / l, l > 1e-9);
+}
+fn profile_byte(g: Groom, i: u32) -> f32 {
+    return f32((g.profile[i / 4u] >> (8u * (i % 4u))) & 255u);
+}
+fn profile_at(g: Groom, t: f32) -> f32 {
+    let f = 15.0 * clamp(t, 0.0, 1.0);
+    let i = min(u32(f), 15u);
+    let j = min(i + 1u, 15u);
+    return profile_byte(g, i) + (f - f32(i)) * (profile_byte(g, j) - profile_byte(g, i));
+}
+fn to_linear(c: vec3<f32>) -> vec3<f32> {
+    return select(c / 12.92, pow((c + 0.055) / 1.055, vec3<f32>(2.4)), c > vec3<f32>(0.04045));
+}
+fn to_srgb(c: vec3<f32>) -> vec3<f32> {
+    return select(c * 12.92, 1.055 * pow(c, vec3<f32>(1.0 / 2.4)) - 0.055, c > vec3<f32>(0.0031308));
+}
+fn stop(g: Groom, k: u32) -> vec3<f32> {
+    let e = g.gradient[k / 4u][k % 4u];
+    return to_linear(vec3<f32>(f32(e & 255u), f32((e >> 8u) & 255u), f32((e >> 16u) & 255u)) / 255.0);
+}
+fn colour(g: Groom, shade: u32, t: f32) -> vec3<f32> {
+    let f = clamp(t, 0.0, 1.0) * 15.0;
+    let i = min(u32(f), 14u);
+    let row = (shade & 3u) * 16u;
+    var c = mix(stop(g, row + i), stop(g, row + i + 1u), f - f32(i));
+    if ((shade & 4u) != 0u) {
+        c *= to_linear(vec3<f32>(f32((shade >> 8u) & 255u), f32((shade >> 16u) & 255u), f32(shade >> 24u)) / 255.0);
+    }
+    return to_srgb(c);
+}
+
+@compute @workgroup_size(64)
+fn grow(@builtin(global_invocation_id) id: vec3<u32>) {
+    let k = id.x;
+    if (k >= draw.strands) { return; }
+    let s = strands[k];
+    let g = grooms[s.groom];
+    let n = min(g.per_guide, 128u);
+    var pts: array<vec3<f32>, 128>;
+    var along: array<f32, 128>;
+    var prev = guide_at(g, s, 0u);
+    pts[0] = prev;
+    along[0] = 0.0;
+    var used = 0.0;
+    let keep_small = (g.flags & 2u) != 0u;
+    for (var p = 1u; p < n; p++) {
+        let here = guide_at(g, s, p);
+        let step = here - prev;
+        let span = max(length(step), 1.1920929e-7);
+        var go = min(span, max(s.length - used, 0.0));
+        if (!keep_small && go <= 1.0 / 1024.0) { go = 0.0; }
+        used += go;
+        pts[p] = pts[p - 1u] + step / span * go;
+        along[p] = used;
+        prev = here;
+    }
+    if (s.cr > 0.0) {
+        let up = unit(guide_at(g, s, n - 1u) - guide_at(g, s, 0u));
+        let side = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), abs(up.y) < 0.9);
+        let u = unit(cross(up, side));
+        let v = cross(up, u);
+        let off = (s.cx * u + s.cy * v) * s.cr;
+        for (var p = 0u; p < n; p++) {
+            let t = select(0.0, along[p] / s.length, s.length > 0.0);
+            pts[p] += off * (1.0 - profile_at(g, t) / 255.0);
+        }
+    }
+    // Repeats dropped, as the CPU's `dedup`.
+    var m = 0u;
+    for (var p = 1u; p < n; p++) {
+        if (any(pts[p] != pts[m])) {
+            m += 1u;
+            pts[m] = pts[p];
+        }
+    }
+    // How far along its gradient each point is.
+    var far = 0.0;
+    along[0] = 0.0;
+    for (var p = 1u; p <= m; p++) {
+        far += distance(pts[p - 1u], pts[p]);
+        along[p] = far;
+    }
+    let span = select(g.longest, far, (g.flags & 1u) != 0u || g.longest <= 0.0);
+    let last = max(f32(m), 1.0);
+    let base = k * draw.points;
+    for (var p = 0u; p < draw.points; p++) {
+        let q = min(p, m);
+        var here = pts[q];
+        here += g.lift * unit(here - g.centre);
+        let t = select(0.0, min(along[q] / span, 1.0), span > 0.0);
+        let packed = pack4x8unorm(vec4<f32>(colour(g, s.shade, t), f32(q) / last));
+        grown[base + p] = vec4<f32>(here, bitcast<f32>(packed));
+    }
+    let fibre = s.shade & 3u;
+    let width = select(g.width, g.thickness[fibre], g.thickness[fibre] > 0.0);
+    widths[2u * k] = vec4<f32>(g.centre, select(0.0, width, m > 0u));
+    widths[2u * k + 1u] = vec4<f32>(g.roughness[fibre], 0.0, 0.0, 0.0);
+}
+"#;
+
 /// What to draw: triangles over positions, with a normal and a texture
 /// coordinate per position.
 pub struct Model {
+    /// Strand hair, drawn on the GPU.
+    pub hair: Option<Arc<Hair>>,
     /// Optional per-vertex sRGB palette colour; missing entries use white.
     pub tints: Vec<[u8; 4]>,
     pub positions: Vec<[f32; 3]>,
@@ -78,6 +407,27 @@ pub struct MaterialDetail {
     pub no_clearcoat: bool,
     /// Strand-hair shading (root-to-tip darkening along `uv.y` and soft matte specular).
     pub is_hair: bool,
+    /// A ped garment coloured by region, as the game's `ped_standard_muv` does.
+    pub garment: Option<GarmentRegions>,
+}
+
+/// A ped garment's colour by region (the game's `ped_standard_muv`): its ID
+/// map's R numbers each texel's region (`min(7, 63 · R)`); the G channel of
+/// the region's fabric, at the region's tiling, picks a point `g` on the
+/// region's c0, c1, c2 gradient (c0 to c1 below one half, c1 to c2 above),
+/// and c1's alpha mixes that colour over `g` as grey.
+#[derive(Clone)]
+pub struct GarmentRegions {
+    /// Linear RGBA.
+    pub id_map: Arc<WorldTexture>,
+    /// The regions' fabric textures, linear, one array layer each.
+    pub fabrics: Option<Arc<DetailAtlas>>,
+    /// Per region: c0, c1, c2 as ARGB (sRGB colour); 0 for none.
+    pub stops: [[u32; 3]; 8],
+    /// Per region: its fabric's layer in `fabrics` (none: negative) and
+    /// the fabric's UV from the garment's (`u' = uv[0] · (u, v, 1)`, `v'`
+    /// likewise). Without a fabric, `g` is one half: the colour is c1.
+    pub fabric: [(i32, [[f32; 3]; 2]); 8],
 }
 
 /// Self-illuminated surface layer (`standard_emissive_layer` and variants).
@@ -155,6 +505,13 @@ struct DetailU {
     k: [f32; 4],
     /// Emissive: linear RGB tint in XYZ, calibrated HDR strength in W (`> 0` enables).
     emissive: [f32; 4],
+    /// Garment regions: x = 1 when present.
+    garment: [f32; 4],
+    /// Per region c0, c1, c2 (ARGB), packed four to a vector.
+    garment_stops: [[u32; 4]; 6],
+    /// Per region its fabric UV's U row with the fabric layer in W, then
+    /// its V row.
+    garment_uv: [[f32; 4]; 16],
 }
 
 impl DetailU {
@@ -180,6 +537,16 @@ impl DetailU {
                 f32::from(u8::from(m.is_hair)),
             ],
             emissive: m.emissive.as_ref().map_or([0.; 4], |e| [e.color[0], e.color[1], e.color[2], e.strength]),
+            garment: [f32::from(u8::from(m.garment.is_some())), 0., 0., 0.],
+            garment_stops: m.garment.as_ref().map_or([[0; 4]; 6], |g| {
+                let flat: Vec<u32> = g.stops.iter().flatten().copied().collect();
+                std::array::from_fn(|v| std::array::from_fn(|k| flat[v * 4 + k]))
+            }),
+            garment_uv: std::array::from_fn(|k| {
+                let Some((layer, uv)) = m.garment.as_ref().map(|g| g.fabric[k / 2]) else { return [0., 0., 0., -1.] };
+                let row = uv[k % 2];
+                [row[0], row[1], row[2], if k % 2 == 0 { layer as f32 } else { 0. }]
+            }),
         }
     }
 }
@@ -312,6 +679,7 @@ pub struct WorldUpload {
     /// Optional 4 normal maps for layered terrain materials (layers 0..3).
     pub terrain_normals: std::collections::HashMap<u16, [Option<Arc<WorldTexture>>; 4]>,
     pub terrain_vertices: Vec<TerrainVertex>,
+    pub hair: Vec<WorldHair>,
 }
 
 /// A picture to put on the model: sRGB RGBA rows, tightly packed.
@@ -419,12 +787,13 @@ impl Model {
     pub fn sphere(&self) -> (Vec3, f32) {
         let mut lo = Vec3::splat(f32::MAX);
         let mut hi = Vec3::splat(f32::MIN);
-        for p in &self.positions {
-            let p = Vec3::from(*p);
+        let guides = self.hair.iter().flat_map(|h| h.guides.iter().map(|g| [g[0], g[1], g[2]]));
+        for p in self.positions.iter().copied().chain(guides) {
+            let p = Vec3::from(p);
             lo = lo.min(p);
             hi = hi.max(p);
         }
-        if self.positions.is_empty() {
+        if lo.x > hi.x {
             return (Vec3::ZERO, 1.);
         }
         ((lo + hi) / 2., ((hi - lo).length() / 2.).max(1e-3))
@@ -1132,6 +1501,7 @@ fn run(rx: Receiver<Cmd>, shared: Arc<Mutex<Shared>>, target: Option<Box<dyn Sur
                         terrain_layers: Some(&upload.terrain_layers),
                         terrain_normals: Some(&upload.terrain_normals),
                         terrain_vertices: &upload.terrain_vertices,
+                        hair: upload.hair.iter().map(|h| (h.hair.clone(), h.material, h.instances.clone())).collect(),
                     }, Some(&upload.instances), true));
                     building.push((*id, tile, job));
                 } else if g.tiles.remove(&tile).is_some() {
@@ -1154,6 +1524,7 @@ fn run(rx: Receiver<Cmd>, shared: Arc<Mutex<Shared>>, target: Option<Box<dyn Sur
                         terrain_layers: None,
                         terrain_normals: None,
                         terrain_vertices: &[],
+                        hair: m.hair.iter().map(|h| (h.clone(), h.material, 0..1)).collect(),
                     }, None)
                 }
                 Scene::Tiles => unreachable!(),
@@ -1168,6 +1539,7 @@ fn run(rx: Receiver<Cmd>, shared: Arc<Mutex<Shared>>, target: Option<Box<dyn Sur
                         terrain_layers: Some(&w.terrain_layers),
                         terrain_normals: Some(&w.terrain_normals),
                         terrain_vertices: &w.terrain_vertices,
+                        hair: w.hair.iter().map(|h| (h.hair.clone(), h.material, h.instances.clone())).collect(),
                     }, Some(&w.instances));
                 }
             }
@@ -1386,11 +1758,19 @@ struct DetailU {
     j: vec4<f32>,
     k: vec4<f32>,
     emissive: vec4<f32>,
+    // Garment regions (`ped_standard_muv`): x = 1 when present; per region
+    // c0, c1, c2 (ARGB); per region its fabric UV's U row with the fabric
+    // layer (< 0: none) in W, then its V row.
+    garment: vec4<f32>,
+    garment_stops: array<vec4<u32>, 6>,
+    garment_uv: array<vec4<f32>, 16>,
 }
 @group(1) @binding(11) var detail_atlas: texture_2d_array<f32>;
 @group(1) @binding(12) var<uniform> detail: DetailU;
 // 4-layer masks, array layer per layer: G roughness, B height, A tint mask.
 @group(1) @binding(13) var layer_masks: texture_2d_array<f32>;
+// A garment's region ID map (R); garments keep their fabrics in `layer_masks`.
+@group(1) @binding(14) var garment_id: texture_2d<f32>;
 @group(2) @binding(0) var sun_depth: texture_depth_2d_array;
 @group(2) @binding(1) var sun_sampler: sampler_comparison;
 struct VOut { @builtin(position) pos: vec4<f32>, @location(0) n: vec3<f32>, @location(1) uv: vec2<f32>, @location(2) tint: vec3<f32>, @location(3) world: vec3<f32>, @location(4) weights: vec4<f32>, @location(5) lookup_uv: vec2<f32>, @location(6) ao: f32 };
@@ -1703,6 +2083,34 @@ fn distance_haze(world: vec3<f32>) -> f32 {
     return clamp(base + overcast_haze, 0.0, 0.94) * u.fog_color.w;
 }
 
+fn garment_stop(k: u32) -> vec4<f32> {
+    let c = detail.garment_stops[k / 4u][k % 4u];
+    return vec4<f32>(f32((c >> 16u) & 255u), f32((c >> 8u) & 255u), f32(c & 255u), f32(c >> 24u)) / 255.0;
+}
+
+// The game's `ped_standard_muv` colour: the ID map's region, then that
+// region's gradient at its fabric's G. Linear.
+fn garment_albedo(uv: vec2<f32>, tx: vec2<f32>, ty: vec2<f32>) -> vec3<f32> {
+    // Region numbers must not be filtered: read the nearest texel.
+    let size = vec2<i32>(textureDimensions(garment_id, 0));
+    let at = clamp(vec2<i32>(floor(fract(uv) * vec2<f32>(size))), vec2<i32>(0), size - 1);
+    let region = min(7u, u32(63.0 * textureLoad(garment_id, at, 0).r));
+    let ur = detail.garment_uv[region * 2u];
+    let vr = detail.garment_uv[region * 2u + 1u];
+    var g = 0.5;
+    if (ur.w >= 0.0) {
+        let at = vec2<f32>(dot(ur.xyz, vec3<f32>(uv, 1.0)), dot(vr.xyz, vec3<f32>(uv, 1.0)));
+        let dx = vec2<f32>(dot(ur.xy, tx), dot(vr.xy, tx));
+        let dy = vec2<f32>(dot(ur.xy, ty), dot(vr.xy, ty));
+        g = textureSampleGrad(layer_masks, smp, at, i32(ur.w), dx, dy).g;
+    }
+    let c0 = garment_stop(region * 3u);
+    let c1 = garment_stop(region * 3u + 1u);
+    let c2 = garment_stop(region * 3u + 2u);
+    let colour = select(mix(c1.rgb, c2.rgb, 2.0 * g - 1.0), mix(c0.rgb, c1.rgb, 2.0 * g), g < 0.5);
+    return srgb_to_linear(mix(vec3<f32>(g), colour, c1.a));
+}
+
 fn shaded(i: VOut, front: bool, cutout_cutoff: f32) -> vec4<f32> {
     if (u.isolate_min.w > 0.5 && (any(i.world < u.isolate_min.xyz) || any(i.world > u.isolate_max.xyz))) { discard; }
     let geom_n = normalize(i.n);
@@ -1797,6 +2205,10 @@ fn shaded(i: VOut, front: bool, cutout_cutoff: f32) -> vec4<f32> {
             return vec4<f32>(0.0, 0.0, 0.0, alpha);
         }
         albedo = t.rgb;
+        if (detail.garment.x > 0.5) {
+            albedo = garment_albedo(i.uv, tx, ty);
+            vertex_color = vec3<f32>(1.0);
+        }
         var detail_value = 0.5;
         // Dirt needs the second UV set, which the terrain vertex stream
         // carries and marks with weight alpha.
@@ -1840,6 +2252,11 @@ fn shaded(i: VOut, front: bool, cutout_cutoff: f32) -> vec4<f32> {
                 metalness = clamp(pbr.r - detail.g.y * dirt_amount, 0.0, 1.0);
             }
         }
+    }
+    // A hair strand of a known fibre is as rough as that fibre.
+    let fibre_roughness = select(0.0, i.weights.y, detail.k.w > 0.5);
+    if (fibre_roughness > 0.0) {
+        roughness = fibre_roughness;
     }
 
     var base_color = albedo * vertex_color;
@@ -1937,8 +2354,10 @@ fn shaded(i: VOut, front: bool, cutout_cutoff: f32) -> vec4<f32> {
         // The base colour is the data's, root to tip: nothing is added to it here.
         var strand_base = base_color;
         // Ped cloth (`0xd5ed50f4`) carries its palette preset's tileable fabric weave (`0xd2b598e5`, R channel) in `layer3`.
-        let is_cloth_weave = is_character && !is_skin && !is_hair && detail.b.w < 0.5 && detail.a.y > 0.5;
-        if (is_cloth_weave) {
+        // A garment drawn by region has its fabric in its albedo already.
+        let is_garment = detail.garment.x > 0.5;
+        let is_cloth_weave = is_character && !is_skin && !is_hair && ((detail.b.w < 0.5 && detail.a.y > 0.5) || is_garment);
+        if (is_cloth_weave && !is_garment) {
             let wuv = i.uv * detail.a.yz;
             let uv_foot = max(length(tx * detail.a.y), length(ty * detail.a.z));
             // `uv_foot` is the pixel's footprint in weave tiles (256 texels): the
@@ -2001,12 +2420,18 @@ fn shaded(i: VOut, front: bool, cutout_cutoff: f32) -> vec4<f32> {
             let t_r = normalize(strand_t - 0.08 * n);
             let tdoth_r = dot(t_r, h_vec);
             let sin_r = sqrt(max(1.0 - tdoth_r * tdoth_r, 0.0));
-            let lobe_r = pow(sin_r, 48.0) * 0.62;
+            // A known fibre's roughness sets how broad its lobes are (a
+            // lobe of width b is about pow(sin, 2 / b^2)), keeping the light
+            // they reflect; else they are those of a medium gloss hair.
+            let b_r = fibre_roughness * HAIR_LOBE_WIDTH;
+            let n_r = select(48.0, 2.0 / max(b_r * b_r, 1e-3), fibre_roughness > 0.0);
+            let n_trt = select(14.0, 0.5 / max(b_r * b_r, 1e-3), fibre_roughness > 0.0);
+            let lobe_r = pow(sin_r, n_r) * 0.62 * sqrt(n_r / 48.0);
             // Secondary lobe (TRT): shifted toward tip, warm melanin-tinted sheen.
             let t_trt = normalize(strand_t + 0.14 * n);
             let tdoth_trt = dot(t_trt, h_vec);
             let sin_trt = sqrt(max(1.0 - tdoth_trt * tdoth_trt, 0.0));
-            let lobe_trt = pow(sin_trt, 14.0) * 0.88;
+            let lobe_trt = pow(sin_trt, n_trt) * 0.88 * sqrt(n_trt / 14.0);
             // Backlit grazing rim transmission (TT) for sunlit hair silhouette.
             let rim_tt = pow(1.0 - ndotv, 2.4) * (0.30 + 0.70 * max(dot(n, l_key) * 0.5 + 0.5, 0.0));
             let tip_w = mix(0.20, 1.0, clamp(i.uv.y, 0.0, 1.0));
@@ -2071,9 +2496,12 @@ struct HairOut {
 // cross blend as the game's coverage-weighted strands do instead of
 // stacking into an opaque sheet. One sample (no MSAA) dithers instead.
 @fragment fn hair_fs(i: VOut, @builtin(front_facing) front: bool) -> HairOut {
+    return hair_cover(i, front, 1.0);
+}
+fn hair_cover(i: VOut, front: bool, share: f32) -> HairOut {
     let c = shaded(i, front, 0.0);
     let along = clamp(i.uv.y, 0.0, 1.0);
-    let cover = HAIR_COVER * (1.0 - 0.65 * along);
+    let cover = HAIR_COVER * (1.0 - 0.65 * along) * share;
     var h = bitcast<u32>(i.pos.z) ^ (u32(i.pos.x) * 0x8da6b343u) ^ (u32(i.pos.y) * 0xd8163841u);
     h = (h ^ (h >> 16u)) * 0x7feb352du;
     h = (h ^ (h >> 15u)) * 0x846ca68bu;
@@ -2089,6 +2517,83 @@ struct HairOut {
     return HairOut(vec4<f32>(c.rgb, 1.0), mask);
 }
 const HAIR_COVER: f32 = 0.65;
+// The primary lobe's width per unit of fibre roughness: a medium gloss
+// fibre (0.55) keeps the lobe of 48 the hair shading is tuned with.
+const HAIR_LOBE_WIDTH: f32 = 0.37;
+struct HairDraw { points: u32, strands: u32, widen: f32, pad: u32 };
+@group(3) @binding(0) var<storage, read> hair_points: array<vec4<f32>>;
+@group(3) @binding(1) var<uniform> hair_draw: HairDraw;
+// Per strand, two each: the middle it grows away from and its root width,
+// then its fibre's roughness (0: not known).
+@group(3) @binding(2) var<storage, read> hair_strands: array<vec4<f32>>;
+// One strand segment's ribbon: six corners, two triangles, across the
+// segment, narrowing toward the tip.
+@vertex fn hair_vs(
+    @builtin(vertex_index) index: u32,
+    @location(3) t: vec3<f32>, @location(4) r: vec4<f32>, @location(5) s: vec3<f32>,
+    @location(9) inst_tint: vec4<f32>,
+) -> VOut {
+    let segs = hair_draw.points - 1u;
+    let strand = index / (segs * 6u);
+    let local = index % (segs * 6u);
+    let seg = local / 6u;
+    let corner = local % 6u;
+    let tip = corner == 2u || corner == 4u || corner == 5u;
+    let sgn = select(-1.0, 1.0, corner == 1u || corner == 3u || corner == 4u);
+    let at = strand * hair_draw.points + seg;
+    let a = hair_points[at];
+    let b = hair_points[at + 1u];
+    let here = select(a, b, tip);
+    let packed = unpack4x8unorm(bitcast<u32>(here.w));
+    let info = hair_strands[2u * strand];
+    let fibre_roughness = hair_strands[2u * strand + 1u].x;
+    let pa = t + rotate(r, a.xyz * s);
+    let pb = t + rotate(r, b.xyz * s);
+    let center = select(pa, pb, tip);
+    let seg_v = pb - pa;
+    let len = length(seg_v);
+    let tangent = select(vec3<f32>(0.0, 0.0, 1.0), seg_v / len, len > 1e-7);
+    let to_cam = u.camera_position.xyz - center;
+    let view_dir = to_cam / max(length(to_cam), 1e-4);
+    // Across the strand, lying on the surface it grows from (facing away
+    // from its middle), as the strands of a groom lie on a scalp; turned
+    // to the camera instead they would cut into the skin they lie on.
+    let away = rotate(r, here.xyz - info.xyz);
+    let side_raw = cross(tangent, select(view_dir, away / max(length(away), 1e-6), length(away) > 1e-6));
+    let side_len = length(side_raw);
+    let side = select(vec3<f32>(1.0, 0.0, 0.0), side_raw / side_len, side_len > 1e-6);
+    let v = packed.a;
+    let half = select(0.0, info.w * 0.5 * (1.0 - 0.7 * v) * hair_draw.widen, len > 1e-7);
+    // A strand thinner than a pixel is drawn a pixel wide, covering only
+    // its share of it, so far hair keeps its density instead of breaking
+    // into the few samples its sliver happens to hit.
+    let pixel = max(length(to_cam), 1e-4) * u.light.w * 2.0 / max(u.camera_position.w, 1.0);
+    let drawn = max(half, 0.5 * pixel);
+    // Lit as a round fibre leaning away from the middle it grows from.
+    let out_raw = away - tangent * dot(away, tangent);
+    let out_len = length(out_raw);
+    let out = select(view_dir, out_raw / out_len, out_len > 1e-6);
+    var o: VOut;
+    // Raised by its drawn half width, so one widened to a pixel does not
+    // sink into the skin it lies on.
+    let width = select(0.0, drawn, half > 0.0);
+    o.world = center + out * width + side * (sgn * width);
+    o.pos = u.mvp * vec4<f32>(o.world, 1.0);
+    o.n = normalize(out + sgn * 0.42 * side);
+    o.uv = vec2<f32>((sgn + 1.0) * 0.5, v);
+    // x: the share of its drawn width the strand covers.
+    // y: its fibre's roughness (0: not known).
+    o.weights = vec4<f32>(select(1.0, half / drawn, drawn > 0.0), fibre_roughness, 0.0, 0.0);
+    o.lookup_uv = o.uv;
+    o.tint = srgb_to_linear(packed.rgb) * srgb_to_linear(inst_tint.rgb);
+    o.ao = inst_tint.a;
+    return o;
+}
+// Either side of a strand ribbon may face the camera; both are lit as its
+// outside.
+@fragment fn hair_strand_fs(i: VOut) -> HairOut {
+    return hair_cover(i, true, i.weights.x);
+}
 // No `discard` in `solid` so DX12/Vulkan/Metal keep hardware Early-Z active for all opaque world geometry.
 @fragment fn solid(i: VOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     let c = shaded(i, front, 0.0);
@@ -2939,6 +3444,31 @@ struct Mesh {
     clip_loaded_tiles: bool,
     /// Contiguous index ranges covering all baked static Solid geometry for 1-draw shadow passes.
     baked_solid_shadows: Vec<(usize, std::ops::Range<u32>, u32)>,
+    hair: Vec<HairGpu>,
+}
+
+/// [`Hair`] on the GPU: its grown points and how to draw them.
+struct HairGpu {
+    /// Points, strand widths, and what to draw this frame (group 3).
+    group: wgpu::BindGroup,
+    draw: wgpu::Buffer,
+    look: wgpu::BindGroup,
+    /// Its own copies' transforms.
+    instances: wgpu::Buffer,
+    copies: u32,
+    /// Where each copy is, to draw fewer strands of far ones.
+    places: Vec<Vec3>,
+    strands: u32,
+    points: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct HairDraw {
+    points: u32,
+    strands: u32,
+    widen: f32,
+    _pad: u32,
 }
 
 struct DrawPart {
@@ -3024,6 +3554,8 @@ struct UploadMesh<'a> {
     terrain_normals: Option<&'a std::collections::HashMap<u16, [Option<Arc<WorldTexture>>; 4]>>,
     terrain_vertices: &'a [TerrainVertex],
     sphere: (Vec3, f32),
+    /// Hair, its material and its instances.
+    hair: Vec<(Arc<Hair>, u16, std::ops::Range<u32>)>,
 }
 
 struct SampledPipelines {
@@ -3039,6 +3571,8 @@ struct SampledPipelines {
     model_translucent_pipeline: wgpu::RenderPipeline,
     coverage_pipeline: wgpu::RenderPipeline,
     hair_pipeline: wgpu::RenderPipeline,
+    hair_strands_pipeline: wgpu::RenderPipeline,
+    hair_strands_reversed_pipeline: wgpu::RenderPipeline,
     line_pipeline: wgpu::RenderPipeline,
     wire_pipeline: wgpu::RenderPipeline,
     grid_pipeline: wgpu::RenderPipeline,
@@ -3150,12 +3684,40 @@ struct MeshUploader {
     layer_masks: Arc<Mutex<std::collections::HashMap<usize, (std::sync::Weak<DetailAtlas>, Weak<wgpu::TextureView>)>>>,
     bc_supported: bool,
     cache: TextureCache,
+    hair_grow: wgpu::ComputePipeline,
+    hair_grow_layout: wgpu::BindGroupLayout,
+    hair_draw_layout: wgpu::BindGroupLayout,
 }
 
 impl MeshUploader {
+    /// Grows `hair`'s strands on the GPU and readies them to draw with
+    /// `look`, once per transform in `copies`.
+    fn make_hair(&self, hair: &Hair, look: wgpu::BindGroup, copies: &[WorldTransform]) -> Option<HairGpu> {
+        use wgpu::util::DeviceExt;
+        if copies.is_empty() {
+            return None;
+        }
+        let Grown { points: grown, widths, draw, strands, points_per: points } = grow_hair_on(&self.device, &self.queue, &self.hair_grow, &self.hair_grow_layout, hair, false)?;
+        fn entry(binding: u32, buffer: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_> {
+            wgpu::BindGroupEntry { binding, resource: buffer.as_entire_binding() }
+        }
+        let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("hair"), layout: &self.hair_draw_layout,
+            entries: &[entry(0, &grown), entry(1, &draw), entry(2, &widths)],
+        });
+        let instances = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("hair instances"), contents: bytemuck::cast_slice(copies), usage: wgpu::BufferUsages::VERTEX,
+        });
+        Some(HairGpu {
+            group, draw, look, instances, copies: copies.len() as u32,
+            places: copies.iter().map(|t| Vec3::from(t.translation)).collect(),
+            strands, points: points as u32,
+        })
+    }
+
     /// A part's look: a color, times the texture when one is given.
     fn tint(&self, color: [f32; 3], texture: Option<&wgpu::TextureView>) -> wgpu::BindGroup {
-        self.material(color, texture, None, None, None, None, None, None)
+        self.material(color, texture, None, None, None, None, None, None, None)
     }
 
     /// A 4-layer material's masks on this device, uploaded once while used.
@@ -3199,6 +3761,7 @@ impl MeshUploader {
         pbr_map: Option<&wgpu::TextureView>,
         detail: Option<(&DetailU, Option<&wgpu::TextureView>, Option<&wgpu::TextureView>, Option<&wgpu::TextureView>)>,
         layer_masks: Option<&wgpu::TextureView>,
+        garment_id: Option<&wgpu::TextureView>,
     ) -> wgpu::BindGroup {
         use wgpu::util::DeviceExt;
         let detail_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -3247,6 +3810,7 @@ impl MeshUploader {
                 wgpu::BindGroupEntry { binding: 11, resource: wgpu::BindingResource::TextureView(&atlas) },
                 wgpu::BindGroupEntry { binding: 12, resource: detail_buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 13, resource: wgpu::BindingResource::TextureView(layer_masks.unwrap_or(&self.empty_atlas)) },
+                wgpu::BindGroupEntry { binding: 14, resource: wgpu::BindingResource::TextureView(garment_id.unwrap_or(&self.white)) },
             ],
         })
     }
@@ -3311,7 +3875,7 @@ impl MeshUploader {
                 }).clone()
         };
         let mut appearances = std::collections::HashMap::new();
-        for &(_, _, mat) in m.parts {
+        for mat in m.parts.iter().map(|p| p.2).chain(m.hair.iter().map(|h| h.1)) {
             appearances.entry(mat).or_insert_with(|| {
                 let base = match m.textures {
                     TextureSource::Images(list) => list
@@ -3380,10 +3944,16 @@ impl MeshUploader {
                     if let Some(pm) = &pbr_map {
                         part_pbrs.insert(mat, pm.clone());
                     }
+                    let garment = layers.is_none()
+                        .then(|| m.details.get(mat as usize).and_then(Option::as_ref).and_then(|d| d.garment.as_ref()))
+                        .flatten()
+                        .filter(|g| g.id_map.width > 0 && g.id_map.height > 0);
+                    let garment_id = garment.map(|g| view_of_world(&g.id_map, false));
                     let layer_masks = layers.as_ref()
                         .and(m.details.get(mat as usize).and_then(Option::as_ref))
                         .and_then(|d| d.layers.as_ref())
-                        .map(|l| self.layer_masks_view(&l.masks));
+                        .map(|l| self.layer_masks_view(&l.masks))
+                        .or_else(|| garment.and_then(|g| g.fabrics.as_ref()).map(|f| self.layer_masks_view(f)));
                     let detail = if layers.is_some() {
                         m.details.get(mat as usize).and_then(Option::as_ref)
                             .filter(|d| d.layers.is_some())
@@ -3414,6 +3984,7 @@ impl MeshUploader {
                         pbr_map.as_deref(),
                         detail.as_ref().map(|(d, m, dirt, em)| (d, m.as_deref(), dirt.as_deref(), em.as_deref())),
                         layer_masks.as_deref(),
+                        garment_id.as_deref(),
                     )
                 });
                 (self.tint(material_color(mat), None), textured)
@@ -3477,6 +4048,10 @@ impl MeshUploader {
                 _texture_refs: texture_refs, plain, sphere: m.sphere,
                 visibility_bounds: None, cast_shadows: true, clip_loaded_tiles: false,
                 baked_solid_shadows: Vec::new(),
+                hair: m.hair.iter().filter_map(|(h, mat, _)| {
+                    let (tint, textured) = &appearances[mat];
+                    self.make_hair(h, textured.as_ref().unwrap_or(tint).clone(), &[WorldTransform::IDENTITY])
+                }).collect(),
             };
         };
 
@@ -3896,6 +4471,11 @@ impl MeshUploader {
             cast_shadows: world.cast_shadows,
             clip_loaded_tiles: world.clip_loaded_tiles,
             baked_solid_shadows,
+            hair: m.hair.iter().filter_map(|(h, mat, range)| {
+                let (tint, textured) = &appearances[mat];
+                let copies = world.transforms.get(range.start as usize..range.end as usize)?;
+                self.make_hair(h, textured.as_ref().unwrap_or(tint).clone(), copies)
+            }).collect(),
         }
     }
 
@@ -4005,6 +4585,7 @@ impl Gpu {
                     ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
                     count: None,
                 },
+                tex_entry(14),
                 wgpu::BindGroupLayoutEntry {
                     binding: 13,
                     visibility: wgpu::ShaderStages::FRAGMENT,
@@ -4139,6 +4720,23 @@ impl Gpu {
             bind_group_layouts: &[Some(&global_layout), Some(&tint_layout), Some(&sun_map_layout)],
             ..Default::default()
         });
+        let hair_draw_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("hair draw"),
+            entries: &[
+                storage_entry(0, wgpu::ShaderStages::VERTEX, true),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1, visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+                    count: None,
+                },
+                storage_entry(2, wgpu::ShaderStages::VERTEX, true),
+            ],
+        });
+        let hair_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("hair strands"),
+            bind_group_layouts: &[Some(&global_layout), Some(&tint_layout), Some(&sun_map_layout), Some(&hair_draw_layout)],
+            ..Default::default()
+        });
         let line_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("lines"), source: wgpu::ShaderSource::Wgsl(LINE_SHADER.into()) });
         let line_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(&global_layout)], ..Default::default() });
         let sky_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -4255,6 +4853,40 @@ impl Gpu {
             let model_translucent_pipeline = make_pipeline(Some(WorldSurface::ModelTranslucent), false, false);
             let coverage_pipeline = make_pipeline(Some(WorldSurface::Coverage), false, false);
             let hair_pipeline = make_pipeline(Some(WorldSurface::ModelHair), false, false);
+            let hair_strands = |depth_compare| device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("hair strands"),
+                layout: Some(&hair_layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("hair_vs"),
+                    compilation_options: Default::default(),
+                    buffers: &[None, Some(wgpu::VertexBufferLayout {
+                        array_stride: std::mem::size_of::<WorldTransform>() as u64,
+                        step_mode: wgpu::VertexStepMode::Instance,
+                        attributes: &wgpu::vertex_attr_array![3 => Float32x3, 4 => Float32x4, 5 => Float32x3, 9 => Unorm8x4],
+                    })],
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("hair_strand_fs"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState::from(HDR_COLOR))],
+                }),
+                primitive: wgpu::PrimitiveState { cull_mode: None, ..Default::default() },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: DEPTH,
+                    depth_write_enabled: Some(true),
+                    depth_compare: Some(depth_compare),
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
+                multisample: wgpu::MultisampleState { count: samples, ..Default::default() },
+                multiview_mask: None,
+                cache: None,
+            });
+            // The World's fly camera keeps depth reversed (near is 1).
+            let hair_strands_pipeline = hair_strands(wgpu::CompareFunction::Less);
+            let hair_strands_reversed_pipeline = hair_strands(wgpu::CompareFunction::Greater);
             let make_lines = |vertex: &str, fragment: &str| device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("lines"),
                 layout: Some(&line_layout),
@@ -4402,7 +5034,7 @@ impl Gpu {
             let post_pipeline = make_post_pipeline("aces gtao post", "post_fs", output_format.into());
             SampledPipelines {
                 pipeline, solid_pipeline, horizon_solid_pipeline, terrain_pipeline, cutout_pipeline, cable_pipeline,
-                overlay_pipeline, ground_decal_pipeline, translucent_pipeline, model_translucent_pipeline, coverage_pipeline, hair_pipeline,
+                overlay_pipeline, ground_decal_pipeline, translucent_pipeline, model_translucent_pipeline, coverage_pipeline, hair_pipeline, hair_strands_pipeline, hair_strands_reversed_pipeline,
                 line_pipeline, wire_pipeline, grid_pipeline, sky_pipeline,
                 bloom_extract_pipeline, bloom_blur_pipeline, post_pipeline, post_layout,
             }
@@ -4577,7 +5209,11 @@ impl Gpu {
         let neutral_pbr = Arc::new(upload_pixels(&device, &queue, &Image { width: 1, height: 1, rgba: vec![0, 210, 128, 255] }, false));
         let neutral_mask = Arc::new(upload_pixels(&device, &queue, &Image { width: 1, height: 1, rgba: vec![0, 0, 128, 255] }, false));
         let empty_atlas = Arc::new(upload_atlas(&device, &queue, &DetailAtlas { width: 1, height: 1, layers: 1, mips: vec![vec![128, 128, 128, 255]] }));
+        let (hair_grow, hair_grow_layout) = hair_grow_pipeline(&device);
         let uploader = MeshUploader {
+            hair_grow,
+            hair_grow_layout,
+            hair_draw_layout: hair_draw_layout.clone(),
             device: device.clone(),
             queue: queue.clone(),
             tint_layout,
@@ -4631,7 +5267,7 @@ impl Gpu {
             let normal_map = mesh.part_normals.get(&material).map(|v| v.as_ref());
             let pbr_map = mesh.part_pbrs.get(&material).map(|v| v.as_ref());
             let detail = mesh.part_details.get(&material).map(|(d, m, dirt, em)| (d, m.as_deref(), dirt.as_deref(), em.as_deref()));
-            let bg = self.uploader.material([1., 1., 1.], Some(&view), None, None, normal_map, pbr_map, detail, None);
+            let bg = self.uploader.material([1., 1., 1.], Some(&view), None, None, normal_map, pbr_map, detail, None, None);
             mesh.world_textures.insert(material, (bg, view));
         } else {
             mesh.world_textures.remove(&material);
@@ -4826,6 +5462,29 @@ impl Gpu {
         });
     }
 
+    /// Strands of `mesh`'s hair: all of them close up, fewer and wider
+    /// the farther its nearest copy is from the camera.
+    fn draw_hair(&self, pass: &mut wgpu::RenderPass<'_>, p: &SampledPipelines, mesh: &Mesh, v: &View) {
+        let eye = v.fly_eye.map(Vec3::from);
+        pass.set_pipeline(if eye.is_some() { &p.hair_strands_reversed_pipeline } else { &p.hair_strands_pipeline });
+        for h in &mesh.hair {
+            let share = eye.map_or(1., |eye| {
+                let near = h.places.iter().map(|&at| at.distance(eye)).fold(f32::INFINITY, f32::min);
+                (HAIR_FULL_DETAIL / near.max(1e-3)).powi(2).clamp(0., 1.)
+            });
+            let drawn = ((h.strands as f32 * share) as u32).clamp(h.strands.min(HAIR_FEWEST), h.strands);
+            if drawn == 0 {
+                continue;
+            }
+            let widen = (h.strands as f32 / drawn as f32).sqrt();
+            self.queue.write_buffer(&h.draw, 0, bytemuck::bytes_of(&HairDraw { points: h.points, strands: drawn, widen, _pad: 0 }));
+            pass.set_bind_group(1, &h.look, &[]);
+            pass.set_bind_group(3, &h.group, &[]);
+            pass.set_vertex_buffer(1, h.instances.slice(..));
+            pass.draw(0..drawn * (h.points - 1) * 6, 0..h.copies);
+        }
+    }
+
     fn draw_mesh(
         &self,
         pass: &mut wgpu::RenderPass<'_>,
@@ -4837,6 +5496,9 @@ impl Gpu {
         stats: &mut FrameProfileStats,
     ) {
         let range = mesh.layer_ranges[layer as usize].clone();
+        if layer == 0 && !mesh.hair.is_empty() {
+            self.draw_hair(pass, p, mesh, v);
+        }
         if range.is_empty() {
             return;
         }
@@ -5944,6 +6606,7 @@ mod tests {
             terrain_layers: [(0, [blue.clone(), blue.clone(), blue, mask])].into(),
             terrain_normals: Default::default(),
             terrain_vertices: vec![TerrainVertex { lookup_uv: [0.75, 0.5], weights: [0; 4] }; 3],
+            hair: Vec::new(),
             instances: WorldInstances {
                 transforms: vec![WorldTransform::IDENTITY],
                 tints: vec![[255; 4]; 3],
@@ -6004,6 +6667,7 @@ mod tests {
                 terrain_layers: Default::default(),
                 terrain_normals: Default::default(),
                 terrain_vertices: Vec::new(),
+                hair: Vec::new(),
                 instances: WorldInstances {
                     transforms: vec![WorldTransform::IDENTITY],
                     tints: vec![[255; 4]; 3],
@@ -6068,6 +6732,7 @@ mod tests {
             terrain_layers: Default::default(),
             terrain_normals: Default::default(),
             terrain_vertices: Vec::new(),
+            hair: Vec::new(),
             instances: WorldInstances {
                 transforms: vec![WorldTransform::IDENTITY],
                 tints: vec![[255; 4]; 3],
@@ -6133,6 +6798,7 @@ mod tests {
             terrain_layers: Default::default(),
             terrain_normals: Default::default(),
             terrain_vertices: Vec::new(),
+            hair: Vec::new(),
             instances: WorldInstances {
                 transforms: vec![WorldTransform::IDENTITY],
                 tints: vec![[255; 4]; 3],
@@ -6214,6 +6880,7 @@ mod tests {
         let mut viewer = Viewer::new();
         let mut render = |normal_maps| {
             let id = viewer.show(Arc::new(Model {
+                hair: None,
                 tints: Vec::new(),
                 pbr_maps: Vec::new(),
                 details: Vec::new(),
@@ -6254,6 +6921,7 @@ mod tests {
     fn draws_offscreen() {
         let mut v = Viewer::new();
         let id = v.show(Arc::new(Model {
+            hair: None,
             tints: Vec::new(),
             pbr_maps: Vec::new(),
             details: Vec::new(),
@@ -6356,6 +7024,7 @@ mod tests {
             terrain_layers: None,
             terrain_normals: None,
             terrain_vertices: &[],
+            hair: Vec::new(),
             sphere: (Vec3::ZERO, 4.),
         }, Some(&instances), false);
         assert_eq!(mesh.parts.len(), 1, "two static Solid draws with same material must merge into 1 DrawPart");
@@ -6391,6 +7060,7 @@ mod tests {
             terrain_layers: Default::default(),
             terrain_normals: Default::default(),
             terrain_vertices: Vec::new(),
+            hair: Vec::new(),
             instances,
         });
         for (msaa, shadows, gtao, clouds) in [(true, 2, true, true), (false, 0, false, false), (false, 1, true, false)] {

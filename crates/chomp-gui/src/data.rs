@@ -1,6 +1,6 @@
 //! What the screens show, built from the installation's index (chomp-vfs).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 
 use gpui::SharedString;
@@ -99,6 +99,17 @@ pub struct Node {
     pub last: u32,
 }
 
+/// A model a script places in the world.
+#[derive(Clone, Debug)]
+pub struct ScriptedPlacement {
+    pub asset: u32,
+    pub position: [f32; 3],
+    /// The script that places it.
+    pub script: u32,
+    /// The animscene the script has it play, and which of its entities it is.
+    pub scene: Option<(u32, u32)>,
+}
+
 /// Everything the app knows about one installation.
 pub struct Library {
     pub install: Install,
@@ -168,6 +179,62 @@ impl BodyShapeResources {
 impl Library {
     pub fn file_path(&self, a: &Asset) -> std::path::PathBuf {
         self.install.root.join(&self.install.archives[a.file as usize])
+    }
+
+    /// What the files called by these hashes are called, where known.
+    pub fn names_of(&self, (hashes, keys): &(HashSet<u32>, HashSet<u64>)) -> (HashMap<u32, SharedString>, HashMap<u64, SharedString>) {
+        let mut out = (HashMap::new(), HashMap::new());
+        for a in self.assets.iter().filter(|a| !is_hash_name(a)) {
+            if let Some(h) = a.hash.filter(|h| hashes.contains(h)) {
+                out.0.entry(h).or_insert_with(|| a.name.clone());
+            }
+            if let Some(h) = a.hash64.filter(|h| keys.contains(h)) {
+                out.1.entry(h).or_insert_with(|| a.name.clone());
+            }
+        }
+        out
+    }
+
+    /// The models the scripts place in the world (see
+    /// [`chomp_vfs::script::Script::placements`]): those whose key is an
+    /// asset's, a model or character before anything else of that key.
+    pub fn scripted_placements(&self) -> Vec<ScriptedPlacement> {
+        use rayon::prelude::*;
+        let mut by_key: HashMap<u64, u32> = HashMap::new();
+        for (id, a) in self.assets.iter().enumerate() {
+            let Some(h) = a.hash64 else { continue };
+            let rank = |a: &Asset| match a.kind { AssetKind::Character => 0, AssetKind::Model => 1, _ => 2 };
+            by_key.entry(h).and_modify(|e| if rank(a) < rank(&self.assets[*e as usize]) { *e = id as u32 }).or_insert(id as u32);
+        }
+        let scripts: Vec<u32> = (0..self.assets.len() as u32).filter(|&i| self.assets[i as usize].format.contains("· script")).collect();
+        let scenes: HashMap<u32, u32> = self.assets.iter().enumerate().filter(|(_, a)| a.format.contains("· animscene")).filter_map(|(i, a)| Some((a.hash?, i as u32))).collect();
+        // Furthest a scene puts a model from where its script does.
+        const SCENE_REACH: f32 = 5.;
+        let mut out: Vec<ScriptedPlacement> = scripts.par_iter().flat_map_iter(|&id| {
+            let a = &self.assets[id as usize];
+            let found = a.read(&self.file_path(a)).ok().map(|b| {
+                let Some(s) = chomp_vfs::script::Script::read(&b) else { return Vec::new() };
+                let placed: Vec<_> = s.placements().into_iter().filter_map(|p| Some((p.model, *by_key.get(&p.model)?, p.position))).collect();
+                if placed.is_empty() {
+                    return Vec::new();
+                }
+                // Where the scenes it names put their models.
+                let played: Vec<(u64, glam::Vec3, (u32, u32))> = s.hashes().iter().filter_map(|h| scenes.get(h)).filter_map(|&scene| {
+                    let a = &self.assets[scene as usize];
+                    let read = chomp_vfs::animscene::parse(&a.read(&self.file_path(a)).ok()?)?;
+                    Some(read.entities.iter().filter_map(|e| Some((e.model?, read.opening(e.id)?.place.w_axis.truncate(), (scene, e.id)))).collect::<Vec<_>>())
+                }).flatten().collect();
+                placed.into_iter().map(|(model, asset, position)| {
+                    let far = |at: &glam::Vec3| at.distance(glam::Vec3::from(position));
+                    let scene = played.iter().filter(|(m, at, _)| *m == model && far(at) < SCENE_REACH).min_by(|a, b| far(&a.1).total_cmp(&far(&b.1))).map(|p| p.2);
+                    ScriptedPlacement { asset, position, script: id, scene }
+                }).collect::<Vec<_>>()
+            });
+            found.unwrap_or_default()
+        }).collect();
+        out.sort_by(|a, b| (a.script, a.asset).cmp(&(b.script, b.asset)).then(a.position[0].total_cmp(&b.position[0])));
+        out.dedup_by(|a, b| a.asset == b.asset && a.position == b.position);
+        out
     }
 
     /// The clothing palettes: the PSO whose layout is theirs. It is among
@@ -275,11 +342,8 @@ impl Library {
     pub fn body_shapes(&self) -> &BodyShapeResources {
         use rayon::prelude::*;
         self.body_shapes.get_or_init(|| {
-            let docs: Vec<&Asset> = self.assets.iter().filter(|a| {
-                let dir = a.dir.to_ascii_lowercase();
-                (a.format.contains("PSO") && (dir == "packs.rpf" || dir == "anim.rpf" || dir.starts_with("anim.rpf/") || dir.starts_with("anim-entry-")))
-                    || (a.format.contains("RBF0") && dir == "anim.rpf")
-            }).collect();
+            // Wherever they are: what they hold says which they are.
+            let docs: Vec<&Asset> = self.assets.iter().filter(|a| a.format.contains("PSO") || a.format.contains("RBF0")).collect();
             let mut data = chomp_vfs::body_shape::ShapeData::default();
             let matches: Vec<_> = docs.par_iter().filter_map(|a| {
                 let bytes = a.read(&self.file_path(a)).ok()?;
@@ -637,6 +701,9 @@ fn asset_kind(k: Kind, format: &str) -> AssetKind {
     if matches!(k, Kind::Data) && format.contains("clip dictionary") && family(format) == "clip dictionary" {
         return AssetKind::Animation;
     }
+    if matches!(k, Kind::Data) && family(format) == "script" {
+        return AssetKind::Script;
+    }
     match k {
         Kind::Archive => AssetKind::Archive,
         Kind::Video => AssetKind::Video,
@@ -698,6 +765,7 @@ mod tests {
         use super::{asset_kind, AssetKind, Kind};
         assert_eq!(asset_kind(Kind::Data, "resource · clip dictionary v1"), AssetKind::Animation);
         assert_eq!(asset_kind(Kind::Data, "zlib · resource · clip dictionary v2"), AssetKind::Animation);
+        assert_eq!(asset_kind(Kind::Data, "resource · script v4"), AssetKind::Script);
         assert_eq!(asset_kind(Kind::Data, "resource · drawable v1"), AssetKind::Data);
         assert_eq!(asset_kind(Kind::Model, "resource · clip dictionary v1"), AssetKind::Model);
     }

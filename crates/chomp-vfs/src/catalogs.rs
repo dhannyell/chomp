@@ -36,5 +36,5 @@ pub fn find(ix: &Index, count: &Count) -> (Characters, Vec<Vehicle>) {
     let (characters, vehicles) = rayon::join(|| crate::characters::Scan::new(ix), || crate::vehicles::Scan::new(ix));
     let found = each(ix, count, |k, root| (characters.file(ix, k, root), vehicles.file(ix, k, root)));
     let (entries, listed): (Vec<_>, Vec<_>) = found.into_iter().unzip();
-    (characters.finish(ix, entries.into_iter().flatten().collect()), crate::vehicles::finish(listed.into_iter().flatten().collect()))
+    (characters.finish(ix, entries), crate::vehicles::finish(listed.into_iter().flatten().collect()))
 }

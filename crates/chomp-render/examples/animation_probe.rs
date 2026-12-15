@@ -97,6 +97,7 @@ fn main() -> Result<(), String> {
         &skin_matrices,
     )?;
     let draw = Model {
+        hair: None,
         tints: model.world_tints,
         normal_maps: Vec::new(),
         pbr_maps: Vec::new(),

@@ -172,6 +172,7 @@ fn copies(m: &Model, count: usize) -> Result<Model, String> {
     let vertices = u32::try_from(m.positions.len()).map_err(|_| "Model is too large")?;
     let indices = u32::try_from(m.indices.len()).map_err(|_| "Model is too large")?;
     let mut out = Model {
+        hair: None,
         tints: Vec::new(),
         normal_maps: m.normal_maps.clone(),
         pbr_maps: m.pbr_maps.clone(),
@@ -325,6 +326,7 @@ mod tests {
     #[test]
     fn copies_offset_indices_and_parts() {
         let m = Model {
+            hair: None,
             tints: Vec::new(),
             normal_maps: Vec::new(),
             pbr_maps: Vec::new(),

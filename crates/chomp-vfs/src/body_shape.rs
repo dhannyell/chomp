@@ -347,14 +347,35 @@ fn invert(m: Mat4) -> Option<Mat4> {
 }
 
 /// Moves a mesh's skinned vertices. `palettes` holds each part's bone name
-/// hashes. Bones that did not move are left out of a vertex's blend; one
-/// with none that did stays where it is. Returns how many moved.
+/// hashes. A bone with no move (none the rigs reach) keeps its share of a
+/// vertex where it is. Returns how many moved.
 pub fn apply(mesh: &mut crate::mesh::Mesh, palettes: &[Vec<u32>], own: &Moves, body: &Moves) -> usize {
+    let moves = vertex_moves(mesh, palettes, own, body);
+    let mut moved = 0;
+    for (v, m) in moves.iter().enumerate() {
+        let Some(m) = m else { continue };
+        mesh.positions[v] = m.transform_point3(Vec3::from(mesh.positions[v])).to_array();
+        // Normals take the inverse transpose, or a scaled bone tilts them.
+        if let Some(n) = mesh.normals.get_mut(v) {
+            let normal = glam::Mat3::from_mat4(*m).inverse().transpose();
+            if normal.is_finite() {
+                *n = (normal * Vec3::from(*n)).normalize_or_zero().to_array();
+            }
+        }
+        moved += 1;
+    }
+    moved
+}
+
+/// What [`apply`] does to each vertex: its bones' moves blended by its
+/// weights, None where none of its bones move (or the mesh's parts and
+/// `palettes` differ).
+pub fn vertex_moves(mesh: &crate::mesh::Mesh, palettes: &[Vec<u32>], own: &Moves, body: &Moves) -> Vec<Option<Mat4>> {
+    let mut out = vec![None; mesh.positions.len()];
     if palettes.len() != mesh.parts.len() {
-        return 0;
+        return out;
     }
     let mut done = vec![false; mesh.positions.len()];
-    let mut moved = 0;
     for (part, palette) in mesh.parts.iter().zip(palettes) {
         let bones: Vec<Option<Mat4>> = palette.iter().map(|h| own.get(h).or_else(|| body.get(h)).copied()).collect();
         let range = part.start as usize..(part.start + part.count) as usize;
@@ -367,28 +388,52 @@ pub fn apply(mesh: &mut crate::mesh::Mesh, palettes: &[Vec<u32>], own: &Moves, b
             let (Some(joints), Some(weights)) = (mesh.joints.get(v), mesh.weights.get(v)) else { continue };
             let mut sum = Mat4::ZERO;
             let mut total = 0.0;
+            let mut any = false;
             for k in 0..8 {
                 if weights[k] == 0 {
                     continue;
                 }
-                if let Some(Some(m)) = bones.get(joints[k] as usize) {
-                    let w = f32::from(weights[k]);
-                    sum += *m * w;
-                    total += w;
-                }
+                let w = f32::from(weights[k]);
+                let m = bones.get(joints[k] as usize).copied().flatten();
+                any |= m.is_some();
+                sum += m.unwrap_or(Mat4::IDENTITY) * w;
+                total += w;
             }
-            if total == 0.0 {
-                continue;
+            if any && total > 0.0 {
+                out[v] = Some(sum * (1.0 / total));
             }
-            let m = sum * (1.0 / total);
-            mesh.positions[v] = m.transform_point3(Vec3::from(mesh.positions[v])).to_array();
-            if let Some(n) = mesh.normals.get_mut(v) {
-                *n = m.transform_vector3(Vec3::from(*n)).normalize_or_zero().to_array();
-            }
-            moved += 1;
         }
     }
-    moved
+    out
+}
+
+/// The moves that take a skeleton from rest to `posed` (a local transform
+/// per bone, as [`crate::animation::apply_frame`] leaves them), by bone
+/// name hash.
+pub fn pose_moves(skeleton: &[Bone], posed: &[crate::animation::LocalTransform]) -> Moves {
+    let rest: Vec<Mat4> = skeleton.iter().map(|b| Local { translation: b.translation, rotation: b.rotation, scale: b.scale }.matrix()).collect();
+    let now: Vec<Mat4> = posed.iter().map(|l| Local { translation: l.translation, rotation: l.rotation, scale: l.scale }.matrix()).collect();
+    let globals = |locals: &[Mat4]| {
+        let mut out: Vec<Option<Mat4>> = vec![None; skeleton.len()];
+        for i in 0..skeleton.len() {
+            let mut chain = vec![i];
+            while let Some(p) = skeleton[*chain.last().unwrap()].parent.filter(|&p| out[p].is_none() && chain.len() <= skeleton.len()) {
+                chain.push(p);
+            }
+            for &k in chain.iter().rev() {
+                let above = skeleton[k].parent.and_then(|p| out[p]).unwrap_or(Mat4::IDENTITY);
+                out[k] = Some(above * locals.get(k).copied().unwrap_or(Mat4::IDENTITY));
+            }
+        }
+        out
+    };
+    let (still, moved) = (globals(&rest), globals(&now));
+    let mut out: Moves = skeleton.iter().zip(still.iter().zip(&moved)).filter_map(|(b, (s, m))| Some((joaat(&b.name), (*m)? * invert((*s)?)?))).collect();
+    // Palettes name the skeleton's root by tag 0, not by its name's hash.
+    if let Some(root) = skeleton.iter().position(|b| b.parent.is_none()).and_then(|k| out.get(&joaat(&skeleton[k].name)).copied()) {
+        out.entry(0).or_insert(root);
+    }
+    out
 }
 
 #[cfg(test)]
@@ -423,8 +468,25 @@ mod tests {
         mesh.joints = vec![[0, 1, 0, 0, 0, 0, 0, 0]; 3];
         mesh.weights = vec![[128, 127, 0, 0, 0, 0, 0, 0], [0, 255, 0, 0, 0, 0, 0, 0], [255, 0, 0, 0, 0, 0, 0, 0]];
         let body = Moves::from([(1, Mat4::from_translation(Vec3::X))]);
-        // Bone 2 is unknown: only bone 1 counts, and a vertex with neither stays.
+        // Bone 2 is unknown: its share stays put, and a vertex with only it stays.
         assert_eq!(apply(&mut mesh, &[vec![1, 2]], &Moves::new(), &body), 2);
-        assert_eq!(mesh.positions, [[1.0, 0.0, 0.0], [0.0; 3], [1.0, 0.0, 0.0]]);
+        assert!((mesh.positions[0][0] - 128.0 / 255.0).abs() < 1e-6);
+        assert_eq!(&mesh.positions[1..], [[0.0; 3], [1.0, 0.0, 0.0]]);
+    }
+
+    #[test]
+    fn normals_stay_square_to_a_stretched_surface() {
+        let mut mesh = crate::mesh::Mesh::default();
+        mesh.positions = vec![[0.0; 3]; 3];
+        mesh.normals = vec![[1.0, 1.0, 0.0]; 3];
+        mesh.indices = vec![0, 1, 2];
+        mesh.parts = vec![crate::mesh::Part { start: 0, count: 3, shader: 0, bones: 1 }];
+        mesh.joints = vec![[0; 8]; 3];
+        mesh.weights = vec![[255, 0, 0, 0, 0, 0, 0, 0]; 3];
+        // Twice as wide in X: the surface x + y = 0 becomes x/2 + y = 0.
+        let body = Moves::from([(1, Mat4::from_scale(Vec3::new(2.0, 1.0, 1.0)))]);
+        apply(&mut mesh, &[vec![1]], &Moves::new(), &body);
+        let want = Vec3::new(0.5, 1.0, 0.0).normalize();
+        assert!(Vec3::from(mesh.normals[0]).distance(want) < 1e-5);
     }
 }

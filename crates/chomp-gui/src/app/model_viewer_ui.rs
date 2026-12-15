@@ -1193,6 +1193,7 @@ mod tests {
 
     fn model(tints: Vec<[u8; 4]>, uvs: Vec<[f32; 2]>) -> chomp_render::Model {
         chomp_render::Model {
+            hair: None,
             tints,
             positions: vec![[0.; 3]; 3],
             normals: vec![[0., 0., 1.]; 3],

@@ -258,14 +258,23 @@ impl<'a> Document<'a> {
     /// 0x48 counts them all, the u32 at 0x20 only some (an animscene lists
     /// 108 and says 22); the full count is taken when the directory then
     /// ends where one of the other tables (pointers at 0x30, 0x38, 0x40)
-    /// starts. Kept apart from `resident`: the readers built on it make up
+    /// starts, or holds that many well-formed entries. Kept apart from `resident`: the readers built on it make up
     /// for missing structures themselves and pick their root by them.
     pub fn resident_all(data: &'a [u8]) -> Option<Self> {
         let (some, all) = (u32_at(data, 0x20)? as usize, u16_at(data, 0x48)? as usize);
         let directory = u64_at(data, 0x28)? & 0x0fff_ffff;
         let ends = directory + all as u64 * 32;
         let adjoins = [0x30, 0x38, 0x40].iter().any(|&o| u64_at(data, o).is_some_and(|p| p & 0x0fff_ffff == ends));
-        let count = if all > some && adjoins { all } else { some };
+        // Or when every entry it counts is a structure whose fields lie in
+        // the data (some directories are followed by something else).
+        let entry = |k: usize| -> Option<bool> {
+            let o = directory as usize + k * 32;
+            let (fields, n) = (u64_at(data, o + 0x10)?, u16_at(data, o + 0x1e)? as usize);
+            let start = (fields & 0x0fff_ffff) as usize;
+            Some(u32_at(data, o)? != 0 && (n == 0 || fields >> 28 == 5 && start + n * 16 <= data.len()))
+        };
+        let whole = || (0..all).all(|k| entry(k) == Some(true));
+        let count = if all > some && (adjoins || whole()) { all } else { some };
         Self::resident_tables(data, count, None)
     }
 
