@@ -1,6 +1,6 @@
 //! What the screens show, built from the installation's index (chomp-vfs).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 
 use gpui::SharedString;
@@ -179,6 +179,20 @@ impl BodyShapeResources {
 impl Library {
     pub fn file_path(&self, a: &Asset) -> std::path::PathBuf {
         self.install.root.join(&self.install.archives[a.file as usize])
+    }
+
+    /// What the files called by these hashes are called, where known.
+    pub fn names_of(&self, (hashes, keys): &(HashSet<u32>, HashSet<u64>)) -> (HashMap<u32, SharedString>, HashMap<u64, SharedString>) {
+        let mut out = (HashMap::new(), HashMap::new());
+        for a in self.assets.iter().filter(|a| !is_hash_name(a)) {
+            if let Some(h) = a.hash.filter(|h| hashes.contains(h)) {
+                out.0.entry(h).or_insert_with(|| a.name.clone());
+            }
+            if let Some(h) = a.hash64.filter(|h| keys.contains(h)) {
+                out.1.entry(h).or_insert_with(|| a.name.clone());
+            }
+        }
+        out
     }
 
     /// The models the scripts place in the world (see
@@ -687,6 +701,9 @@ fn asset_kind(k: Kind, format: &str) -> AssetKind {
     if matches!(k, Kind::Data) && format.contains("clip dictionary") && family(format) == "clip dictionary" {
         return AssetKind::Animation;
     }
+    if matches!(k, Kind::Data) && family(format) == "script" {
+        return AssetKind::Script;
+    }
     match k {
         Kind::Archive => AssetKind::Archive,
         Kind::Video => AssetKind::Video,
@@ -748,6 +765,7 @@ mod tests {
         use super::{asset_kind, AssetKind, Kind};
         assert_eq!(asset_kind(Kind::Data, "resource · clip dictionary v1"), AssetKind::Animation);
         assert_eq!(asset_kind(Kind::Data, "zlib · resource · clip dictionary v2"), AssetKind::Animation);
+        assert_eq!(asset_kind(Kind::Data, "resource · script v4"), AssetKind::Script);
         assert_eq!(asset_kind(Kind::Data, "resource · drawable v1"), AssetKind::Data);
         assert_eq!(asset_kind(Kind::Model, "resource · clip dictionary v1"), AssetKind::Model);
     }

@@ -85,6 +85,7 @@ impl Theme {
             AssetKind::Archive => self.text_muted,
             AssetKind::Vehicle => rgb(0x7fd4e8).into(),
             AssetKind::Character => rgb(0x9be29a).into(),
+            AssetKind::Script => rgb(0xe6d27a).into(),
         }
     }
 }
@@ -102,6 +103,8 @@ pub enum AssetKind {
     Vehicle,
     /// A catalogued character or ped composition.
     Character,
+    /// A compiled script.
+    Script,
 }
 
 impl AssetKind {
@@ -120,6 +123,7 @@ impl AssetKind {
             AssetKind::Archive => "ARCHIVE",
             AssetKind::Vehicle => tr("VEHICLE"),
             AssetKind::Character => tr("CHARACTER"),
+            AssetKind::Script => "SCRIPT",
         }
     }
 
@@ -131,6 +135,7 @@ impl AssetKind {
             AssetKind::Audio => "icons/wave.svg",
             AssetKind::Video => "icons/film.svg",
             AssetKind::Data => "icons/doc.svg",
+            AssetKind::Script => "icons/script.svg",
             AssetKind::Archive => "icons/rpf.svg",
             AssetKind::Vehicle => "icons/layers.svg",
             AssetKind::Character => "icons/layers.svg",

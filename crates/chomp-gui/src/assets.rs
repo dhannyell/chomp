@@ -32,6 +32,7 @@ embedded!(
     "icons/wave.svg",
     "icons/film.svg",
     "icons/doc.svg",
+    "icons/script.svg",
     "icons/swap.svg",
     "icons/check.svg",
     "icons/list.svg",

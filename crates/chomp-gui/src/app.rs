@@ -118,7 +118,7 @@ const MIN_LIST: f32 = 340.;
 enum Drag {
     Tree,
     Detail,
-    /// A scrollbar's thumb: which list, the pointer's y and the list's offset when grabbed.
+    /// A scrollbar's thumb: which list, the pointer's place along it and the list's offset when grabbed.
     Thumb(Bar, f32, f32),
     /// Selecting in the search box.
     Search,
@@ -156,7 +156,35 @@ const PANE_MIN: f32 = 90.;
 enum Bar {
     Results,
     Viewer,
+    /// The text viewer's, sideways: long lines are not wrapped.
+    ViewerX,
     Pane(Pane),
+}
+
+impl Bar {
+    fn sideways(self) -> bool {
+        self == Bar::ViewerX
+    }
+
+    /// The pointer's place along the bar.
+    fn along(self, p: gpui::Point<Pixels>) -> f32 {
+        f32::from(if self.sideways() { p.x } else { p.y })
+    }
+
+    /// The list's visible length, how far it scrolls and where it is.
+    fn extent(self, h: &gpui::ScrollHandle) -> (f32, f32, f32) {
+        let (size, max, off) = (h.bounds().size, h.max_offset(), h.offset());
+        if self.sideways() {
+            (f32::from(size.width), f32::from(max.width), -f32::from(off.x))
+        } else {
+            (f32::from(size.height), f32::from(max.height), -f32::from(off.y))
+        }
+    }
+
+    fn scroll(self, h: &gpui::ScrollHandle, to: f32) {
+        let off = h.offset();
+        h.set_offset(if self.sideways() { point(px(-to), off.y) } else { point(off.x, px(-to)) });
+    }
 }
 
 /// Panel widths and what fits, from the window width. Panels shrink in steps
@@ -391,6 +419,10 @@ pub struct Chomp {
     text_busy: bool,
     /// With a `text:` search: each result's first matching line.
     text_hits: HashMap<u32, u32>,
+    /// The words of that search.
+    text_words: Vec<String>,
+    /// Where the shown text has them.
+    found: Option<Found>,
     counts: Counts,
     /// Active vehicle family subfilters (empty = all families).
     vehicle_families: Vec<chomp_vfs::vehicles::VehicleFamily>,
@@ -552,6 +584,8 @@ impl Chomp {
             text: None,
             text_busy: false,
             text_hits: HashMap::new(),
+            text_words: Vec::new(),
+            found: None,
             counts: Counts::default(),
             vehicle_families: Vec::new(),
             character_groups: Vec::new(),
@@ -901,6 +935,7 @@ impl Chomp {
         let mut hits = Vec::new();
         // Each entry's first matching line; with no index yet, nothing matches.
         self.text_hits.clear();
+        self.text_words = text_words.clone().unwrap_or_default();
         let text_on = text_words.as_ref().is_some_and(|w| !w.is_empty());
         if let (Some(tw), Some(text)) = (text_words.as_ref().filter(|w| !w.is_empty()), &self.text) {
             for h in text.search(tw) {
@@ -975,6 +1010,7 @@ impl Chomp {
         self.filter_ms = t.elapsed().as_secs_f64() * 1000.;
         self.selected = if self.hits.is_empty() { None } else { Some(0) };
         self.list.scroll_to_item(0, ScrollStrategy::Top);
+        self.find_text();
     }
 
     /// The family a query word names, in either language.
@@ -1058,12 +1094,11 @@ impl Chomp {
             Drag::Pane(pane, grab, start) => self.pane_h[pane as usize] = Some((start + grab - f32::from(e.position.y)).clamp(PANE_MIN, 2000.)),
             Drag::Thumb(bar, grab, start) => {
                 let h = self.bar_handle(bar).0.borrow().base_handle.clone();
-                let (view, max) = (f32::from(h.bounds().size.height), f32::from(h.max_offset().height));
+                let (view, max, _) = bar.extent(&h);
                 if view > 0. && max > 0. {
                     let thumb = (view * view / (view + max)).max(24.);
                     let k = max / (view - thumb).max(1.);
-                    let y = (start + (f32::from(e.position.y) - grab) * k).clamp(0., max);
-                    h.set_offset(point(h.offset().x, px(-y)));
+                    bar.scroll(&h, (start + (bar.along(e.position) - grab) * k).clamp(0., max));
                 }
             }
         }
@@ -1089,7 +1124,7 @@ impl Chomp {
     fn bar_handle(&self, bar: Bar) -> &UniformListScrollHandle {
         match bar {
             Bar::Results => &self.list,
-            Bar::Viewer => &self.viewer_scroll,
+            Bar::Viewer | Bar::ViewerX => &self.viewer_scroll,
             Bar::Pane(Pane::Tracks) => &self.tracks_scroll,
             Bar::Pane(Pane::Textures) => &self.textures_scroll,
         }
@@ -1116,14 +1151,29 @@ impl Chomp {
             )
     }
 
-    /// A vertical scrollbar over the right edge of a list: shows where the
+    /// A scrollbar over the right (or bottom) edge of a list: shows where the
     /// view is, and its thumb or track can be dragged or clicked.
     fn scrollbar(&self, t: &Theme, bar: Bar, cx: &mut Context<Self>) -> AnyElement {
         let h = self.bar_handle(bar).0.borrow().base_handle.clone();
-        let (view, max, off) = (f32::from(h.bounds().size.height), f32::from(h.max_offset().height), -f32::from(h.offset().y));
+        let (view, max, off) = bar.extent(&h);
+        // The list's extent is only known once laid out, after this: when it
+        // turns out different, draw again.
+        let me = cx.entity_id();
+        let settle = canvas(
+            move |_, window, _| {
+                let (v, m, _) = bar.extent(&h);
+                if (v, m) != (view, max) {
+                    window.on_next_frame(move |_, cx| cx.notify(me));
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .size_0();
         if view <= 0. || max <= 0. {
-            return div().into_any_element();
+            return settle.into_any_element();
         }
+        let across = bar.sideways();
         let thumb = (view * view / (view + max)).max(24.);
         let top = off / max * (view - thumb);
         let held = matches!(self.drag, Some(Drag::Thumb(b, ..)) if b == bar);
@@ -1131,33 +1181,29 @@ impl Chomp {
             .id(match bar {
                 Bar::Results => "bar-results",
                 Bar::Viewer => "bar-viewer",
+                Bar::ViewerX => "bar-viewer-x",
                 Bar::Pane(Pane::Tracks) => "bar-tracks",
                 Bar::Pane(Pane::Textures) => "bar-textures",
             })
             .absolute()
-            .top_0()
-            .right_0()
-            .w(px(10.))
-            .h_full()
+            .map(|d| if across { d.left_0().bottom_0().h(px(10.)).w_full() } else { d.top_0().right_0().w(px(10.)).h_full() })
             .on_mouse_down(
                 gpui::MouseButton::Left,
                 cx.listener(move |this, e: &gpui::MouseDownEvent, _, cx| {
                     let h = this.bar_handle(bar).0.borrow().base_handle.clone();
-                    let b = h.bounds();
-                    let (view, max) = (f32::from(b.size.height), f32::from(h.max_offset().height));
+                    let (view, max, off) = bar.extent(&h);
                     let thumb = (view * view / (view + max)).max(24.);
-                    let off = -f32::from(h.offset().y);
                     let top = off / max.max(1.) * (view - thumb);
-                    let y = f32::from(e.position.y - b.origin.y);
+                    let y = bar.along(e.position - h.bounds().origin);
                     // On the track: jump so the thumb centers there, then drag.
                     let start = if y < top || y > top + thumb {
                         let o = ((y - thumb / 2.) / (view - thumb).max(1.) * max).clamp(0., max);
-                        h.set_offset(point(h.offset().x, px(-o)));
+                        bar.scroll(&h, o);
                         o
                     } else {
                         off
                     };
-                    this.drag = Some(Drag::Thumb(bar, f32::from(e.position.y), start));
+                    this.drag = Some(Drag::Thumb(bar, bar.along(e.position), start));
                     cx.stop_propagation();
                     cx.notify();
                 }),
@@ -1165,13 +1211,11 @@ impl Chomp {
             .child(
                 div()
                     .absolute()
-                    .right(px(2.))
-                    .top(px(top))
-                    .w(px(6.))
-                    .h(px(thumb))
+                    .map(|d| if across { d.bottom(px(2.)).left(px(top)).h(px(6.)).w(px(thumb)) } else { d.right(px(2.)).top(px(top)).w(px(6.)).h(px(thumb)) })
                     .rounded(px(3.))
                     .bg(if held { t.text_muted } else { t.text_faint.opacity(0.6) }),
             )
+            .child(settle)
             .into_any_element()
     }
 
@@ -1255,6 +1299,8 @@ struct Preview {
     /// Whether `bytes` is the whole entry.
     whole: bool,
     lines: Option<Arc<Vec<SharedString>>>,
+    /// The longest line: how far the text scrolls sideways.
+    widest: usize,
     /// What the text is, when it is not the file as is.
     note: Option<SharedString>,
     error: Option<SharedString>,
@@ -1264,7 +1310,67 @@ struct Preview {
     textures: Option<Arc<Vec<chomp_vfs::texture::Texture>>>,
 }
 
-const KINDS: [AssetKind; 9] = [AssetKind::Texture, AssetKind::Model, AssetKind::Vehicle, AssetKind::Character, AssetKind::Animation, AssetKind::Audio, AssetKind::Video, AssetKind::Data, AssetKind::Archive];
+/// About how many columns a line takes: East Asian letters take two.
+fn columns(line: &str) -> usize {
+    if line.is_ascii() { line.len() } else { line.chars().map(|c| if c >= '\u{1100}' { 2 } else { 1 }).sum() }
+}
+
+/// The lines of entry `id`'s text that hold every word of a `text:` search.
+struct Found {
+    id: u32,
+    words: Vec<String>,
+    lines: Vec<u32>,
+    /// Which of `lines` is shown.
+    at: usize,
+}
+
+/// The lines holding every word (ASCII case ignored, as the index does), or
+/// else the first that starts as `line`, the one the index found: long lines
+/// are cut at different lengths here and there.
+fn lines_with(lines: &[SharedString], words: &[String], line: &str) -> Vec<u32> {
+    use rayon::prelude::*;
+    let words: Vec<String> = words.iter().map(|w| w.to_ascii_lowercase()).collect();
+    let found: Vec<u32> = lines.par_iter().enumerate().filter(|(_, l)| {
+        let l = l.to_ascii_lowercase();
+        words.iter().all(|w| l.contains(w.as_str()))
+    }).map(|(i, _)| i as u32).collect();
+    let start: String = line.trim().chars().take(80).collect();
+    if found.is_empty() && !start.is_empty() {
+        return lines.iter().position(|l| l.contains(&start)).map(|i| i as u32).into_iter().collect();
+    }
+    found
+}
+
+/// Where `line` has any of the words, in order and apart.
+fn marks(line: &str, words: &[String]) -> Vec<std::ops::Range<usize>> {
+    let line = line.to_ascii_lowercase();
+    let mut all: Vec<_> = words.iter().map(|w| w.to_ascii_lowercase()).filter(|w| !w.is_empty())
+        .flat_map(|w| line.match_indices(w.as_str()).map(|(i, m)| i..i + m.len()).collect::<Vec<_>>()).collect();
+    all.sort_by_key(|r| r.start);
+    let mut out: Vec<std::ops::Range<usize>> = Vec::new();
+    for r in all {
+        match out.last_mut() {
+            Some(l) if r.start <= l.end => l.end = l.end.max(r.end),
+            _ => out.push(r),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+#[test]
+fn finds_and_marks_the_searched_words() {
+    let lines: Vec<SharedString> = ["a Road", "nothing", "the road to the BEACH", "some very long line, cut"].into_iter().map(Into::into).collect();
+    let words = |w: &[&str]| w.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+    assert_eq!(lines_with(&lines, &words(&["road"]), ""), [0, 2]);
+    assert_eq!(lines_with(&lines, &words(&["beach", "ROAD"]), ""), [2]);
+    assert_eq!(lines_with(&lines, &words(&["absent"]), "some very long"), [3]);
+    assert!(lines_with(&lines, &words(&["absent"]), "").is_empty());
+    assert_eq!(marks(&lines[2], &words(&["beach", "ROAD", "oad t"])), [4..10, 16..21]);
+    assert!(marks("é", &words(&["road"])).is_empty());
+}
+
+const KINDS: [AssetKind; 10] = [AssetKind::Texture, AssetKind::Model, AssetKind::Vehicle, AssetKind::Character, AssetKind::Animation, AssetKind::Audio, AssetKind::Video, AssetKind::Script, AssetKind::Data, AssetKind::Archive];
 
 /// The query's filter words, "type:texture" and "format:clip-dictionary",
 /// read in either language and written in the interface's.
@@ -1312,6 +1418,7 @@ fn kind_word(k: AssetKind) -> &'static str {
         AssetKind::Archive => "archive",
         AssetKind::Vehicle => tr("vehicle"),
         AssetKind::Character => tr("character"),
+        AssetKind::Script => "script",
     }
 }
 
@@ -1326,6 +1433,7 @@ fn kind_of_word(w: &str) -> Option<AssetKind> {
         "archive" | "rpf" => AssetKind::Archive,
         "vehicle" | "veiculo" | "veículo" => AssetKind::Vehicle,
         "character" | "personagem" => AssetKind::Character,
+        "script" => AssetKind::Script,
         _ => return None,
     })
 }
@@ -1365,7 +1473,7 @@ fn name_filter_of(w: &str) -> Option<NameFilter> {
 #[derive(Default)]
 struct Counts {
     /// Per type, in the scope, with the other filters.
-    kinds: [u32; 9],
+    kinds: [u32; 10],
     /// Per vehicle family, in the scope, with the other filters.
     vehicle_families: [u32; 11],
     /// Per character group, in the scope, with the other filters.
@@ -1389,9 +1497,12 @@ impl Counts {
 const PREVIEW_BYTES: u64 = 8 << 20;
 /// tr("Load all") stops here.
 const FULL_BYTES: u64 = 1 << 30;
+/// Read whole without asking when a search found its words further in.
+const FOUND_BYTES: u64 = 128 << 20;
 
 impl Preview {
-    fn load(path: std::path::PathBuf, a: &Asset, limit: u64) -> Self {
+    fn load(lib: &Library, a: &Asset, limit: u64) -> Self {
+        let path = lib.file_path(a);
         let want = a.size.min(limit);
         let whole = want == a.size;
         let decoded = if whole {
@@ -1423,8 +1534,8 @@ impl Preview {
                 };
                 let (lines, note) = if a.format.contains("· script") {
                     match chomp_vfs::script::Script::read(&b).filter(|_| whole) {
-                        Some(s) => (Some(script_lines(&s, natives_near(&path).as_deref())), Some(tr("Script: the natives it calls, by hash").into())),
-                        None if !whole => (None, Some(tr("Load the complete file to list the natives it calls").into())),
+                        Some(s) => (Some(script_lines(&s, natives_near(&path).as_deref(), lib)), Some(tr("Script: the natives it calls, by hash, then its code").into())),
+                        None if !whole => (None, Some(tr("Load the complete file to list its code").into())),
                         None => (lines, note),
                     }
                 } else if a.format.contains("clip dictionary") {
@@ -1454,9 +1565,10 @@ impl Preview {
                 } else {
                     (None, lines, note)
                 };
-                Self { bytes: Arc::new(b), whole, lines: lines.map(Arc::new), note, error: None, picture, textures }
+                let widest = lines.iter().flatten().enumerate().max_by_key(|(_, l)| columns(l)).map_or(0, |(i, _)| i);
+                Self { bytes: Arc::new(b), whole, lines: lines.map(Arc::new), widest, note, error: None, picture, textures }
             }
-            Err(e) => Self { bytes: Default::default(), whole: false, lines: None, note: None, error: Some(e.into()), picture: None, textures: None },
+            Err(e) => Self { bytes: Default::default(), whole: false, lines: None, widest: 0, note: None, error: Some(e.into()), picture: None, textures: None },
         }
     }
 }
@@ -1482,16 +1594,58 @@ fn finds_models_scripts_place() {
 #[cfg(test)]
 #[test]
 #[ignore = "requires a local game installation"]
+fn text_search_results_have_their_line_in_the_viewer() {
+    let install = chomp_vfs::open_install(std::env::var_os("CHOMP_GAME_ROOT").unwrap()).unwrap();
+    let index = chomp_vfs::index_with_saved_names(&install, &chomp_vfs::Captures::default());
+    let text = chomp_vfs::textindex::Job::new(&index, &["american".to_string()]).run();
+    let lib = Library::build(install, index);
+    assert!(lib.assets.iter().any(|a| a.kind == AssetKind::Script));
+    // A line from the middle of each of some entries of every family.
+    let mut seen: HashMap<u16, (u32, u32)> = HashMap::new();
+    let mut missed = Vec::new();
+    for (id, a) in lib.assets.iter().enumerate() {
+        let lines = text.lines_of(id as u32);
+        let done = seen.entry(a.family).or_default();
+        if lines.is_empty() || done.0 >= 60 {
+            continue;
+        }
+        done.0 += 1;
+        let line = text.line((lines.start + lines.end) / 2);
+        let words: Vec<String> = line.split_whitespace().take(3).map(str::to_ascii_lowercase).collect();
+        let p = Preview::load(&lib, a, FULL_BYTES);
+        if p.lines.as_ref().is_none_or(|l| lines_with(l, &words, line).is_empty()) {
+            done.1 += 1;
+            missed.push(format!("{} {} · {:?} · {}", a.format, a.name, p.note, line.chars().take(90).collect::<String>()));
+        }
+    }
+    for (family, (n, bad)) in &seen {
+        eprintln!("{:24} {n} read, {bad} without the line", lib.families[*family as usize].name);
+    }
+    eprintln!("{}", missed.iter().step_by(1 + missed.len() / 40).cloned().collect::<Vec<_>>().join("\n"));
+    assert!(missed.is_empty(), "{} missed", missed.len());
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires a local game installation"]
 fn previews_a_scripts_native_calls() {
     let install = chomp_vfs::open_install(std::env::var_os("CHOMP_GAME_ROOT").unwrap()).unwrap();
     let index = chomp_vfs::index_with_saved_names(&install, &chomp_vfs::Captures::default());
     let lib = Library::build(install, index);
     let asset = lib.assets.iter().filter(|a| a.format.contains("· script")).max_by_key(|a| a.size).expect("a script");
-    let preview = Preview::load(lib.file_path(asset), asset, FULL_BYTES);
+    let preview = Preview::load(&lib, asset, FULL_BYTES);
     let lines = preview.lines.expect("native calls listed");
     eprintln!("{}", lines.iter().take(12).map(|l| l.to_string()).collect::<Vec<_>>().join("\n"));
     assert!(lines.len() > 100, "{} lines", lines.len());
     assert!(lines[3].len() >= 16 && u64::from_str_radix(&lines[3][..16], 16).is_ok(), "{}", lines[3]);
+    // A script that places a model names it in its code.
+    let placed = lib.scripted_placements().into_iter().find(|p| !crate::data::is_hash_name(&lib.assets[p.asset as usize])).expect("a placed model with a name");
+    let lines = Preview::load(&lib, &lib.assets[placed.script as usize], FULL_BYTES).lines.expect("its code");
+    let name = format!("; {}", lib.assets[placed.asset as usize].name);
+    let at = lines.iter().position(|l| l.ends_with(&name)).expect("the model's name beside its key");
+    eprintln!("{}", lines[at.saturating_sub(4)..].iter().take(14).map(|l| l.to_string()).collect::<Vec<_>>().join("\n"));
+    let code = lines.iter().position(|l| l.contains("enter ")).expect("the code listed");
+    eprintln!("{} lines\n{}", lines.len(), lines[code - 4..].iter().take(40).map(|l| l.to_string()).collect::<Vec<_>>().join("\n"));
 }
 
 #[cfg(test)]
@@ -1508,7 +1662,7 @@ fn previews_encrypted_main_colortable() {
     let asset = lib.assets.iter().find(|a| a.hash64 == Some(hash)).expect("main_colortable indexed");
     assert!(asset.format.contains("PSO metadata"));
     let path = lib.file_path(asset);
-    let preview = Preview::load(path.clone(), asset, PREVIEW_BYTES);
+    let preview = Preview::load(&lib, asset, PREVIEW_BYTES);
     assert!(preview.whole, "{:?}", preview.error);
     assert_eq!(preview.bytes.len(), 48_232);
     assert!(preview.lines.as_ref().unwrap().iter().any(|line| line.starts_with("PSIN")));
@@ -1517,7 +1671,7 @@ fn previews_encrypted_main_colortable() {
     assert!(chomp_vfs::pso::Document::parse(&exported).unwrap().root().is_some());
 }
 
-/// A PSO file's sections, one per line.
+/// A PSO file's sections, one per line, then the text in it.
 fn pso_lines(b: &[u8]) -> Vec<SharedString> {
     let mut out = vec![tr("PSO metadata (the RAGE parser's binary format)").into()];
     if let Some(r) = chomp_vfs::pso::root(b) {
@@ -1526,6 +1680,10 @@ fn pso_lines(b: &[u8]) -> Vec<SharedString> {
     out.push("".into());
     for s in chomp_vfs::pso::sections(b) {
         out.push(format!("{}  {:#08x}  {:>10}  {}", s.tag, s.offset, human_size(s.size as u64), tr_label(chomp_vfs::pso::describe(&s.tag))).into());
+    }
+    if let Some(text) = strings_of(b).or_else(|| text_lines(b)) {
+        out.extend(["".into(), tr("Text found in the binary").into()]);
+        out.extend(text);
     }
     out
 }
@@ -1570,8 +1728,9 @@ fn natives_near(path: &std::path::Path) -> Option<Arc<chomp_vfs::script::Natives
 
 /// A script's native calls, one line per native: its hash (or, without the
 /// executable, where its handler is), the arguments it takes, what it
-/// returns and how often it is called.
-fn script_lines(s: &chomp_vfs::script::Script, natives: Option<&chomp_vfs::script::Natives>) -> Vec<SharedString> {
+/// returns and how often it is called. Then its code, by function, when it
+/// reads as instructions.
+fn script_lines(s: &chomp_vfs::script::Script, natives: Option<&chomp_vfs::script::Natives>, lib: &Library) -> Vec<SharedString> {
     let mut count: HashMap<(u32, u8, u8), usize> = HashMap::new();
     for c in s.calls() {
         *count.entry((c.target, c.args, c.returns)).or_default() += 1;
@@ -1592,6 +1751,30 @@ fn script_lines(s: &chomp_vfs::script::Script, natives: Option<&chomp_vfs::scrip
         "".into(),
     ];
     out.extend(rows.into_iter().map(|(name, args, returns, n)| SharedString::from(trf("{}  {} args → {}  ×{}", &[&name, &args, &returns, &n]))));
+    if !s.is_readable() {
+        out.extend(["".into(), tr("Its code is for a version of the game Chomp does not know").into()]);
+        return out;
+    }
+    let mut wanted = s.constants();
+    wanted.0.extend(s.modules.iter().map(|m| m.name));
+    let (hashes, keys) = lib.names_of(&wanted);
+    let names = chomp_vfs::script::ops::Names {
+        native: &|t| natives?.hash(t),
+        hash: &|h| hashes.get(&h).map(|n| n.to_string()),
+        key: &|k| keys.get(&k).map(|n| n.to_string()),
+    };
+    let functions = s.functions();
+    out.extend(["".into(), trf("Code · {} functions", &[&functions.len()]).into()]);
+    for i in s.instructions() {
+        if out.len() >= MAX_LINES {
+            out.push(tr("The listing stops here: the script is too long").into());
+            break;
+        }
+        if functions.contains(&i.at) {
+            out.extend(["".into(), trf("Function {}", &[&format!("{:x}", i.at)]).into()]);
+        }
+        out.push(clip_line(&format!("{:>8x}  {}", i.at, s.text(i, &names))));
+    }
     out
 }
 
@@ -1723,8 +1906,7 @@ impl Chomp {
         }
         cx.spawn(async move |this, cx| {
             let a = lib.assets[id as usize].clone();
-            let path = lib.file_path(&a);
-            let p = cx.background_executor().spawn(async move { Preview::load(path, &a, PREVIEW_BYTES) }).await;
+            let p = cx.background_executor().spawn(async move { Preview::load(&lib, &a, PREVIEW_BYTES) }).await;
             this.update(cx, |this, cx| {
                 if this.preview_generation == generation {
                     this.set_preview(Some((id, p)), cx);
@@ -1778,6 +1960,58 @@ impl Chomp {
         if self.preview.as_ref().is_some_and(|(_, p)| p.textures.as_ref().is_some_and(|t| !t.is_empty())) {
             self.show_texture(keep, cx);
         }
+        self.find_text();
+        // Found past the part that was read: read the rest.
+        let cut = self.preview.as_ref().filter(|(_, p)| !p.whole && p.error.is_none()).map(|p| p.0);
+        if let Some(id) = cut
+            && self.found.is_none()
+            && self.text_hits.contains_key(&id)
+            && self.assets().get(id as usize).is_some_and(|a| a.size <= FOUND_BYTES)
+        {
+            self.load_all(cx);
+        }
+    }
+
+    /// Finds the words of the `text:` search in the shown text and goes to
+    /// the first, unless they were found already.
+    fn find_text(&mut self) {
+        let old = self.found.take();
+        let Some((id, p)) = self.preview.as_ref().filter(|(id, _)| self.current_id() == Some(*id)) else { return };
+        let id = *id;
+        let (Some(lines), Some(&hit), Some(text)) = (&p.lines, self.text_hits.get(&id), &self.text) else { return };
+        let lines = lines_with(lines, &self.text_words, text.line(hit));
+        if lines.is_empty() {
+            return;
+        }
+        let same = old.filter(|f| f.id == id && f.words == self.text_words);
+        let at = same.as_ref().map_or(0, |f| f.at.min(lines.len() - 1));
+        self.found = Some(Found { id, words: self.text_words.clone(), lines, at });
+        if same.is_none() {
+            self.detail_tab = 0;
+            self.show_found();
+        }
+    }
+
+    /// Scrolls the text to the shown match, sideways too when it is far in.
+    fn show_found(&self) {
+        let (Some(f), Some((_, p))) = (&self.found, &self.preview) else { return };
+        let Some(lines) = &p.lines else { return };
+        let row = f.lines[f.at] as usize;
+        let before = marks(&lines[row], &f.words).first().map_or(0, |m| lines[row][..m.start].chars().count());
+        let scroll = &self.viewer_scroll.0.borrow().base_handle.clone();
+        let view = Some(f32::from(scroll.bounds().size.width)).filter(|&w| w > 0.).unwrap_or(400.);
+        let x = (before as f32 + lines.len().to_string().len() as f32 + 1.) * self.view_font * 0.62;
+        scroll.set_offset(point(px(if x > view * 0.7 { view * 0.4 - x } else { 0. }), scroll.offset().y));
+        self.viewer_scroll.scroll_to_item(row, ScrollStrategy::Center);
+    }
+
+    /// Goes to the next match, or the one before, around the ends.
+    fn step_found(&mut self, by: isize, cx: &mut Context<Self>) {
+        if let Some(f) = &mut self.found {
+            f.at = (f.at as isize + by).rem_euclid(f.lines.len() as isize) as usize;
+            self.show_found();
+            cx.notify();
+        }
     }
 
     fn drop_texture(&mut self) {
@@ -1814,8 +2048,7 @@ impl Chomp {
         self.say(tr("Loading the whole file…"), cx);
         cx.spawn(async move |this, cx| {
             let a = lib.assets[id as usize].clone();
-            let path = lib.file_path(&a);
-            let p = cx.background_executor().spawn(async move { Preview::load(path, &a, FULL_BYTES) }).await;
+            let p = cx.background_executor().spawn(async move { Preview::load(&lib, &a, FULL_BYTES) }).await;
             this.update(cx, |this, cx| {
                 if this.preview_generation == generation {
                     this.set_preview(Some((id, p)), cx);
@@ -3062,7 +3295,8 @@ impl Chomp {
                         .child(div().flex_1().min_w_0().child(ui::display(t, kind.label(), 13.)))
                         .child(ui::mono(t, compact(n)).text_color(t.text_muted))
                 }))
-                .children((chunk.len()..per_row).map(|_| div().flex_1().min_w_0()))
+                // As wide as a button: its padding and border count in the width.
+                .children((chunk.len()..per_row).map(|_| div().flex_1().min_w_0().px(px(13.))))
         });
         let content = div().flex().flex_col().gap(px(10.)).child(ui::section(t, tr("Content"))).child(div().flex().flex_col().gap(px(10.)).children(rows));
 
@@ -3988,7 +4222,7 @@ impl Chomp {
                     .child(ui::mono(t, caption).text_size(px(11.)).text_color(t.text_faint).px(px(10.)).pb(px(8.)))
                     .into_any_element()
             }
-            (0, Some(lines)) => self.text_view(t, lines.clone(), p.note.clone(), cx),
+            (0, Some(lines)) => self.text_view(t, lines.clone(), p.widest, p.note.clone(), cx),
             (0, None) => frame()
                 .flex()
                 .flex_col()
@@ -4141,17 +4375,38 @@ impl Chomp {
     }
 
     /// Text, virtualized line by line, scrolling both ways.
-    fn text_view(&self, t: &Theme, lines: Arc<Vec<SharedString>>, note: Option<SharedString>, cx: &mut Context<Self>) -> AnyElement {
+    fn text_view(&self, t: &Theme, lines: Arc<Vec<SharedString>>, widest: usize, note: Option<SharedString>, cx: &mut Context<Self>) -> AnyElement {
         let (fs, lh) = (self.view_font, self.line_h());
         let digits = lines.len().max(1).to_string().len();
         let gutter = (digits as f32 + 1.) * fs * 0.62;
         let (muted, faint) = (t.text_muted, t.text_faint);
         let mono = t.font_mono.clone();
+        let (bright, gold, row_bg) = (t.text, t.gold, t.accent.opacity(0.22));
+        // The match shown, and the words to mark wherever they are.
+        let current = self.found.as_ref().map(|f| f.lines[f.at] as usize);
+        let words = self.found.as_ref().map(|f| f.words.clone()).unwrap_or_default();
+        let matches = self.found.as_ref().map(|f| {
+            let step = |id, label, by| {
+                ui::button(t, id, label, Variant::Neutral)
+                    .h(px(24.))
+                    .px(px(10.))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.step_found(by, cx)))
+            };
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(8.))
+                .mb(px(6.))
+                .child(div().flex_1().min_w_0().text_size(px(12.)).text_color(gold).child(trf("Match {} of {} · line {}", &[&(f.at + 1), &f.lines.len(), &(f.lines[f.at] + 1)])))
+                .when(f.lines.len() > 1, |d| d.child(step("found-previous", tr("Previous"), -1)).child(step("found-next", tr("Next"), 1)))
+        });
         div()
             .flex_1()
             .min_h(px(160.))
             .flex()
             .flex_col()
+            .children(matches)
             .children(note.map(|n| div().mb(px(6.)).text_size(px(11.)).text_color(t.text_faint).child(n)))
             .child(
                 div()
@@ -4165,23 +4420,35 @@ impl Chomp {
                         uniform_list("text-lines", lines.len(), move |range: std::ops::Range<usize>, _, _| {
                             range
                                 .map(|i| {
+                                    let here = current == Some(i);
+                                    let marked: Vec<_> = marks(&lines[i], &words).into_iter().map(|r| {
+                                        (r, gpui::HighlightStyle { color: Some(bright), background_color: Some(gold.opacity(if here { 0.55 } else { 0.28 })), ..Default::default() })
+                                    }).collect();
+                                    let number = if here { gold } else { faint };
                                     div()
                                         .flex()
+                                        .min_w_full()
+                                        // Past the list's padding and the scrollbar.
+                                        .pr(px(28.))
+                                        .when(here, |d| d.bg(row_bg))
                                         .h(px(lh))
                                         .font_family(mono.clone())
                                         .text_size(px(fs))
                                         .line_height(px(lh))
                                         .whitespace_nowrap()
-                                        .child(div().flex_none().w(px(gutter)).mr(px(10.)).text_right().text_color(faint).child((i + 1).to_string()))
-                                        .child(div().flex_none().text_color(muted).child(lines[i].clone()))
+                                        .child(div().flex_none().w(px(gutter)).mr(px(10.)).text_right().text_color(number).child((i + 1).to_string()))
+                                        .child(div().flex_none().text_color(if here { bright } else { muted }).child(gpui::StyledText::new(lines[i].clone()).with_highlights(marked)))
                                 })
                                 .collect::<Vec<_>>()
                         })
                         .with_horizontal_sizing_behavior(gpui::ListHorizontalSizingBehavior::Unconstrained)
+                        .with_width_from_item(Some(widest))
                         .track_scroll(&self.viewer_scroll)
                         .size_full()
-                        .p(px(8.)),
+                        .p(px(8.))
+                        .pb(px(14.)),
                     )
+                    .child(self.scrollbar(t, Bar::ViewerX, cx))
                     .child(self.scrollbar(t, Bar::Viewer, cx)),
             )
             .into_any_element()
