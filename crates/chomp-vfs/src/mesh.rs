@@ -49,9 +49,9 @@ pub const UV_SLOTS: [usize; 4] = [3, 4, 14, 15];
 /// The vehicle shaders' material palette: 128 × 256, shared by every
 /// vehicle, one material's colour ramp per row (row 0 a debug pattern,
 /// rows 1 to 32 black: the vehicle's own paints, filled per instance). It
-/// is never a surface's texture: a vertex's colour is its vehicle's tint
-/// for the slot the alpha of its colour (slot 1) names
-/// ([`Mesh::vehicle_slots`], [`crate::recipe_tints`]). Its presence marks
+/// is never a surface's texture: a vertex wears what its vehicle's look
+/// gives the part number in the alpha of its colour (slot 1)
+/// ([`Mesh::vehicle_slots`], [`crate::vehicle_looks`]). Its presence marks
 /// the vehicle shaders.
 pub const VEHICLE_PALETTE: u32 = 0x19df_25d7;
 
@@ -98,13 +98,13 @@ pub struct Mesh {
     /// ([`crate::characters`]). A triangle's corners share one.
     pub regions: Vec<u8>,
     /// One per position, up to the last geometry drawn with the vehicle
-    /// shaders (empty when none is): the vertex's slot in its vehicle's
-    /// recipe tints (slot 1's alpha, see [`crate::recipe_tints`]), or
+    /// shaders (empty when none is): the number of the vehicle part it is of
+    /// (slot 1's alpha, see [`crate::vehicle_looks`]), or
     /// [`NO_VEHICLE_SLOT`].
     pub vehicle_slots: Vec<u16>,
 }
 
-/// A vertex no vehicle tint colours.
+/// A vertex of no vehicle part.
 pub const NO_VEHICLE_SLOT: u16 = u16::MAX;
 
 #[derive(Debug, Clone, Default)]
@@ -130,6 +130,9 @@ pub struct Material {
     /// A colour for it when it has no colour texture (sRGB): a garment's
     /// palette hue, set by whoever assembles it.
     pub tint: Option<[u8; 3]>,
+    /// What it wears, on a vehicle dressed in one of its looks
+    /// ([`Mesh::wear`]).
+    pub surface: Option<crate::vehicle_looks::Surface>,
     /// The shader's numeric parameters: name hash and the raw 32-bit words
     /// of its value, from the constant buffer the drawable carries.
     pub constants: Vec<(u32, Vec<u32>)>,
@@ -285,6 +288,20 @@ impl Material {
     /// vertex colour's weight (A).
     pub fn detail_mask(&self) -> Option<u64> {
         let slot = self.texture_parameters.iter().position(|&p| p == 0x739e_3d0d)?;
+        self.textures.get(slot).copied().filter(|&h| h != 0)
+    }
+
+    /// The texture a vehicle shader takes its shade from: its G is where
+    /// along a palette row's gradient the colour lies, its alpha the
+    /// coverage of the cutout and glass shaders.
+    pub fn vehicle_shade(&self) -> Option<u64> {
+        let slot = self.texture_parameters.iter().position(|&p| p == 0x3463_94ea)?;
+        self.textures.get(slot).copied().filter(|&h| h != 0)
+    }
+
+    /// The palette a vehicle shader reads ([`VEHICLE_PALETTE`]).
+    pub fn vehicle_palette(&self) -> Option<u64> {
+        let slot = self.texture_parameters.iter().position(|&p| p == VEHICLE_PALETTE)?;
         self.textures.get(slot).copied().filter(|&h| h != 0)
     }
 
@@ -1011,7 +1028,7 @@ fn materials(r: &Res, at: usize) -> Vec<Material> {
                     if p[..3] == [255, 187, 255] { [255; 4] } else { [p[0], p[1], p[2], 255] }
                 }).collect())
                 .unwrap_or_default();
-            Material { textures, base_color_slots, decoration_atlases: Vec::new(), decoration_uvs: Vec::new(), render_bucket, double_sided: false, lines: false, shader_hash: r.u32(s).unwrap_or(0), texture_parameters, map_palette, tint: None, constants }
+            Material { textures, base_color_slots, decoration_atlases: Vec::new(), decoration_uvs: Vec::new(), render_bucket, double_sided: false, lines: false, shader_hash: r.u32(s).unwrap_or(0), texture_parameters, map_palette, tint: None, surface: None, constants }
         })
         .collect()
 }
@@ -2019,7 +2036,7 @@ mod tests {
             render_bucket: 1,
             shader_hash: 0xf119_f925,
             map_palette: Vec::new(),
-            tint: None,
+            tint: None, surface: None,
         };
         let em = mat.emissive().expect("emissive layer");
         assert_eq!(em.texture, 0x77ef_2b3d_b816_c966);

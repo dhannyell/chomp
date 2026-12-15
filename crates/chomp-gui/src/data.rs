@@ -144,7 +144,7 @@ pub struct Library {
     /// Every part people can wear, by body rig, read when a character is first shown.
     wardrobe: std::sync::OnceLock<crate::wardrobe::Wardrobe>,
     /// The vehicles' colours, found when a vehicle is first shown.
-    recipe_tints: std::sync::OnceLock<Option<chomp_vfs::recipe_tints::RecipeTints>>,
+    vehicle_looks: std::sync::OnceLock<chomp_vfs::vehicle_looks::VehicleLooks>,
     /// The hair colour documents, found when a character is first shown.
     hair_colours: std::sync::OnceLock<chomp_vfs::hair_colour::HairColours>,
     pub rigs: std::sync::OnceLock<Vec<(u32, std::collections::HashSet<u32>)>>,
@@ -304,18 +304,24 @@ impl Library {
         }).as_ref()
     }
 
-    /// The vehicles' colours: the XML document that is theirs. It is among
-    /// the biggest, so the biggest are looked at first.
-    pub fn recipe_tints(&self) -> Option<&chomp_vfs::recipe_tints::RecipeTints> {
-        self.recipe_tints
-            .get_or_init(|| {
-                let mut docs: Vec<&Asset> = self.assets.iter().filter(|a| a.kind == AssetKind::Data && a.format.contains("XML")).collect();
-                docs.sort_by_key(|a| std::cmp::Reverse(a.size));
-                docs.into_iter().find_map(|a| {
-                    chomp_vfs::recipe_tints::RecipeTints::parse(&a.read(&self.file_path(a)).ok()?)
-                })
-            })
-            .as_ref()
+    /// The looks of every vehicle: the metadata documents that list them,
+    /// told apart from the others by their layout. They are among the
+    /// biggest, so the biggest are looked at first.
+    pub fn vehicle_looks(&self) -> &chomp_vfs::vehicle_looks::VehicleLooks {
+        self.vehicle_looks.get_or_init(|| {
+            let mut docs: Vec<&Asset> = self.assets.iter().filter(|a| a.kind == AssetKind::Data && (a.format.contains("PSO") || a.format.starts_with("resource"))).collect();
+            docs.sort_by_key(|a| std::cmp::Reverse(a.size));
+            let mut looks = chomp_vfs::vehicle_looks::VehicleLooks::default();
+            for a in docs {
+                if looks.is_complete() {
+                    break;
+                }
+                if let Ok(data) = a.read(&self.file_path(a)) {
+                    looks.add(&data);
+                }
+            }
+            looks
+        })
     }
 
     /// The hair colours: the two RBF documents that define them, told apart
@@ -550,7 +556,7 @@ impl Library {
         }
         by_kind.sort_by_key(|&(_, n)| std::cmp::Reverse(n));
         let named = assets[..first_assembly as usize].iter().filter(|a| !is_hash_name(a)).count();
-        Self { install, assets, tree, bvh, characters, vehicles, grooms, assemblies, first_assembly, population_models, palettes: Default::default(), skin_catalogs: Default::default(), decoration_atlases: Default::default(), wardrobe: Default::default(), recipe_tints: Default::default(), hair_colours: Default::default(), rigs: Default::default(), body_shapes: Default::default(), subtitle_files, text_tables, movie_subtitles: Default::default(), index_ms: ix.millis, indexed, families, kind_counts: by_kind, named, archive_search, format_search, ttdb, mod_pictures: Default::default() }
+        Self { install, assets, tree, bvh, characters, vehicles, grooms, assemblies, first_assembly, population_models, palettes: Default::default(), skin_catalogs: Default::default(), decoration_atlases: Default::default(), wardrobe: Default::default(), vehicle_looks: Default::default(), hair_colours: Default::default(), rigs: Default::default(), body_shapes: Default::default(), subtitle_files, text_tables, movie_subtitles: Default::default(), index_ms: ix.millis, indexed, families, kind_counts: by_kind, named, archive_search, format_search, ttdb, mod_pictures: Default::default() }
     }
 }
 

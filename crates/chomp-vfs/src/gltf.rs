@@ -293,6 +293,8 @@ pub fn glb_scene_with_material_maps(
     let mut meshes = Vec::new();
     let mut materials: Vec<String> = Vec::new();
     let mut uses_clearcoat = false;
+    let mut uses_specular = false;
+    let mut uses_transform = false;
     // Each image once, however many materials use it; materials name them.
     let mut pictures: Vec<&Vec<u8>> = Vec::new();
     for ((object_index, object), skin) in objects.iter().zip(&skins) {
@@ -386,15 +388,26 @@ pub fn glb_scene_with_material_maps(
                     .and_then(Option::as_ref)
                     .filter(|_| has_uvs)
                     .map(picture_index);
+                // A livery's pictures repeat over the second set.
+                let tiled = mesh.materials.get(part.shader as usize).and_then(|m| m.surface.as_ref()?.pattern.as_ref()).map_or_else(String::new, |p| {
+                    uses_transform = true;
+                    format!(",\"texCoord\":1,\"extensions\":{{\"KHR_texture_transform\":{{\"scale\":[{0},{0}]}}}}", p.tiling)
+                });
                 let roughness_map = roughness_index.map_or_else(String::new, |i| {
-                    format!(",\"metallicRoughnessTexture\":{{\"index\":{i}}}")
+                    format!(",\"metallicRoughnessTexture\":{{\"index\":{i}{tiled}}}")
                 });
                 let normal = normal.map_or_else(String::new, |i| format!(",\"normalTexture\":{{\"index\":{i}}}"));
                 let mat = object.mesh.materials.get(part.shader as usize);
                 let tint = mat.and_then(|m| m.tint);
                 let translucent = mat.is_some_and(|m| m.render_bucket == 2);
                 let vehicle_paint = mat.is_some_and(|m| m.is_vehicle_paint());
-                let (metallic, roughness) = if vehicle_paint {
+                let surface = mat.and_then(|m| m.surface.as_ref());
+                let (metallic, roughness) = if surface.is_some() && roughness_index.is_some() {
+                    // The map carries the surface's range already.
+                    (1.0f32, 1.0f32)
+                } else if let Some(s) = surface {
+                    ((s.metalness[0] + s.metalness[1]) / 2.0, (s.roughness[0] + s.roughness[1]) / 2.0)
+                } else if vehicle_paint {
                     (0.35f32, 0.22f32)
                 } else if translucent {
                     (0.0f32, 0.1f32)
@@ -406,10 +419,10 @@ pub fn glb_scene_with_material_maps(
                 let alpha_mode = if translucent { ",\"alphaMode\":\"BLEND\"" } else { "" };
                 let color = match (index, tint) {
                     (Some(i), _) if translucent => format!(
-                        ",\"pbrMetallicRoughness\":{{\"baseColorTexture\":{{\"index\":{i}}},\"baseColorFactor\":[1,1,1,0.5],\"metallicFactor\":{metallic},\"roughnessFactor\":{roughness}{roughness_map}}}{alpha_mode}"
+                        ",\"pbrMetallicRoughness\":{{\"baseColorTexture\":{{\"index\":{i}{tiled}}},\"baseColorFactor\":[1,1,1,0.5],\"metallicFactor\":{metallic},\"roughnessFactor\":{roughness}{roughness_map}}}{alpha_mode}"
                     ),
                     (Some(i), _) => format!(
-                        ",\"pbrMetallicRoughness\":{{\"baseColorTexture\":{{\"index\":{i}}},\"metallicFactor\":{metallic},\"roughnessFactor\":{roughness}{roughness_map}}}"
+                        ",\"pbrMetallicRoughness\":{{\"baseColorTexture\":{{\"index\":{i}{tiled}}},\"metallicFactor\":{metallic},\"roughnessFactor\":{roughness}{roughness_map}}}"
                     ),
                     // glTF factors are linear; the tint is sRGB.
                     (None, Some(rgb)) => {
@@ -431,12 +444,17 @@ pub fn glb_scene_with_material_maps(
                     (None, None) => String::new(),
                 };
                 let sides = if mat.is_some_and(|m| m.double_sided) { ",\"doubleSided\":true" } else { "" };
-                let coat = if vehicle_paint && !translucent {
+                let coat = if let Some(rgb) = surface.filter(|s| s.pattern.is_none()).and_then(|s| s.specular) {
+                    // The colour reflected head-on: glTF's is 0.04 times its factor.
+                    uses_specular = true;
+                    let [r, g, b] = rgb.map(|c| srgb_to_linear(c) / 0.04);
+                    format!(r#","extensions":{{"KHR_materials_specular":{{"specularColorFactor":[{r:.4},{g:.4},{b:.4}]}}}}"#)
+                } else if vehicle_paint && surface.is_none() && !translucent {
                     uses_clearcoat = true;
                     // Studio preview coat weight at the exported base roughness (0.22).
-                    r#","extensions":{"KHR_materials_clearcoat":{"clearcoatFactor":0.394,"clearcoatRoughnessFactor":0.08}}"#
+                    r#","extensions":{"KHR_materials_clearcoat":{"clearcoatFactor":0.394,"clearcoatRoughnessFactor":0.08}}"#.to_string()
                 } else {
-                    ""
+                    String::new()
                 };
                 materials.push(format!("{{\"name\":\"shader{}\"{color}{normal}{sides}{coat}}}", part.shader));
                 shaders.push((part.shader, materials.len() - 1));
@@ -546,7 +564,11 @@ pub fn glb_scene_with_material_maps(
         bin.push(0);
     }
     let materials = if materials.is_empty() { String::new() } else { format!(",\"materials\":[{}]", materials.join(",")) };
-    let extensions = if uses_clearcoat { r#","extensionsUsed":["KHR_materials_clearcoat"]"# } else { "" };
+    let used: Vec<String> = [(uses_clearcoat, "KHR_materials_clearcoat"), (uses_specular, "KHR_materials_specular"), (uses_transform, "KHR_texture_transform")]
+        .into_iter()
+        .filter_map(|(used, name)| used.then(|| format!("\"{name}\"")))
+        .collect();
+    let extensions = if used.is_empty() { String::new() } else { format!(",\"extensionsUsed\":[{}]", used.join(",")) };
     let json = format!(
         "{{\"asset\":{{\"version\":\"2.0\",\"generator\":\"Chomp\"}},\"scene\":0,\"scenes\":[{{\"nodes\":[{}]}}],\"nodes\":[{}],\"meshes\":[{}]{materials}{skin_json}{texture_json}{extensions},\"buffers\":[{{\"byteLength\":{}}}],\"bufferViews\":[{views}],\"accessors\":[{accessors}]}}",
         roots.join(","),

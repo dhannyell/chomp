@@ -159,7 +159,7 @@ impl Chomp {
         .detach();
     }
 
-    /// Switches the active vehicle paint (`RecipeTints`), wheel style, livery or wear overlay in place, keeping the camera.
+    /// Switches the active vehicle look, wheel style, livery or wear overlay in place, keeping the camera.
     fn set_vehicle_variant(&mut self, paint_idx: usize, wheel_idx: usize, livery_idx: usize, wear_idx: usize, cx: &mut Context<Self>) {
         let Some(lib) = self.lib.clone() else { return };
         let Some(m) = self.model.as_mut() else { return };
@@ -180,7 +180,7 @@ impl Chomp {
         vv.wear_idx = wear_idx;
         vv.busy = true;
         let choice = VehicleVariantChoice {
-            paint: vv.paints.get(paint_idx).map(|p| p.combo_idx),
+            paint: vv.paints.get(paint_idx).map(|p| p.look),
             wheel_style: wheel_idx,
             livery: livery_idx,
             wear: wear_idx,
@@ -223,7 +223,7 @@ impl Chomp {
         .detach();
     }
 
-    /// Vehicle paint (`RecipeTints`), wheel style, livery (`*_sign_mesh_*`) and wear (`*_overlay`) steppers.
+    /// Vehicle look, wheel style, livery (`*_sign_mesh_*`) and wear (`*_overlay`) steppers.
     fn vehicle_variant_panel(&self, t: &Theme, m: &ModelView, cx: &mut Context<Self>) -> Option<Div> {
         let vv = m.vehicle_variants.as_ref()?;
         let n_paints = vv.paints.len();
@@ -585,7 +585,7 @@ impl Chomp {
                     div()
                         .text_size(px(11.))
                         .text_color(t.text_faint)
-                        .child(tr("Paint comes from the game's RecipeTints; GLB export uses the active variation.")),
+                        .child(tr("Paints are the vehicle's looks in the game's data; GLB export uses the active variation.")),
                 ),
         )
     }

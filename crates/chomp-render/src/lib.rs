@@ -409,6 +409,20 @@ pub struct MaterialDetail {
     pub is_hair: bool,
     /// A ped garment coloured by region, as the game's `ped_standard_muv` does.
     pub garment: Option<GarmentRegions>,
+    /// A vehicle part's surface, as its look gives it.
+    pub surface: Option<SurfaceRange>,
+}
+
+/// A vehicle part's metalness and roughness at both ends of the range its
+/// mask covers (the PBR map: R metalness, G roughness, B occlusion), as the
+/// vehicle shaders read them.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SurfaceRange {
+    pub metalness: [f32; 2],
+    pub roughness: [f32; 2],
+    /// Linear RGB reflected head-on: it takes the place of the surface's own
+    /// reflectance, and what it reflects the diffuse light loses.
+    pub specular: Option<[f32; 3]>,
 }
 
 /// A ped garment's colour by region (the game's `ped_standard_muv`): its ID
@@ -505,6 +519,10 @@ struct DetailU {
     k: [f32; 4],
     /// Emissive: linear RGB tint in XYZ, calibrated HDR strength in W (`> 0` enables).
     emissive: [f32; 4],
+    /// A vehicle surface: metalness and roughness ranges; the specular
+    /// colour with 1 in W when there is a surface, 2 when it has that colour.
+    surface: [f32; 4],
+    surface_specular: [f32; 4],
     /// Garment regions: x = 1 when present.
     garment: [f32; 4],
     /// Per region c0, c1, c2 (ARGB), packed four to a vector.
@@ -537,6 +555,8 @@ impl DetailU {
                 f32::from(u8::from(m.is_hair)),
             ],
             emissive: m.emissive.as_ref().map_or([0.; 4], |e| [e.color[0], e.color[1], e.color[2], e.strength]),
+            surface: m.surface.map_or([0.; 4], |s| [s.metalness[0], s.metalness[1], s.roughness[0], s.roughness[1]]),
+            surface_specular: m.surface.map_or([0.; 4], |s| s.specular.map_or([0., 0., 0., 1.], |[r, g, b]| [r, g, b, 2.])),
             garment: [f32::from(u8::from(m.garment.is_some())), 0., 0., 0.],
             garment_stops: m.garment.as_ref().map_or([[0; 4]; 6], |g| {
                 let flat: Vec<u32> = g.stops.iter().flatten().copied().collect();
@@ -1758,6 +1778,10 @@ struct DetailU {
     j: vec4<f32>,
     k: vec4<f32>,
     emissive: vec4<f32>,
+    // A vehicle surface: metalness and roughness ranges; its specular colour
+    // with 1 in W when there is a surface, 2 when it has that colour.
+    surface: vec4<f32>,
+    surface_specular: vec4<f32>,
     // Garment regions (`ped_standard_muv`): x = 1 when present; per region
     // c0, c1, c2 (ARGB); per region its fabric UV's U row with the fabric
     // layer (< 0: none) in W, then its V row.
@@ -2010,6 +2034,19 @@ fn sample_sky_env(dir: vec3<f32>, roughness: f32, skylight: vec3<f32>) -> vec3<f
     return mix(sharp, skylight, roughness * roughness);
 }
 
+// What a vehicle mirrors in the model preview: a dark floor, a dim room,
+// a soft box overhead and a strip along either side. Rough surfaces see
+// their edges blurred.
+fn vehicle_studio(dir: vec3<f32>, roughness: f32) -> vec3<f32> {
+    let blur = 0.04 + roughness * 0.6;
+    let room = mix(vec3<f32>(0.025, 0.025, 0.028), vec3<f32>(0.16, 0.17, 0.19), smoothstep(-blur, 0.25 + blur, dir.z));
+    let top = smoothstep(0.80 - blur, 0.80 + blur, dir.z);
+    let strip = smoothstep(0.10 - blur, 0.10 + blur, dir.z) * (1.0 - smoothstep(0.34 - blur, 0.34 + blur, dir.z));
+    let side = smoothstep(0.35 - blur, 0.75 + blur, abs(dir.x));
+    // Spread wider, the same light is dimmer.
+    return room + (vec3<f32>(1.5, 1.52, 1.56) * top + vec3<f32>(0.75, 0.78, 0.82) * strip * side) / (1.0 + 2.0 * roughness);
+}
+
 fn ggx_specular(n: vec3<f32>, v: vec3<f32>, l: vec3<f32>, roughness: f32, f0: vec3<f32>) -> vec3<f32> {
     let ndotl = max(dot(n, l), 0.0);
     if (ndotl <= 0.0) { return vec3<f32>(0.0); }
@@ -2152,6 +2189,7 @@ fn shaded(i: VOut, front: bool, cutout_cutoff: f32) -> vec4<f32> {
     var roughness = 0.80;
     var spec_f0 = 0.04;
     var metalness = 0.0;
+    var surface_ao = 1.0;
     var sss = 0.0;
 
     if (tint.w == 2.0 || tint.w == 5.0) {
@@ -2251,6 +2289,11 @@ fn shaded(i: VOut, front: bool, cutout_cutoff: f32) -> vec4<f32> {
             } else {
                 metalness = clamp(pbr.r - detail.g.y * dirt_amount, 0.0, 1.0);
             }
+            if (detail.surface_specular.w > 0.5) {
+                metalness = mix(detail.surface.x, detail.surface.y, pbr.r);
+                roughness = clamp(mix(detail.surface.z, detail.surface.w, pbr.g), 0.04, 1.0);
+                surface_ao = pbr.b;
+            }
         }
     }
     // A hair strand of a known fibre is as rough as that fibre.
@@ -2270,7 +2313,8 @@ fn shaded(i: VOut, front: bool, cutout_cutoff: f32) -> vec4<f32> {
         }
         base_color = mix(base_color, c, weight);
     }
-    let ao = mix(0.28, 1.0, clamp(i.ao, 0.0, 1.0));
+    // A vehicle's occlusion is its mask's alone.
+    let ao = select(mix(0.28, 1.0, clamp(i.ao, 0.0, 1.0)), surface_ao, detail.surface_specular.w > 0.5);
     var c: vec3<f32>;
     if (u.eye.w > 0.5) {
         let is_foliage = cutout_cutoff > 0.0;
@@ -2376,25 +2420,43 @@ fn shaded(i: VOut, front: bool, cutout_cutoff: f32) -> vec4<f32> {
             }
         }
         let to_cam = u.camera_position.xyz - i.world;
-        let v = normalize(select(vec3<f32>(0.0, 0.0, 1.0), to_cam, dot(to_cam, to_cam) > 1e-6));
+        var v = normalize(select(vec3<f32>(0.0, 0.0, 1.0), to_cam, dot(to_cam, to_cam) > 1e-6));
+        // `camera_position` is only where the camera is in flight; around a
+        // model the line of sight comes from the projection.
+        if (detail.surface_specular.w > 0.5) {
+            let clip = u.mvp * vec4<f32>(i.world, 1.0);
+            let near = u.inv_mvp * vec4<f32>(clip.xy / clip.w, 0.0, 1.0);
+            v = normalize(near.xyz / near.w - i.world);
+        }
         let l_key = normalize(u.light.xyz);
         let l_fill = normalize(u.eye.xyz);
         let ndotv = max(dot(n, v), 0.001);
-        let f0 = mix(vec3<f32>(eff_f0), strand_base, eff_metalness);
-        let kd = (vec3<f32>(1.0) - f0) * (1.0 - eff_metalness);
+        var f0 = mix(vec3<f32>(eff_f0), strand_base, eff_metalness);
+        var kd = (vec3<f32>(1.0) - f0) * (1.0 - eff_metalness);
+        // A vehicle's specular colour replaces both, as its shaders do.
+        if (detail.surface_specular.w > 1.5) {
+            f0 = detail.surface_specular.rgb;
+            kd = vec3<f32>(1.0 - max(f0.r, max(f0.g, f0.b)));
+        }
         let key_ndotl = max(dot(n, l_key), 0.0);
         let fill_ndotl = max(dot(n, l_fill), 0.0);
         let hemi = mix(vec3<f32>(0.11, 0.11, 0.12), vec3<f32>(0.32, 0.34, 0.38), n.z * 0.5 + 0.5);
         let refl = reflect(-v, n);
         let studio_up = smoothstep(-0.15, 0.85, refl.z);
         let studio_band = exp(-abs(refl.z - 0.18) * 6.0) * 0.55;
-        let studio_env = mix(
+        let is_vehicle = detail.surface_specular.w > 0.5;
+        var studio_env = mix(
             mix(vec3<f32>(0.08, 0.08, 0.09), vec3<f32>(0.42, 0.44, 0.48), studio_up) + vec3<f32>(studio_band),
             hemi,
             eff_roughness * eff_roughness,
         );
+        if (is_vehicle) {
+            studio_env = vehicle_studio(refl, eff_roughness);
+        }
         let fresnel_env = f0 + (max(vec3<f32>(1.0 - eff_roughness), f0) - f0) * pow(1.0 - ndotv, 5.0);
-        let diff = kd * strand_base * (hemi * ao + key_ndotl * vec3<f32>(1.05, 1.02, 0.98) + fill_ndotl * vec3<f32>(0.36, 0.40, 0.46));
+        // A vehicle's lights leave its white paint short of clipping.
+        let light_scale = select(1.0, 0.62, is_vehicle);
+        let diff = kd * strand_base * light_scale * (hemi * ao + key_ndotl * vec3<f32>(1.05, 1.02, 0.98) + fill_ndotl * vec3<f32>(0.36, 0.40, 0.46));
         var sss_scatter = vec3<f32>(0.0);
         if (skin_sss > 0.05) {
             let wrap = skin_sss * 0.52;
@@ -2406,7 +2468,7 @@ fn shaded(i: VOut, front: bool, cutout_cutoff: f32) -> vec4<f32> {
         let spec_scale = select(1.0, select(select(0.18, 0.22, is_skin), 0.08, is_hair), is_character);
         let env_scale = select(1.0, select(select(0.18, 0.22, is_skin), 0.06, is_hair), is_character);
         let spec_key = ggx_specular(n, v, l_key, eff_roughness, f0) * vec3<f32>(1.45, 1.40, 1.32) * spec_scale;
-        let spec_fill = ggx_specular(n, v, l_fill, max(eff_roughness, 0.22), f0) * vec3<f32>(0.45, 0.50, 0.58) * spec_scale;
+        let spec_fill = ggx_specular(n, v, l_fill, max(eff_roughness, 0.22), f0) * vec3<f32>(0.45, 0.50, 0.58) * spec_scale * select(1.0, 0.0, is_vehicle);
         // Kajiya-Kay / Marschner-inspired dual-lobe anisotropic hair sheen + backlit rim transmission.
         var hair_sheen = vec3<f32>(0.0);
         if (is_hair) {
@@ -2441,8 +2503,9 @@ fn shaded(i: VOut, front: bool, cutout_cutoff: f32) -> vec4<f32> {
             hair_sheen = (vec3<f32>(0.42, 0.37, 0.31) * lobe_r * 0.08 + warm_tint * (lobe_r + lobe_trt + rim_tt * 0.58)) * tip_w * ao;
         }
         var env_spec = studio_env * fresnel_env * ao * env_scale;
-        // Clearcoat sheen on smooth/glossy surfaces (car paint, lacquered trim), disabled on characters.
-        let coat_w = select(smoothstep(0.38, 0.10, eff_roughness) * 0.65, 0.0, is_character);
+        // Clearcoat sheen on smooth/glossy surfaces (lacquered trim), disabled on characters. A vehicle's
+        // surface is already that of its lacquer.
+        let coat_w = select(smoothstep(0.38, 0.10, eff_roughness) * 0.65, 0.0, is_character || is_vehicle);
         if (coat_w > 0.01) {
             let coat_f = 0.04 + 0.96 * pow(1.0 - ndotv, 5.0);
             let coat_spec = ggx_specular(n, v, l_key, 0.08, vec3<f32>(0.04)) * 1.4;

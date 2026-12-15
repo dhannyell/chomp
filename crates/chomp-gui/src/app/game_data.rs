@@ -159,6 +159,7 @@ pub(super) fn material_detail(
         no_clearcoat: false,
         is_hair: false,
         garment: None,
+        surface: None,
     }
 }
 

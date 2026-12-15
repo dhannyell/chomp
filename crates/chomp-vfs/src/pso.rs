@@ -178,8 +178,8 @@ fn u64_at(b: &[u8], at: usize) -> Option<u64> {
 /// Bytes of a value of this type (containers count their header).
 fn scalar_size(kind: u8) -> Option<usize> {
     Some(match kind {
-        0x01 | 0x11 => 1,
-        0x14 | 0x60 => 2,
+        0x01 | 0x10 | 0x11 => 1,
+        0x12 | 0x14 | 0x20 | 0x60 => 2,
         0x15 | 0x21 | 0x4a | 0x4d | 0x62 => 4,
         0x07 | 0x16 | 0x4f => 8,
         0x13 => 4,
@@ -497,8 +497,8 @@ impl<'a> Document<'a> {
     fn read(&self, fields: &[Field], f: Field, at: usize, depth: usize) -> Option<Value> {
         let d = self.data;
         Some(match f.kind {
-            0x01 | 0x11 => Value::Int(*d.get(at)? as u64),
-            0x14 | 0x60 => Value::Int(u16_at(d, at)? as u64),
+            0x01 | 0x10 | 0x11 => Value::Int(*d.get(at)? as u64),
+            0x12 | 0x14 | 0x20 | 0x60 => Value::Int(u16_at(d, at)? as u64),
             0x44 => Value::Str(self.string(at)?),
             0x33 => {
                 let mut v = [0f32; 4];
