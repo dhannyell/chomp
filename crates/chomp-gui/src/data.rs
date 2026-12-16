@@ -145,6 +145,9 @@ pub struct Library {
     wardrobe: std::sync::OnceLock<crate::wardrobe::Wardrobe>,
     /// The vehicles' colours, found when a vehicle is first shown.
     vehicle_looks: std::sync::OnceLock<chomp_vfs::vehicle_looks::VehicleLooks>,
+    /// The finest level of detail of each model the vehicles' catalogs list,
+    /// by the path hash of its plainest.
+    vehicle_models: std::sync::OnceLock<HashMap<u64, u32>>,
     /// The hair colour documents, found when a character is first shown.
     hair_colours: std::sync::OnceLock<chomp_vfs::hair_colour::HairColours>,
     pub rigs: std::sync::OnceLock<Vec<(u32, std::collections::HashSet<u32>)>>,
@@ -342,6 +345,34 @@ impl Library {
             }
             looks
         })
+    }
+
+    /// The asset of a model vehicles are put together from, in its finest
+    /// level of detail.
+    pub fn vehicle_model(&self, hash: u64) -> Option<u32> {
+        use rayon::prelude::*;
+        let models = self.vehicle_models.get_or_init(|| {
+            let plain = self.vehicle_looks().models();
+            let models = || self.assets.iter().enumerate().filter(|(_, a)| a.format.contains("fragment") || a.format.contains("drawable"));
+            // A model is listed by a catalog of its own archive.
+            let archives: std::collections::HashSet<u32> = models().filter(|(_, a)| a.hash64.is_some_and(|h| plain.contains(&h))).map(|(_, a)| a.archive).collect();
+            let listed: Vec<(u64, u64)> = self.assets.par_iter()
+                .filter(|a| a.kind == AssetKind::Data && a.format.contains("PSO") && archives.contains(&a.archive))
+                .flat_map_iter(|a| a.read(&self.file_path(a)).map(|d| chomp_vfs::vehicles::finest(&d)).unwrap_or_default())
+                .filter(|l| plain.contains(&l.0))
+                .chain(plain.par_iter().map(|&h| (h, h)))
+                .collect();
+            let wanted: std::collections::HashSet<u64> = listed.iter().map(|l| l.1).collect();
+            let assets: HashMap<u64, u32> = models().filter_map(|(k, a)| Some((a.hash64.filter(|h| wanted.contains(h))?, k as u32))).collect();
+            let mut out = HashMap::new();
+            for (name, finest) in &listed {
+                if let Some(&k) = assets.get(finest) {
+                    out.entry(*name).or_insert(k);
+                }
+            }
+            out
+        });
+        models.get(&hash).copied()
     }
 
     /// The hair colours: the two RBF documents that define them, told apart
@@ -576,7 +607,7 @@ impl Library {
         }
         by_kind.sort_by_key(|&(_, n)| std::cmp::Reverse(n));
         let named = assets[..first_assembly as usize].iter().filter(|a| !is_hash_name(a)).count();
-        Self { install, assets, tree, bvh, characters, vehicles, grooms, assemblies, first_assembly, population_models, palettes: Default::default(), skin_catalogs: Default::default(), decoration_atlases: Default::default(), wardrobe: Default::default(), vehicle_looks: Default::default(), hair_colours: Default::default(), rigs: Default::default(), body_shapes: Default::default(), subtitle_files, text_tables, movie_subtitles: Default::default(), index_ms: ix.millis, indexed, families, kind_counts: by_kind, named, archive_search, format_search, ttdb, model_textures: Default::default(), mod_pictures: Default::default() }
+        Self { install, assets, tree, bvh, characters, vehicles, grooms, assemblies, first_assembly, population_models, palettes: Default::default(), skin_catalogs: Default::default(), decoration_atlases: Default::default(), wardrobe: Default::default(), vehicle_looks: Default::default(), vehicle_models: Default::default(), hair_colours: Default::default(), rigs: Default::default(), body_shapes: Default::default(), subtitle_files, text_tables, movie_subtitles: Default::default(), index_ms: ix.millis, indexed, families, kind_counts: by_kind, named, archive_search, format_search, ttdb, model_textures: Default::default(), mod_pictures: Default::default() }
     }
 }
 

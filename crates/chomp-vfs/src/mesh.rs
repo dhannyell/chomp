@@ -835,6 +835,58 @@ pub struct Layout {
     pub slots: [u32; 24],
 }
 
+/// No bone, in what [`vertex_bones`] returns.
+pub const NO_BONE: u16 = u16::MAX;
+
+/// The bone of the skeleton each vertex of `mesh` follows, for the mesh of a
+/// fragment's `layouts` as read: none when they do not match.
+///
+/// A fragment's vertices carry a number (the first 16 bits of stream 17).
+/// With the top bit set it is a bone; without, a cell of the lattice that
+/// dents, and the bone is the one the skinned vertices of that cell follow.
+pub fn vertex_bones(b: &[u8], layouts: &[Layout], mesh: &Mesh) -> Vec<u16> {
+    if mesh.parts.len() != layouts.len() {
+        return Vec::new();
+    }
+    let mut out = vec![NO_BONE; mesh.positions.len()];
+    let mut cells: Vec<(usize, u16)> = Vec::new();
+    let mut votes: std::collections::HashMap<(u16, u16), usize> = Default::default();
+    let mut base = 0;
+    for (part, l) in mesh.parts.iter().zip(layouts) {
+        let range = part.start as usize..(part.start + part.count) as usize;
+        let end = mesh.indices.get(range).and_then(|i| i.iter().max()).map_or(base, |&v| v as usize + 1);
+        let stream = stream_slot(l.slots[17]).filter(|s| s.1 == 0x42).map(|s| l.vertices + s.0);
+        for v in base..end.min(out.len()) {
+            let skinned = mesh.weights.get(v).filter(|w| w.iter().any(|&w| w > 0)).map(|w| {
+                let k = (0..8).max_by_key(|&k| w[k]).unwrap_or(0);
+                mesh.joints[v][k] as u16
+            });
+            let number = stream.map(|s| s + 8 * (v - base)).and_then(|at| Some(u16::from_le_bytes([*b.get(at)?, *b.get(at + 1)?])));
+            match (number, skinned) {
+                (Some(n), _) if n >> 15 == 1 => out[v] = n & 0x7fff,
+                (Some(n), Some(bone)) => {
+                    *votes.entry((n, bone)).or_default() += 1;
+                    out[v] = bone;
+                }
+                (Some(n), None) => cells.push((v, n)),
+                (None, bone) => out[v] = bone.unwrap_or(NO_BONE),
+            }
+        }
+        base = end;
+    }
+    let mut of: std::collections::HashMap<u16, (usize, u16)> = Default::default();
+    for ((cell, bone), n) in votes {
+        let e = of.entry(cell).or_insert((n, bone));
+        *e = (*e).max((n, bone));
+    }
+    for (v, cell) in cells {
+        if let Some(&(_, bone)) = of.get(&cell) {
+            out[v] = bone;
+        }
+    }
+    out
+}
+
 /// Every high detail geometry's [`Layout`], for a drawable or a fragment.
 pub fn layout(b: &[u8], virtual_size: usize, fragment: bool) -> Result<Vec<Layout>, String> {
     let r = Res { b, virt_end: virtual_size.min(b.len()), phys: virtual_size & !0xf };
@@ -2040,6 +2092,35 @@ mod tests {
     }
 
     /// Glass that absorbs green and blue passes red light alone.
+    #[test]
+    fn vertices_tell_the_bone_they_follow() {
+        // Two geometries: a skinned one (vertices 0 to 2), and one without
+        // (3 to 5), each with its numbers.
+        let layout = |at: u32| {
+            let mut slots = [0; 24];
+            slots[17] = at << 7 | 0x42;
+            Layout { drawable: 0, skeleton: 0, model: 0, geometry: 0, vertex_buffer: 0, index_ref: 0, index_buffer: 0, vertices: 0, index: 0, slots }
+        };
+        let mut b = vec![0u8; 8];
+        for number in [5u16, 5, 6, 0x8000 | 9, 5, 7] {
+            b.extend(number.to_le_bytes());
+            b.extend([0; 6]);
+        }
+        let joint = |j| [j, 0, 0, 0, 0, 0, 0, 0];
+        let part = |start| Part { start, count: 3, shader: 0, bones: 0 };
+        let mesh = Mesh {
+            positions: vec![[0.; 3]; 6],
+            indices: (0..6).collect(),
+            parts: vec![part(0), part(3)],
+            joints: [2, 2, 4, 0, 0, 0].map(joint).to_vec(),
+            weights: [255, 255, 255, 0, 0, 0].map(joint).to_vec(),
+            ..Default::default()
+        };
+        // A bone by its number, one by its cell, and a cell nothing tells of.
+        assert_eq!(vertex_bones(&b, &[layout(8), layout(32)], &mesh), [2, 2, 4, 9, 2, NO_BONE]);
+        assert!(vertex_bones(&b, &[layout(8)], &mesh).is_empty());
+    }
+
     #[test]
     fn glass_passes_what_it_does_not_absorb() {
         let mut palette = vec![0u8; 4 * 2 * 4];

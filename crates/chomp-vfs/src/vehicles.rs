@@ -23,6 +23,8 @@ const WHEEL_BONE: u32 = 0xce19_7274;
 const WHEEL_WIDTH: u32 = 0x8cfe_49ff;
 const WHEEL_RADIUS: u32 = 0xf19c_f45e;
 const WHEEL_RIM_RADIUS: u32 = 0x639f_5e8f;
+const WHEEL_RIM_WIDTH: u32 = 0x90cf_ec85;
+const WHEEL_BRAKE_RADIUS: u32 = 0xd6dd_74db;
 
 /// Catalogs read, at most (the categories are well under it).
 const LIMIT: u64 = 16 << 20;
@@ -37,6 +39,10 @@ pub struct WheelSpec {
     pub radius: f32,
     /// Rim radius in metres (`0x639f5e8f`).
     pub rim_radius: f32,
+    /// Rim width in metres (`0x90cfec85`).
+    pub rim_width: f32,
+    /// Brake disc radius in metres (`0xd6dd74db`), where it has one.
+    pub brake_radius: Option<f32>,
 }
 
 /// High-level vehicle family derived from the catalog PSO name (`vehicles_*`).
@@ -179,13 +185,22 @@ fn records(root: &Value) -> (Vec<(u64, Vec<u64>)>, HashMap<u64, Vec<WheelSpec>>)
                         .get(WHEEL_RIM_RADIUS)
                         .and_then(value_f32)
                         .unwrap_or(radius * 0.68);
-                    Some(WheelSpec { bone, width, radius, rim_radius })
+                    let brake_radius = w.get(WHEEL_BRAKE_RADIUS).and_then(value_f32);
+                    let rim_width = w.get(WHEEL_RIM_WIDTH).and_then(value_f32).unwrap_or(width);
+                    Some(WheelSpec { bone, width, radius, rim_radius, rim_width, brake_radius })
                 })
                 .collect();
             wheeled.insert(name, specs);
         }
     }
     (models, wheeled)
+}
+
+/// The models a catalog lists by their plainest level of detail, each with
+/// its finest (path hashes).
+pub fn finest(data: &[u8]) -> Vec<(u64, u64)> {
+    let Some(root) = crate::pso::Document::parse(data).and_then(|d| d.root()) else { return Vec::new() };
+    records(&root).0.into_iter().filter_map(|(name, lods)| Some((name, *lods.first()?))).collect()
 }
 
 /// Whether [`find`] looks at this entry.

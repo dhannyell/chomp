@@ -57,6 +57,20 @@
 //! The effect `ec982b65` gives a group's glass a tint (`40f4fa58`): how much
 //! of each colour it absorbs, in place of what the glass's palette says.
 //! Black is no tint.
+//!
+//! A component also brings models (`77f2b89e`): the body itself, the wheels,
+//! the brakes, a pickup's bed, a bumper. Each names the bone it sits on (its
+//! JOAAT; of the body or of another part) and the bones whose geometry it
+//! replaces. Those without a bone go to every place of their component
+//! (effect `cffa35bd`): a bone each, turned and mirrored. An effect
+//! (`6191ddc2`) chooses among a component's models by the tags the rest of
+//! the look has (effect `b21fa2e2`): up to two tags ask for one, or for
+//! none, in place of the usual.
+//!
+//! A component may name others to wear with it (effect `51aab7c1`, kind 5):
+//! most colour the part it is, as the body's paint or in a material of
+//! their own. A look that has another component in their slot
+//! (`37a6f9ef`) wears that instead.
 
 use crate::pso::{Document, Value};
 use rayon::prelude::*;
@@ -88,6 +102,13 @@ const RECIPE: u32 = 0xfc1c_7000;
 const LISTED_LIVERY: u32 = 0xb071_76ab;
 
 const SIGN: u32 = 0x86cd_f3df;
+const FITTED: u32 = 0x77f2_b89e;
+const PLACED: u32 = 0xcffa_35bd;
+const CHOICE: u32 = 0x6191_ddc2;
+const TAG: u32 = 0xb21f_a2e2;
+const RELATION: u32 = 0x51aa_b7c1;
+/// The kind of relation that names a component's company.
+const BY_DEFAULT: u32 = 5;
 const DESIGN: u32 = 0xed9c_f5df;
 const SIGN_GROUP: u32 = 0xb0dd_20cb;
 
@@ -432,6 +453,30 @@ impl Look {
     }
 }
 
+/// A model of a vehicle's look.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Fitted {
+    /// The path hash of its plainest level of detail.
+    pub model: u64,
+    pub at: Vec<Seat>,
+    /// It goes to its component's places, as wheels and brakes do, whose
+    /// models are of unit size: 1 across.
+    pub placed: bool,
+    /// The bones, by the JOAATs of their names, whose geometry it replaces.
+    pub replaces: Vec<u32>,
+}
+
+/// Where a model sits.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Seat {
+    /// The JOAAT of a bone's name; 0 is the vehicle's origin.
+    pub bone: u32,
+    /// Half way round, to face the other side.
+    pub turned: bool,
+    /// Its other side's mirror image.
+    pub mirrored: bool,
+}
+
 #[derive(Debug)]
 struct Link {
     group: u32,
@@ -445,6 +490,8 @@ struct Link {
 #[derive(Debug)]
 enum Effect {
     Bundle(Vec<u32>),
+    /// A component to wear where the look has none for its slot.
+    Default(u32),
     Parts { name: u32, priority: u32, slots: Vec<u8> },
     Link(u32, Link),
     Colour { group: u32, colour: u32 },
@@ -454,6 +501,10 @@ enum Effect {
     Material { group: u32, material: u32, over: u32, specular: u32 },
     Glass { group: u32, tint: u32 },
     Sign { group: u32, place: u32, design: u32 },
+    Placed(Seat),
+    /// Which of these models shows: the usual one, and those two tags ask for.
+    Choice { usual: u32, options: Vec<([u32; 2], u32)> },
+    Tag(u32),
     /// `over`: the one on top; `bare`: the paint is not covered by the other.
     Livery { id: u32, over: bool, bare: bool },
 }
@@ -473,6 +524,10 @@ pub struct VehicleLooks {
     /// Each vehicle's presets: id and components.
     presets: HashMap<u32, Vec<(u32, Vec<u32>)>>,
     components: HashMap<u32, Vec<u32>>,
+    /// The models each component brings, and each one's hash, bone and what
+    /// it replaces.
+    component_models: HashMap<u32, Vec<u32>>,
+    models: HashMap<u32, (u64, u32, Vec<u32>)>,
     /// The slot each component goes in.
     component_slots: HashMap<u32, u32>,
     recipes: HashMap<u32, Recipe>,
@@ -564,6 +619,7 @@ impl VehicleLooks {
             PRESET => self.presets.entry(bits(r, 0xfb1f_80ff)).or_default().push((id, ids(r, 0xe89b_8540))),
             COMPONENT => {
                 self.component_slots.insert(id, bits(r, 0x37a6_f9ef));
+                self.component_models.insert(id, ids(r, 0x7e5d_1612));
                 self.components.insert(id, ids(r, 0x61e1_e572));
             }
             RECIPE => {
@@ -578,6 +634,25 @@ impl VehicleLooks {
                 let recipe = Recipe { from: ids(r, 0x03ae_1cb0), slots: slots.collect() };
                 self.recipes.insert(id, recipe);
             }
+            FITTED => {
+                let model = r.get(0x8605_bf0e).and_then(Value::int).unwrap_or(0);
+                self.models.insert(id, (model, bits(r, 0x079b_aba7), ids(r, 0x2b49_0ab7)));
+            }
+            PLACED => if let Some(at) = r.get(0xa8f2_cfb7) {
+                // An axis and the angle around it.
+                let turn = match at.get(0xaec3_4eac) {
+                    Some(Value::Bytes(b)) => b.get(12..16).map_or(0.0, |b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])),
+                    Some(Value::Vector(v)) => v[3],
+                    _ => 0.0,
+                };
+                effect(Effect::Placed(Seat { bone: bits(at, 0xca4b_a271), turned: turn.abs() > 1.0, mirrored: bits(r, 0x5460_3423) != 0 }));
+            },
+            CHOICE => effect(Effect::Choice {
+                usual: bits(r, 0x89f7_b2c6),
+                options: r.get(0x9977_3916).map(Value::list).unwrap_or_default().iter().map(|o| ([bits(o, 0x3ffe_5fbc), bits(o, 0x295c_3278)], bits(o, 0x5899_4e97))).collect(),
+            }),
+            TAG => effect(Effect::Tag(bits(r, 0xc3af_d061))),
+            RELATION if bits(r, 0x3165_b05d) == BY_DEFAULT => effect(Effect::Default(bits(r, 0x5eb5_e655))),
             BUNDLE => effect(Effect::Bundle(ids(r, 0xbf34_0aab))),
             PARTS => effect(Effect::Parts {
                 name: bits(r, 0x662d_9b79),
@@ -701,9 +776,13 @@ impl VehicleLooks {
 
     /// The part of a look its effects name, and the material of each part.
     fn named(&self, vehicle: u32, n: usize) -> Option<(Look, Vec<Option<u32>>)> {
-        let presets = self.presets.get(&vehicle).map(Vec::as_slice).unwrap_or_default();
-        let (id, components) = presets.get(n).or_else(|| self.made(vehicle).get(n - presets.len()))?;
+        let (id, components) = self.components_of(vehicle, n)?;
         self.worn(*id, components)
+    }
+
+    fn components_of(&self, vehicle: u32, n: usize) -> Option<&(u32, Vec<u32>)> {
+        let presets = self.presets.get(&vehicle).map(Vec::as_slice).unwrap_or_default();
+        presets.get(n).or_else(|| self.made(vehicle).get(n - presets.len()))
     }
 
     /// The looks of a vehicle its recipes make and no preset is: each paint
@@ -795,9 +874,9 @@ impl VehicleLooks {
         let mut groups: HashMap<u32, Group> = HashMap::new();
         let (mut under, mut over, mut bare) = (None, None, false);
         let mut signs: Vec<Arc<Sign>> = Vec::new();
-        for e in self.effects_of(components) {
+        for e in self.with_defaults(components).into_iter().flat_map(|c| c.1) {
             match e {
-                Effect::Bundle(_) => {}
+                Effect::Bundle(_) | Effect::Default(_) | Effect::Placed(_) | Effect::Choice { .. } | Effect::Tag(_) => {}
                 // Some name one the data does not define, or that covers
                 // nothing.
                 Effect::Livery { id, over: top, bare: alone } => {
@@ -1008,8 +1087,79 @@ impl VehicleLooks {
         Some(Surface { paint, metalness: own.0, roughness: own.1, specular: None, pattern: None })
     }
 
+    /// Every model a look may be made of, by path hash.
+    pub fn models(&self) -> HashSet<u64> {
+        self.models.values().map(|m| m.0).collect()
+    }
+
+    /// The models a vehicle's look number `n` is made of, its body's too.
+    pub fn fitted(&self, vehicle: u32, n: usize) -> Vec<Fitted> {
+        let Some((_, components)) = self.components_of(vehicle, n) else { return Vec::new() };
+        let worn = self.with_defaults(components);
+        let tags: HashSet<u32> = worn.iter().flat_map(|c| &c.1).filter_map(|e| if let Effect::Tag(t) = e { Some(*t) } else { None }).collect();
+        let mut out = Vec::new();
+        for (component, effects) in worn {
+            let mut unseen = HashSet::new();
+            let mut shown = HashSet::new();
+            let mut places = Vec::new();
+            for e in effects {
+                match e {
+                    Effect::Placed(seat) => places.push(*seat),
+                    Effect::Choice { usual, options } => {
+                        unseen.insert(*usual);
+                        unseen.extend(options.iter().map(|o| o.1));
+                        // The option that asks for the most.
+                        let mut chosen = (0, *usual);
+                        for (asks, model) in options {
+                            let asked = asks.iter().filter(|&&t| t != 0).count();
+                            if asked > chosen.0 && asks.iter().all(|t| *t == 0 || tags.contains(t)) {
+                                chosen = (asked, *model);
+                            }
+                        }
+                        shown.insert(chosen.1);
+                    }
+                    _ => {}
+                }
+            }
+            for id in self.component_models.get(&component).into_iter().flatten().filter(|m| !unseen.contains(m) || shown.contains(m)) {
+                let Some((model, bone, replaces)) = self.models.get(id) else { continue };
+                let placed = *bone == 0 && !places.is_empty();
+                let at = if placed { places.clone() } else { vec![Seat { bone: *bone, turned: false, mirrored: false }] };
+                let fitted = Fitted { model: *model, at, placed, replaces: replaces.clone() };
+                if !out.contains(&fitted) {
+                    out.push(fitted);
+                }
+            }
+        }
+        out
+    }
+
     /// What these components do, with those they bring, each once.
     fn effects_of(&self, components: &[u32]) -> Vec<&Effect> {
+        self.with_brought(components).into_iter().flat_map(|c| c.1).collect()
+    }
+
+    /// As [`Self::with_brought`], and where they leave a slot empty, the
+    /// components that those worn name for it.
+    fn with_defaults(&self, components: &[u32]) -> Vec<(u32, Vec<&Effect>)> {
+        let slot = |c: u32| self.component_slots.get(&c).copied().unwrap_or(0);
+        let mut worn = self.with_brought(components);
+        let mut at = 0;
+        while let Some((_, effects)) = worn.get(at) {
+            at += 1;
+            let defaults: Vec<u32> = effects.iter().filter_map(|e| if let Effect::Default(c) = e { Some(*c) } else { None }).collect();
+            for c in defaults {
+                if !worn.iter().any(|w| w.0 == c || slot(c) != 0 && slot(w.0) == slot(c)) {
+                    let more = self.with_brought(&[c]);
+                    worn.extend(more);
+                }
+            }
+        }
+        worn
+    }
+
+    /// These components and those they bring, each once, and what each does.
+    fn with_brought(&self, components: &[u32]) -> Vec<(u32, Vec<&Effect>)> {
         let mut seen = HashSet::new();
         let mut next: Vec<u32> = components.iter().rev().copied().collect();
         let mut out = Vec::new();
@@ -1017,12 +1167,13 @@ impl VehicleLooks {
             if !seen.insert(c) {
                 continue;
             }
-            for e in self.components.get(&c).into_iter().flatten().filter_map(|e| self.effects.get(e)).flatten() {
+            let effects: Vec<&Effect> = self.components.get(&c).into_iter().flatten().filter_map(|e| self.effects.get(e)).flatten().collect();
+            for e in &effects {
                 if let Effect::Bundle(more) = e {
                     next.extend(more.iter().rev());
                 }
-                out.push(e);
             }
+            out.push((c, effects));
         }
         out
     }
@@ -1354,6 +1505,78 @@ mod tests {
 
     /// A window wears the tint of the group its number is tied to; black is
     /// none.
+    #[test]
+    fn a_look_chooses_and_places_its_models() {
+        let hash = |v: u64| Value::Int(v);
+        let model = |id, path: u64, bone, replaces: &[u32]| rec(FITTED, id, vec![(0x8605_bf0e, hash(path)), (0x079b_aba7, int(bone)), (0x2b49_0ab7, list(replaces))]);
+        let place = |id, bone, angle: f32, mirrored| {
+            let turn = [0., 0., 1., angle].iter().flat_map(|f: &f32| f.to_le_bytes()).collect();
+            rec(PLACED, id, vec![(0xa8f2_cfb7, Value::Struct(0, vec![(0xca4b_a271, int(bone)), (0xaec3_4eac, Value::Bytes(turn))])), (0x5460_3423, int(mirrored))])
+        };
+        let option = |a, b, shown| Value::Struct(0, vec![(0x3ffe_5fbc, int(a)), (0x295c_3278, int(b)), (0x5899_4e97, int(shown))]);
+        let mut l = VehicleLooks::default();
+        for r in [
+            rec(PRESET, 1, vec![(0xfb1f_80ff, int(7)), (0xe89b_8540, list(&[10, 11]))]),
+            // A part that replaces another, the usual one of a choice, and
+            // two that tags ask for, of which the second asks for more.
+            rec(COMPONENT, 10, vec![(0x7e5d_1612, list(&[20, 21, 22, 23])), (0x61e1_e572, list(&[40]))]),
+            model(20, 200, 90, &[91]),
+            model(21, 201, 0, &[]),
+            model(22, 202, 0, &[]),
+            model(23, 203, 0, &[]),
+            rec(CHOICE, 40, vec![(0x89f7_b2c6, int(21)), (0x9977_3916, Value::List(vec![option(60, 0, 22), option(60, 61, 23), option(62, 0, 0)]))]),
+            // A wheel, at its places.
+            rec(COMPONENT, 11, vec![(0x7e5d_1612, list(&[24])), (0x61e1_e572, list(&[41, 42, 43, 44]))]),
+            model(24, 204, 0, &[]),
+            place(41, 70, 0., 0),
+            place(42, 71, std::f32::consts::PI, 0),
+            place(43, 72, 0., 1),
+            rec(TAG, 44, vec![(0xc3af_d061, int(60))]),
+        ] {
+            l.record(&r);
+        }
+        let shown = |l: &VehicleLooks| l.fitted(7, 0).iter().map(|f| f.model).collect::<Vec<_>>();
+        assert_eq!(shown(&l), [200, 202, 204]);
+        let fitted = l.fitted(7, 0);
+        assert_eq!((fitted[0].at[0].bone, &fitted[0].replaces[..], fitted[0].placed), (90, &[91][..], false));
+        assert_eq!(fitted[2].at, [Seat { bone: 70, turned: false, mirrored: false }, Seat { bone: 71, turned: true, mirrored: false }, Seat { bone: 72, turned: false, mirrored: true }]);
+        assert!(fitted[2].placed);
+        l.record(&rec(TAG, 44, vec![(0xc3af_d061, int(61))]));
+        assert_eq!(shown(&l), [200, 203, 204]);
+        l.effects.remove(&44);
+        assert_eq!(shown(&l), [200, 201, 204]);
+        l.record(&rec(TAG, 44, vec![(0xc3af_d061, int(62))]));
+        assert_eq!(shown(&l), [200, 204]);
+    }
+
+    #[test]
+    fn a_part_brings_its_colour_where_the_look_has_none() {
+        let mut l = VehicleLooks::default();
+        let slotted = |id, slot, effects: &[u32]| rec(COMPONENT, id, vec![(0x37a6_f9ef, int(slot)), (0x61e1_e572, list(effects))]);
+        let relation = |id, kind, to| rec(RELATION, id, vec![(0x3165_b05d, int(kind)), (0x5eb5_e655, int(to))]);
+        for r in [
+            rec(PRESET, 1, vec![(0xfb1f_80ff, int(7)), (0xe89b_8540, list(&[10]))]),
+            rec(PRESET, 2, vec![(0xfb1f_80ff, int(7)), (0xe89b_8540, list(&[10, 12]))]),
+            slotted(10, 80, &[20, 21, 22]),
+            parts(20, 50, 0, &[3]),
+            relation(21, 5, 11),
+            // Another kind of relation brings nothing.
+            relation(22, 3, 13),
+            slotted(11, 81, &[23, 25]),
+            slotted(12, 81, &[24, 25]),
+            slotted(13, 82, &[24]),
+            rec(BODY_COLOUR, 23, vec![(0xca20_65a9, int(100)), (0xc8d2_7281, int(40))]),
+            rec(BODY_COLOUR, 24, vec![(0xca20_65a9, int(100)), (0xc8d2_7281, int(41))]),
+            link(25, 50, 100, 0),
+            rec(COLOUR, 40, vec![(0x8d7d_1121, int(0x0000_00ff))]),
+            rec(COLOUR, 41, vec![(0x8d7d_1121, int(0x0000_ff00))]),
+        ] {
+            l.record(&r);
+        }
+        let paint = |n| l.look(7, n).unwrap().surface(3).unwrap().paint;
+        assert_eq!((paint(0), paint(1)), (Paint::Colour([255, 0, 0]), Paint::Colour([0, 255, 0])));
+    }
+
     #[test]
     fn tints_numbered_glass() {
         let mut l = looks();

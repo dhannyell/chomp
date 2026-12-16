@@ -5800,7 +5800,7 @@ fn encode_glb_with_variant(lib: &Library, name: &str, pieces: &[Asset], skeleton
             // Unseen helper geometry, catalog wheels (skinned to wheel bones) and the vehicle's look.
             mesh.parts.retain(|p| !mesh.materials.get(p.shader as usize).is_some_and(|mat| mat.is_unseen()));
             if piece == 0 && meshes.len() == first {
-                let mut attached_ranges = attach_vehicle_wheels_with(lib, name, &mut mesh, variant.wheel_style);
+                let mut attached_ranges = attach_vehicle_wheels_with(lib, name, &mut mesh, variant);
                 attached_ranges.extend(attach_selected_vehicle_overlays(lib, name, &mut mesh, variant));
                 if !attached_ranges.is_empty() {
                     if let Some(ref mut mapped_joints) = joints {
@@ -7013,7 +7013,9 @@ fn vehicles_in_model_preview() {
         }
         std::fs::write(dir.join(format!("{name}.txt")), log).unwrap();
         let choice = VehicleVariantChoice { paint: Some(chosen), keep_textures: true, ..Default::default() };
+        let t = std::time::Instant::now();
         let (model, ..) = load_model_level_with(&lib, body, 0, choice).unwrap();
+        println!("{name}:{chosen} read in {} ms", t.elapsed().as_millis());
         let id = viewer.show(Arc::new(model));
         for (k, yaw) in [0.8f32, 2.4, 4.0].into_iter().enumerate() {
             viewer.view(chomp_render::View { width: 1024, height: 640, yaw, pitch: 0.25, ..Default::default() });
@@ -7358,64 +7360,8 @@ fn attach_selected_vehicle_overlays(
             continue;
         }
         let (xform, bone_name) = bone_for_piece(&asset.name);
-        let (_, rot, _) = xform.to_scale_rotation_translation();
-        let v_base = m.positions.len() as u32;
-        let mat_base = m.materials.len() as u16;
-        m.positions.reserve(piece.positions.len());
-        m.normals.reserve(piece.positions.len());
-        m.uvs.reserve(piece.positions.len());
-        m.world_tints.resize(v_base as usize, [255; 4]);
-        m.world_tints.reserve(piece.positions.len());
-        for i in 0..piece.positions.len() {
-            let p = xform.transform_point3(glam::Vec3::from(piece.positions[i]));
-            m.positions.push(p.to_array());
-            let n = glam::Vec3::from(piece.normals.get(i).copied().unwrap_or([0., 0., 1.]));
-            m.normals.push((rot * n).normalize_or_zero().to_array());
-            m.uvs.push(piece.uvs.get(i).copied().unwrap_or([0., 0.]));
-            m.world_tints.push([255; 4]);
-        }
-        for (set, of) in m.uv_sets.iter_mut().zip(&piece.uv_sets) {
-            if !set.is_empty() {
-                set.extend(of);
-                set.resize(m.positions.len(), [0., 0.]);
-            }
-        }
-        if !(m.vehicle_slots.is_empty() && piece.vehicle_slots.is_empty()) {
-            m.vehicle_slots.resize(v_base as usize, chomp_vfs::mesh::NO_VEHICLE_SLOT);
-            m.vehicle_slots.extend(&piece.vehicle_slots);
-            m.vehicle_slots.resize(m.positions.len(), chomp_vfs::mesh::NO_VEHICLE_SLOT);
-        }
-        if !(m.sign_areas.is_empty() && piece.sign_areas.is_empty()) {
-            m.sign_areas.resize(v_base as usize, chomp_vfs::mesh::NO_VEHICLE_SLOT);
-            m.sign_areas.extend(&piece.sign_areas);
-            m.sign_areas.resize(m.positions.len(), chomp_vfs::mesh::NO_VEHICLE_SLOT);
-        }
-        if !(m.glass_at.is_empty() && piece.glass_at.is_empty()) {
-            m.glass_at.resize(v_base as usize, [0; 3]);
-            m.glass_at.extend(&piece.glass_at);
-            m.glass_at.resize(m.positions.len(), [0; 3]);
-        }
-        if !m.joints.is_empty() {
-            m.joints.resize(m.positions.len(), [0; 8]);
-        }
-        if !m.weights.is_empty() {
-            m.weights.resize(m.positions.len(), [255, 0, 0, 0, 0, 0, 0, 0]);
-        }
-        if !m.regions.is_empty() {
-            m.regions.resize(m.positions.len(), 0);
-        }
-        let idx_base = m.indices.len() as u32;
-        m.indices.extend(piece.indices.iter().map(|&idx| idx + v_base));
-        m.materials.extend(piece.materials.iter().cloned());
-        for part in &piece.parts {
-            m.parts.push(chomp_vfs::mesh::Part {
-                start: part.start + idx_base,
-                count: part.count,
-                shader: part.shader + mat_base,
-                bones: 0,
-            });
-        }
-        attached.push((bone_name, v_base as usize, m.positions.len()));
+        let start = append_piece(m, &piece, xform, |p| p, [255; 4]);
+        attached.push((bone_name, start, m.positions.len()));
     }
     attached
 }
@@ -7448,12 +7394,12 @@ fn build_vehicle_variants(
     area.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
     let mut paints: Vec<VehiclePaintOption> = Vec::new();
     let mut seen = Vec::new();
-    let all: Vec<_> = (0..looks.count(hash)).into_par_iter().map(|n| looks.look(hash, n)).collect();
+    let all: Vec<_> = (0..looks.count(hash)).into_par_iter().map(|n| Some((looks.look(hash, n)?, looks.fitted(hash, n)))).collect();
     for (look, l) in all.into_iter().enumerate() {
-        let Some(l) = l else { continue };
+        let Some((l, fitted)) = l else { continue };
         // Looks may differ only in what the model does not show (extras).
         let worn: Vec<_> = area.iter().map(|&(slot, _)| l.surface(slot).cloned()).collect();
-        let shown = (worn, l.glass, l.signs.clone());
+        let shown = (worn, l.glass, l.signs.clone(), fitted);
         if shown.0.iter().all(Option::is_none) || seen.contains(&shown) {
             continue;
         }
@@ -7518,13 +7464,201 @@ fn dress_vehicle(lib: &Library, name: &str, m: &mut chomp_vfs::mesh::Mesh, paint
     look.map_or_else(Vec::new, |look| m.wear(&look))
 }
 
-/// Attaches default (or user-selected) rim + tyre wheel meshes to a vehicle body's skeleton wheel bones
+/// Adds `piece` to `m`, each position moved by `shape` and then placed `at`.
+/// Returns the first vertex added.
+fn append_piece(m: &mut chomp_vfs::mesh::Mesh, piece: &chomp_vfs::mesh::Mesh, at: glam::Mat4, shape: impl Fn(glam::Vec3) -> glam::Vec3, tint: [u8; 4]) -> usize {
+    use chomp_vfs::mesh::NO_VEHICLE_SLOT;
+    fn join<T: Copy>(to: &mut Vec<T>, of: &[T], start: usize, end: usize, none: T) {
+        if !(to.is_empty() && of.is_empty()) {
+            to.resize(start, none);
+            to.extend(of);
+            to.resize(end, none);
+        }
+    }
+    let start = m.positions.len();
+    let end = start + piece.positions.len();
+    let materials = m.materials.len() as u16;
+    let turn = glam::Mat3::from_mat4(at).inverse().transpose();
+    m.positions.extend(piece.positions.iter().map(|&p| at.transform_point3(shape(p.into())).to_array()));
+    m.normals.resize(start, [0., 0., 1.]);
+    m.normals.extend((0..piece.positions.len()).map(|i| (turn * glam::Vec3::from(piece.normals.get(i).copied().unwrap_or([0., 0., 1.]))).normalize_or_zero().to_array()));
+    join(&mut m.uvs, &piece.uvs, start, end, [0.; 2]);
+    for (set, of) in m.uv_sets.iter_mut().zip(&piece.uv_sets) {
+        join(set, of, start, end, [0.; 2]);
+    }
+    m.world_tints.resize(start, [255; 4]);
+    m.world_tints.resize(end, tint);
+    join(&mut m.vehicle_slots, &piece.vehicle_slots, start, end, NO_VEHICLE_SLOT);
+    join(&mut m.sign_areas, &piece.sign_areas, start, end, NO_VEHICLE_SLOT);
+    join(&mut m.glass_at, &piece.glass_at, start, end, [0; 3]);
+    if !m.joints.is_empty() {
+        m.joints.resize(end, [0; 8]);
+    }
+    if !m.weights.is_empty() {
+        m.weights.resize(end, [255, 0, 0, 0, 0, 0, 0, 0]);
+    }
+    if !m.regions.is_empty() {
+        m.regions.resize(end, 0);
+    }
+    let first = m.indices.len() as u32;
+    m.indices.extend(piece.indices.iter().map(|&i| i + start as u32));
+    if at.determinant() < 0. {
+        for t in m.indices[first as usize..].chunks_exact_mut(3) {
+            t.swap(1, 2);
+        }
+    }
+    m.materials.extend(piece.materials.iter().cloned());
+    m.parts.extend(piece.parts.iter().map(|p| chomp_vfs::mesh::Part { start: p.start + first, shader: p.shader + materials, bones: 0, count: p.count }));
+    start
+}
+
+/// Every bone's place in the vehicle or part a skeleton is of.
+fn bind_pose(bones: &[chomp_vfs::animation::Bone]) -> Vec<glam::Mat4> {
+    let mut world: Vec<glam::Mat4> = Vec::with_capacity(bones.len());
+    for b in bones {
+        let local = glam::Mat4::from_scale_rotation_translation(b.scale.into(), glam::Quat::from_array(b.rotation).normalize(), b.translation.into());
+        world.push(b.parent.and_then(|p| world.get(p)).map_or(local, |p| *p * local));
+    }
+    world
+}
+
+/// A model with its skeleton, and the bone each vertex follows.
+fn boned_model(lib: &Library, asset: &Asset) -> Option<(chomp_vfs::mesh::Mesh, Vec<chomp_vfs::animation::Bone>, Vec<u16>)> {
+    let data = decoded_resource(lib, asset).ok()?;
+    let fragment = asset.format.contains("fragment");
+    let mesh = chomp_vfs::mesh::drawable_level(&data, asset.size as usize, fragment, 0).ok()?;
+    let layouts = chomp_vfs::mesh::layout(&data, asset.size as usize, fragment).unwrap_or_default();
+    let bones = layouts.iter().find_map(|l| (l.skeleton != 0).then_some(l.skeleton)).and_then(|s| chomp_vfs::animation::skeleton_at(&data, (s & 0x0fff_ffff) as usize).ok()).unwrap_or_default();
+    let of = if fragment { chomp_vfs::mesh::vertex_bones(&data, &layouts, &mesh) } else { Vec::new() };
+    Some((mesh, bones, of))
+}
+
+/// Puts on a vehicle the models its look is made of: its wheels and brakes,
+/// and the parts that come in several kinds (a pickup's bed, bumpers,
+/// roofs). Returns the vertices each added and the body's bone they follow,
+/// and whether the wheels are among them: not when the look has none, or the
+/// choice names others.
+fn fit_vehicle_models(lib: &Library, name: &str, m: &mut chomp_vfs::mesh::Mesh, choice: VehicleVariantChoice) -> (Vec<(String, usize, usize)>, bool) {
+    use rayon::prelude::*;
+    let none = (Vec::new(), false);
+    let named = |k: u32| lib.assets.get(k as usize).is_some_and(|a| a.name.as_ref() == name);
+    let Some(vehicle) = lib.vehicles.iter().find(|v| v.name == name || v.lods.iter().any(|&k| named(k))) else { return none };
+    let own: Vec<u64> = vehicle.lods.iter().filter_map(|&k| lib.assets.get(k as usize)?.hash64).collect();
+    let mut fitted = lib.vehicle_looks().fitted(chomp_vfs::rpf9::joaat(&vehicle.name), choice.paint.unwrap_or(0));
+    fitted.retain(|f| !own.contains(&f.model));
+    if fitted.is_empty() {
+        return none;
+    }
+    let wheels: HashSet<u32> = vehicle.wheel_specs.iter().map(|w| w.bone).collect();
+    let is_wheel = |f: &chomp_vfs::vehicle_looks::Fitted| f.at.iter().any(|s| wheels.contains(&s.bone));
+    let own_wheels = choice.wheel_style == 0 && fitted.iter().any(is_wheel);
+    if choice.wheel_style != 0 {
+        fitted.retain(|f| !is_wheel(f));
+    }
+    let Some(body) = vehicle.lods.iter().find(|&&k| named(k)).or(vehicle.lods.first()).and_then(|&k| lib.assets.get(k as usize)) else { return none };
+    // Found before the reading is shared out: the first search shares its own.
+    let found: HashMap<u64, u32> = fitted.iter().filter_map(|f| Some((f.model, lib.vehicle_model(f.model)?))).collect();
+    let (read, models) = rayon::join(
+        || boned_model(lib, body),
+        || found.par_iter().filter_map(|(&h, &k)| Some((h, boned_model(lib, lib.assets.get(k as usize)?)?))).collect::<HashMap<_, _>>(),
+    );
+    let Some((shape, bones, follows)) = read.filter(|r| !r.1.is_empty()) else { return none };
+    // What other models stand in for goes.
+    let replaced: HashSet<u32> = fitted.iter().filter(|f| models.contains_key(&f.model)).flat_map(|f| f.replaces.iter().copied()).collect();
+    if !replaced.is_empty() && shape.positions.len() == m.positions.len() {
+        let mut gone: Vec<bool> = Vec::with_capacity(bones.len());
+        for b in &bones {
+            gone.push(replaced.contains(&chomp_vfs::rpf9::joaat(&b.name)) || b.parent.and_then(|p| gone.get(p)).is_some_and(|&g| g));
+        }
+        for part in &mut m.parts {
+            let range = part.start as usize..(part.start + part.count) as usize;
+            let kept: Vec<u32> = m.indices[range.clone()].chunks_exact(3).filter(|t| !t.iter().all(|&v| follows.get(v as usize).is_some_and(|&b| gone.get(b as usize).is_some_and(|&g| g)))).flatten().copied().collect();
+            m.indices[range.start..range.start + kept.len()].copy_from_slice(&kept);
+            part.count = kept.len() as u32;
+        }
+    }
+    // Where each bone is, and the body's bone that carries it.
+    let world = bind_pose(&bones);
+    let mut seats: HashMap<u32, (glam::Mat4, usize)> = HashMap::new();
+    for (k, b) in bones.iter().enumerate() {
+        seats.entry(chomp_vfs::rpf9::joaat(&b.name)).or_insert((world[k], k));
+    }
+    let hubs: Vec<(glam::Vec3, chomp_vfs::vehicles::WheelSpec)> = vehicle.wheel_specs.iter().filter_map(|w| Some((seats.get(&w.bone)?.0.w_axis.truncate(), *w))).collect();
+    let mut attached = Vec::new();
+    // A part may sit on another: those whose bone is there yet go first.
+    let mut left: Vec<_> = fitted.iter().filter_map(|f| Some((f, models.get(&f.model)?))).collect();
+    while !left.is_empty() {
+        let waiting = left.len();
+        left.retain(|(f, (piece, own, _))| {
+            let mut placed = false;
+            for seat in &f.at {
+                let (at, carrier) = match seats.get(&seat.bone) {
+                    Some(s) => *s,
+                    None if seat.bone == 0 => (glam::Mat4::IDENTITY, 0),
+                    None => continue,
+                };
+                placed = true;
+                if piece.positions.is_empty() || piece.indices.is_empty() {
+                    continue;
+                }
+                let side = if seat.turned {
+                    glam::Mat4::from_rotation_z(std::f32::consts::PI)
+                } else if seat.mirrored {
+                    glam::Mat4::from_scale(glam::Vec3::new(-1., 1., 1.))
+                } else {
+                    glam::Mat4::IDENTITY
+                };
+                let hub = at.w_axis.truncate();
+                let wheel = hubs.iter().min_by(|a, b| a.0.distance(hub).total_cmp(&b.0.distance(hub))).filter(|_| f.placed);
+                let start = match wheel {
+                    Some((_, spec)) if wheels.contains(&seat.bone) => {
+                        // The rim is as big as the vehicle says, and the
+                        // tyre goes from it to the tyre's own size.
+                        let reach = |p: &[f32; 3]| p[1].hypot(p[2]);
+                        let (inner, outer) = piece.positions.iter().map(reach).fold((f32::MAX, 0f32), |(a, b), r| (a.min(r), b.max(r)));
+                        let tyre = inner > 0.4 && outer > 0.5;
+                        let sized = |p: glam::Vec3| {
+                            let r = p.y.hypot(p.z);
+                            let to = if tyre && r > 0.5 { spec.rim_radius + (r - 0.5) / (outer - 0.5) * (spec.radius - spec.rim_radius) } else { r * 2. * spec.rim_radius };
+                            let k = if r > 0. { to / r } else { 0. };
+                            glam::Vec3::new(p.x * 2. * if tyre { spec.width } else { spec.rim_width }, p.y * k, p.z * k)
+                        };
+                        append_piece(m, piece, at * side, sized, [255; 4])
+                    }
+                    Some((_, spec)) => {
+                        let Some(radius) = spec.brake_radius else { continue };
+                        append_piece(m, piece, at * side * glam::Mat4::from_scale(glam::Vec3::splat(2. * radius)), |p| p, [255; 4])
+                    }
+                    None => append_piece(m, piece, at * side, |p| p, [255; 4]),
+                };
+                attached.push((bones[carrier].name.clone(), start, m.positions.len()));
+                if !f.placed {
+                    for (b, w) in own.iter().zip(bind_pose(own)) {
+                        seats.entry(chomp_vfs::rpf9::joaat(&b.name)).or_insert((at * w, carrier));
+                    }
+                }
+            }
+            !placed
+        });
+        if left.len() == waiting {
+            break;
+        }
+    }
+    (attached, own_wheels)
+}
+
+/// Puts on a vehicle its look's models ([`fit_vehicle_models`]). Where they
+/// name no wheels, or the user chose others, attaches rim + tyre wheel meshes to a vehicle body's skeleton wheel bones
 /// (`wheel_lf`, `wheel_rf`, `wheel_lr`, `wheel_rr`, etc.) using the native per-wheel
 /// width, tyre radius and rim radius from the vehicle catalog PSO.
 /// Returns `(bone_name, start_vertex, end_vertex)` ranges for every attached wheel piece
 /// so GLB export can skin each wheel to its native wheel bone.
-fn attach_vehicle_wheels_with(lib: &Library, name: &str, m: &mut chomp_vfs::mesh::Mesh, wheel_style: usize) -> Vec<(String, usize, usize)> {
-    let mut attached = Vec::new();
+fn attach_vehicle_wheels_with(lib: &Library, name: &str, m: &mut chomp_vfs::mesh::Mesh, choice: VehicleVariantChoice) -> Vec<(String, usize, usize)> {
+    let wheel_style = choice.wheel_style;
+    let (mut attached, own_wheels) = fit_vehicle_models(lib, name, m, choice);
+    if own_wheels {
+        return attached;
+    }
     let style_override = WHEEL_STYLES.get(wheel_style).and_then(|(_, tags)| *tags);
     if matches!(style_override, Some(None)) {
         return attached;
@@ -7648,79 +7782,11 @@ fn attach_vehicle_wheels_with(lib: &Library, name: &str, m: &mut chomp_vfs::mesh
         (hx.max(0.005), hyz.max(0.005))
     };
 
-    let mut append_piece = |piece: &chomp_vfs::mesh::Mesh,
-                            pos: glam::Vec3,
-                            right_side: bool,
-                            scale_x: f32,
-                            scale_yz: f32,
-                            tint: [u8; 4],
-                            bone_name: &str| {
-        if piece.positions.is_empty() || piece.indices.is_empty() {
-            return;
-        }
-        let v_base = m.positions.len() as u32;
-        let mat_base = m.materials.len() as u16;
-        let rot = if right_side {
-            glam::Quat::from_rotation_z(std::f32::consts::PI)
-        } else {
-            glam::Quat::IDENTITY
-        };
-        let scale = glam::Vec3::new(scale_x, scale_yz, scale_yz);
-        m.positions.reserve(piece.positions.len());
-        m.normals.reserve(piece.positions.len());
-        m.uvs.reserve(piece.positions.len());
-        m.world_tints.resize(v_base as usize, [255; 4]);
-        m.world_tints.reserve(piece.positions.len());
-        for i in 0..piece.positions.len() {
-            let p = glam::Vec3::from(piece.positions[i]) * scale;
-            m.positions.push((pos + rot * p).to_array());
-            let n = glam::Vec3::from(piece.normals.get(i).copied().unwrap_or([0., 0., 1.]));
-            m.normals.push((rot * n).normalize_or_zero().to_array());
-            m.uvs.push(piece.uvs.get(i).copied().unwrap_or([0., 0.]));
-            m.world_tints.push(tint);
-        }
-        for (set, of) in m.uv_sets.iter_mut().zip(&piece.uv_sets) {
-            if !set.is_empty() {
-                set.extend(of);
-                set.resize(m.positions.len(), [0., 0.]);
-            }
-        }
-        if !(m.vehicle_slots.is_empty() && piece.vehicle_slots.is_empty()) {
-            m.vehicle_slots.resize(v_base as usize, chomp_vfs::mesh::NO_VEHICLE_SLOT);
-            m.vehicle_slots.extend(&piece.vehicle_slots);
-            m.vehicle_slots.resize(m.positions.len(), chomp_vfs::mesh::NO_VEHICLE_SLOT);
-        }
-        if !(m.sign_areas.is_empty() && piece.sign_areas.is_empty()) {
-            m.sign_areas.resize(v_base as usize, chomp_vfs::mesh::NO_VEHICLE_SLOT);
-            m.sign_areas.extend(&piece.sign_areas);
-            m.sign_areas.resize(m.positions.len(), chomp_vfs::mesh::NO_VEHICLE_SLOT);
-        }
-        if !(m.glass_at.is_empty() && piece.glass_at.is_empty()) {
-            m.glass_at.resize(v_base as usize, [0; 3]);
-            m.glass_at.extend(&piece.glass_at);
-            m.glass_at.resize(m.positions.len(), [0; 3]);
-        }
-        if !m.joints.is_empty() {
-            m.joints.resize(m.positions.len(), [0; 8]);
-        }
-        if !m.weights.is_empty() {
-            m.weights.resize(m.positions.len(), [255, 0, 0, 0, 0, 0, 0, 0]);
-        }
-        if !m.regions.is_empty() {
-            m.regions.resize(m.positions.len(), 0);
-        }
-        let idx_base = m.indices.len() as u32;
-        m.indices.extend(piece.indices.iter().map(|&idx| idx + v_base));
-        m.materials.extend(piece.materials.iter().cloned());
-        for part in &piece.parts {
-            m.parts.push(chomp_vfs::mesh::Part {
-                start: part.start + idx_base,
-                count: part.count,
-                shader: part.shader + mat_base,
-                bones: 0,
-            });
-        }
-        attached.push((bone_name.to_string(), v_base as usize, m.positions.len()));
+    let mut append_piece = |piece: &chomp_vfs::mesh::Mesh, pos: glam::Vec3, right_side: bool, scale_x: f32, scale_yz: f32, tint: [u8; 4], bone_name: &str| {
+        let turn = if right_side { glam::Quat::from_rotation_z(std::f32::consts::PI) } else { glam::Quat::IDENTITY };
+        let at = glam::Mat4::from_rotation_translation(turn, pos) * glam::Mat4::from_scale(glam::Vec3::new(scale_x, scale_yz, scale_yz));
+        let start = append_piece(m, piece, at, |p| p, tint);
+        attached.push((bone_name.to_string(), start, m.positions.len()));
     };
 
     let rim_half = rim.as_ref().map(&bounds_half);
@@ -7770,7 +7836,7 @@ fn render_model(lib: &Library, m: chomp_vfs::mesh::Mesh, asset_name: Option<&str
 
 fn render_model_with_variant(lib: &Library, mut m: chomp_vfs::mesh::Mesh, asset_name: Option<&str>, choice: VehicleVariantChoice) -> (chomp_render::Model, Vec<ModelTex>) {
     if let Some(name) = asset_name {
-        attach_vehicle_wheels_with(lib, name, &mut m, choice.wheel_style);
+        attach_vehicle_wheels_with(lib, name, &mut m, choice);
         attach_selected_vehicle_overlays(lib, name, &mut m, choice);
         dress_vehicle(lib, name, &mut m, choice.paint);
     }
