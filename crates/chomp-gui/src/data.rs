@@ -161,6 +161,8 @@ pub struct Library {
     format_search: Vec<Box<str>>,
     /// The models' textures, outside the archives.
     pub ttdb: chomp_vfs::ttdb::Database,
+    /// What the model on screen was made from, for its other looks.
+    pub model_textures: std::sync::Mutex<Option<crate::app::ModelTextures>>,
     /// The mod's pictures by texture hash: the 3D view shows these instead.
     pub mod_pictures: std::sync::Mutex<std::collections::HashMap<u64, std::path::PathBuf>>,
 }
@@ -328,8 +330,14 @@ impl Library {
             for found in liveries {
                 looks.add_liveries(found);
             }
-            let places: Vec<_> = self.assets.par_iter().filter(|a| a.kind == AssetKind::Data && a.format.contains("PSO")).filter_map(|a| Some(chomp_vfs::vehicle_looks::sign_places(&a.read(&self.file_path(a)).ok()?))).collect();
-            for found in places {
+            // One document, again among the biggest, places every sign.
+            let mut docs: Vec<&Asset> = self.assets.iter().filter(|a| a.kind == AssetKind::Data && a.format.contains("PSO")).collect();
+            docs.sort_by_key(|a| std::cmp::Reverse(a.size));
+            let places = docs.par_iter().with_max_len(1).find_map_first(|a| {
+                let found = chomp_vfs::vehicle_looks::sign_places(&a.read(&self.file_path(a)).ok()?);
+                (!found.is_empty()).then_some(found)
+            });
+            if let Some(found) = places {
                 looks.add_sign_places(found);
             }
             looks
@@ -568,7 +576,7 @@ impl Library {
         }
         by_kind.sort_by_key(|&(_, n)| std::cmp::Reverse(n));
         let named = assets[..first_assembly as usize].iter().filter(|a| !is_hash_name(a)).count();
-        Self { install, assets, tree, bvh, characters, vehicles, grooms, assemblies, first_assembly, population_models, palettes: Default::default(), skin_catalogs: Default::default(), decoration_atlases: Default::default(), wardrobe: Default::default(), vehicle_looks: Default::default(), hair_colours: Default::default(), rigs: Default::default(), body_shapes: Default::default(), subtitle_files, text_tables, movie_subtitles: Default::default(), index_ms: ix.millis, indexed, families, kind_counts: by_kind, named, archive_search, format_search, ttdb, mod_pictures: Default::default() }
+        Self { install, assets, tree, bvh, characters, vehicles, grooms, assemblies, first_assembly, population_models, palettes: Default::default(), skin_catalogs: Default::default(), decoration_atlases: Default::default(), wardrobe: Default::default(), vehicle_looks: Default::default(), hair_colours: Default::default(), rigs: Default::default(), body_shapes: Default::default(), subtitle_files, text_tables, movie_subtitles: Default::default(), index_ms: ix.millis, indexed, families, kind_counts: by_kind, named, archive_search, format_search, ttdb, model_textures: Default::default(), mod_pictures: Default::default() }
     }
 }
 

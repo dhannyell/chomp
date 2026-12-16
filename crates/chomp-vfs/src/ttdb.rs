@@ -26,6 +26,8 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
+use rayon::prelude::*;
+
 use crate::texture::{Codec, Texture};
 
 /// Where one texture is.
@@ -77,6 +79,8 @@ pub struct Store {
 }
 
 const PAGE: u64 = 4096;
+/// The longest chunk taken for one, compressed or not.
+const CHUNK_LIMIT: u64 = 32 << 20;
 /// `ADDR_SW_4KB_S`.
 const SWIZZLE: u32 = 5;
 
@@ -272,12 +276,21 @@ impl Store {
 
     /// A chunk's pages, decompressed.
     fn inflate(&self, f: &mut std::fs::File, c: &Chunk) -> Result<Vec<u8>, String> {
-        const LIMIT: u64 = 32 << 20;
-        if c.size == 0 || c.size > LIMIT {
+        Self::unpack(c, Self::compressed(f, c)?)
+    }
+
+    /// A chunk as it is in the file.
+    fn compressed(f: &mut std::fs::File, c: &Chunk) -> Result<Vec<u8>, String> {
+        if c.size == 0 || c.size > CHUNK_LIMIT {
             return Err("invalid texture chunk length".into());
         }
         let mut raw = vec![0; c.size as usize];
         f.seek(SeekFrom::Start(c.at)).and_then(|_| f.read_exact(&mut raw)).map_err(|e| e.to_string())?;
+        Ok(raw)
+    }
+
+    fn unpack(c: &Chunk, raw: Vec<u8>) -> Result<Vec<u8>, String> {
+        const LIMIT: u64 = CHUNK_LIMIT;
         match c.codec {
             0 => Ok(raw),
             ZLIB => {
@@ -325,11 +338,22 @@ impl Store {
         let mut f = std::fs::File::open(&self.path).map_err(|e| e.to_string())?;
         let skip = ((e.page - self.chunks[span.start].page) * PAGE) as usize;
         let mut out = Vec::new();
-        for c in &self.chunks[span] {
-            if out.len() as u64 >= skip as u64 + want {
-                break;
+        let mut left = &self.chunks[span];
+        while !left.is_empty() && (out.len() as u64) < skip as u64 + want {
+            // As many as should do, at once.
+            let mut decoded = out.len() as u64;
+            let n = left.iter().take_while(|c| {
+                let needed = decoded < skip as u64 + want;
+                decoded += c.decoded;
+                needed
+            }).count();
+            let now;
+            (now, left) = left.split_at(n);
+            let raw = now.iter().map(|c| Self::compressed(&mut f, c)).collect::<Result<Vec<_>, _>>()?;
+            let pages: Vec<_> = now.par_iter().zip(raw).map(|(c, raw)| Self::unpack(c, raw)).collect();
+            for p in pages {
+                out.extend(p?);
             }
-            out.extend(self.inflate(&mut f, c)?);
         }
         if out.len() <= skip {
             return Err("texture outside the store".into());

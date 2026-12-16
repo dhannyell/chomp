@@ -4,6 +4,7 @@
 //! platforms; the references the game itself follows do not.
 
 use super::*;
+use rayon::prelude::*;
 
 /// The game's text data files, decoded once.
 pub(super) struct TextFiles {
@@ -175,7 +176,6 @@ const DETAIL_ATLAS_ENTRY: u64 = 0xd09c_00d6;
 /// texture hashes (field `76d87206` of the root, then `fe9cffba.13e0df5e`).
 fn detail_atlas_hash(lib: &Library) -> Option<u64> {
     use chomp_vfs::pso::{Document, Value};
-    use rayon::prelude::*;
     lib.assets.par_iter().filter(|a| a.format.contains("PSO")).find_map_any(|a| {
         let data = decoded_resource(lib, a).ok()?;
         if chomp_vfs::pso::root(&data) != Some(TEXTURE_CATALOG) {
@@ -209,13 +209,13 @@ fn decode_atlas(lib: &Library, hash: u64) -> Option<chomp_render::DetailAtlas> {
     let codec = texture::Codec::of(t.format)?;
     let pixels = store.pixels(index, 256 << 20).ok()?;
     let top = texture::mip(&t, 0);
-    let mut layers = (0..t.depth)
+    let mut layers = (0..t.depth).into_par_iter()
         .map(|l| texture::picture(&pixels, &top, codec, &texture::Layout::tiled(&t, codec).ok()?.layer(l)).ok())
         .collect::<Option<Vec<_>>>()?;
     let mut mips = vec![layers.concat()];
     let (mut w, mut h) = (t.width, t.height);
     while w > 1 || h > 1 {
-        layers = layers.iter().map(|p| texture::halve(p, w, h).0).collect();
+        layers = layers.par_iter().map(|p| texture::halve(p, w, h).0).collect();
         (w, h) = ((w / 2).max(1), (h / 2).max(1));
         mips.push(layers.concat());
     }

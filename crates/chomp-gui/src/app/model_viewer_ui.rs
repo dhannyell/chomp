@@ -184,6 +184,7 @@ impl Chomp {
             wheel_style: wheel_idx,
             livery: livery_idx,
             wear: wear_idx,
+            keep_textures: true,
         };
         let (body_asset, lod, area, model_id) = (vv.body_asset, m.viewer.lod, m.area.clone(), m.id);
         cx.notify();

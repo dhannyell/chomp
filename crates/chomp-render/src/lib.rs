@@ -18,6 +18,7 @@ use std::sync::{Arc, Mutex, Weak};
 
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3, Vec4};
+use rayon::prelude::*;
 
 /// Strand hair the GPU grows from its guides, as the game does: each
 /// strand follows the guides it blends once, when uploaded, and every frame
@@ -1234,6 +1235,7 @@ enum Cmd {
     Lines(u64, Arc<Vec<[f32; 3]>>),
     WorldTile(u64, u64, Option<Box<WorldUpload>>),
     Clear,
+    Prepare,
     View(View),
 }
 
@@ -1339,6 +1341,11 @@ impl Viewer {
         let _ = self.tx.send(Cmd::Lines(model, points));
     }
 
+    /// Readies the GPU before there is a model, so the first need not wait.
+    pub fn prepare(&self) {
+        let _ = self.tx.send(Cmd::Prepare);
+    }
+
     /// Frees the shown model.
     pub fn clear(&self) {
         let _ = self.tx.send(Cmd::Clear);
@@ -1380,6 +1387,7 @@ fn run(rx: Receiver<Cmd>, shared: Arc<Mutex<Shared>>, target: Option<Box<dyn Sur
     // The model whose edges the GPU holds, and whether they follow a pose.
     let mut wired: Option<u64> = None;
     let mut surface_retry = false;
+    let mut prepare = false;
     loop {
         if target.as_ref().is_some_and(|t| t.is_closed()) {
             break;
@@ -1406,9 +1414,12 @@ fn run(rx: Receiver<Cmd>, shared: Arc<Mutex<Shared>>, target: Option<Box<dyn Sur
         for cmd in first.into_iter().chain(rx.try_iter()) {
             match cmd {
                 Cmd::Show(id, scene) => {
+                    let of_model = matches!(scene, Scene::Model(_));
                     model = Some((id, scene));
                     if let Some(g) = gpu.as_mut() {
-                        g.mesh = None;
+                        if !of_model {
+                            g.mesh = None;
+                        }
                         g.tiles.clear();
                         g.sun_cached_clip = [None; 3];
                         g.reset_taa();
@@ -1458,7 +1469,12 @@ fn run(rx: Receiver<Cmd>, shared: Arc<Mutex<Shared>>, target: Option<Box<dyn Sur
                     pending_tiles.clear();
                 }
                 Cmd::View(v) => view = Some(v),
+                Cmd::Prepare => prepare = true,
             }
+        }
+        // A failure is told when there is something to draw.
+        if std::mem::take(&mut prepare) && gpu.is_none() && target.is_none() {
+            gpu = Gpu::new().ok();
         }
         let mut idx = 0;
         while idx < building.len() {
@@ -3787,6 +3803,10 @@ struct Gpu {
 
 type TextureCache = Arc<Mutex<std::collections::HashMap<(u64, u32, u32, bool), Weak<wgpu::TextureView>>>>;
 
+/// The pictures on the GPU by where they are in memory, so the next model
+/// uploads only those the one before it did not have.
+type ImageCache = Arc<Mutex<std::collections::HashMap<(usize, bool), (Weak<Image>, Weak<wgpu::TextureView>)>>>;
+
 #[derive(Clone)]
 struct MeshUploader {
     device: wgpu::Device,
@@ -3805,6 +3825,7 @@ struct MeshUploader {
     layer_masks: Arc<Mutex<std::collections::HashMap<usize, (std::sync::Weak<DetailAtlas>, Weak<wgpu::TextureView>)>>>,
     bc_supported: bool,
     cache: TextureCache,
+    images: ImageCache,
     hair_grow: wgpu::ComputePipeline,
     hair_grow_layout: wgpu::BindGroupLayout,
     hair_draw_layout: wgpu::BindGroupLayout,
@@ -3936,6 +3957,21 @@ impl MeshUploader {
         })
     }
 
+    /// A picture on this device, and whether it was not there yet.
+    fn image_view(&self, img: &Arc<Image>, srgb: bool) -> (Arc<wgpu::TextureView>, bool) {
+        let key = (Arc::as_ptr(img) as usize, srgb);
+        let kept = self.images.lock().unwrap().get(&key)
+            .and_then(|(of, view)| of.upgrade().filter(|of| Arc::ptr_eq(of, img)).and(view.upgrade()));
+        if let Some(view) = kept {
+            return (view, false);
+        }
+        let view = Arc::new(upload_pixels(&self.device, &self.queue, img, srgb));
+        let mut images = self.images.lock().unwrap();
+        images.retain(|_, (_, view)| view.strong_count() > 0);
+        images.insert(key, (Arc::downgrade(img), Arc::downgrade(&view)));
+        (view, true)
+    }
+
     fn upload_cached_world_texture(&self, tex: &WorldTexture, srgb: bool) -> (Arc<wgpu::TextureView>, usize) {
         if tex.key != 0 {
             let key = (tex.key, tex.width, tex.height, srgb);
@@ -3966,10 +4002,28 @@ impl MeshUploader {
         let mut part_pbrs: std::collections::HashMap<u16, Arc<wgpu::TextureView>> = std::collections::HashMap::new();
         let mut part_details: std::collections::HashMap<u16, (DetailU, Option<Arc<wgpu::TextureView>>, Option<Arc<wgpu::TextureView>>, Option<Arc<wgpu::TextureView>>)> = std::collections::HashMap::new();
         let batch_bytes = std::cell::Cell::new(0usize);
+        // A model's pictures go up side by side: their mips take the time.
+        let _early: Vec<Arc<wgpu::TextureView>> = if streamed {
+            Vec::new()
+        } else {
+            let mut pictures: Vec<(&Arc<Image>, bool)> = Vec::new();
+            for (source, srgb) in [(&m.textures, true), (&m.normal_maps, false), (&m.pbr_maps, false)] {
+                let TextureSource::Images(list) = source else { continue };
+                for img in m.parts.iter().filter_map(|p| list.get(p.2 as usize)?.as_ref()) {
+                    if img.width > 0 && img.height > 0 && !pictures.iter().any(|(i, s)| *s == srgb && Arc::ptr_eq(i, img)) {
+                        pictures.push((img, srgb));
+                    }
+                }
+            }
+            pictures.par_iter().map(|(img, srgb)| self.image_view(img, *srgb).0).collect()
+        };
         let mut view_of_img = |img: &Arc<Image>, srgb: bool| -> Arc<wgpu::TextureView> {
             uploaded_img.entry((Arc::as_ptr(img), srgb))
                 .or_insert_with(|| {
-                    let view = Arc::new(upload_pixels(&self.device, &self.queue, img, srgb));
+                    let (view, new) = self.image_view(img, srgb);
+                    if !new {
+                        return view;
+                    }
                     let total = batch_bytes.get() + img.rgba.len();
                     if streamed && total >= 2 << 20 {
                         self.queue.submit([]);
@@ -4175,6 +4229,7 @@ impl MeshUploader {
             let n_parts = solid_parts.len();
             let parts = solid_parts;
             let plain = self.tint(CLAY, None);
+            texture_refs.extend(uploaded_img.into_values());
             return Mesh {
                 vertices: vec![(0, vbuf, None)], ibuf, instance_buffer, parts,
                 layer_ranges: [0..solid_end, solid_end..solid_end, solid_end..n_parts],
@@ -4590,6 +4645,7 @@ impl MeshUploader {
         let l0_end = parts.partition_point(|p| surface_layer(p.surface) == 0);
         let l1_end = parts.partition_point(|p| surface_layer(p.surface) <= 1);
         let layer_ranges = [0..l0_end, l0_end..l1_end, l1_end..parts.len()];
+        texture_refs.extend(uploaded_img.into_values());
         let plain = self.tint(CLAY, None);
         Mesh {
             vertices, ibuf, instance_buffer, parts,
@@ -5378,6 +5434,7 @@ impl Gpu {
             layer_masks: Default::default(),
             bc_supported,
             cache: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            images: Default::default(),
         };
         let timer = GpuTimer::new(&device, &queue);
         Ok(Self {
@@ -5401,8 +5458,10 @@ impl Gpu {
     }
 
     fn upload(&mut self, id: u64, m: UploadMesh<'_>, world: Option<&WorldInstances>) {
-        self.mesh = None;
+        // Kept until then: the new one may share its textures.
+        let before = self.mesh.take();
         self.mesh = Some((id, self.uploader.make_mesh(m, world, false)));
+        drop(before);
         self.sun_cached_clip = [None; 3];
         self.reset_taa();
     }
@@ -6360,9 +6419,12 @@ fn srgb_mip_tables() -> &'static SrgbMipTables {
 }
 
 /// The next mip of linear data: each channel the plain mean of its 2x2 block.
+/// The fewest texels of a mip worth a thread of their own.
+const MIP_TEXELS: usize = 1 << 14;
+
 fn downsample_linear(level: &[u8], width: u32, height: u32, next: &mut [u8]) {
     let next_width = (width / 2).max(1);
-    for (index, pixel) in next.chunks_exact_mut(4).enumerate() {
+    next.par_chunks_exact_mut(4).with_min_len(MIP_TEXELS).enumerate().for_each(|(index, pixel)| {
         let x = 2 * (index as u32 % next_width);
         let y = 2 * (index as u32 / next_width);
         let right = (x + 1).min(width - 1);
@@ -6372,13 +6434,13 @@ fn downsample_linear(level: &[u8], width: u32, height: u32, next: &mut [u8]) {
             let sum: u32 = offsets.iter().map(|&i| u32::from(level[i + c])).sum();
             *out = ((sum + 2) / 4) as u8;
         }
-    }
+    });
 }
 
 fn downsample_srgb(level: &[u8], width: u32, height: u32, next: &mut [u8]) {
     let tables = srgb_mip_tables();
     let next_width = (width / 2).max(1);
-    for (index, pixel) in next.chunks_exact_mut(4).enumerate() {
+    next.par_chunks_exact_mut(4).with_min_len(MIP_TEXELS).enumerate().for_each(|(index, pixel)| {
         let x = 2 * (index as u32 % next_width);
         let y = 2 * (index as u32 / next_width);
         let right = (x + 1).min(width - 1);
@@ -6405,7 +6467,7 @@ fn downsample_srgb(level: &[u8], width: u32, height: u32, next: &mut [u8]) {
             pixel[c] = tables.srgb[slot];
         }
         pixel[3] = (alpha / 4) as u8;
-    }
+    });
 }
 
 fn upload_world_texture(
