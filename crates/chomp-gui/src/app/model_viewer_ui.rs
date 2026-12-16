@@ -621,7 +621,7 @@ impl Chomp {
                 .background_executor()
                 .spawn(async move {
                     let asm = lib.assembly(source).ok_or_else(|| "Character not found".to_string())?;
-                    load_assembly_outfit(&lib, asm, selected_outfit, &chosen)
+                    show_assembly_outfit(&lib, asm, selected_outfit, &chosen)
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {

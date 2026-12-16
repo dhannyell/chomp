@@ -372,6 +372,17 @@ pub struct SlotPaint {
 }
 
 impl SlotPaint {
+    /// A number for what it paints: the same for the same mask and colours.
+    pub fn key(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::hash::DefaultHasher::new();
+        (self.mask, self.chosen).hash(&mut hasher);
+        for row in &self.rows {
+            row.as_ref().map(|row| row.iter().map(|rgb| rgb.map(f32::to_bits)).collect::<Vec<_>>()).hash(&mut hasher);
+        }
+        hasher.finish()
+    }
+
     /// From the palette's picture (sRGB, RGBA, `width` texels a row). None
     /// when no layer has a row in it.
     pub fn new(mask: u64, rgba: &[u8], width: usize, indices: [u8; 3]) -> Option<Self> {

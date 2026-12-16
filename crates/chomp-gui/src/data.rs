@@ -272,6 +272,11 @@ impl Library {
                 worn.extend(chomp_vfs::characters::outfit_with_decorations(&data, None).0);
                 Some(worn)
             }).collect();
+            // The tints they ask for sit in one dictionary, found by looking
+            // through all: now, while nobody waits for it.
+            if let Some(tint) = read.iter().flatten().find_map(|w| w.tint.as_ref()) {
+                self.tint_palette(tint.palette);
+            }
             let mut out: HashMap<u64, (u32, Vec<u64>)> = HashMap::new();
             for w in read.into_iter().flatten().filter(|w| !w.first_person) {
                 let Some(&first) = w.textures.first().filter(|&&h| h != 0) else { continue };
@@ -462,19 +467,28 @@ impl Library {
                 chomp_vfs::body_shape::may_define(&bytes).then_some(bytes)
             }).collect();
             for bytes in matches { data.add(&bytes); }
+            let found: Vec<Vec<_>> = self.assets.par_iter().filter(|a| a.format.contains("rig v")).filter_map(|a| {
+                let bytes = a.read(&self.file_path(a)).ok()?;
+                let name = chomp_vfs::animation::dictionary(&bytes).ok()?.name.to_ascii_lowercase();
+                Some(chomp_vfs::rig::dictionary(&bytes).into_iter().filter_map(|(path, range)| Some(((name.clone(), path), bytes.get(range)?.to_vec()))).collect())
+            }).collect();
             let mut records = HashMap::new();
-            for a in self.assets.iter().filter(|a| a.format.contains("rig v")) {
-                let Ok(bytes) = a.read(&self.file_path(a)) else { continue };
-                let Ok(dict) = chomp_vfs::animation::dictionary(&bytes) else { continue };
-                let name = dict.name.to_ascii_lowercase();
-                for (path, range) in chomp_vfs::rig::dictionary(&bytes) {
-                    if let Some(record) = bytes.get(range) {
-                        records.entry((name.clone(), path)).or_insert_with(|| record.to_vec());
-                    }
-                }
+            for (at, record) in found.into_iter().flatten() {
+                records.entry(at).or_insert(record);
             }
             BodyShapeResources { data, records }
         })
+    }
+
+    /// Reads what every character needs, so the first one opened need not
+    /// wait for it.
+    pub fn prepare_characters(&self) {
+        self.palettes();
+        self.decoration_atlases();
+        self.skin_catalogs();
+        self.worn_textures();
+        self.hair_colours();
+        self.body_shapes();
     }
 
     /// The assembly an asset stands for.
