@@ -113,29 +113,30 @@ impl SkinCatalogs {
         self.by_hash.get(&hash).map(|&(_, rgb)| rgb)
     }
 
-    /// Finds the closest-colour readable texture in the same body-part catalog as `hash`.
-    pub fn resolve<F>(&self, hash: u64, mut is_readable: F) -> Option<SkinMatch>
-    where
-        F: FnMut(u64) -> bool,
-    {
+    /// Finds the closest-colour readable texture in the same body-part
+    /// catalog as `hash`. A catalog mixes layouts (the plain body, one with
+    /// wounds, a close-up hand), so of those of about the same colour the
+    /// least unlike the part's own textures are kept, and of them the one with
+    /// the fewest marks is taken: freckles and scars are another person's.
+    /// `judge` gives a texture's unlikeness and its marks.
+    pub fn resolve(&self, hash: u64, mut is_readable: impl FnMut(u64) -> bool, mut judge: impl FnMut(u64) -> (f32, f32)) -> Option<SkinMatch> {
+        /// Colours this close are the same skin: some five levels a channel.
+        const SAME_SKIN: u32 = 75;
         let &(cat_idx, target_rgb) = self.by_hash.get(&hash)?;
-        let mut best: Option<SkinMatch> = None;
-        for &(cand_hash, cand_rgb) in &self.catalogs[cat_idx] {
-            if !is_readable(cand_hash) {
-                continue;
-            }
-            let dr = i32::from(target_rgb[0]) - i32::from(cand_rgb[0]);
-            let dg = i32::from(target_rgb[1]) - i32::from(cand_rgb[1]);
-            let db = i32::from(target_rgb[2]) - i32::from(cand_rgb[2]);
-            let dist_sq = (dr * dr + dg * dg + db * db) as u32;
-            if best.is_none_or(|b| dist_sq < b.distance_sq) {
-                best = Some(SkinMatch { donor_hash: cand_hash, donor_rgb: cand_rgb, target_rgb, distance_sq: dist_sq });
-                if dist_sq == 0 {
-                    break;
-                }
-            }
+        let mut found: Vec<SkinMatch> = self.catalogs[cat_idx].iter().filter(|c| is_readable(c.0)).map(|&(donor_hash, donor_rgb)| {
+            let distance_sq = (0..3).map(|c| u32::from(target_rgb[c].abs_diff(donor_rgb[c])).pow(2)).sum();
+            SkinMatch { donor_hash, donor_rgb, target_rgb, distance_sq }
+        }).collect();
+        found.sort_by_key(|m| m.distance_sq);
+        let close = found.first()?.distance_sq.max(SAME_SKIN);
+        found.truncate(found.partition_point(|m| m.distance_sq <= close));
+        if found.len() == 1 {
+            return found.pop();
         }
-        best
+        // Other layouts are far off; freckles or hair move it a little.
+        let found: Vec<((f32, f32), SkinMatch)> = found.into_iter().map(|m| (judge(m.donor_hash), m)).collect();
+        let least = found.iter().map(|x| x.0.0).fold(f32::MAX, f32::min);
+        found.into_iter().filter(|x| x.0.0 <= least * 1.5).min_by(|a, b| a.0.1.total_cmp(&b.0.1)).map(|x| x.1)
     }
 }
 
@@ -352,76 +353,60 @@ impl Palettes {
     }
 }
 
-// The character settings' tint palettes: entries of an id and a colour list.
-const TINT_ID: u32 = 0x6677_1820;
-const TINT_COLOURS: u32 = 0x0867_6a67;
-
-/// The tint palettes a character's outfit slots name
-/// ([`crate::characters::SlotTint`]): each a list of up to 256 ARGB
-/// colours, which a slot indexes once per layer. A palette with no
-/// colours tints nothing.
-#[derive(Debug, Default)]
-pub struct TintPalettes {
-    palettes: HashMap<u32, Vec<u32>>,
+/// A slot's tint ([`crate::characters::SlotTint`]) ready to draw: a mask
+/// the outfit puts in place of the part's colour texture, and the palette
+/// rows its layers take.
+///
+/// A tint palette is a texture named by its id, each row a colour from its
+/// shade to its highlight. As the game's tinting ped shaders read them: the
+/// mask's G picks the point along a row; R mixes the second layer's row over
+/// the first's, then B the third's. Index 255 is no layer.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SlotPaint {
+    pub mask: u64,
+    /// The outfit chose these colours; where no index is given, a part that
+    /// has colours of its own keeps them.
+    pub chosen: bool,
+    /// Linear RGB, shade to highlight.
+    rows: [Option<Vec<[f32; 3]>>; 3],
 }
 
-impl TintPalettes {
-    /// Reads a decoded PSO, when it holds tint palettes (its layout has a
-    /// structure of an id and a colour list).
-    pub fn parse(data: &[u8]) -> Option<Self> {
-        let doc = Document::parse(data)?;
-        let types: Vec<u32> = doc
-            .structures
-            .iter()
-            .filter(|(_, s)| s.fields.iter().any(|f| f.name == TINT_ID) && s.fields.iter().any(|f| f.name == TINT_COLOURS))
-            .map(|(&t, _)| t)
-            .collect();
-        if types.is_empty() {
-            return None;
+impl SlotPaint {
+    /// From the palette's picture (sRGB, RGBA, `width` texels a row). None
+    /// when no layer has a row in it.
+    pub fn new(mask: u64, rgba: &[u8], width: usize, indices: [u8; 3]) -> Option<Self> {
+        let linear = |c: u8| {
+            let c = f32::from(c) / 255.0;
+            if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+        };
+        let rows = indices.map(|i| {
+            let start = width * 4 * usize::from(i);
+            let row = rgba.get(start..start + width * 4).filter(|r| i != 255 && !r.is_empty())?;
+            Some(row.chunks_exact(4).map(|t| [linear(t[0]), linear(t[1]), linear(t[2])]).collect())
+        });
+        rows.iter().any(Option::is_some).then(|| SlotPaint { mask, chosen: indices.iter().any(|&i| i != 0), rows })
+    }
+
+    /// A mask texel's colour, sRGB, with the mask's alpha.
+    pub fn colour(&self, texel: [u8; 4]) -> [u8; 4] {
+        let [r, g, b] = [0, 1, 2].map(|c| f32::from(texel[c]) / 255.0);
+        let at = |row: &Vec<[f32; 3]>| {
+            let x = (g * row.len() as f32 - 0.5).clamp(0.0, (row.len() - 1) as f32);
+            let (low, part) = (x as usize, x.fract());
+            let high = (low + 1).min(row.len() - 1);
+            std::array::from_fn::<f32, 3, _>(|c| row[low][c] + (row[high][c] - row[low][c]) * part)
+        };
+        let mix = |a: [f32; 3], b: [f32; 3], t: f32| std::array::from_fn::<f32, 3, _>(|c| a[c] + (b[c] - a[c]) * t);
+        let mut out = self.rows[0].as_ref().map_or([g; 3], at);
+        if let Some(row) = &self.rows[1] {
+            out = mix(out, at(row), r);
         }
-        let mut out = TintPalettes::default();
-        fn walk(v: &Value, types: &[u32], out: &mut HashMap<u32, Vec<u32>>) {
-            match v {
-                Value::Struct(t, fields) => {
-                    if types.contains(t) {
-                        if let Some(id) = v.get(TINT_ID).and_then(Value::int) {
-                            let colours = v.get(TINT_COLOURS).map(Value::list).unwrap_or_default().iter().filter_map(|c| match c {
-                                Value::Float(x) => Some(x.to_bits()),
-                                Value::Int(i) => Some(*i as u32),
-                                _ => None,
-                            });
-                            out.insert(id as u32, colours.collect());
-                        }
-                    }
-                    fields.iter().for_each(|(_, x)| walk(x, types, out));
-                }
-                Value::List(l) => l.iter().for_each(|x| walk(x, types, out)),
-                Value::Map(m) => m.iter().for_each(|(_, x)| walk(x, types, out)),
-                _ => {}
-            }
+        if let Some(row) = &self.rows[2] {
+            out = mix(out, at(row), b);
         }
-        walk(&doc.root()?, &types, &mut out.palettes);
-        (!out.palettes.is_empty()).then_some(out)
-    }
-
-    pub fn len(&self) -> usize {
-        self.palettes.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.palettes.is_empty()
-    }
-
-    /// A palette's colours (ARGB), in index order.
-    pub fn colours(&self, palette: u32) -> Option<&[u32]> {
-        self.palettes.get(&palette).map(Vec::as_slice)
-    }
-
-    /// The colour at `index` of a palette, RGB; none past its end or where
-    /// the entry is transparent.
-    pub fn colour(&self, palette: u32, index: u8) -> Option<[u8; 3]> {
-        let argb = *self.palettes.get(&palette)?.get(index as usize)?;
-        (argb >> 24 != 0).then(|| [(argb >> 16) as u8, (argb >> 8) as u8, argb as u8])
+        let srgb = |c: f32| if c <= 0.003_130_8 { c * 12.92 } else { 1.055 * c.powf(1.0 / 2.4) - 0.055 };
+        let [r, g, b] = out.map(|c| (srgb(c) * 255.0).round() as u8);
+        [r, g, b, texel[3]]
     }
 }
 
@@ -499,16 +484,20 @@ mod tests {
     }
 
     #[test]
-    fn tint_index_reads_its_palette_entry() {
-        let mut t = TintPalettes::default();
-        t.palettes.insert(5, vec![0xff1f_1f1f, 0x00ff_0000, 0xffda_b7be]);
-        t.palettes.insert(6, Vec::new());
-        assert_eq!(t.colour(5, 0), Some([0x1f, 0x1f, 0x1f]));
-        assert_eq!(t.colour(5, 1), None);
-        assert_eq!(t.colour(5, 2), Some([0xda, 0xb7, 0xbe]));
-        assert_eq!(t.colour(5, 3), None);
-        assert_eq!(t.colour(6, 0), None);
-        assert_eq!(t.colour(7, 0), None);
+    fn slot_paint_mixes_its_layers_through_the_mask() {
+        // Two texels a row: black to white, plain red, plain blue.
+        let palette = [0, 0, 0, 255, 255, 255, 255, 255, 255, 0, 0, 255, 255, 0, 0, 255, 0, 0, 255, 255, 0, 0, 255, 255];
+        let p = SlotPaint::new(7, &palette, 2, [0, 1, 2]).unwrap();
+        assert!(p.chosen);
+        assert_eq!(p.colour([0, 0, 0, 9]), [0, 0, 0, 9]);
+        assert_eq!(p.colour([0, 255, 0, 255]), [255, 255, 255, 255]);
+        assert_eq!(p.colour([255, 255, 0, 255]), [255, 0, 0, 255]);
+        assert_eq!(p.colour([255, 255, 255, 255]), [0, 0, 255, 255]);
+        // 255 is no layer, and no row past the palette's end.
+        let p = SlotPaint::new(7, &palette, 2, [1, 255, 9]).unwrap();
+        assert_eq!(p.colour([255, 0, 255, 255]), [255, 0, 0, 255]);
+        assert!(SlotPaint::new(7, &palette, 2, [255; 3]).is_none());
+        assert!(!SlotPaint::new(7, &palette, 2, [0; 3]).unwrap().chosen);
     }
 
     #[test]
@@ -523,12 +512,21 @@ mod tests {
             (0x4444, [155, 121, 98]),
         ]);
         // Only 0x2222 and 0x3333 are readable in TTDB; 0x3333 is an exact match in catalog 0.
-        let m = sc.resolve(0x1111, |h| h == 0x2222 || h == 0x3333).unwrap();
+        let m = sc.resolve(0x1111, |h| h == 0x2222 || h == 0x3333, |_| (0.0, 0.0)).unwrap();
         assert_eq!(m.donor_hash, 0x3333);
         assert_eq!(m.distance_sq, 0);
         // When only 0x2222 is readable, it picks 0x2222 from catalog 0 (never crosses to catalog 1).
-        let m2 = sc.resolve(0x1111, |h| h == 0x2222 || h == 0x4444).unwrap();
+        let m2 = sc.resolve(0x1111, |h| h == 0x2222 || h == 0x4444, |_| (0.0, 0.0)).unwrap();
         assert_eq!(m2.donor_hash, 0x2222);
         assert!(m2.distance_sq > 0);
+    }
+
+    #[test]
+    fn a_skin_donor_is_laid_out_alike_and_has_the_fewest_marks() {
+        let mut sc = SkinCatalogs::default();
+        sc.add_catalog(vec![(1, [100; 3]), (2, [100; 3]), (3, [102; 3]), (4, [104; 3]), (5, [200; 3])]);
+        // 2 is another layout, 3 freckled, 4 plain, and 5 another skin.
+        let judge = |h| [(9.0, 0.0), (1.0, 0.5), (1.2, 0.1), (0.0, 0.0)][h as usize - 2];
+        assert_eq!(sc.resolve(1, |h| h != 1, judge).unwrap().donor_hash, 4);
     }
 }

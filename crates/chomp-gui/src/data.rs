@@ -137,10 +137,15 @@ pub struct Library {
     /// when a character is first exported.
     /// The clothing palettes, found when a character is first shown.
     palettes: std::sync::OnceLock<Option<chomp_vfs::palettes::Palettes>>,
+    /// The textures each part is worn with; see [`Library::worn_textures`].
+    worn_textures: std::sync::OnceLock<HashMap<u64, (u32, Vec<u64>)>>,
+    /// The tint palettes' pictures (RGBA and width), by id; none where the
+    /// game has no such palette.
+    tint_palettes: std::sync::Mutex<HashMap<u32, Option<std::sync::Arc<(Vec<u8>, usize)>>>>,
     /// Ped body-part skin texture catalogs (`0x4eeb_5ccd` PSOs), loaded lazily
     /// when a character references a skin texture hash absent from TTDB.
     skin_catalogs: std::sync::OnceLock<chomp_vfs::palettes::SkinCatalogs>,
-    decoration_atlases: std::sync::OnceLock<Option<HashMap<u32, (u32, Vec<u64>)>>>,
+    decoration_atlases: std::sync::OnceLock<Option<HashMap<u32, (u32, Vec<chomp_vfs::characters::DecorationLayer>)>>>,
     /// Every part people can wear, by body rig, read when a character is first shown.
     wardrobe: std::sync::OnceLock<crate::wardrobe::Wardrobe>,
     /// The vehicles' colours, found when a vehicle is first shown.
@@ -256,6 +261,56 @@ impl Library {
             .as_ref()
     }
 
+    /// Each part's slot category and the first textures any composition puts
+    /// on it, by the part's key: what is laid out for its UVs.
+    pub fn worn_textures(&self) -> &HashMap<u64, (u32, Vec<u64>)> {
+        use rayon::prelude::*;
+        self.worn_textures.get_or_init(|| {
+            let read: Vec<Vec<chomp_vfs::characters::Worn>> = self.assets.par_iter().filter(|a| a.format.starts_with("resource 0x71 ")).filter_map(|a| {
+                let data = a.read(&self.file_path(a)).ok()?;
+                let mut worn = chomp_vfs::characters::slot_options(&data);
+                worn.extend(chomp_vfs::characters::outfit_with_decorations(&data, None).0);
+                Some(worn)
+            }).collect();
+            let mut out: HashMap<u64, (u32, Vec<u64>)> = HashMap::new();
+            for w in read.into_iter().flatten().filter(|w| !w.first_person) {
+                let Some(&first) = w.textures.first().filter(|&&h| h != 0) else { continue };
+                let textures = &mut out.entry(w.key).or_insert((w.category, Vec::new())).1;
+                if !textures.contains(&first) {
+                    textures.push(first);
+                }
+            }
+            out
+        })
+    }
+
+    /// A tint palette's picture: the texture its id names, wherever among
+    /// the texture dictionaries it is. They sit together, so the others of
+    /// the dictionary that has it are kept too.
+    pub fn tint_palette(&self, id: u32) -> Option<std::sync::Arc<(Vec<u8>, usize)>> {
+        use chomp_vfs::texture;
+        use rayon::prelude::*;
+        if let Some(known) = self.tint_palettes.lock().unwrap().get(&id) {
+            return known.clone();
+        }
+        let found = self.assets.par_iter().filter(|a| a.format.contains("texture dictionary")).find_map_any(|a| {
+            let data = a.read(&self.file_path(a)).ok()?;
+            let textures = texture::dictionary(&data, a.size as usize).ok()?;
+            let size = textures.iter().find(|t| t.hash == Some(id)).map(|t| (t.width, t.height, t.format))?;
+            Some(textures.iter().filter(|t| (t.width, t.height, t.format) == size).filter_map(|t| {
+                let codec = texture::Codec::of(t.format)?;
+                let layout = texture::Layout::tiled(t, codec).ok()?;
+                let rgba = texture::picture(data.get(t.data..)?, t, codec, &layout).ok()?;
+                Some((t.hash?, std::sync::Arc::new((rgba, t.width as usize))))
+            }).collect::<Vec<_>>())
+        });
+        let mut known = self.tint_palettes.lock().unwrap();
+        for (hash, picture) in found.into_iter().flatten() {
+            known.insert(hash, Some(picture));
+        }
+        known.entry(id).or_insert(None).clone()
+    }
+
     /// Ped skin/body-part texture catalogs (`0x4eeb_5ccd` PSOs), parsed in
     /// parallel once on demand when a character has a missing/unreadable skin hash.
     pub fn skin_catalogs(&self) -> &chomp_vfs::palettes::SkinCatalogs {
@@ -296,7 +351,7 @@ impl Library {
     }
 
     /// Finds the decoration catalog by its metadata schema.
-    pub fn decoration_atlases(&self) -> Option<&HashMap<u32, (u32, Vec<u64>)>> {
+    pub fn decoration_atlases(&self) -> Option<&HashMap<u32, (u32, Vec<chomp_vfs::characters::DecorationLayer>)>> {
         self.decoration_atlases.get_or_init(|| {
             let mut candidates: Vec<_> = self.assets.iter()
                 .filter(|asset| asset.kind == AssetKind::Data && asset.format.contains("PSO"))
@@ -607,7 +662,7 @@ impl Library {
         }
         by_kind.sort_by_key(|&(_, n)| std::cmp::Reverse(n));
         let named = assets[..first_assembly as usize].iter().filter(|a| !is_hash_name(a)).count();
-        Self { install, assets, tree, bvh, characters, vehicles, grooms, assemblies, first_assembly, population_models, palettes: Default::default(), skin_catalogs: Default::default(), decoration_atlases: Default::default(), wardrobe: Default::default(), vehicle_looks: Default::default(), vehicle_models: Default::default(), hair_colours: Default::default(), rigs: Default::default(), body_shapes: Default::default(), subtitle_files, text_tables, movie_subtitles: Default::default(), index_ms: ix.millis, indexed, families, kind_counts: by_kind, named, archive_search, format_search, ttdb, model_textures: Default::default(), mod_pictures: Default::default() }
+        Self { install, assets, tree, bvh, characters, vehicles, grooms, assemblies, first_assembly, population_models, palettes: Default::default(), worn_textures: Default::default(), tint_palettes: Default::default(), skin_catalogs: Default::default(), decoration_atlases: Default::default(), wardrobe: Default::default(), vehicle_looks: Default::default(), vehicle_models: Default::default(), hair_colours: Default::default(), rigs: Default::default(), body_shapes: Default::default(), subtitle_files, text_tables, movie_subtitles: Default::default(), index_ms: ix.millis, indexed, families, kind_counts: by_kind, named, archive_search, format_search, ttdb, model_textures: Default::default(), mod_pictures: Default::default() }
     }
 }
 

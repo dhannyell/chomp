@@ -5,12 +5,15 @@
 //! each drawable to rig sets, and the rig set document lists each set's rigs
 //! ([`crate::rig`]) with their priority. Body rigs move the body skeleton.
 //! A garment carries its own bones, each hung from a body bone; surface rigs
-//! put them back on the changed body and shape rigs adjust them.
+//! put them back on the changed body and shape rigs adjust them. A worn part
+//! can bring rig sets and numbers of its own: a watch, which wrist it is on;
+//! a garment, how a necklace lies over it.
 //!
 //! The mesh is never changed in the game's files, so this is for showing a
 //! character, not for exporting it.
 //!
-//! Not done: rigs that follow bent joints (a character is shown at rest).
+//! Not done: joints are taken as straight (a character is shown at rest), so
+//! what rigs do as they bend is left out.
 
 use std::collections::{HashMap, HashSet};
 
@@ -40,6 +43,8 @@ pub struct RigEntry {
     /// The rig's path, lowercase.
     pub path: String,
     pub priority: u32,
+    /// Whether it belongs to the pose rather than to what deforms over it.
+    pub pose: bool,
 }
 
 #[derive(Default)]
@@ -116,16 +121,18 @@ impl ShapeData {
             let Some(key) = item.attribute("key") else { continue };
             let entries = item.child("Entries").map(|e| e.children.as_slice()).unwrap_or_default().iter().filter_map(|e| {
                 let text = |name: &str| e.child(name).map(|c| c.attribute("value").map_or_else(|| c.text().into_owned(), str::to_owned));
-                // "deformation" and its numbered passes move what is seen;
-                // other groups are poses, bounds and physics.
+                // "deformation" and its numbered passes move what is seen,
+                // and "pose" some parts as a whole; other groups are
+                // bounds, physics and other uses of the same rigs.
                 let group = text("Group")?;
-                if group != "deformation" && !group.starts_with("deformation[") {
+                if group != "deformation" && group != "pose" && !group.starts_with("deformation[") {
                     return None;
                 }
                 Some(RigEntry {
                     dictionary: text("Dictionary")?,
                     path: text("Rig")?.to_ascii_lowercase(),
                     priority: text("Priority").and_then(|p| p.parse().ok()).unwrap_or(0),
+                    pose: group == "pose",
                 })
             });
             self.sets.insert(joaat(key), entries.collect());
@@ -149,17 +156,24 @@ impl ShapeData {
         out
     }
 
-    /// The rigs a drawable's rig sets list, by priority. Coarser levels of
-    /// detail of a rig ("LOD2_…") move the same bones again and are left out.
-    pub fn rigs(&self, drawable: u64) -> Vec<&RigEntry> {
-        let mut out: Vec<&RigEntry> = self.drawables.get(&drawable).into_iter().flatten()
+    /// Adds the numbers a worn part's records give to `numbers`.
+    pub fn add_numbers(&self, records: &[u32], numbers: &mut HashMap<u32, f32>) {
+        numbers.extend(records.iter().filter_map(|id| self.records.get(id)).flatten().copied());
+    }
+
+    /// The rigs of a drawable's rig sets and of those the part brings
+    /// (`sets`), by priority, the pose's first. Coarser levels of
+    /// detail of a rig ("LOD2_…", "…_LOD2_…") move the same bones again and
+    /// are left out.
+    pub fn rigs(&self, drawable: u64, sets: &[u32]) -> Vec<&RigEntry> {
+        let mut out: Vec<&RigEntry> = self.drawables.get(&drawable).into_iter().flatten().chain(sets)
             .filter_map(|h| self.sets.get(h)).flatten()
             .filter(|e| {
                 let name = e.path.rsplit('/').next().unwrap_or_default();
-                !name.strip_prefix("lod").is_some_and(|n| n.starts_with(|c: char| c.is_ascii_digit() && c != '0'))
+                !name.split('_').any(|word| word.strip_prefix("lod").is_some_and(|n| n.parse().is_ok_and(|n: u8| n != 0)))
             })
             .collect();
-        out.sort_by(|a, b| (a.priority, &a.path).cmp(&(b.priority, &b.path)));
+        out.sort_by(|a, b| (!a.pose, a.priority, &a.path).cmp(&(!b.pose, b.priority, &b.path)));
         out.dedup_by(|a, b| a.path == b.path);
         out
     }
@@ -191,7 +205,12 @@ pub fn own_bones(b: &[u8], drawable: usize) -> Vec<OwnBone> {
         let Some(array) = pointer(header + 0x28) else { break };
         for (i, bone) in bones.iter().enumerate() {
             let at = array + 80 * i;
-            let (Some(name), Some(parent)) = (hash(at + 0x1c), hash(at + 0x2c)) else { continue };
+            // Only a skeleton's root hangs from the body's bone its entries name.
+            let parent = match bone.parent {
+                Some(p) => bones.get(p).map(|p| joaat(&p.name)),
+                None => hash(at + 0x2c),
+            };
+            let (Some(name), Some(parent)) = (hash(at + 0x1c), parent) else { continue };
             if name == joaat(&bone.name) && parent != 0 {
                 out.push(OwnBone { name, parent, translation: bone.translation, rotation: bone.rotation, scale: bone.scale });
             }
@@ -247,11 +266,21 @@ pub struct Posed {
     pub own: Vec<Moves>,
 }
 
+/// A drawable to put on the body.
+#[derive(Debug, Clone, Default)]
+pub struct Wear {
+    /// Its 64-bit name hash.
+    pub drawable: u64,
+    /// Rig sets its part brings besides ([`crate::characters::Worn::rig_sets`]).
+    pub sets: Vec<u32>,
+    pub bones: Vec<OwnBone>,
+}
+
 /// Runs the rigs the drawables bring. `record` finds a rig's bytes.
 pub fn pose<'a>(
     data: &ShapeData,
     skeleton: &[Bone],
-    drawables: &[(u64, Vec<OwnBone>)],
+    drawables: &[Wear],
     numbers: &HashMap<u32, f32>,
     record: impl Fn(&RigEntry) -> Option<&'a [u8]>,
 ) -> Posed {
@@ -260,30 +289,25 @@ pub fn pose<'a>(
         .map(|(&n, b)| (n, Local { translation: b.translation, rotation: b.rotation, scale: b.scale }))
         .collect();
     let number = |id: u32| Some([numbers.get(&id).copied().unwrap_or(0.0), 0.0, 0.0, 0.0]);
-    // Whether a rig has anything to do here: place bones on the body, or add
-    // to them by numbers the outfit gives.
-    let applies = |rig: &Rig| rig.is_surface() || (!rig.reads_pose() && rig.numbers().any(|n| numbers.get(&n).is_some_and(|&v| v != 0.0)));
-    let run = |entry: &RigEntry, own: Option<&HashMap<u32, Local>>, body: &HashMap<u32, Local>| {
-        let bytes = record(entry)?;
-        let rig = Rig::parse(bytes)?;
-        if !applies(&rig) {
-            return None;
-        }
+    let parse = |entry: &RigEntry| Rig::parse(record(entry)?).filter(Rig::is_known);
+    let run = |rig: &Rig, own: &HashMap<u32, Local>, body: &HashMap<u32, Local>, brought: &HashMap<u32, Local>| {
         rig.run(|kind, id| {
             if kind == rig::NUMBER {
                 return number(id);
             }
-            own.and_then(|o| o.get(&id)).or_else(|| body.get(&id)).and_then(|l| l.channel(kind))
+            own.get(&id).or_else(|| body.get(&id)).or_else(|| brought.get(&id)).and_then(|l| l.channel(kind))
         })
     };
 
-    // The body first: each rig once, whoever brings it.
+    // The body first: each rig once, whoever brings it. The pose's rigs
+    // carry one skeleton's animation to another; at rest there is none.
     let mut body = rest.clone();
-    let mut entries: Vec<&RigEntry> = drawables.iter().flat_map(|d| data.rigs(d.0)).collect();
+    let mut entries: Vec<&RigEntry> = drawables.iter().flat_map(|d| data.rigs(d.drawable, &d.sets)).filter(|e| !e.pose).collect();
     entries.sort_by(|a, b| (a.priority, &a.path).cmp(&(b.priority, &b.path)));
     let mut seen = HashSet::new();
     for entry in entries.into_iter().filter(|e| seen.insert(e.path.clone())) {
-        for o in run(entry, None, &body).into_iter().flatten() {
+        let Some(rig) = parse(entry).filter(|r| r.bones().all(|b| rest.contains_key(&b))) else { continue };
+        for o in run(&rig, &HashMap::new(), &body, &HashMap::new()).into_iter().flatten() {
             if let Some(local) = body.get_mut(&o.bone) {
                 local.set(o.kind, o.value);
             }
@@ -305,23 +329,47 @@ pub fn pose<'a>(
         }
         names.iter().copied().zip(out.into_iter().flatten()).collect::<HashMap<u32, Mat4>>()
     };
+    let moved = |from: &HashMap<u32, Mat4>, to: &HashMap<u32, Mat4>| -> Moves { from.iter().filter_map(|(&n, &m)| Some((n, *to.get(&n)? * invert(m)?))).collect() };
     let (still, shaped) = (globals(&rest), globals(&body));
-    let moves = still.iter().filter_map(|(&n, &m)| Some((n, *shaped.get(&n)? * invert(m)?))).collect();
+    let moves = moved(&still, &shaped);
 
-    let own = drawables.iter().map(|(hash, bones)| {
-        if bones.is_empty() {
+    // The bones every drawable brings: one may hang from another's, as
+    // glasses do from the ears the head carries.
+    let mut brought: HashMap<u32, Local> = HashMap::new();
+    for b in drawables.iter().flat_map(|d| &d.bones).filter(|b| !still.contains_key(&b.name)) {
+        brought.entry(b.name).or_insert(Local { translation: b.translation, rotation: b.rotation, scale: b.scale });
+    }
+
+    let own = drawables.iter().map(|wear| {
+        if wear.bones.is_empty() {
             return Moves::new();
         }
-        let bind: HashMap<u32, Local> = bones.iter().map(|b| (b.name, Local { translation: b.translation, rotation: b.rotation, scale: b.scale })).collect();
+        // A bone the body skeleton also has stays the body's.
+        let bones = || wear.bones.iter().filter(|b| !still.contains_key(&b.name));
+        let bind: HashMap<u32, Local> = bones().map(|b| (b.name, Local { translation: b.translation, rotation: b.rotation, scale: b.scale })).collect();
         let mut locals = bind.clone();
-        for entry in data.rigs(*hash) {
-            for o in run(entry, Some(&locals), &body).into_iter().flatten() {
+        // Where this drawable puts bones of the body's that only it uses:
+        // a watch hangs from one that stands at the feet until its rig
+        // takes it to a wrist.
+        let mut placed = body.clone();
+        let mut places = false;
+        for entry in data.rigs(wear.drawable, &wear.sets) {
+            let Some(rig) = parse(entry) else { continue };
+            let of_own = rig.bones().any(|b| bind.contains_key(&b));
+            if entry.pose && !of_own {
+                continue;
+            }
+            for o in run(&rig, &locals, &placed, &brought).into_iter().flatten() {
                 if let Some(local) = locals.get_mut(&o.bone) {
                     local.set(o.kind, o.value);
+                } else if of_own && let Some(local) = placed.get_mut(&o.bone) {
+                    local.set(o.kind, o.value);
+                    places = true;
                 }
             }
         }
-        let parents: HashMap<u32, u32> = bones.iter().map(|b| (b.name, b.parent)).collect();
+        let on = if places { globals(&placed) } else { shaped.clone() };
+        let parents: HashMap<u32, u32> = wear.bones.iter().map(|b| (b.name, b.parent)).collect();
         fn global(name: u32, locals: &HashMap<u32, Local>, parents: &HashMap<u32, u32>, body: &HashMap<u32, Mat4>, depth: usize) -> Option<Mat4> {
             if let Some(m) = body.get(&name) {
                 return Some(*m);
@@ -331,12 +379,13 @@ pub fn pose<'a>(
             }
             Some(global(*parents.get(&name)?, locals, parents, body, depth + 1)? * locals.get(&name)?.matrix())
         }
-        // A bone the body skeleton also has stays the body's.
-        bones.iter().filter(|b| !still.contains_key(&b.name)).filter_map(|b| {
+        let mut out = if places { moved(&still, &on) } else { Moves::new() };
+        out.extend(bones().filter_map(|b| {
             let from = global(b.name, &bind, &parents, &still, 0)?;
-            let to = global(b.name, &locals, &parents, &shaped, 0)?;
+            let to = global(b.name, &locals, &parents, &on, 0)?;
             Some((b.name, to * invert(from)?))
-        }).collect()
+        }));
+        out
     }).collect();
 
     Posed { body: moves, own }
@@ -452,10 +501,10 @@ mod tests {
     #[test]
     fn coarse_levels_of_detail_are_left_out() {
         let mut data = ShapeData::default();
-        let entry = |path: &str, priority| RigEntry { dictionary: String::new(), path: path.into(), priority };
-        data.sets.insert(5, vec![entry("a/lod0_body", 2), entry("a/lod2_body", 3), entry("a/chest", 1)]);
+        let entry = |path: &str, priority| RigEntry { dictionary: String::new(), path: path.into(), priority, pose: false };
+        data.sets.insert(5, vec![entry("a/lod0_body", 2), entry("a/lod2_body", 3), entry("a/heels_lod2_female", 4), entry("a/chest", 1)]);
         data.drawables.insert(9, vec![5, 6]);
-        let got: Vec<&str> = data.rigs(9).iter().map(|e| e.path.as_str()).collect();
+        let got: Vec<&str> = data.rigs(9, &[]).iter().map(|e| e.path.as_str()).collect();
         assert_eq!(got, ["a/chest", "a/lod0_body"]);
     }
 

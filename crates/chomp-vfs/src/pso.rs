@@ -514,6 +514,14 @@ impl<'a> Document<'a> {
                 }
                 Value::Matrix(m)
             }
+            // Three rows of three, each padded to four.
+            0x35 => {
+                let mut m = [0f32; 16];
+                for (k, v) in m[..12].iter_mut().enumerate() {
+                    *v = f32::from_bits(u32_at(d, at + k * 4)?);
+                }
+                Value::Matrix(m)
+            }
             0x21 | 0x4a | 0x4d | 0x62 => Value::Int(u32_at(d, at)? as u64),
             0x16 | 0x4f => Value::Int(u64_at(d, at)?),
             0x15 => Value::Float(f32::from_bits(u32_at(d, at)?)),

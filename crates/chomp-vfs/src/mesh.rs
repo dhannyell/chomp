@@ -176,8 +176,10 @@ pub struct Material {
     /// The textures' hashes, one per slot, 0 for an unused slot.
     pub textures: Vec<u64>,
     pub base_color_slots: Vec<usize>,
+    /// The outfit's tint, where it colours the part through a mask.
+    pub slot_paint: Option<std::sync::Arc<crate::palettes::SlotPaint>>,
     /// Resolved colour layers from the selected character outfit.
-    pub decoration_atlases: Vec<u64>,
+    pub decoration_atlases: Vec<crate::characters::DecorationLayer>,
     /// The triangles the decorations land on, each corner's colour-texture
     /// UV (set 0) then its decoration UV (set 1): the decoration atlases lay
     /// the body out on the second set, not on the colour texture's.
@@ -1173,7 +1175,7 @@ fn materials(r: &Res, at: usize) -> Vec<Material> {
                     if p[..3] == [255, 187, 255] { [255; 4] } else { [p[0], p[1], p[2], 255] }
                 }).collect())
                 .unwrap_or_default();
-            Material { textures, base_color_slots, decoration_atlases: Vec::new(), decoration_uvs: Vec::new(), render_bucket, double_sided: false, lines: false, shader_hash: r.u32(s).unwrap_or(0), texture_parameters, map_palette, tint: None, surface: None, sign: None, clear: false, constants }
+            Material { textures, base_color_slots, slot_paint: None, decoration_atlases: Vec::new(), decoration_uvs: Vec::new(), render_bucket, double_sided: false, lines: false, shader_hash: r.u32(s).unwrap_or(0), texture_parameters, map_palette, tint: None, surface: None, sign: None, clear: false, constants }
         })
         .collect()
 }
@@ -2238,6 +2240,7 @@ mod tests {
     #[test]
     fn emissive_extracts_texture_color_and_intensity() {
         let mat = Material {
+            slot_paint: None,
             decoration_atlases: Vec::new(),
             decoration_uvs: Vec::new(),
             double_sided: false,

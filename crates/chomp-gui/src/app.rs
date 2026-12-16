@@ -4869,6 +4869,10 @@ fn shown_mesh(data: &[u8], size: usize, drawable: usize, look: &Look, among_othe
     }
     for m in &mut mesh.materials {
         m.tint = m.tint.or(look.tint);
+        // ped_hair cards are coloured by the hair, not by the slot.
+        if m.shader_hash != 0xb5d4_7c70 {
+            m.slot_paint.clone_from(&look.paint);
+        }
         // Decoration presets also include clothing dirt and prints. This bake is for skin.
         if matches!(m.shader_hash,
             0x379e_fcef | // ped_standard_head
@@ -5453,7 +5457,6 @@ fn character_body_shape_inputs(lib: &Library, c: &chomp_vfs::characters::Charact
     };
     let records = selected.and_then(|(id, outfit)| from(id, Some(outfit)))
         .or_else(|| c.compositions.iter().find_map(|&id| from(id, None)))?;
-    if records.is_empty() { return None; }
     let ped = c.ped.filter(|p| p.human && p.fragment != 0)?;
     let skeleton = lib.assets.iter().filter(|a| a.hash64 == Some(ped.fragment) && a.format.contains("fragment"))
         .find_map(|a| crate::animation_playback::skeleton(&decoded_resource(lib, a).ok()?).ok())?;
@@ -5486,14 +5489,20 @@ fn parts_model_posed(lib: &Library, parts: &[(Vec<u32>, Look)], head_shape: Opti
     let shape = character.filter(|_| pose.is_none()).and_then(|(c, selected)| {
         let (records, skeleton) = character_body_shape_inputs(lib, c, selected)?;
         let resources = lib.body_shapes();
-        let numbers = resources.data.numbers(&records);
-        if numbers.values().all(|v| *v == 0.0) { return None; }
+        let mut numbers = resources.data.numbers(&records);
+        for (_, look) in parts {
+            resources.data.add_numbers(&look.numbers, &mut numbers);
+        }
         for (piece, a, data, drawables) in &decoded {
             let original = parts.get(*piece).and_then(|p| p.0.first()).and_then(|id| lib.assets.get(*id as usize)).and_then(|asset| asset.hash64);
-            let hash = original.filter(|&h| !resources.data.rigs(h).is_empty()).or(a.hash64).unwrap_or(0);
+            let hash = original.filter(|&h| !resources.data.rigs(h, &[]).is_empty()).or(a.hash64).unwrap_or(0);
             for &drawable in drawables {
                 shape_owner.push((*piece, drawable));
-                shape_drawables.push((hash, chomp_vfs::body_shape::own_bones(data, drawable)));
+                shape_drawables.push(chomp_vfs::body_shape::Wear {
+                    drawable: hash,
+                    sets: parts.get(*piece).map(|p| p.1.rig_sets.clone()).unwrap_or_default(),
+                    bones: chomp_vfs::body_shape::own_bones(data, drawable),
+                });
             }
         }
         Some(chomp_vfs::body_shape::pose(&resources.data, &skeleton, &shape_drawables, &numbers, |entry| resources.record(entry)))
@@ -5621,11 +5630,12 @@ fn parts_model_posed(lib: &Library, parts: &[(Vec<u32>, Look)], head_shape: Opti
                 let to_lin = |c: u8| ((c as f32) / 255.0).powf(2.2);
                 let to_srgb = |x: f32| (x.clamp(0.0, 1.0).powf(1.0 / 2.2) * 255.0 + 0.5) as u8;
                 let ratio = [0, 1, 2].map(|c| (to_lin(target_rgb[c]) / to_lin(donor_rgb[c]).max(0.005)).clamp(0.55, 1.85));
+                let levels: [[u8; 256]; 3] = ratio.map(|r| std::array::from_fn(|v| to_srgb(to_lin(v as u8) * r)));
                 let mut rgba = img.rgba.clone();
                 for px in rgba.chunks_exact_mut(4) {
-                    px[0] = to_srgb(to_lin(px[0]) * ratio[0]);
-                    px[1] = to_srgb(to_lin(px[1]) * ratio[1]);
-                    px[2] = to_srgb(to_lin(px[2]) * ratio[2]);
+                    for (value, levels) in px.iter_mut().zip(&levels) {
+                        *value = levels[usize::from(*value)];
+                    }
                 }
                 *img = Arc::new(chomp_render::Image { width: img.width, height: img.height, rgba });
             }
@@ -6238,8 +6248,10 @@ fn export_found_characters_from_install() {
 struct Look {
     hidden: Option<[u8; 32]>,
     textures: Vec<u64>,
-    decorations: Vec<u64>,
+    decorations: Vec<chomp_vfs::characters::DecorationLayer>,
     tint: Option<[u8; 3]>,
+    /// Its slot's tint, for parts without a palette.
+    paint: Option<Arc<chomp_vfs::palettes::SlotPaint>>,
     fabric: Option<chomp_vfs::palettes::Fabric>,
     /// Its palette's regions, for garments drawn by region.
     regions: Option<[chomp_vfs::palettes::Region; chomp_vfs::palettes::REGIONS]>,
@@ -6249,6 +6261,9 @@ struct Look {
     /// Its hair is a creature's fur, coloured by its name's preset: the
     /// game multiplies such strands by the skin under their roots.
     fur: bool,
+    /// The rig sets and value records it brings (see [`chomp_vfs::body_shape`]).
+    rig_sets: Vec<u32>,
+    numbers: Vec<u32>,
 }
 
 /// A character's parts, each as its drawables and how it looks: its
@@ -6272,7 +6287,7 @@ fn worn_parts(lib: &Library, (worn, presets): (Vec<chomp_vfs::characters::Worn>,
     let worn: Vec<_> = worn.into_iter().filter(|w| !w.first_person).collect();
     let hides = chomp_vfs::characters::hidden(&worn);
     let palettes = worn.iter().any(|w| w.palette != 0).then(|| lib.palettes()).flatten();
-    let parts: Vec<(Vec<u32>, Look)> = worn
+    let (keys, parts): (Vec<u64>, Vec<(Vec<u32>, Look)>) = worn
         .iter()
         .filter_map(|w| {
             let lods = lib.characters.entry(w.key)?.1.to_vec();
@@ -6303,20 +6318,86 @@ fn worn_parts(lib: &Library, (worn, presets): (Vec<chomp_vfs::characters::Worn>,
                 .flat_map(|(_, textures)| textures.iter().copied()).collect();
             let fabric = palettes.and_then(|p| p.fabric(w.palette));
             let regions = palettes.and_then(|p| p.regions(w.palette));
-            let look = Look { hidden: hides.get(&w.group).copied().filter(|_| w.group != 0), textures, decorations, tint, fabric, regions, skin_recolor: None, hair, fur: false };
-            Some((lods, look))
+            // Hair takes its own colours, by its preset.
+            let paint = w.tint.filter(|_| w.palette == 0 && tint.is_none() && hair.is_none()).and_then(|t| {
+                let &mask = w.textures.first().filter(|&&h| h != 0)?;
+                let palette = lib.tint_palette(t.palette)?;
+                chomp_vfs::palettes::SlotPaint::new(mask, &palette.0, palette.1, t.indices).map(Arc::new)
+            });
+            let look = Look { hidden: hides.get(&w.group).copied().filter(|_| w.group != 0), textures, decorations, tint, paint, fabric, regions, skin_recolor: None, hair, fur: false, rig_sets: w.rig_sets.clone(), numbers: w.numbers.clone() };
+            Some((w.key, (lods, look)))
         })
-        .collect();
-    skin_fallback(lib, parts)
+        .unzip();
+    skin_fallback(lib, parts, &keys)
+}
+
+/// The layouts ([`layout_of`]) of the textures the game puts on a part, or,
+/// when it ships none of them, on the other parts of its slot.
+fn part_layouts(lib: &Library, ttdb: &chomp_vfs::ttdb::Database, key: u64) -> Vec<Vec<f32>> {
+    let worn = lib.worn_textures();
+    let Some((category, own)) = worn.get(&key) else { return Vec::new() };
+    let layouts: Vec<_> = own.iter().filter_map(|&h| layout_of(ttdb, h)).collect();
+    if !layouts.is_empty() {
+        return layouts;
+    }
+    worn.values().filter(|(c, _)| c == category).flat_map(|(_, t)| t).filter_map(|&h| layout_of(ttdb, h)).collect()
+}
+
+/// A colour texture's layout: 32 by 32 cells of its light over its median
+/// light, so skins of any tone compare.
+fn layout_of(ttdb: &chomp_vfs::ttdb::Database, hash: u64) -> Option<Vec<f32>> {
+    const SIDE: usize = 32;
+    let (store, i) = ttdb.find(hash)?;
+    if !store.readable(i) {
+        return None;
+    }
+    let image = decode_model_texture(store, i, 128)?;
+    let (w, h) = (image.width as usize, image.height as usize);
+    if w < SIDE || h < SIDE {
+        return None;
+    }
+    let mut cells = vec![[0f32; 3]; SIDE * SIDE];
+    let mut count = vec![0f32; SIDE * SIDE];
+    for (k, texel) in image.rgba.chunks_exact(4).enumerate() {
+        let cell = (k / w) * SIDE / h * SIDE + (k % w) * SIDE / w;
+        count[cell] += 1.0;
+        for c in 0..3 {
+            cells[cell][c] += (f32::from(texel[c]) / 255.0).powf(2.2);
+        }
+    }
+    for (cell, n) in cells.iter_mut().zip(count) {
+        *cell = cell.map(|v| v / n);
+    }
+    let middle = [0, 1, 2].map(|c| {
+        let mut all: Vec<f32> = cells.iter().map(|v| v[c]).collect();
+        all.sort_by(f32::total_cmp);
+        all[all.len() / 2].max(1e-4)
+    });
+    Some(cells.iter().flat_map(|v| [v[0] / middle[0], v[1] / middle[1], v[2] / middle[2]]).collect())
 }
 
 /// Resolves missing/unreadable ped skin textures:
 /// 1. First checks the game's `0x4eeb_5ccd` ped skin texture catalogs to find
 ///    the closest-colour readable donor texture in the **same** body-part UV
-///    catalog (preserving real collarbones, palms, nails and skin mottling).
+///    catalog (preserving real collarbones, palms, nails and skin mottling),
+///    laid out like the textures the game puts on that part (`keys`).
 /// 2. For any remaining unresolved part, falls back to the neck-edge colour of
 ///    the character's face texture.
-fn skin_fallback(lib: &Library, mut parts: Vec<(Vec<u32>, Look)>) -> Vec<(Vec<u32>, Look)> {
+fn marks_of(ttdb: &chomp_vfs::ttdb::Database, hash: u64) -> f32 {
+    let Some(image) = ttdb.find(hash).and_then(|(store, i)| decode_model_texture(store, i, 256)) else { return f32::MAX };
+    let (w, h) = (image.width as usize, image.height as usize);
+    let at = |x: usize, y: usize| f32::from(image.rgba[(y * w + x) * 4 + 1]).max(1.0);
+    let mut sum = 0.0;
+    for y in 2..h.saturating_sub(2) {
+        for x in 2..w.saturating_sub(2) {
+            let around = (at(x - 2, y) + at(x + 2, y) + at(x, y - 2) + at(x, y + 2)) / 4.0;
+            sum += (at(x, y) / around - 1.0).abs();
+        }
+    }
+    sum / (w * h).max(1) as f32
+}
+
+fn skin_fallback(lib: &Library, mut parts: Vec<(Vec<u32>, Look)>, keys: &[u64]) -> Vec<(Vec<u32>, Look)> {
     let ttdb = lib.ttdb.unopened();
     let primary_missing_or_unreadable = |textures: &[u64]| {
         let Some(&first) = textures.iter().find(|&&h| h != 0) else { return false };
@@ -6325,18 +6406,24 @@ fn skin_fallback(lib: &Library, mut parts: Vec<(Vec<u32>, Look)>) -> Vec<(Vec<u3
             Some((s, i)) => is_srgb(s.texture(i).format) && !s.readable(i),
         }
     };
-    let any_missing = parts.iter().any(|(_, look)| look.tint.is_none() && primary_missing_or_unreadable(&look.textures));
+    let any_missing = parts.iter().any(|(_, look)| look.tint.is_none() && look.paint.is_none() && primary_missing_or_unreadable(&look.textures));
     if !any_missing {
         return parts;
     }
     // 1. Resolve against the ped skin texture catalogs (`0x4eeb_5ccd` PSOs).
     let catalogs = lib.skin_catalogs();
-    for (_, look) in &mut parts {
-        if look.tint.is_some() || !primary_missing_or_unreadable(&look.textures) {
+    for ((_, look), key) in parts.iter_mut().zip(keys) {
+        if look.tint.is_some() || look.paint.is_some() || !primary_missing_or_unreadable(&look.textures) {
             continue;
         }
         let Some((idx, &first)) = look.textures.iter().enumerate().find(|(_, h)| **h != 0) else { continue };
-        if let Some(m) = catalogs.resolve(first, |h| ttdb.find(h).is_some_and(|(s, i)| s.readable(i))) {
+        let mut known: Option<Vec<Vec<f32>>> = None;
+        if let Some(m) = catalogs.resolve(first, |h| ttdb.find(h).is_some_and(|(s, i)| s.readable(i)), |h| {
+            let known = known.get_or_insert_with(|| part_layouts(lib, &ttdb, *key));
+            let Some(layout) = layout_of(&ttdb, h) else { return (f32::MAX, 0.0) };
+            let unlike = known.iter().map(|k| k.iter().zip(&layout).map(|(a, b)| (a - b).abs().min(1.0)).sum::<f32>()).fold(f32::MAX, f32::min);
+            (unlike, marks_of(&ttdb, h))
+        }) {
             look.textures[idx] = m.donor_hash;
             if m.distance_sq > 0 {
                 look.skin_recolor = Some((m.donor_rgb, m.target_rgb));
@@ -6344,7 +6431,7 @@ fn skin_fallback(lib: &Library, mut parts: Vec<(Vec<u32>, Look)>) -> Vec<(Vec<u3
         }
     }
     // 2. If everything resolved to a real donor texture, no flat fallback is needed.
-    if !parts.iter().any(|(_, look)| look.tint.is_none() && primary_missing_or_unreadable(&look.textures)) {
+    if !parts.iter().any(|(_, look)| look.tint.is_none() && look.paint.is_none() && primary_missing_or_unreadable(&look.textures)) {
         return parts;
     }
     let mut decoded = HashMap::new();
@@ -6405,7 +6492,7 @@ fn skin_fallback(lib: &Library, mut parts: Vec<(Vec<u32>, Look)>) -> Vec<(Vec<u3
         [mean(0), mean(1), mean(2)]
     };
     for (_, look) in &mut parts {
-        if look.tint.is_none() && primary_missing_or_unreadable(&look.textures) {
+        if look.tint.is_none() && look.paint.is_none() && primary_missing_or_unreadable(&look.textures) {
             look.tint = Some(skin);
         }
     }
@@ -7068,7 +7155,7 @@ fn characters_in_model_preview() {
         for (lods, look) in &parts {
             let Some(a) = lods.first().map(|&l| &lib.assets[l as usize]) else { continue };
             log += &format!("part {} ({}) tint {:?} decorations {}\n", a.name, a.dir, look.tint, look.decorations.len());
-            for &h in look.textures.iter().chain(&look.decorations) {
+            for h in look.textures.iter().copied().chain(look.decorations.iter().map(|d| d.texture)) {
                 let what = ttdb.find(h).map(|(s, i)| { let t = s.texture(i); format!("{}x{}x{} f{} readable {}", t.width, t.height, t.depth, t.format, s.readable(i)) });
                 log += &format!(" look {h:016x} {}\n", what.unwrap_or_else(|| "MISSING".into()));
                 if std::env::var_os("CHOMP_CHARACTER_TEXTURES").is_some() && let Some((s, i)) = ttdb.find(h) {
@@ -8028,15 +8115,21 @@ pub(crate) fn preview_color_texture(
     if material.decoration_atlases.is_empty() {
         return base;
     }
-    let mut layers = material.decoration_atlases.iter().filter_map(|&hash| {
-        let (store, index) = ttdb.find(hash)?;
-        model_color_image(lib, hash, store, index, decoded, side)
-    }).peekable();
-    let Some(first) = layers.peek() else { return base };
+    // Each picture with its preset's say, and whether it is a mask.
+    let layers: Vec<_> = material.decoration_atlases.iter().filter_map(|layer| {
+        let (store, index) = ttdb.find(layer.texture)?;
+        Some((model_color_image(lib, layer.texture, store, index, decoded, side)?, layer, !is_srgb(store.texture(index).format)))
+    }).collect();
+    let Some((first, ..)) = layers.first() else { return base };
     let (mut width, mut height) = (first.width, first.height);
     if let Some(base) = &base {
         width = width.max(base.width);
         height = height.max(base.height);
+    }
+    // A small picture on a large part needs texels to be drawn with.
+    let finest = layers.iter().map(|(image, layer, _)| image.width as f32 * layer.scale()).fold(0.0, f32::max);
+    while (width as f32) < finest && width.max(height) < side.min(2048) {
+        (width, height) = (width * 2, height * 2);
     }
     let resize = |image: &chomp_render::Image| {
         let image = image::RgbaImage::from_raw(image.width, image.height, image.rgba.clone())?;
@@ -8078,9 +8171,10 @@ pub(crate) fn preview_color_texture(
     match decoration_lookup(&material.decoration_uvs, width, height) {
         // Only the texels the triangles reach take ink.
         Some(texels) => {
-            for layer in layers {
+            for (image, layer, mask) in layers {
                 let inked: Vec<(u32, [u8; 4])> = texels.par_iter().filter_map(|&(at, [u, v])| {
-                    let src = sample_bilinear(&layer, u, v);
+                    let [u, v] = layer.at(u, v)?;
+                    let src = layer.colour(sample_bilinear(&image, u, v), mask);
                     (src[3] != 0).then_some((at, src))
                 }).collect();
                 let rgba: &mut [u8] = &mut color;
@@ -8091,12 +8185,13 @@ pub(crate) fn preview_color_texture(
             }
         }
         None => {
-            for layer in layers {
+            for (image, layer, mask) in layers {
                 // Each texel alone: a row at a time, at once.
                 color.par_chunks_mut(4 * width as usize).enumerate().for_each(|(row, texels)| {
                     for (x, dst) in texels.chunks_exact_mut(4).enumerate() {
-                        let src = sample_bilinear(&layer, (x as f32 + 0.5) / width as f32, (row as f32 + 0.5) / height as f32);
-                        ink(dst, src);
+                        if let Some([u, v]) = layer.at((x as f32 + 0.5) / width as f32, (row as f32 + 0.5) / height as f32) {
+                            ink(dst, layer.colour(sample_bilinear(&image, u, v), mask));
+                        }
                     }
                 });
             }
@@ -8212,6 +8307,9 @@ fn undecorated_color_texture(
             .filter_map(|&slot| material.textures.get(slot))
             .find_map(|hash| color_texture_at_size(lib, ttdb, std::slice::from_ref(hash), decoded, side));
     }
+    if let Some(paint) = material.slot_paint.as_ref().filter(|p| p.chosen) && let Some(painted) = painted_texture(lib, ttdb, paint, decoded, side) {
+        return Some(painted);
+    }
     // Walk explicit base_color_slots in priority order: if the primary sRGB base-color texture
     // is missing from TTDB (when `material.tint` provides a skin fallback) or unreadable (BCPack),
     // stop immediately so `mat.tint` is used instead of falling through to secondary masks.
@@ -8235,6 +8333,9 @@ fn undecorated_color_texture(
             _ => {}
         }
     }
+    if let Some(painted) = material.slot_paint.as_ref().and_then(|p| painted_texture(lib, ttdb, p, decoded, side)) {
+        return Some(painted);
+    }
     // Failing those, any colour texture but the ones the shader reads
     // otherwise than as the surface's colour.
     let others: Vec<u64> = material.textures.iter().enumerate()
@@ -8242,6 +8343,26 @@ fn undecorated_color_texture(
         .map(|(_, &hash)| hash)
         .collect();
     color_texture_at_size(lib, ttdb, &others, decoded, side)
+}
+
+/// An outfit's tint through its mask. A mask the game did not ship leaves
+/// the first layer's colour alone. None when what stands in the mask's
+/// place is a colour texture: nothing is left to tint.
+fn painted_texture(
+    lib: &Library,
+    ttdb: &chomp_vfs::ttdb::Database,
+    paint: &chomp_vfs::palettes::SlotPaint,
+    decoded: &mut HashMap<u64, Option<Arc<chomp_render::Image>>>,
+    side: u32,
+) -> Option<Arc<chomp_render::Image>> {
+    let plain = || Some(Arc::new(chomp_render::Image { width: 1, height: 1, rgba: paint.colour([0, 128, 0, 255]).to_vec() }));
+    let Some((store, i)) = ttdb.find(paint.mask) else { return plain() };
+    if is_srgb(store.texture(i).format) {
+        return None;
+    }
+    let Some(mask) = model_color_image(lib, paint.mask, store, i, decoded, side) else { return plain() };
+    let rgba = mask.rgba.chunks_exact(4).flat_map(|t| paint.colour([t[0], t[1], t[2], t[3]])).collect();
+    Some(Arc::new(chomp_render::Image { width: mask.width, height: mask.height, rgba }))
 }
 
 /// A material's color texture: the first of its textures stored in sRGB.
