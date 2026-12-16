@@ -42,6 +42,7 @@ mod cloth_seen;
 #[cfg(test)]
 mod cloth_measure;
 mod export_ui;
+mod glb_look;
 mod floating_preview;
 mod hair_cover;
 mod mods_ui;
@@ -2333,12 +2334,13 @@ impl Chomp {
         let file = format!("{}{suffix}.glb", a.name.rsplit('/').next().unwrap_or(&a.name));
         let asset = a.clone();
         let variant = self.active_vehicle_variant(id);
-        self.save_as(&asset, file, cx, move |_, dest, cx| Self::write_glb(lib, a, pieces, skeleton_id, None, None, variant, dest, cx));
+        self.save_as(&asset, file, cx, move |_, dest, cx| Self::write_glb(lib, a, pieces, skeleton_id, None, None, variant, None, dest, cx));
     }
 
     /// Saves every part of the character the current entry belongs to, each
-    /// its own object, on the character's own skeleton when it has one.
-    fn export_character_glb(&mut self, cx: &mut Context<Self>) {
+    /// its own object, on the character's own skeleton when it has one:
+    /// `as_shown` in the preview, or as the files store it (for mods).
+    fn export_character_glb(&mut self, as_shown: bool, cx: &mut Context<Self>) {
         let (Some(id), Some(lib)) = (self.current_id(), self.lib.clone()) else { return };
         // A vehicle: its body, named after it.
         if let Some(asm) = lib.assembly(id).filter(|a| matches!(a.source, chomp_vfs::assembly::Source::Vehicle(_))) {
@@ -2348,7 +2350,7 @@ impl Chomp {
             let a = lib.assets[id as usize].clone();
             let file = format!("{}.glb", asm.name);
             let variant = self.active_vehicle_variant(id);
-            self.save_as(&a, file, cx, move |_, dest, cx| Self::write_glb(lib, named, pieces, None, None, None, variant, dest, cx));
+            self.save_as(&a, file, cx, move |_, dest, cx| Self::write_glb(lib, named, pieces, None, None, None, variant, None, dest, cx));
             return;
         }
         let Some(c) = lib.character_of(id) else { return };
@@ -2366,11 +2368,13 @@ impl Chomp {
         let groups: Vec<usize> = parts.iter().map(|p| p.0.iter().filter(|&&l| (l as usize) < lib.assets.len()).count()).collect();
         let looks: Vec<Look> = parts.iter().map(|p| p.1.clone()).collect();
         let grooms = (character_grooms(&lib, &parts), groom_colours(&lib, &parts));
-        let file = format!("{}.glb", c.name);
+        let shown = as_shown.then(|| lib.characters.list.iter().position(|x| x.name == c.name)).flatten()
+            .map(|character| glb_look::AsShown { character, selected: selected_outfit, parts });
+        let file = if as_shown { format!("{}.glb", c.name) } else { format!("{}-mod.glb", c.name) };
         let a = lib.assets[id as usize].clone();
         let mut named = a.clone();
         named.name = c.name.clone().into();
-        self.save_as(&a, file, cx, move |_, dest, cx| Self::write_glb(lib, named, pieces, skeleton_id, Some((groups, looks)), Some(grooms), VehicleVariantChoice::default(), dest, cx));
+        self.save_as(&a, file, cx, move |_, dest, cx| Self::write_glb(lib, named, pieces, skeleton_id, Some((groups, looks)), Some(grooms), VehicleVariantChoice::default(), shown, dest, cx));
     }
 
     fn active_vehicle_variant(&self, id: u32) -> VehicleVariantChoice {
@@ -2390,8 +2394,10 @@ impl Chomp {
 
     /// With `groups` (a whole character), `pieces` holds each part's levels
     /// of detail, `groups` how many each and how each looks (the body
-    /// regions hidden in it, its hue); the finest of each is written, as its own object.
-    fn write_glb(lib: Arc<Library>, a: Asset, pieces: Vec<Asset>, skeleton_id: Option<u32>, groups: Option<(Vec<usize>, Vec<Look>)>, grooms: Option<(Vec<u32>, GroomColours)>, variant: VehicleVariantChoice, dest: std::path::PathBuf, cx: &mut Context<Self>) {
+    /// regions hidden in it, its hue); the finest of each is written, as its own object,
+    /// as the preview shows it with `shown`.
+    #[allow(clippy::too_many_arguments)]
+    fn write_glb(lib: Arc<Library>, a: Asset, pieces: Vec<Asset>, skeleton_id: Option<u32>, groups: Option<(Vec<usize>, Vec<Look>)>, grooms: Option<(Vec<u32>, GroomColours)>, variant: VehicleVariantChoice, shown: Option<glb_look::AsShown>, dest: std::path::PathBuf, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
             let out = dest.clone();
             let result = cx.background_executor().spawn(async move {
@@ -2402,7 +2408,7 @@ impl Chomp {
                 };
                 let looks = groups.map(|g| g.1).unwrap_or_default();
                 let skeleton_id = if separate { character_skeleton(&lib, &a.name, &pieces).or(skeleton_id) } else { skeleton_id };
-                let (bytes, missing) = encode_glb_with_variant(&lib, &a.name, &pieces, skeleton_id, separate, &looks, grooms.and_then(|(g, colours)| hair_guides(&lib, &g, &colours)), variant)?;
+                let (bytes, missing) = encode_glb_with_variant(&lib, &a.name, &pieces, skeleton_id, separate, &looks, grooms.and_then(|(g, colours)| hair_guides(&lib, &g, &colours)), variant, shown.as_ref())?;
                 if let Some(d) = out.parent() {
                     std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
                 }
@@ -4838,11 +4844,17 @@ fn glb_drawables(data: &[u8], a: &Asset) -> Result<Vec<usize>, String> {
     Ok(found)
 }
 
-/// The undivided drawable of a part that is cut, dressed as the cut one is.
-fn whole_mesh(lib: &Library, a: &Asset, look: &Look) -> Option<chomp_vfs::mesh::Mesh> {
-    let data = decoded_resource(lib, a).ok()?;
-    let &[drawable] = glb_drawables(&data, a).ok()?.as_slice() else { return None };
-    shown_mesh(&data, a.size as usize, drawable, &Look { hidden: None, ..look.clone() }, true, None).ok()?
+/// What a part that is cut out of another is undivided.
+fn whole_asset(lib: &Library, look: &Look) -> Option<Asset> {
+    let whole: Vec<Asset> = look.whole.iter().filter_map(|&id| lib.assets.get(id as usize).cloned()).collect();
+    (!whole.is_empty()).then(|| finest(lib, &whole, &[whole.len()]))?.into_iter().next()
+}
+
+/// The undivided drawable of a part that is cut (its place in `data`, the
+/// bytes of `a`), dressed as the cut one is.
+fn whole_mesh(data: &[u8], a: &Asset, look: &Look) -> Option<(usize, chomp_vfs::mesh::Mesh)> {
+    let &[drawable] = glb_drawables(data, a).ok()?.as_slice() else { return None };
+    Some((drawable, shown_mesh(data, a.size as usize, drawable, &Look { hidden: None, ..look.clone() }, true, None).ok()??))
 }
 
 /// A drawable as an assembly shows it: without the body regions its
@@ -5349,7 +5361,6 @@ fn follow_skin(hair: &mut chomp_render::Hair, followed: &[([f32; 3], Option<glam
 fn hold_layers(meshes: &mut [chomp_vfs::mesh::Mesh], layers: &[u32], covers: &[Vec<u32>]) {
     // Necklaces, earrings, rings and watches may show over clothes that hide
     // some of them; a head is in no layer.
-    const JEWELLERY: std::ops::RangeInclusive<u32> = 8..=16;
     const PASSES: usize = 4;
     let garment = |layer: u32| layer != 0 && !JEWELLERY.contains(&layer);
     let mut order: Vec<usize> = (0..meshes.len()).filter(|&k| garment(layers[k])).collect();
@@ -5588,6 +5599,46 @@ fn character_body_shape_inputs(lib: &Library, c: &chomp_vfs::characters::Charact
     Some((records, skeleton))
 }
 
+/// Where the rigs put a character's worn parts, and the shape of its body.
+struct WornShape {
+    /// Each drawable's part and place in its file, in the order of `posed.own`.
+    owner: Vec<(usize, usize)>,
+    posed: chomp_vfs::body_shape::Posed,
+}
+
+impl WornShape {
+    /// `decoded`: the drawn piece of each of `parts` (by number), with its
+    /// bytes and the places of its drawables.
+    fn of(lib: &Library, parts: &[(Vec<u32>, Look)], decoded: &[(usize, &Asset, Vec<u8>, Vec<usize>)], c: &chomp_vfs::characters::Character, selected: Option<(u32, u32)>) -> Option<Self> {
+        let (records, skeleton) = character_body_shape_inputs(lib, c, selected)?;
+        let resources = lib.body_shapes();
+        let mut numbers = resources.data.numbers(&records);
+        let (mut owner, mut wear) = (Vec::new(), Vec::new());
+        for (piece, a, data, drawables) in decoded {
+            let original = parts.get(*piece).and_then(|p| p.0.first()).and_then(|id| lib.assets.get(*id as usize)).and_then(|asset| asset.hash64);
+            let hash = original.filter(|&h| !resources.data.rigs(h, &[]).is_empty()).or(a.hash64).unwrap_or(0);
+            resources.data.add_numbers(parts.get(*piece).map_or(&[], |p| &p.1.numbers), &mut numbers);
+            for &drawable in drawables {
+                owner.push((*piece, drawable));
+                wear.push(chomp_vfs::body_shape::Wear {
+                    drawable: hash,
+                    sets: parts.get(*piece).map(|p| p.1.rig_sets.clone()).unwrap_or_default(),
+                    bones: chomp_vfs::body_shape::own_bones(data, drawable),
+                    layer: parts.get(*piece).map_or(0, |p| p.1.layer),
+                });
+            }
+        }
+        let posed = chomp_vfs::body_shape::pose(&resources.data, &skeleton, &wear, &numbers, |entry| resources.record(entry));
+        Some(Self { owner, posed })
+    }
+
+    /// A drawable's own bones' moves, and the body's.
+    fn moves(&self, piece: usize, drawable: usize) -> Option<(&chomp_vfs::body_shape::Moves, &chomp_vfs::body_shape::Moves)> {
+        let i = self.owner.iter().position(|x| *x == (piece, drawable))?;
+        Some((self.posed.own.get(i)?, &self.posed.body))
+    }
+}
+
 /// Worn parts as one model, with their hair grown, every part skinned to `pose` (bone moves
 /// from rest, by bone name hash) when given; the hair follows the skin
 /// under each guide's root.
@@ -5601,28 +5652,7 @@ fn parts_model_posed(lib: &Library, kept: &mut ModelTextures, parts: &[(Vec<u32>
         let drawables = glb_drawables(&data, a).ok()?;
         Some((piece, a, data, drawables))
     }).collect();
-    let mut shape_drawables = Vec::new();
-    let mut shape_owner = Vec::new();
-    let shape = character.filter(|_| pose.is_none()).and_then(|(c, selected)| {
-        let (records, skeleton) = character_body_shape_inputs(lib, c, selected)?;
-        let resources = lib.body_shapes();
-        let mut numbers = resources.data.numbers(&records);
-        for (piece, a, data, drawables) in &decoded {
-            let original = parts.get(*piece).and_then(|p| p.0.first()).and_then(|id| lib.assets.get(*id as usize)).and_then(|asset| asset.hash64);
-            let hash = original.filter(|&h| !resources.data.rigs(h, &[]).is_empty()).or(a.hash64).unwrap_or(0);
-            resources.data.add_numbers(parts.get(*piece).map_or(&[], |p| &p.1.numbers), &mut numbers);
-            for &drawable in drawables {
-                shape_owner.push((*piece, drawable));
-                shape_drawables.push(chomp_vfs::body_shape::Wear {
-                    drawable: hash,
-                    sets: parts.get(*piece).map(|p| p.1.rig_sets.clone()).unwrap_or_default(),
-                    bones: chomp_vfs::body_shape::own_bones(data, drawable),
-                    layer: parts.get(*piece).map_or(0, |p| p.1.layer),
-                });
-            }
-        }
-        Some(chomp_vfs::body_shape::pose(&resources.data, &skeleton, &shape_drawables, &numbers, |entry| resources.record(entry)))
-    });
+    let shape = character.filter(|_| pose.is_none()).and_then(|(c, selected)| WornShape::of(lib, parts, &decoded, c, selected));
     let mut meshes: Vec<chomp_vfs::mesh::Mesh> = Vec::new();
     let mut mesh_fabrics: Vec<Option<chomp_vfs::palettes::Fabric>> = Vec::new();
     let mut mesh_regions: Vec<Option<[chomp_vfs::palettes::Region; chomp_vfs::palettes::REGIONS]>> = Vec::new();
@@ -5639,14 +5669,14 @@ fn parts_model_posed(lib: &Library, kept: &mut ModelTextures, parts: &[(Vec<u32>
         let first = meshes.len();
         let look = parts.get(*piece).map_or_else(Look::default, |p| p.1.clone());
         for &drawable in drawables {
-            let moves = shape.as_ref().and_then(|s| shape_owner.iter().position(|x| *x == (*piece, drawable)).and_then(|i| s.own.get(i).map(|own| (own, &s.body))));
-            let moves = moves.or(pose.map(|p| (&no_moves, p)));
+            let moves = shape.as_ref().and_then(|s| s.moves(*piece, drawable)).or(pose.map(|p| (&no_moves, p)));
             let Ok(Some(mut mesh)) = shown_mesh(data, a.size as usize, drawable, &look, pieces.len() > 1, moves) else { continue };
             // The divided one is coarser, down to its buttons: the whole one's
             // are shown.
-            let finer = (pose.is_none() && !look.whole.is_empty()).then(|| look.whole.iter().filter_map(|&id| lib.assets.get(id as usize).cloned()).collect::<Vec<_>>()).and_then(|whole| {
+            let finer = whole_asset(lib, &look).filter(|_| pose.is_none()).and_then(|whole| {
                 let still = shown_mesh(data, a.size as usize, drawable, &look, pieces.len() > 1, None).ok()??;
-                cloth_layers::finer_pieces(whole_mesh(lib, finest(lib, &whole, &[whole.len()]).first()?, &look)?, &still, &mut mesh)
+                let data = decoded_resource(lib, &whole).ok()?;
+                Some(cloth_layers::finer_pieces(whole_mesh(&data, &whole, &look)?.1, &still, &mut mesh)?.0)
             });
             split_decorated_sheets(&mut mesh);
             if let Some(pose) = pose {
@@ -5712,8 +5742,7 @@ fn parts_model_posed(lib: &Library, kept: &mut ModelTextures, parts: &[(Vec<u32>
     }
     // Read per-material subsurface scattering strength and shader classification
     // before `render_model` consumes `m`:
-    // - `0x89a1_cf72` is the ped eye shader (alpha = iris mask, NOT cutout; keep sclera opaque & white).
-    const EYE_SHADER: u32 = 0x89a1_cf72;
+    // - [`EYE_SHADER`]: keep sclera opaque & white.
     let ped_meta: Vec<(f32, bool)> = m.materials.iter()
         .map(|mat| {
             let is_eye = mat.shader_hash == EYE_SHADER;
@@ -5761,18 +5790,7 @@ fn parts_model_posed(lib: &Library, kept: &mut ModelTextures, parts: &[(Vec<u32>
         } else if let Some((donor_rgb, target_rgb)) = mesh_skin_recolors.get(mi).copied().flatten() {
             // Rebalance a donor body skin texture from its catalog ABGR colour to the target's exact colour.
             if let Some(Some(img)) = model.textures.get_mut(mi) {
-                let recolour = |rgba: &mut [u8]| {
-                let to_lin = |c: u8| ((c as f32) / 255.0).powf(2.2);
-                let to_srgb = |x: f32| (x.clamp(0.0, 1.0).powf(1.0 / 2.2) * 255.0 + 0.5) as u8;
-                let ratio = [0, 1, 2].map(|c| (to_lin(target_rgb[c]) / to_lin(donor_rgb[c]).max(0.005)).clamp(0.55, 1.85));
-                let levels: [[u8; 256]; 3] = ratio.map(|r| std::array::from_fn(|v| to_srgb(to_lin(v as u8) * r)));
-                rgba.par_chunks_exact_mut(4).for_each(|px| {
-                    for (value, levels) in px.iter_mut().zip(&levels) {
-                        *value = levels[usize::from(*value)];
-                    }
-                });
-                };
-                *img = remade(known, img, Some((donor_rgb, target_rgb)), recolour);
+                *img = remade(known, img, Some((donor_rgb, target_rgb)), |rgba| recolour_skin(rgba, donor_rgb, target_rgb));
             }
         }
         let garment = mesh_regions.get(mi).copied().flatten().and_then(|regions| {
@@ -5811,6 +5829,28 @@ fn parts_model_posed(lib: &Library, kept: &mut ModelTextures, parts: &[(Vec<u32>
     Ok((model, used))
 }
 
+/// The ped eye shader: its colour's alpha is an iris mask, not a cutout.
+const EYE_SHADER: u32 = 0x89a1_cf72;
+
+/// Rebalances a donor's skin picture from its colour to the target's.
+fn recolour_skin(rgba: &mut [u8], donor: [u8; 3], target: [u8; 3]) {
+    use rayon::prelude::*;
+    let to_lin = |c: u8| ((c as f32) / 255.0).powf(2.2);
+    let to_srgb = |x: f32| (x.clamp(0.0, 1.0).powf(1.0 / 2.2) * 255.0 + 0.5) as u8;
+    let ratio = [0, 1, 2].map(|c| (to_lin(target[c]) / to_lin(donor[c]).max(0.005)).clamp(0.55, 1.85));
+    let levels: [[u8; 256]; 3] = ratio.map(|r| std::array::from_fn(|v| to_srgb(to_lin(v as u8) * r)));
+    rgba.par_chunks_exact_mut(4).for_each(|px| {
+        for (value, levels) in px.iter_mut().zip(&levels) {
+            *value = levels[usize::from(*value)];
+        }
+    });
+}
+
+/// Necklaces to watches, see `chomp_vfs::characters::layer`.
+const JEWELLERY: std::ops::RangeInclusive<u32> = 8..=16;
+/// How rough jewellery whose map the files lack is.
+const USUAL_ROUGHNESS: u8 = 115;
+
 /// Draws a character's metal as metal: a material whose PBR map says so, or
 /// jewellery whose map the game's files lack. Of the pieces that have one
 /// nearly all are metal throughout, about as rough.
@@ -5822,15 +5862,12 @@ fn metal(
     layer: u32,
     known: &mut Remade,
 ) {
-    // Necklaces to watches, see `chomp_vfs::characters::layer`.
-    const JEWELLERY: std::ops::RangeInclusive<u32> = 8..=16;
-    const USUAL_ROUGHNESS: u8 = 115;
     let flat = |rgb: [u8; 3]| Arc::new(chomp_render::Image { width: 1, height: 1, rgba: vec![rgb[0], rgb[1], rgb[2], 255] });
     // No maps are read at low quality.
     let (Some(normal), Some(map)) = (normals.get_mut(material), pbr.get_mut(material)) else { return };
     let made = match map {
         // The blue is nothing here, where a vehicle's is its occlusion.
-        Some(image) if image.rgba.chunks_exact(4).filter(|p| p[0] > 127).count() * 16 > image.rgba.len() / 4 => {
+        Some(image) if glb_look::has_metal(image) => {
             remade(known, image, None, |rgba| rgba.chunks_exact_mut(4).for_each(|p| p[2] = 255))
         }
         None if JEWELLERY.contains(&layer) => flat([255, USUAL_ROUGHNESS, 255]),
@@ -5956,56 +5993,85 @@ fn fabric_atlas(layers: &[Arc<chomp_render::WorldTexture>]) -> Option<chomp_rend
 /// `hair`, when given, is its own object, "hair", on no bones.
 #[cfg(test)]
 fn encode_glb(lib: &Library, name: &str, pieces: &[Asset], skeleton_id: Option<u32>, separate: bool, looks: &[Look], hair: Option<chomp_vfs::mesh::Mesh>) -> Result<(Vec<u8>, usize), String> {
-    encode_glb_with_variant(lib, name, pieces, skeleton_id, separate, looks, hair, VehicleVariantChoice::default())
+    encode_glb_with_variant(lib, name, pieces, skeleton_id, separate, looks, hair, VehicleVariantChoice::default(), None)
 }
 
-fn encode_glb_with_variant(lib: &Library, name: &str, pieces: &[Asset], skeleton_id: Option<u32>, separate: bool, looks: &[Look], hair: Option<chomp_vfs::mesh::Mesh>, variant: VehicleVariantChoice) -> Result<(Vec<u8>, usize), String> {
+/// `shown`, for a character: its geometry as the preview shows it (its face,
+/// the rigs that place what it wears, clothes held under one another and the
+/// hair grown) instead of as the files store it.
+#[allow(clippy::too_many_arguments)]
+fn encode_glb_with_variant(lib: &Library, name: &str, pieces: &[Asset], skeleton_id: Option<u32>, separate: bool, looks: &[Look], hair: Option<chomp_vfs::mesh::Mesh>, variant: VehicleVariantChoice, shown: Option<&glb_look::AsShown>) -> Result<(Vec<u8>, usize), String> {
     use chomp_vfs::skin::{Joints, Skeleton};
     let mut skeleton = Skeleton::default();
-    let mut reference = None;
+    let reference = std::cell::OnceCell::new();
+    // A mesh's joints as numbers into the skeleton, which takes in its bones.
+    let bind = |skeleton: &mut Skeleton, mesh: &chomp_vfs::mesh::Mesh, data: &[u8], a: &Asset, drawable: usize| -> Result<Option<Vec<[u16; 8]>>, String> {
+        if !mesh.weights.iter().any(|w| w.iter().any(|&x| x != 0)) {
+            return Ok(None);
+        }
+        if reference.get().is_none() && let Some(id) = skeleton_id {
+            let asset = lib.assets.get(id as usize).ok_or("Skeleton not found")?;
+            let _ = reference.set(crate::animation_playback::skeleton(&decoded_resource(lib, asset)?)?);
+        }
+        let fragment = a.format.contains("fragment");
+        let layouts = chomp_vfs::mesh::layout_in(data, a.size as usize, drawable)?;
+        let own = layouts
+            .iter()
+            .find_map(|l| l.skeleton.checked_sub(0x5000_0000))
+            .and_then(|at| chomp_vfs::animation::skeleton_at(data, at as usize).ok())
+            .or_else(|| fragment.then(|| crate::animation_playback::skeleton(data).ok()).flatten());
+        let kinds: Vec<Joints> = layouts
+            .iter()
+            .map(|l| match chomp_vfs::animation::model_bone_palette(data, l.model) {
+                // What a fragment has there is not a palette.
+                Ok(palette) if !fragment && !palette.is_empty() => Joints::Palette(palette),
+                _ => Joints::Own,
+            })
+            .collect();
+        skeleton.bind(mesh, &kinds, own.as_deref(), reference.get().map(Vec::as_slice)).map(Some)
+    };
+    let decoded = pieces.iter().enumerate().map(|(piece, a)| {
+        let data = decoded_resource(lib, a)?;
+        let drawables = glb_drawables(&data, a)?;
+        Ok((piece, a, data, drawables))
+    }).collect::<Result<Vec<_>, String>>()?;
+    let character = shown.and_then(|s| lib.characters.list.get(s.character));
+    let shape = shown.zip(character).and_then(|(s, c)| WornShape::of(lib, &s.parts, &decoded, c, s.selected));
+    let head_shape = character.and_then(|c| character_head_shape(lib, c));
     let mut meshes: Vec<chomp_vfs::mesh::Mesh> = Vec::new();
     let mut mapped: Vec<Option<Vec<[u16; 8]>>> = Vec::new();
     // The piece each mesh came from.
     let mut owner: Vec<usize> = Vec::new();
-    for (piece, a) in pieces.iter().enumerate() {
-        let data = decoded_resource(lib, a)?;
-        let size = a.size as usize;
-        let fragment = a.format.contains("fragment");
+    for (piece, a, data, drawables) in &decoded {
+        let (piece, size) = (*piece, a.size as usize);
         let first = meshes.len();
-        // The triangles of each of this piece's meshes, as first read.
-        let mut read: Vec<Vec<u32>> = Vec::new();
-        for drawable in glb_drawables(&data, a)? {
-            let Some(mut mesh) = shown_mesh(&data, size, drawable, &looks.get(piece).cloned().unwrap_or_default(), pieces.len() > 1, None)? else { continue };
+        let look = looks.get(piece).cloned().unwrap_or_default();
+        // This piece's meshes, as first read.
+        let mut read: Vec<(Vec<[f32; 3]>, Vec<u32>)> = Vec::new();
+        for &drawable in drawables {
+            let moves = shape.as_ref().and_then(|s| s.moves(piece, drawable));
+            let Some(mut mesh) = shown_mesh(data, size, drawable, &look, pieces.len() > 1, moves)? else { continue };
             // A dictionary may point at the same model more than once.
-            if meshes[first..].iter().zip(&read).any(|(m, indices)| m.positions == mesh.positions && *indices == mesh.indices) {
+            if read.iter().any(|(positions, indices)| *positions == mesh.positions && *indices == mesh.indices) {
                 continue;
             }
-            read.push(mesh.indices.clone());
-            let mut joints = if mesh.weights.iter().any(|w| w.iter().any(|&x| x != 0)) {
-                if reference.is_none() {
-                    if let Some(id) = skeleton_id {
-                        let asset = lib.assets.get(id as usize).ok_or("Skeleton not found")?;
-                        reference = Some(crate::animation_playback::skeleton(&decoded_resource(lib, asset)?)?);
+            read.push((mesh.positions.clone(), mesh.indices.clone()));
+            let mut joints = bind(&mut skeleton, &mesh, data, a, drawable)?;
+            // As `parts_model_posed` draws it.
+            let mut finer = None;
+            if shown.is_some() {
+                if let Some(whole) = whole_asset(lib, &look) && let Some(still) = shown_mesh(data, size, drawable, &look, pieces.len() > 1, None)? {
+                    let bytes = decoded_resource(lib, &whole)?;
+                    if let Some((at, undivided)) = whole_mesh(&bytes, &whole, &look) {
+                        let all = bind(&mut skeleton, &undivided, &bytes, &whole, at)?;
+                        finer = cloth_layers::finer_pieces(undivided, &still, &mut mesh)
+                            .map(|(m, kept)| (m, all.map(|all| kept.iter().map(|&v| all[v as usize]).collect::<Vec<_>>())));
                     }
                 }
-                let layouts = chomp_vfs::mesh::layout_in(&data, size, drawable)?;
-                let own = layouts
-                    .iter()
-                    .find_map(|l| l.skeleton.checked_sub(0x5000_0000))
-                    .and_then(|at| chomp_vfs::animation::skeleton_at(&data, at as usize).ok())
-                    .or_else(|| fragment.then(|| crate::animation_playback::skeleton(&data).ok()).flatten());
-                let kinds: Vec<Joints> = layouts
-                    .iter()
-                    .map(|l| match chomp_vfs::animation::model_bone_palette(&data, l.model) {
-                        // What a fragment has there is not a palette.
-                        Ok(palette) if !fragment && !palette.is_empty() => Joints::Palette(palette),
-                        _ => Joints::Own,
-                    })
-                    .collect();
-                Some(skeleton.bind(&mesh, &kinds, own.as_deref(), reference.as_deref())?)
-            } else {
-                None
-            };
+                if a.name.to_ascii_lowercase().starts_with("head_mr1_base_") && let Some((shape, size)) = &head_shape {
+                    let _ = chomp_vfs::head_morph::apply(&mut mesh, shape, *size);
+                }
+            }
             split_decorated_sheets(&mut mesh);
             // Unseen helper geometry, catalog wheels (skinned to wheel bones) and the vehicle's look.
             mesh.parts.retain(|p| !mesh.materials.get(p.shader as usize).is_some_and(|mat| mat.is_unseen()));
@@ -6032,10 +6098,19 @@ fn encode_glb_with_variant(lib: &Library, name: &str, pieces: &[Asset], skeleton
                 joints.extend(of_signs);
             }
             clear_glass(lib, &lib.ttdb.unopened(), &mut mesh);
-            meshes.push(mesh);
-            mapped.push(joints);
-            owner.push(piece);
+            for (mesh, joints) in std::iter::once((mesh, joints)).chain(finer) {
+                meshes.push(mesh);
+                mapped.push(joints);
+                owner.push(piece);
+            }
         }
+    }
+    if shown.is_some() {
+        let worn = |k: &usize| looks.get(*k);
+        let layers: Vec<u32> = owner.iter().map(|k| worn(k).map_or(0, |l| l.layer)).collect();
+        let covers: Vec<Vec<u32>> = owner.iter().map(|k| worn(k).map(|l| l.covers.clone()).unwrap_or_default()).collect();
+        hold_layers(&mut meshes, &layers, &covers);
+        lift_necklaces(&mut meshes, &layers, &covers);
     }
     // An assembly is one mesh, without the surfaces its pieces share.
     if !separate && pieces.len() > 1 && meshes.len() > 1 {
@@ -6045,39 +6120,79 @@ fn encode_glb_with_variant(lib: &Library, name: &str, pieces: &[Asset], skeleton
         mapped = vec![skinned.then_some(all)];
         owner = vec![0];
     }
-    // Hair stays an object of its own: its guides are lines, which an
-    // assembly of triangles cannot hold.
-    if let Some(hair) = hair {
-        meshes.push(hair);
-        mapped.push(None);
-        owner.push(usize::MAX);
-    }
     let ttdb = lib.ttdb.unopened();
     let mut decoded = HashMap::new();
-    let mut encoded = HashMap::new();
-    let textures: Vec<Vec<Option<Vec<u8>>>> = meshes
-        .iter()
-        .map(|mesh| {
-            mesh.materials
-                .iter()
-                .map(|mat| {
-                    let image = preview_color_texture(lib, &ttdb, mat, &mut decoded, MODEL_TEXTURE_SIDE)?;
-                    // The same picture is shared: made into PNG once.
-                    encoded
-                        .entry(Arc::as_ptr(&image) as usize)
-                        .or_insert_with(|| {
-                            let png = (|| {
-                                let mut png = std::io::Cursor::new(Vec::new());
-                                image::DynamicImage::ImageRgba8(image::RgbaImage::from_raw(image.width, image.height, image.rgba.clone())?)
-                                    .write_to(&mut png, image::ImageFormat::Png).ok()?;
-                                Some(png.into_inner())
-                            })();
-                            (image.clone(), png)
-                        })
-                        .1.clone()
-                })
-                .collect()
-        })
+    let (mut weaves, mut fabrics, mut garments) = (HashMap::new(), HashMap::new(), HashMap::new());
+    let mut pictures: Vec<Vec<Option<Arc<chomp_render::Image>>>> = Vec::with_capacity(meshes.len());
+    for (mesh, &piece) in meshes.iter_mut().zip(&owner) {
+        let look = looks.get(piece).filter(|_| separate);
+        let mut woven = vec![false; mesh.materials.len()];
+        let mut of_mesh = Vec::with_capacity(mesh.materials.len());
+        for (k, mat) in mesh.materials.iter_mut().enumerate() {
+            let mut image = preview_color_texture(lib, &ttdb, mat, &mut decoded, MODEL_TEXTURE_SIDE);
+            let Some(look) = look else {
+                of_mesh.push(image);
+                continue;
+            };
+            let map = [look.region_map, mat.garment_id_map()].into_iter().flatten().find(|&hash| look.regions.is_some() && weave(&ttdb, &mut weaves, hash, true).is_some());
+            if mat.shader_hash == EYE_SHADER {
+                image = image.map(|i| {
+                    let mut rgba = i.rgba.clone();
+                    rgba.iter_mut().skip(3).step_by(4).for_each(|a| *a = 255);
+                    Arc::new(chomp_render::Image { width: i.width, height: i.height, rgba })
+                });
+            } else if let Some((donor, target)) = look.skin_recolor {
+                image = image.map(|i| {
+                    let mut rgba = i.rgba.clone();
+                    recolour_skin(&mut rgba, donor, target);
+                    Arc::new(chomp_render::Image { width: i.width, height: i.height, rgba })
+                });
+            }
+            if let (Some(map), Some(regions)) = (map, &look.regions) {
+                let base = image.as_ref().map(|i| Arc::as_ptr(i) as usize);
+                let made = garments.entry((piece, map, base)).or_insert_with(|| {
+                    let ids = weave(&ttdb, &mut weaves, map, true)?;
+                    let garment = garment_regions(&ttdb, regions, ids, &mut weaves, &mut fabrics)?;
+                    glb_look::garment_picture(&garment, image.as_deref(), MODEL_TEXTURE_SIDE).map(Arc::new)
+                }).clone();
+                woven[k] = made.is_some();
+                image = made.or(image);
+            }
+            mat.cutout = mat.render_bucket & 2 == 0 && image.as_ref().is_some_and(|i| i.rgba.iter().skip(3).step_by(4).any(|&a| f32::from(a) < glb_look::CUTOFF * 255.0));
+            of_mesh.push(image);
+        }
+        // A garment's vertices do not colour it.
+        if !mesh.world_tints.is_empty() && woven.contains(&true) {
+            for p in mesh.parts.iter().filter(|p| woven.get(p.shader as usize) == Some(&true)) {
+                for &v in &mesh.indices[p.start as usize..(p.start + p.count) as usize] {
+                    if let Some(tint) = mesh.world_tints.get_mut(v as usize) {
+                        *tint = [255; 4];
+                    }
+                }
+            }
+        }
+        pictures.push(of_mesh);
+    }
+    // Hair stays an object of its own: its guides are lines, which an
+    // assembly of triangles cannot hold.
+    let grown = shown.and_then(|s| {
+        let pictures: Vec<_> = pictures.iter().flatten().cloned().collect();
+        glb_look::grown_hair(lib, &s.parts, &meshes, &mapped, &pictures)
+    });
+    if let Some((hair, joints)) = grown.map(|(hair, joints)| (hair, Some(joints))).or(hair.map(|hair| (hair, None))) {
+        meshes.push(hair);
+        mapped.push(joints);
+        owner.push(usize::MAX);
+        pictures.push(vec![None]);
+    }
+    // The same picture is shared: made into PNG once.
+    let encoded: HashMap<usize, Option<Vec<u8>>> = {
+        use rayon::prelude::*;
+        let distinct: HashMap<usize, &chomp_render::Image> = pictures.iter().flatten().flatten().map(|i| (Arc::as_ptr(i) as usize, &**i)).collect();
+        distinct.into_par_iter().map(|(at, i)| (at, glb_look::png(i))).collect()
+    };
+    let textures: Vec<Vec<Option<Vec<u8>>>> = pictures.iter()
+        .map(|of_mesh| of_mesh.iter().map(|i| encoded.get(&(Arc::as_ptr(i.as_ref()?) as usize))?.clone()).collect())
         .collect();
     // Without a picture a sign shows nothing.
     for (mesh, textures) in meshes.iter_mut().zip(&textures) {
@@ -6115,7 +6230,8 @@ fn encode_glb_with_variant(lib: &Library, name: &str, pieces: &[Asset], skeleton
     // The export's textures, by the picture they are made of.
     let mut livery_maps: HashMap<usize, Option<Vec<u8>>> = HashMap::new();
     let mut surface_maps: HashMap<(u64, [u32; 4]), Option<Vec<u8>>> = HashMap::new();
-    let roughness_maps: Vec<Vec<Option<Vec<u8>>>> = meshes.iter().map(|mesh| {
+    let roughness_maps: Vec<Vec<Option<Vec<u8>>>> = meshes.iter().zip(&owner).map(|(mesh, &piece)| {
+        let layer = looks.get(piece).filter(|_| separate).map_or(0, |l| l.layer);
         mesh.materials.iter().map(|material| {
             if let Some(s) = &material.surface {
                 if let Some(LiveryTextures { surface: made, specular, .. }) = livery_textures(&ttdb, material, s, &mut decoded, MODEL_TEXTURE_SIDE) {
@@ -6148,25 +6264,14 @@ fn encode_glb_with_variant(lib: &Library, name: &str, pieces: &[Asset], skeleton
                     Some(png.into_inner())
                 }).clone();
             }
-            if !matches!(material.shader_hash, 0xd5ed_50f4) || material.is_translucent() {
+            // Cloth shaders keep other things than roughness in theirs.
+            if !material.is_plain_ped() || material.is_translucent() {
                 return None;
             }
-            let hash = material.pbr_map()?;
-            roughness.entry(hash).or_insert_with(|| {
-                let (store, index) = ttdb.find(hash)?;
-                let image = decode_model_texture(store, index, MODEL_TEXTURE_SIDE)?;
-                let mut rgba = image.rgba;
-                // The cloth shader's specular map carries roughness in green.
-                // glTF reads that channel directly and cloth has no metalness.
-                for pixel in rgba.chunks_exact_mut(4) {
-                    pixel[0] = 0;
-                    pixel[2] = 0;
-                    pixel[3] = 255;
-                }
-                let rgba = image::RgbaImage::from_raw(image.width, image.height, rgba)?;
-                let mut png = std::io::Cursor::new(Vec::new());
-                image::DynamicImage::ImageRgba8(rgba).write_to(&mut png, image::ImageFormat::Png).ok()?;
-                Some(png.into_inner())
+            let hash = material.pbr_map().filter(|&h| ttdb.find(h).is_some());
+            roughness.entry((hash, hash.map_or(layer, |_| 0))).or_insert_with(|| {
+                let map = hash.and_then(|h| ttdb.find(h)).and_then(|(store, index)| decode_model_texture(store, index, MODEL_TEXTURE_SIDE));
+                glb_look::png(&glb_look::metal_picture(map, layer)?)
             }).clone()
         }).collect()
     }).collect();
@@ -6334,7 +6439,7 @@ fn export_found_vehicles_from_install() {
         let (model, _) = load_assembly(&lib, asm).unwrap();
         assert!(!model.indices.is_empty());
         println!("{name}: {} vertices, {} triangles, {} parts", model.positions.len(), model.indices.len() / 3, model.parts.len());
-        let (glb, _) = encode_glb_with_variant(&lib, name, std::slice::from_ref(body), None, false, &[], None, VehicleVariantChoice { paint: look, ..Default::default() }).unwrap();
+        let (glb, _) = encode_glb_with_variant(&lib, name, std::slice::from_ref(body), None, false, &[], None, VehicleVariantChoice { paint: look, ..Default::default() }, None).unwrap();
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join(format!("{name}.glb")), &glb).unwrap();
         println!("{name}: GLB {} bytes", glb.len());
@@ -6347,11 +6452,7 @@ fn export_found_vehicles_from_install() {
 fn export_found_characters_from_install() {
     // CHOMP_CHARACTERS: names to export, separated by commas;
     // CHOMP_VERIFY_DIR: where the .glb files go.
-    let mut install = chomp_vfs::open_install(std::env::var_os("CHOMP_GAME_ROOT").unwrap()).unwrap();
-    install.archives.retain(|path| {
-        let name = path.to_string_lossy();
-        name.eq_ignore_ascii_case("packs.rpf") || name.eq_ignore_ascii_case("levels.rpf") || name.eq_ignore_ascii_case("data.rpf")
-    });
+    let install = chomp_vfs::open_install(std::env::var_os("CHOMP_GAME_ROOT").unwrap()).unwrap();
     let captures = chomp_vfs::Captures::load(&chomp_vfs::Captures::default_dirs());
     let index = chomp_vfs::index_with_saved_names(&install, &captures);
     let lib = Library::build(install, index);
@@ -6399,10 +6500,10 @@ fn export_found_characters_from_install() {
             }
         }
         let grooms = character_grooms(&lib, &parts);
-        let hair = hair_mesh(&lib, &grooms);
+        let hair = hair_guides(&lib, &grooms, &groom_colours(&lib, &parts));
         let span = |m: &chomp_vfs::mesh::Mesh| [0, 1, 2].map(|c| (m.positions.iter().map(|p| p[c]).fold(f32::MAX, f32::min), m.positions.iter().map(|p| p[c]).fold(f32::MIN, f32::max)));
         match &hair {
-            Some(h) => println!("{name}: {} grooms, hair {} triangles, bounds {:?}", grooms.len(), h.indices.len() / 3, span(h)),
+            Some(h) => println!("{name}: {} grooms, hair {} guide segments, bounds {:?}", grooms.len(), h.indices.len() / 2, span(h)),
             None => println!("{name}: {} grooms, no hair read", grooms.len()),
         }
         for a in &pieces {
@@ -6437,6 +6538,14 @@ fn export_found_characters_from_install() {
             glb.len(),
             json.matches("image/png").count()
         );
+        std::fs::write(dir.join(format!("{name}-mod.glb")), glb).unwrap();
+        // As the preview shows it.
+        let started = std::time::Instant::now();
+        let character = lib.characters.list.iter().position(|x| x.name == name).unwrap();
+        let looks: Vec<Look> = parts.iter().map(|p| p.1.clone()).collect();
+        let shown = glb_look::AsShown { character, selected: None, parts };
+        let (glb, missing) = encode_glb_with_variant(&lib, name, &pieces, skeleton, true, &looks, None, VehicleVariantChoice::default(), Some(&shown)).unwrap();
+        println!("{name}: as shown in {:.1} s, {missing} bones missing, {} bytes", started.elapsed().as_secs_f64(), glb.len());
         std::fs::write(dir.join(format!("{name}.glb")), glb).unwrap();
     }
 }
@@ -6776,14 +6885,6 @@ fn character_grooms_split(lib: &Library, parts: &[(Vec<u32>, Look)]) -> (Vec<u32
     (head, body)
 }
 
-/// Grooms as one mesh: the strands the game grows from their guides,
-/// as thin ribbons that face away from the middle of each groom's roots
-/// (a head's, an arm's). None when none can be read.
-#[cfg(test)]
-fn hair_mesh(lib: &Library, grooms: &[u32]) -> Option<chomp_vfs::mesh::Mesh> {
-    hair_mesh_styled(lib, grooms, &GroomColours::new(), HAIR_STRANDS, HAIR_WIDTH, HAIR_COLOUR)
-}
-
 /// The grooms that can be read, each with its colour.
 fn read_grooms(lib: &Library, grooms: &[u32], colours: &GroomColours) -> (Vec<chomp_vfs::groom::Groom>, Vec<Option<Arc<chomp_vfs::hair_colour::Gradient>>>) {
     grooms.iter().filter_map(|&g| Some((chomp_vfs::groom::parse(&decoded_resource(lib, lib.assets.get(g as usize)?).ok()?)?, colours.get(&g).cloned()))).unzip()
@@ -6928,54 +7029,6 @@ fn gpu_hair_and_grooms(lib: &Library, head: &[u32], body: &[u32], colours: &Groo
     order.sort_by_key(|(h, _)| *h);
     hair.strands = order.into_iter().map(|(_, s)| s).collect();
     (!hair.strands.is_empty()).then_some((hair, kept))
-}
-
-#[cfg(test)]
-fn hair_mesh_styled(lib: &Library, grooms: &[u32], colours: &GroomColours, budget: usize, width: f32, colour: [u8; 3]) -> Option<chomp_vfs::mesh::Mesh> {
-    use chomp_vfs::groom;
-    let (read, colours) = read_grooms(lib, grooms, colours);
-    // As many strands as the game grows, fewer in step past the budget.
-    let expected: usize = read.iter().map(|g| g.expected()).sum();
-    if expected == 0 {
-        return None;
-    }
-    let scale = (budget as f32 / expected as f32).min(1.0);
-    // Compute each groom's local centre from all grooms within 0.25 m of its
-    // root mean (so head hair + brows + lashes + beard share the skull centre,
-    // while chest/leg body-hair grooms keep their own torso/limb centre).
-    let means: Vec<[f32; 3]> = read
-        .iter()
-        .map(|g| {
-            let roots: Vec<[f32; 3]> = g.strands.iter().filter_map(|s| s.points.first().copied()).collect();
-            let n = roots.len().max(1) as f32;
-            [0, 1, 2].map(|c| roots.iter().map(|p| p[c]).sum::<f32>() / n)
-        })
-        .collect();
-    let groups: Vec<groom::Grown> = read
-        .iter()
-        .enumerate()
-        .map(|(gi, g)| {
-            let mut bmin = [f32::INFINITY; 3];
-            let mut bmax = [f32::NEG_INFINITY; 3];
-            let me = means[gi];
-            for (oj, og) in read.iter().enumerate() {
-                let d2: f32 = (0..3).map(|c| (means[oj][c] - me[c]).powi(2)).sum();
-                if d2 <= 0.28 * 0.28 {
-                    for s in &og.strands {
-                        if let Some(&r) = s.points.first() {
-                            for c in 0..3 {
-                                bmin[c] = bmin[c].min(r[c]);
-                                bmax[c] = bmax[c].max(r[c]);
-                            }
-                        }
-                    }
-                }
-            }
-            let centre = [0, 1, 2].map(|c| 0.5 * (bmin[c] + bmax[c]));
-            groom::Grown { strands: groom::grow(g, scale), centre, triangles: g.triangles.clone(), colour: colours[gi].clone() }
-        })
-        .collect();
-    Some(groom::ribbons(&groups, width, colour)).filter(|m| !m.indices.is_empty())
 }
 
 #[cfg(test)]

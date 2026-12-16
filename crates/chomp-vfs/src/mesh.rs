@@ -188,6 +188,8 @@ pub struct Material {
     pub render_bucket: u8,
     /// Draw both sides of generated strand ribbons in exported models.
     pub double_sided: bool,
+    /// Not seen where its colour picture's alpha is low, in exported models.
+    pub cutout: bool,
     /// Its indices are line segments (two each), not triangles: a groom's
     /// guide strands as they are stored.
     pub lines: bool,
@@ -1193,7 +1195,7 @@ fn materials(r: &Res, at: usize) -> Vec<Material> {
                     if p[..3] == [255, 187, 255] { [255; 4] } else { [p[0], p[1], p[2], 255] }
                 }).collect())
                 .unwrap_or_default();
-            Material { textures, base_color_slots, slot_paint: None, decoration_atlases: Vec::new(), decoration_uvs: Vec::new(), render_bucket, double_sided: false, lines: false, shader_hash: r.u32(s).unwrap_or(0), texture_parameters, map_palette, tint: None, surface: None, sign: None, clear: false, constants }
+            Material { textures, base_color_slots, cutout: false, slot_paint: None, decoration_atlases: Vec::new(), decoration_uvs: Vec::new(), render_bucket, double_sided: false, lines: false, shader_hash: r.u32(s).unwrap_or(0), texture_parameters, map_palette, tint: None, surface: None, sign: None, clear: false, constants }
         })
         .collect()
 }
@@ -2268,7 +2270,7 @@ mod tests {
     #[test]
     fn emissive_extracts_texture_color_and_intensity() {
         let mat = Material {
-            slot_paint: None,
+            cutout: false, slot_paint: None,
             decoration_atlases: Vec::new(),
             decoration_uvs: Vec::new(),
             double_sided: false,

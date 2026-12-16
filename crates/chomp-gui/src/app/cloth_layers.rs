@@ -442,8 +442,9 @@ fn retain(mesh: &mut chomp_vfs::mesh::Mesh, keep: impl Fn(usize) -> bool) {
 
 /// The buttons and such of `whole` in place of the few triangles they are
 /// in `cut`, a coarser one that sinks them in its cloth. They sit on it,
-/// moved from `still` (it at rest), as they do on their own.
-pub fn finer_pieces(mut whole: chomp_vfs::mesh::Mesh, still: &chomp_vfs::mesh::Mesh, cut: &mut chomp_vfs::mesh::Mesh) -> Option<chomp_vfs::mesh::Mesh> {
+/// moved from `still` (it at rest), as they do on their own. With the numbers
+/// its vertices had in `whole`.
+pub fn finer_pieces(mut whole: chomp_vfs::mesh::Mesh, still: &chomp_vfs::mesh::Mesh, cut: &mut chomp_vfs::mesh::Mesh) -> Option<(chomp_vfs::mesh::Mesh, Vec<u32>)> {
     /// How far apart the same piece is in the two.
     const SAME: f32 = 0.01;
     if still.indices != cut.indices || still.positions.len() != cut.positions.len() {
@@ -506,8 +507,11 @@ pub fn finer_pieces(mut whole: chomp_vfs::mesh::Mesh, still: &chomp_vfs::mesh::M
         let p = &mut whole.positions[v as usize];
         *p = (Vec3::from(*p) + by).to_array();
     }
+    let mut kept = whole.indices.clone();
+    kept.sort_unstable();
+    kept.dedup();
     whole.drop_unused_vertices();
-    Some(whole)
+    Some((whole, kept))
 }
 
 /// Lifts what of `over` is sunk in `garment` out to lie on it. What is near
@@ -627,7 +631,7 @@ mod tests {
         let still = with_button(false, -0.001);
         let mut cut = with_button(false, -0.001);
         cut.positions.iter_mut().for_each(|p| p[2] += 0.02);
-        let button = finer_pieces(with_button(true, 0.002), &still, &mut cut).unwrap();
+        let (button, _) = finer_pieces(with_button(true, 0.002), &still, &mut cut).unwrap();
         assert_eq!(cut.indices.len(), 600);
         assert_eq!((button.positions.len(), button.indices.len()), (12, 30));
         // Over the moved cloth as it was over its own.

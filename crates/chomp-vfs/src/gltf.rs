@@ -430,12 +430,13 @@ pub fn glb_scene_with_material_maps(
                 } else if translucent {
                     (0.0f32, 0.1f32)
                 } else if roughness_index.is_some() {
-                    (0.0f32, 1.0f32)
+                    (1.0f32, 1.0f32)
                 } else {
                     (0.0f32, 0.85f32)
                 };
                 let sign = mat.is_some_and(|m| m.sign.is_some());
-                let alpha_mode = if translucent || sign { ",\"alphaMode\":\"BLEND\"" } else { "" };
+                let cutout = mat.is_some_and(|m| m.cutout);
+                let alpha_mode = if translucent || sign { ",\"alphaMode\":\"BLEND\"" } else if cutout { ",\"alphaMode\":\"MASK\",\"alphaCutoff\":0.35" } else { "" };
                 let clear = !sign && mat.is_some_and(|m| m.clear);
                 let color = match (index, tint) {
                     // The vertices' colour filters what is behind.
@@ -461,7 +462,7 @@ pub fn glb_scene_with_material_maps(
                         ",\"pbrMetallicRoughness\":{{\"baseColorFactor\":[1,1,1,1],\"metallicFactor\":{metallic},\"roughnessFactor\":{roughness}{roughness_map}}}"
                     ),
                     (None, None) if roughness_index.is_some() => format!(
-                        ",\"pbrMetallicRoughness\":{{\"metallicFactor\":0,\"roughnessFactor\":1{roughness_map}}}"
+                        ",\"pbrMetallicRoughness\":{{\"metallicFactor\":1,\"roughnessFactor\":1{roughness_map}}}"
                     ),
                     (None, None) => String::new(),
                 };
