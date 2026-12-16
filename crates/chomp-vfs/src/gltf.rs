@@ -87,7 +87,7 @@ pub fn assemble(pieces: Vec<Mesh>) -> Result<Mesh, String> {
             }
         }
         occupied.extend(added);
-        out.regions.resize(out.positions.len(), 0);
+        out.regions.resize(out.positions.len(), [0; 2]);
         out.regions.extend(piece.regions);
         if !out.world_tints.is_empty() || !piece.world_tints.is_empty() {
             out.world_tints.resize(out.positions.len(), [255; 4]);
@@ -98,7 +98,7 @@ pub fn assemble(pieces: Vec<Mesh>) -> Result<Mesh, String> {
             out.glass_at.extend(piece.glass_at);
         }
         out.positions.extend(piece.positions);
-        out.regions.resize(out.positions.len(), 0);
+        out.regions.resize(out.positions.len(), [0; 2]);
         if !out.world_tints.is_empty() {
             out.world_tints.resize(out.positions.len(), [255; 4]);
         }

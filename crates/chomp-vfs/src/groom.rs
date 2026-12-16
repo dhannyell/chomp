@@ -754,7 +754,7 @@ pub fn guides(grooms: &[Groom], colours: &[Option<Arc<Gradient>>]) -> mesh::Mesh
     m.world_tints = tints;
     m.joints = vec![[0; 8]; count];
     m.weights = vec![[0; 8]; count];
-    m.regions = vec![0; count];
+    m.regions = vec![[0; 2]; count];
     m.parts = vec![mesh::Part {
         start: 0,
         count: m.indices.len() as u32,
@@ -857,7 +857,7 @@ pub fn ribbons(groups: &[Grown], width: f32, tint: [u8; 3]) -> mesh::Mesh {
     m.uv_sets = [m.uvs.clone(), vec![[0.0; 2]; count], vec![[0.0; 2]; count], vec![[0.0; 2]; count]];
     m.joints = vec![[0; 8]; count];
     m.weights = vec![[0; 8]; count];
-    m.regions = vec![0; count];
+    m.regions = vec![[0; 2]; count];
     m.parts = vec![mesh::Part { start: 0, count: m.indices.len() as u32, shader: 0, bones: 0 }];
     m.materials = vec![mesh::Material { tint: Some(tint), double_sided: true, ..Default::default() }];
     m

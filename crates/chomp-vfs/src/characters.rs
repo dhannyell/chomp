@@ -33,8 +33,9 @@
 //!
 //! Clothes hide what is under them: a record also names its part's group
 //! (the bare feet, the hands, a full-body suit) and maps groups to 256-bit
-//! sets of the body regions it hides in them. A vertex's region is a byte
-//! of its own ([`crate::mesh::Mesh::regions`]).
+//! sets of the body regions it hides in them. A part can also be left
+//! without regions of itself. A vertex has a region for each
+//! ([`crate::mesh::Mesh::regions`]).
 
 use crate::pso::{Document, Value};
 use crate::{Index, Kind};
@@ -212,6 +213,8 @@ pub struct Characters {
     /// The collision volumes (fragments) of parts, by the tag that names
     /// them in a part's tags.
     bounds: HashMap<u32, u32>,
+    /// Every drawable by its 64-bit name hash.
+    drawables: HashMap<u64, u32>,
 }
 
 impl Characters {
@@ -229,6 +232,11 @@ impl Characters {
     /// strand hair rests against): those its tags name.
     pub fn bounds(&self, key: u64) -> Vec<u32> {
         self.tags(key).iter().filter_map(|t| self.bounds.get(t).copied()).collect()
+    }
+
+    /// A drawable by its 64-bit name hash, as [`Worn::cut`] names it.
+    pub fn drawable(&self, hash: u64) -> Option<u32> {
+        self.drawables.get(&hash).copied()
     }
 
     /// A catalog entry's name and drawables, by its key.
@@ -492,6 +500,7 @@ impl Scan {
         }).collect();
         let mut out = group(named);
         out.bounds = bounds;
+        out.drawables.clone_from(&self.drawables);
         out.by_key = by_key;
         out.tags_by_key = tags_by_key;
         let by_hash: HashMap<u32, usize> = out.list.iter().enumerate().filter(|(_, c)| !c.pool).map(|(k, c)| (crate::rpf9::joaat(&c.name), k)).collect();
@@ -598,8 +607,12 @@ pub struct Worn {
     /// `isfpasset`): a stand-in body seen from the camera, drawn instead
     /// of the full one.
     pub first_person: bool,
-    /// The group its regions are hidden by (0: none).
+    /// The group its regions are hidden by (0: none): how far out it is
+    /// worn ([`layer`]).
     pub group: u32,
+    /// The same part divided into those regions (its own drawable is whole),
+    /// drawn in its place when something worn hides some; 0: none.
+    pub cut: u64,
     /// The regions it hides, per group: bit `b` of the set hides region `b + 1`.
     pub hides: Vec<(u32, [u8; 32])>,
     /// The colour palette its slot names (see [`crate::palettes`]); 0: none.
@@ -638,12 +651,20 @@ fn slot_tint(v: &Value) -> Option<SlotTint> {
 struct Record {
     state: u32,
     key: u64,
+    cut: u64,
     group: u32,
     hides: Vec<(u32, [u8; 32])>,
     textures: Vec<u64>,
     triggered_states: Vec<u32>,
     rig_sets: Vec<u32>,
     numbers: Vec<u32>,
+}
+
+/// The drawable divided into regions that a record's use of a part names.
+fn cut(u: &Value) -> u64 {
+    u.get(VARIANTS).map(Value::map).unwrap_or_default().iter()
+        .find(|(k, _)| k.int() == Some(u64::from(CUT)))
+        .and_then(|(_, v)| v.get(VARIANT_DRAWABLE)?.int()).unwrap_or(0)
 }
 
 /// The names an attribute of a slot or of its record lists.
@@ -787,6 +808,7 @@ fn resolve_outfit(data: &[u8], requested: Option<u32>) -> (Vec<Worn>, Vec<u32>, 
                         numbers: attribute(r, BLACKBOARD_PRESETS),
                         state: int(r, RECORD_STATE) as u32,
                         key: r.get(USE).map_or(0, |u| int(u, KEY)),
+                        cut: r.get(USE).map_or(0, cut),
                         textures: r.get(USE).map_or_else(Vec::new, |u| {
                             let slots = TEXTURES.map(|field| int(u, field));
                             let count = slots.iter().rposition(|&hash| hash != 0).map_or(0, |index| index + 1);
@@ -896,6 +918,7 @@ fn resolve_outfit(data: &[u8], requested: Option<u32>) -> (Vec<Worn>, Vec<u32>, 
             if let Some(r) = entry.records.iter().find(|r| r.state == state) {
                 if got.key == 0 {
                     got.key = r.key;
+                    got.cut = r.cut;
                 }
                 if got.group == 0 {
                     got.group = r.group;
@@ -969,7 +992,7 @@ fn resolve_outfit(data: &[u8], requested: Option<u32>) -> (Vec<Worn>, Vec<u32>, 
             }
         }
         if got.key != 0 && !worn.iter().any(|w| w.key == got.key) {
-            worn.push(Worn { key: got.key, slot: id, state, first_person: got_fp, group: got.group, hides: got.hides, palette, tint, category, textures: got.textures, rig_sets: got.rig_sets, numbers: got.numbers });
+            worn.push(Worn { key: got.key, slot: id, state, first_person: got_fp, group: got.group, cut: got.cut, hides: got.hides, palette, tint, category, textures: got.textures, rig_sets: got.rig_sets, numbers: got.numbers });
         }
     }
     // Apply clothing-triggered state transitions (`0x8369_8d93`): e.g. pants/shorts
@@ -996,6 +1019,7 @@ fn resolve_outfit(data: &[u8], requested: Option<u32>) -> (Vec<Worn>, Vec<u32>, 
                 let (got, _, _, _, _, _, _) = resolve_state(w.slot, new_state);
                 if got.key != 0 {
                     w.key = got.key;
+                    w.cut = got.cut;
                     w.state = new_state;
                     if got.group != 0 {
                         w.group = got.group;
@@ -1069,6 +1093,7 @@ pub fn slot_options(data: &[u8]) -> Vec<Worn> {
             .map(|r| Record {
                 state: int(r, RECORD_STATE) as u32,
                 key: r.get(USE).map_or(0, |u| int(u, KEY)),
+                cut: r.get(USE).map_or(0, cut),
                 textures: r.get(USE).map_or_else(Vec::new, |u| {
                     let s = TEXTURES.map(|field| int(u, field));
                     let count = s.iter().rposition(|&hash| hash != 0).map_or(0, |index| index + 1);
@@ -1137,6 +1162,7 @@ pub fn slot_options(data: &[u8]) -> Vec<Worn> {
             if let Some(r) = rec {
                 if got.key == 0 {
                     got.key = r.key;
+                    got.cut = r.cut;
                     got.state = r.state;
                 }
                 if got.group == 0 {
@@ -1170,6 +1196,7 @@ pub fn slot_options(data: &[u8]) -> Vec<Worn> {
                 state: got.state,
                 first_person: false,
                 group: got.group,
+                cut: got.cut,
                 hides: got.hides,
                 palette,
                 tint,
@@ -1319,6 +1346,10 @@ pub fn decoration_atlases(data: &[u8]) -> Option<HashMap<u32, (u32, Vec<Decorati
 /// Their other layouts match the ones embedded in fully described compositions.
 fn add_implicit_outfit_layout(doc: &mut Document<'_>) {
     use crate::pso::{ELEMENT, Field, Structure};
+    let field = |name, offset, kind, aux, reference| Field { name, offset, kind, sub: 0, aux, reference };
+    // No composition describes this one, whatever else it describes.
+    doc.structures.entry(VARIANT).or_insert(Structure { size: 0x10, fields: vec![field(VARIANT_DRAWABLE, 8, 0x4f, 0, 0)] });
+
     const ROOT: u32 = 0x8dcb_4cf5;
     const SLOT_LIST: u32 = 0x60bc_b6f3;
     const OUTFIT_LIST: u32 = 0x4c70_a132;
@@ -1332,7 +1363,6 @@ fn add_implicit_outfit_layout(doc: &mut Document<'_>) {
         return;
     }
 
-    let field = |name, offset, kind, aux, reference| Field { name, offset, kind, sub: 0, aux, reference };
     for (name, size, fields) in [
         (ROOT, 0xc0, vec![
             field(ELEMENT, 0, 0x05, 0, SLOT_LIST),
@@ -1375,20 +1405,29 @@ fn add_implicit_outfit_layout(doc: &mut Document<'_>) {
             field(TEXTURES[0], 8, 0x4f, 0, 0),
             field(TEXTURES[1], 0x10, 0x4f, 0, 0),
             field(TEXTURES[2], 0x18, 0x4f, 0, 0),
+            field(ELEMENT, 0, 0x4a, 0, 0),
+            field(ELEMENT, 0, 0x07, 0, 0),
+            field(VARIANTS, 0x20, 0x71, 0, 0x0005_0004),
         ]),
     ] {
         doc.structures.entry(name).or_insert(Structure { size, fields });
     }
 }
 
-/// The regions hidden in each group by everything worn.
-pub fn hidden(worn: &[Worn]) -> HashMap<u32, [u8; 32]> {
-    let mut out: HashMap<u32, [u8; 32]> = HashMap::new();
-    for (group, bits) in worn.iter().flat_map(|w| &w.hides) {
-        let set = out.entry(*group).or_insert([0; 32]);
+/// For each part worn, the regions it is drawn without: those the others
+/// hide in its group, and those of itself ([`crate::mesh::Mesh::regions`]).
+/// None: it is whole.
+pub fn hidden(worn: &[Worn]) -> Vec<Option<[[u8; 32]; 2]>> {
+    let mut groups: HashMap<u32, [u8; 32]> = HashMap::new();
+    for (group, bits) in worn.iter().flat_map(|w| &w.hides).filter(|(group, _)| *group != SELF) {
+        let set = groups.entry(*group).or_insert([0; 32]);
         set.iter_mut().zip(bits).for_each(|(a, b)| *a |= b);
     }
-    out
+    worn.iter().map(|w| {
+        let others = groups.get(&w.group).copied().filter(|_| w.group != 0).unwrap_or_default();
+        let own = w.hides.iter().find(|(group, _)| *group == SELF).map_or([0; 32], |(_, bits)| *bits);
+        Some([others, own]).filter(|sets| sets.iter().flatten().any(|&b| b != 0))
+    }).collect()
 }
 
 // The slots' layout, as the resident PSO describes it.
@@ -1399,9 +1438,26 @@ const RECORDS: u32 = 0xebac_f18c;
 const RECORD_STATE: u32 = 0x3ead_dcd7;
 const USE: u32 = 0xe7cb_9e1b;
 const KEY: u32 = 0x41ac_f8eb;
+/// What else a part is drawn as, by use.
+const VARIANTS: u32 = 0xb70a_22c1;
+/// The use of a part divided into regions, and the structure that names it.
+const CUT: u32 = 0x46e1_a048;
+const VARIANT: u32 = 0x3d78_0b74;
+/// Our name for that structure's drawable: the game's is not in the files.
+const VARIANT_DRAWABLE: u32 = 1;
 const GROUP: u32 = 0x1d52_bc91;
 const TRIGGERED_STATES: u32 = 0x8369_8d93;
 const HIDES: u32 = 0x35ff_19d7;
+/// How far out parts of a group are worn. The groups are named "layer_0"
+/// (a head) to "layer_110" (glasses) and on, inner ones first.
+pub fn layer(group: u32) -> Option<u32> {
+    static LAYERS: std::sync::LazyLock<HashMap<u32, u32>> = std::sync::LazyLock::new(|| (0..256).map(|n| (crate::rpf9::joaat(&format!("layer_{n}")), n)).collect());
+    LAYERS.get(&group).copied()
+}
+
+/// joaat("self"): the group of what a part hides of itself, such as all
+/// but one of the necklaces modelled together.
+const SELF: u32 = 0x2758_22c4;
 const ATTRIBUTES: u32 = 0x12f8_5293;
 const PALETTE: u32 = 0xe13e_baf8;
 const DECORATION_CATEGORY: u32 = 0xb536_67be;
@@ -1533,6 +1589,12 @@ mod tests {
 
     fn entry(lod: u32, prefix: &str) -> Entry {
         Entry { key: lod as u64, lods: vec![lod], tags: [crate::rpf9::joaat(prefix), 7].into_iter().collect() }
+    }
+
+    #[test]
+    fn groups_are_numbered_layers() {
+        assert_eq!(layer(crate::rpf9::joaat("layer_54")), Some(54));
+        assert_eq!(layer(SELF), None);
     }
 
     #[test]

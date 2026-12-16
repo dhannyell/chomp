@@ -30,8 +30,8 @@
 //!   `value * scale + min`, and the axis order says which header axis is
 //!   x, y and z.
 //! - slot 2: normals. Format 0x27: 10:10:10 unorm. Format 0x21 (most
-//!   geometries) is not understood yet (a packed tangent frame?): normals
-//!   are then made from the faces.
+//!   geometries): octahedral, in one of two precisions a vertex's bit 31
+//!   picks ([`oct_decode`]).
 //! - slots 3 and 4: texture coordinates, format 0x42 (f32 × 2) or 0x28
 //!   (u16 × 2, taken as unorm).
 //!
@@ -101,10 +101,11 @@ pub struct Mesh {
     pub weights: Vec<[u8; 8]>,
     /// Encoded head deformation index (slot 8, word 2, high 16 bits).
     pub morph_indices: Vec<u16>,
-    /// The body region of each position (slot 13, format 0x26, its first
-    /// byte; 0 when the geometry has none): what clothes hide by
-    /// ([`crate::characters`]). A triangle's corners share one.
-    pub regions: Vec<u8>,
+    /// The regions of each position (slot 13, format 0x26, its first two
+    /// bytes; 0 when the geometry has none): the body region other clothes
+    /// hide it by, and the one of itself it is left without by
+    /// ([`crate::characters`]). A triangle's corners share them.
+    pub regions: Vec<[u8; 2]>,
     /// One per position, up to the last geometry drawn with the vehicle
     /// shaders (empty when none is): the number of the vehicle part it is of
     /// (slot 1's alpha, see [`crate::vehicle_looks`]), or
@@ -591,13 +592,16 @@ impl Mesh {
         let indices = self.indices.clone();
         face_normals(self, 0, &indices);
     }
-    /// Drops the triangles in the regions `hidden` has bits for (bit `b`
-    /// hides region `b + 1`). Returns how many were dropped.
-    pub fn hide_regions(&mut self, hidden: &[u8; 32]) -> usize {
+    /// Drops the triangles in the regions `hidden` has bits for, by others
+    /// and of itself (bit `b` hides region `b + 1`). Returns how many were
+    /// dropped.
+    pub fn hide_regions(&mut self, hidden: &[[u8; 32]; 2]) -> usize {
         let regions = &self.regions;
         // Bit b of the set hides region b + 1; region 0 is never hidden.
         let shown = |t: &[u32]| {
-            regions.get(t[0] as usize).is_none_or(|&r| r == 0 || hidden[(r as usize - 1) / 8] >> ((r - 1) % 8) & 1 == 0)
+            regions.get(t[0] as usize).is_none_or(|r| {
+                r.iter().zip(hidden).all(|(&r, set)| r == 0 || set[(r as usize - 1) / 8] >> ((r - 1) % 8) & 1 == 0)
+            })
         };
         let mut kept = Vec::with_capacity(self.indices.len());
         let mut dropped = 0;
@@ -1401,7 +1405,7 @@ fn geometry(r: &Res, at: usize, shader: u16, mesh: &mut Mesh, map_materials: boo
     }
     let region = slot(13).filter(|&(at, f)| f == 0x26 && need(at, 4).is_ok());
     for i in 0..nverts {
-        mesh.regions.push(region.map_or(0, |(at, _)| r.u32(at + 4 * i).unwrap_or(0) as u8));
+        mesh.regions.push(region.map_or([0; 2], |(at, _)| [0, 1].map(|k| (r.u32(at + 4 * i).unwrap_or(0) >> (8 * k)) as u8)));
     }
     Ok(())
 }
@@ -1776,19 +1780,17 @@ pub fn write_geometry(b: &mut [u8], virtual_size: usize, l: &Layout, new: &NewGe
                         put(&mut data, i, &v);
                     }
                 }
-                // Normal: octahedral in bits 0-19; bit 30 set when slot 3's
-                // tangent frame is right-handed, bit 31 set when the stored
-                // tangent's is left-handed; bits 20-29 are not understood and stay
-                // the nearest old vertex's.
+                // Normal: octahedral in bits 0-19, as bit 31 says; bit 30 set
+                // when slot 3's tangent frame is right-handed; bits 20-29 are not
+                // understood and stay the nearest old vertex's, where they
+                // mean the same.
                 (2, 0x21) if new.normals.len() == n && size == 4 => {
                     for i in 0..n {
                         let old = u32::from_le_bytes(data[4 * i..4 * i + 4].try_into().unwrap());
-                        let mut v = old & !0x000f_ffff | oct_encode(new.normals[i]);
+                        let rest = if old & OCT_10_BITS != 0 { old & 0x7ff0_0000 } else { 0 };
+                        let mut v = OCT_10_BITS | rest | oct_encode(new.normals[i]);
                         if let Some(f) = &frame0 {
                             v = v & !(1 << 30) | ((f[i][3] > 0.) as u32) << 30;
-                        }
-                        if let Some(f) = &frame2 {
-                            v = v & !(1 << 31) | ((f[i][3] < 0.) as u32) << 31;
                         }
                         put(&mut data, i, &v.to_le_bytes());
                     }
@@ -1947,9 +1949,17 @@ impl Grid {
     }
 }
 
-/// A normal in format 0x21's low 20 bits: octahedral, x and y 10-bit unorm.
+/// Set on a format 0x21 normal of 10-bit numbers.
+const OCT_10_BITS: u32 = 1 << 31;
+
+/// A normal in format 0x21: octahedral, x and y unorm, of 10 bits each where
+/// bit 31 is set and of 8 where it is clear, as the game's shaders read it.
+/// The bits above them are not understood.
 fn oct_decode(v: u32) -> [f32; 3] {
-    let (x, y) = ((v & 0x3ff) as f32 / 1023. * 2. - 1., ((v >> 10) & 0x3ff) as f32 / 1023. * 2. - 1.);
+    let bits = if v & OCT_10_BITS != 0 { 10 } else { 8 };
+    let max = (1u32 << bits) - 1;
+    let un = |v: u32| (v & max) as f32 / max as f32 * 2. - 1.;
+    let (x, y) = (un(v), un(v >> bits));
     let z = 1. - x.abs() - y.abs();
     if z < 0. {
         normalize([(1. - y.abs()) * x.signum(), (1. - x.abs()) * y.signum(), z])
@@ -1958,7 +1968,7 @@ fn oct_decode(v: u32) -> [f32; 3] {
     }
 }
 
-/// The low 20 bits of [`oct_decode`]'s format for `n`.
+/// The low 20 bits of [`oct_decode`]'s 10-bit kind for `n`.
 fn oct_encode(n: [f32; 3]) -> u32 {
     let s = n[0].abs() + n[1].abs() + n[2].abs();
     let (mut x, mut y) = if s > 1e-12 { (n[0] / s, n[1] / s) } else { (0., 0.) };
@@ -2202,10 +2212,14 @@ mod tests {
     fn normals_round_trip() {
         for n in [[0., 0., 1.], [0., 0., -1.], [0.6, -0.8, 0.], [0.3, 0.5, -0.81], [-0.7, -0.1, 0.7]] {
             let n = normalize(n);
-            let d = oct_decode(oct_encode(n));
+            let d = oct_decode(OCT_10_BITS | oct_encode(n));
             assert!(n.iter().zip(&d).map(|(a, b)| a * b).sum::<f32>() > 0.999, "{n:?} -> {d:?}");
             assert_eq!(oct_encode(d), oct_encode(n));
         }
+        // Bit 31 clear: 8-bit numbers, whatever the bits above them.
+        assert!(oct_decode(0x7fff_8080)[2] > 0.999);
+        assert!(oct_decode(0x1234_80ff)[0] > 0.999);
+        assert!(oct_decode(0x4321_0080)[1] < -0.999);
     }
 
     #[test]

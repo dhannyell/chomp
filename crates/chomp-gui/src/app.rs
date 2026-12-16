@@ -37,8 +37,10 @@ mod browser_ui;
 mod browser_extras;
 mod bvh_ui;
 mod channels_ui;
+mod cloth_layers;
 mod export_ui;
 mod floating_preview;
+mod hair_cover;
 mod mods_ui;
 mod model_viewer_ui;
 mod search_ui;
@@ -4836,7 +4838,8 @@ fn glb_drawables(data: &[u8], a: &Asset) -> Result<Vec<usize>, String> {
 /// A drawable as an assembly shows it: without the body regions its
 /// clothes hide, normals that face away repaired, and none for a lone
 /// triangle among other pieces (a placeholder for hair and brows drawn by
-/// other means, not a surface).
+/// other means, not a surface). Its parts are still the file's geometries:
+/// [`split_decorated_sheets`] comes after what goes by them.
 fn shown_mesh(data: &[u8], size: usize, drawable: usize, look: &Look, among_others: bool, shape: Option<(&chomp_vfs::body_shape::Moves, &chomp_vfs::body_shape::Moves)>) -> Result<Option<chomp_vfs::mesh::Mesh>, String> {
     let mut mesh = chomp_vfs::mesh::drawable_in(data, size, drawable)?;
     if let Some((own, body)) = shape {
@@ -4888,7 +4891,6 @@ fn shown_mesh(data: &[u8], size: usize, drawable: usize, look: &Look, among_othe
             m.decoration_atlases.clone_from(&look.decorations);
         }
     }
-    split_decorated_sheets(&mut mesh);
     mesh.repair_normals();
     Ok((!(among_others && mesh.indices.len() <= 3)).then_some(mesh))
 }
@@ -5331,6 +5333,57 @@ fn follow_skin(hair: &mut chomp_render::Hair, followed: &[([f32; 3], Option<glam
     }
 }
 
+/// Holds what is worn under a garment in where it comes through it, from
+/// the outermost in: each mesh under all those of the layers over its own.
+fn hold_layers(meshes: &mut [chomp_vfs::mesh::Mesh], layers: &[u32]) {
+    // Necklaces, earrings, rings and watches show over clothes too, which
+    // are numbered over them all the same; a head is in none.
+    const JEWELLERY: std::ops::RangeInclusive<u32> = 8..=16;
+    let garment = |layer: u32| layer != 0 && !JEWELLERY.contains(&layer);
+    let mut order: Vec<usize> = (0..meshes.len()).filter(|&k| garment(layers[k])).collect();
+    order.sort_by_key(|&k| std::cmp::Reverse(layers[k]));
+    for (n, &inner) in order.iter().enumerate() {
+        let mut held = std::mem::take(&mut meshes[inner]);
+        for &outer in order[..n].iter().filter(|&&o| layers[o] > layers[inner]) {
+            cloth_layers::hold(&mut held, &meshes[outer]);
+        }
+        meshes[inner] = held;
+    }
+}
+
+/// Lifts a necklace out of the garment it lies on. Garments say which
+/// necklaces go under them by hiding some of those: one that does so for one
+/// layer of necklaces and not for another has that other over it.
+fn lift_necklaces(meshes: &mut [chomp_vfs::mesh::Mesh], layers: &[u32], covers: &[Vec<u32>]) {
+    const NECKLACES: [u32; 2] = [8, 9];
+    for k in (0..meshes.len()).filter(|&k| NECKLACES.contains(&layers[k])) {
+        let mut necklace = std::mem::take(&mut meshes[k]);
+        for o in (0..meshes.len()).filter(|&o| !covers[o].contains(&layers[k]) && covers[o].iter().any(|l| NECKLACES.contains(l))) {
+            cloth_layers::lift(&mut necklace, &meshes[o]);
+        }
+        meshes[k] = necklace;
+    }
+}
+
+/// Holds each groom of `hair` under what `worn` meshes cover its roots.
+fn under_headwear(hair: &mut chomp_render::Hair, worn: &[(Vec<[f32; 3]>, Vec<u32>)]) {
+    if worn.is_empty() {
+        return;
+    }
+    let mut thick = vec![0f32; hair.grooms.len()];
+    for s in &hair.strands {
+        if let Some(t) = thick.get_mut(s.groom as usize) {
+            *t = t.max(s.clump[2]);
+        }
+    }
+    let ends: Vec<usize> = hair.grooms.iter().skip(1).map(|g| g.first as usize).chain([hair.guides.len()]).collect();
+    for ((g, end), thick) in hair.grooms.iter().zip(ends).zip(thick) {
+        if let Some(guides) = hair.guides.get_mut(g.first as usize..end) {
+            hair_cover::tuck(guides, g.per_guide as usize, g.centre, thick.min(0.01), worn);
+        }
+    }
+}
+
 /// A character's skin as hair roots sit on it: per vertex, its place and
 /// texture coordinate, and the material it is drawn with (numbered across
 /// the meshes, as they are put together).
@@ -5505,18 +5558,17 @@ fn parts_model_posed(lib: &Library, kept: &mut ModelTextures, parts: &[(Vec<u32>
         let (records, skeleton) = character_body_shape_inputs(lib, c, selected)?;
         let resources = lib.body_shapes();
         let mut numbers = resources.data.numbers(&records);
-        for (_, look) in parts {
-            resources.data.add_numbers(&look.numbers, &mut numbers);
-        }
         for (piece, a, data, drawables) in &decoded {
             let original = parts.get(*piece).and_then(|p| p.0.first()).and_then(|id| lib.assets.get(*id as usize)).and_then(|asset| asset.hash64);
             let hash = original.filter(|&h| !resources.data.rigs(h, &[]).is_empty()).or(a.hash64).unwrap_or(0);
+            resources.data.add_numbers(parts.get(*piece).map_or(&[], |p| &p.1.numbers), &mut numbers);
             for &drawable in drawables {
                 shape_owner.push((*piece, drawable));
                 shape_drawables.push(chomp_vfs::body_shape::Wear {
                     drawable: hash,
                     sets: parts.get(*piece).map(|p| p.1.rig_sets.clone()).unwrap_or_default(),
                     bones: chomp_vfs::body_shape::own_bones(data, drawable),
+                    layer: parts.get(*piece).map_or(0, |p| p.1.layer),
                 });
             }
         }
@@ -5525,7 +5577,10 @@ fn parts_model_posed(lib: &Library, kept: &mut ModelTextures, parts: &[(Vec<u32>
     let mut meshes: Vec<chomp_vfs::mesh::Mesh> = Vec::new();
     let mut mesh_fabrics: Vec<Option<chomp_vfs::palettes::Fabric>> = Vec::new();
     let mut mesh_regions: Vec<Option<[chomp_vfs::palettes::Region; chomp_vfs::palettes::REGIONS]>> = Vec::new();
+    let mut mesh_region_maps: Vec<Option<u64>> = Vec::new();
     let mut mesh_skin_recolors: Vec<Option<([u8; 3], [u8; 3])>> = Vec::new();
+    let mut mesh_layers: Vec<u32> = Vec::new();
+    let mut mesh_covers: Vec<Vec<u32>> = Vec::new();
     // Posed: the parts at rest, and where each of their vertices went.
     let mut rest = Skin::default();
     let no_moves = chomp_vfs::body_shape::Moves::new();
@@ -5537,10 +5592,12 @@ fn parts_model_posed(lib: &Library, kept: &mut ModelTextures, parts: &[(Vec<u32>
             let moves = shape.as_ref().and_then(|s| shape_owner.iter().position(|x| *x == (*piece, drawable)).and_then(|i| s.own.get(i).map(|own| (own, &s.body))));
             let moves = moves.or(pose.map(|p| (&no_moves, p)));
             let Ok(Some(mut mesh)) = shown_mesh(data, a.size as usize, drawable, &look, pieces.len() > 1, moves) else { continue };
+            split_decorated_sheets(&mut mesh);
             if let Some(pose) = pose {
                 // Where the skin was, for the hair to follow it.
                 let palettes: Vec<_> = chomp_vfs::mesh::layout_in(data, a.size as usize, drawable).map(|ls| ls.iter().map(|l| chomp_vfs::animation::model_bone_palette(data, l.model).unwrap_or_default()).collect()).unwrap_or_default();
-                if let (Ok(raw), Ok(Some(still))) = (chomp_vfs::mesh::drawable_in(data, a.size as usize, drawable), shown_mesh(data, a.size as usize, drawable, &look, pieces.len() > 1, None)) {
+                if let (Ok(raw), Ok(Some(mut still))) = (chomp_vfs::mesh::drawable_in(data, a.size as usize, drawable), shown_mesh(data, a.size as usize, drawable, &look, pieces.len() > 1, None)) {
+                    split_decorated_sheets(&mut still);
                     let moved = chomp_vfs::body_shape::vertex_moves(&raw, &palettes, &no_moves, pose);
                     if !meshes[first..].iter().any(|m| m.positions == mesh.positions && m.indices == mesh.indices) {
                         rest.add(&still, meshes.iter().map(|m| m.materials.len()).sum());
@@ -5555,7 +5612,10 @@ fn parts_model_posed(lib: &Library, kept: &mut ModelTextures, parts: &[(Vec<u32>
             if !meshes[first..].iter().any(|m| m.positions == mesh.positions && m.indices == mesh.indices) {
                 mesh_fabrics.extend(std::iter::repeat(look.fabric).take(mesh.materials.len()));
                 mesh_regions.extend(std::iter::repeat(look.regions).take(mesh.materials.len()));
+                mesh_region_maps.extend(std::iter::repeat(look.region_map).take(mesh.materials.len()));
                 mesh_skin_recolors.extend(std::iter::repeat(look.skin_recolor).take(mesh.materials.len()));
+                mesh_layers.push(look.layer);
+                mesh_covers.push(look.covers.clone());
                 meshes.push(mesh);
             }
         }
@@ -5563,15 +5623,19 @@ fn parts_model_posed(lib: &Library, kept: &mut ModelTextures, parts: &[(Vec<u32>
     if meshes.is_empty() {
         return Err(tr("No part could be read").into());
     }
+    hold_layers(&mut meshes, &mesh_layers);
+    lift_necklaces(&mut meshes, &mesh_layers, &mesh_covers);
     // Fur takes the colour of the skin it grows from: where each mesh's
     // vertices are, with their texture coordinates and materials.
     let skin = parts.iter().any(|p| p.1.fur).then(|| if pose.is_some() { rest } else { Skin::of(&meshes) });
+    let (head_grooms, body_grooms) = character_grooms_split(lib, parts);
+    // What is worn over head hair; fur grows out of what it covers.
+    let worn: Vec<_> = if head_grooms.is_empty() || skin.is_some() { Vec::new() } else { meshes.iter().map(|m| (m.positions.clone(), m.indices.clone())).collect() };
     let mut m = chomp_vfs::gltf::assemble(meshes)?;
     // Hair shares no surface with anything: put after, not assembled.
     // Split head/facial grooms from body hair (arm/chest/leg) so body hair uses
     // much finer strands (~0.18 mm) and a softer lighter colour instead of thick dark lines.
     let hair_mat_start = m.materials.len();
-    let (head_grooms, body_grooms) = character_grooms_split(lib, parts);
     let colours = groom_colours(lib, parts);
     // The strands grow and are drawn on the GPU, shaded as one material
     // without triangles of its own.
@@ -5611,6 +5675,7 @@ fn parts_model_posed(lib: &Library, kept: &mut ModelTextures, parts: &[(Vec<u32>
         if pose.is_some() {
             follow_skin(&mut hair, &followed);
         }
+        under_headwear(&mut hair, &worn);
         Arc::new(hair)
     });
     // Decode preset fabric weave textures (`0xd2b5_98e5` from the Palettes PSO) once per hash.
@@ -5645,9 +5710,11 @@ fn parts_model_posed(lib: &Library, kept: &mut ModelTextures, parts: &[(Vec<u32>
                 *img = remade(known, img, Some((donor_rgb, target_rgb)), recolour);
             }
         }
-        let garment = mesh_regions.get(mi).copied().flatten()
-            .zip(id_maps.get(mi).copied().flatten())
-            .and_then(|(regions, id_map)| garment_regions(ttdb, &regions, id_map, weaves, fabrics));
+        let garment = mesh_regions.get(mi).copied().flatten().and_then(|regions| {
+            let maps = [&mesh_region_maps, &id_maps].map(|maps| maps.get(mi).copied().flatten());
+            let map = maps.into_iter().flatten().find_map(|hash| weave(ttdb, weaves, hash, true))?;
+            garment_regions(ttdb, &regions, map, weaves, fabrics)
+        });
         let fabric = mesh_fabrics.get(mi).copied().flatten().filter(|_| garment.is_none());
         let weave_tex = fabric.and_then(|f| weave(ttdb, weaves, f.weave_tex, false));
         let (tiling, albedo, mask) = if let (Some(fab), Some(tex)) = (fabric, weave_tex) {
@@ -5691,7 +5758,8 @@ fn remade(
     made.entry((Arc::as_ptr(image) as usize, with)).or_insert_with(|| [image.clone(), make()])[1].clone()
 }
 
-/// A fabric weave, or a garment's ID map (`whole`), as it is kept.
+/// A fabric weave, or a garment's ID map (`whole`: region numbers must not
+/// be averaged), as it is kept.
 fn weave(
     ttdb: &chomp_vfs::ttdb::Database,
     weaves: &mut HashMap<(u64, bool), Option<Arc<chomp_render::WorldTexture>>>,
@@ -5706,17 +5774,15 @@ fn weave(
     }).clone()
 }
 
-/// A garment's colour by region for the preview: its ID map, decoded
-/// whole (region numbers must not be averaged), and its regions' colours
-/// and fabrics. None when the ID map cannot be read.
+/// A garment's colour by region for the preview: its ID map and its
+/// regions' colours and fabrics.
 fn garment_regions(
     ttdb: &chomp_vfs::ttdb::Database,
     regions: &[chomp_vfs::palettes::Region; chomp_vfs::palettes::REGIONS],
-    id_map: u64,
+    id_map: Arc<chomp_render::WorldTexture>,
     weaves: &mut HashMap<(u64, bool), Option<Arc<chomp_render::WorldTexture>>>,
     fabrics: &mut HashMap<Vec<u64>, Option<Arc<chomp_render::DetailAtlas>>>,
 ) -> Option<chomp_render::GarmentRegions> {
-    let id_map = weave(ttdb, weaves, id_map, true)?;
     // Each distinct fabric once, as one array layer.
     let mut hashes: Vec<u64> = Vec::new();
     let mut layers: Vec<Arc<chomp_render::WorldTexture>> = Vec::new();
@@ -5806,12 +5872,15 @@ fn encode_glb_with_variant(lib: &Library, name: &str, pieces: &[Asset], skeleton
         let size = a.size as usize;
         let fragment = a.format.contains("fragment");
         let first = meshes.len();
+        // The triangles of each of this piece's meshes, as first read.
+        let mut read: Vec<Vec<u32>> = Vec::new();
         for drawable in glb_drawables(&data, a)? {
             let Some(mut mesh) = shown_mesh(&data, size, drawable, &looks.get(piece).cloned().unwrap_or_default(), pieces.len() > 1, None)? else { continue };
             // A dictionary may point at the same model more than once.
-            if meshes[first..].iter().any(|m| m.positions == mesh.positions && m.indices == mesh.indices) {
+            if meshes[first..].iter().zip(&read).any(|(m, indices)| m.positions == mesh.positions && *indices == mesh.indices) {
                 continue;
             }
+            read.push(mesh.indices.clone());
             let mut joints = if mesh.weights.iter().any(|w| w.iter().any(|&x| x != 0)) {
                 if reference.is_none() {
                     if let Some(id) = skeleton_id {
@@ -5837,6 +5906,7 @@ fn encode_glb_with_variant(lib: &Library, name: &str, pieces: &[Asset], skeleton
             } else {
                 None
             };
+            split_decorated_sheets(&mut mesh);
             // Unseen helper geometry, catalog wheels (skinned to wheel bones) and the vehicle's look.
             mesh.parts.retain(|p| !mesh.materials.get(p.shader as usize).is_some_and(|mat| mat.is_unseen()));
             if piece == 0 && meshes.len() == first {
@@ -6202,7 +6272,7 @@ fn export_found_characters_from_install() {
         println!("{name}: composition {:?}, {} parts of {} in catalogs", c.compositions.iter().map(|&k| lib.assets[k as usize].format.to_string()).collect::<Vec<_>>(), parts.len(), c.parts.len());
         let all: Vec<Asset> = parts.iter().flat_map(|p| p.0.iter().map(|&l| lib.assets[l as usize].clone())).collect();
         let pieces = finest(&lib, &all, &parts.iter().map(|p| p.0.len()).collect::<Vec<_>>());
-        let hidden: Vec<Option<[u8; 32]>> = parts.iter().map(|p| p.1.hidden).collect();
+        let hidden: Vec<Option<[[u8; 32]; 2]>> = parts.iter().map(|p| p.1.hidden).collect();
         println!("{name}: tints {:?}", parts.iter().map(|p| p.1.tint.map(|[r, g, b]| format!("{r:02x}{g:02x}{b:02x}"))).collect::<Vec<_>>());
         for (a, h) in pieces.iter().zip(&hidden) {
             let Some(h) = h else { continue };
@@ -6250,10 +6320,10 @@ fn export_found_characters_from_install() {
         let json_len = u32::from_le_bytes(glb[12..16].try_into().unwrap()) as usize;
         let json = std::str::from_utf8(&glb[20..20 + json_len]).unwrap();
         assert_eq!(json.contains("\"hair\""), has_hair);
-        for p in &pieces {
-            // Single-triangle placeholders are left out.
+        for (p, h) in pieces.iter().zip(&hidden) {
+            // Single-triangle placeholders are left out, and what is all hidden.
             let data = decoded_resource(&lib, p).unwrap();
-            if glb_drawables(&data, p).unwrap_or_default().iter().filter_map(|&d| chomp_vfs::mesh::drawable_in(&data, p.size as usize, d).ok()).all(|m| m.indices.len() <= 3) {
+            if glb_drawables(&data, p).unwrap_or_default().iter().filter_map(|&d| chomp_vfs::mesh::drawable_in(&data, p.size as usize, d).ok()).all(|mut m| m.indices.len() <= 3 || h.is_some_and(|h| m.hide_regions(&h) > 0 && m.indices.is_empty())) {
                 continue;
             }
             assert!(json.contains(p.name.rsplit('/').next().unwrap()), "{}: no object", p.name);
@@ -6276,7 +6346,7 @@ fn export_found_characters_from_install() {
 /// and its palette's hue for materials still without a colour texture.
 #[derive(Clone, Default)]
 struct Look {
-    hidden: Option<[u8; 32]>,
+    hidden: Option<[[u8; 32]; 2]>,
     textures: Vec<u64>,
     decorations: Vec<chomp_vfs::characters::DecorationLayer>,
     tint: Option<[u8; 3]>,
@@ -6285,6 +6355,8 @@ struct Look {
     fabric: Option<chomp_vfs::palettes::Fabric>,
     /// Its palette's regions, for garments drawn by region.
     regions: Option<[chomp_vfs::palettes::Region; chomp_vfs::palettes::REGIONS]>,
+    /// The region ID map the outfit puts in place of the garment's own.
+    region_map: Option<u64>,
     skin_recolor: Option<([u8; 3], [u8; 3])>,
     /// The hair colour the outfit gives this part's kind of hair.
     hair: Option<Arc<chomp_vfs::hair_colour::Gradient>>,
@@ -6294,6 +6366,10 @@ struct Look {
     /// The rig sets and value records it brings (see [`chomp_vfs::body_shape`]).
     rig_sets: Vec<u32>,
     numbers: Vec<u32>,
+    /// How far out it is worn ([`chomp_vfs::characters::layer`]).
+    layer: u32,
+    /// The layers it hides some of: those go under it.
+    covers: Vec<u32>,
 }
 
 /// A character's parts, each as its drawables and how it looks: its
@@ -6317,10 +6393,12 @@ fn worn_parts(lib: &Library, kept: &mut ModelTextures, (worn, presets): (Vec<cho
     let worn: Vec<_> = worn.into_iter().filter(|w| !w.first_person).collect();
     let hides = chomp_vfs::characters::hidden(&worn);
     let palettes = worn.iter().any(|w| w.palette != 0).then(|| lib.palettes()).flatten();
+    let ttdb = &kept.ttdb;
     let (keys, parts): (Vec<u64>, Vec<(Vec<u32>, Look)>) = worn
         .iter()
-        .filter_map(|w| {
-            let lods = lib.characters.entry(w.key)?.1.to_vec();
+        .zip(hides)
+        .filter_map(|(w, hidden)| {
+            let mut lods = lib.characters.entry(w.key)?.1.to_vec();
             // Skip tear-meniscus `eyecaps` (bucket=4, opaque over eyes) and `lashes` grooms
             // (whose interpolation mesh bridges across the eyeball and occludes the iris).
             let is_hidden_shell = lods.first().and_then(|&k| lib.assets.get(k as usize)).is_some_and(|a| {
@@ -6348,13 +6426,22 @@ fn worn_parts(lib: &Library, kept: &mut ModelTextures, (worn, presets): (Vec<cho
                 .flat_map(|(_, textures)| textures.iter().copied()).collect();
             let fabric = palettes.and_then(|p| p.fabric(w.palette));
             let regions = palettes.and_then(|p| p.regions(w.palette));
+            // Of the outfit's colour textures, the one-channel ones are region maps.
+            let region_map = w.textures.first().copied().filter(|&h| regions.is_some() && ttdb.find(h).is_some_and(|(s, i)| {
+                chomp_vfs::texture::Codec::of(s.texture(i).format) == Some(chomp_vfs::texture::Codec::Bc4)
+            }));
             // Hair takes its own colours, by its preset.
             let paint = w.tint.filter(|_| w.palette == 0 && tint.is_none() && hair.is_none()).and_then(|t| {
                 let &mask = w.textures.first().filter(|&&h| h != 0)?;
                 let palette = lib.tint_palette(t.palette)?;
                 chomp_vfs::palettes::SlotPaint::new(mask, &palette.0, palette.1, t.indices).map(Arc::new)
             });
-            let look = Look { hidden: hides.get(&w.group).copied().filter(|_| w.group != 0), textures, decorations, tint, paint, fabric, regions, skin_recolor: None, hair, fur: false, rig_sets: w.rig_sets.clone(), numbers: w.numbers.clone() };
+            // What is hidden is cut out of the drawable divided for it,
+            // which brings rigs of its own.
+            if hidden.is_some() && let Some(cut) = lib.characters.drawable(w.cut) {
+                lods = vec![cut];
+            }
+            let look = Look { hidden, textures, decorations, tint, paint, fabric, regions, region_map, skin_recolor: None, hair, fur: false, rig_sets: w.rig_sets.clone(), numbers: w.numbers.clone(), layer: chomp_vfs::characters::layer(w.group).unwrap_or(0), covers: w.hides.iter().filter_map(|h| chomp_vfs::characters::layer(h.0)).collect() };
             Some((w.key, (lods, look)))
         })
         .unzip();
@@ -7198,7 +7285,8 @@ fn vehicles_in_model_preview() {
 #[ignore = "requires a local game installation, an output folder and a GPU"]
 fn characters_in_model_preview() {
     // CHOMP_CHARACTERS: names, separated by commas; CHOMP_VERIFY_DIR: where
-    // each view, the material log and the GLB go. CHOMP_VIEWS: optional
+    // each view, the material log and the GLB go; `name:outfit` takes
+    // another outfit than the first (its place in the list). CHOMP_VIEWS: optional
     // `yaw:pitch:zoom:pan_x:pan_y` views separated by `;`.
     let install = chomp_vfs::open_install(std::env::var_os("CHOMP_GAME_ROOT").unwrap()).unwrap();
     let captures = chomp_vfs::Captures::load(&chomp_vfs::Captures::default_dirs());
@@ -7216,11 +7304,18 @@ fn characters_in_model_preview() {
         .collect();
     let ttdb = lib.ttdb.unopened();
     let mut viewer = chomp_render::Viewer::new();
-    for name in std::env::var("CHOMP_CHARACTERS").unwrap().split(',') {
+    for named in std::env::var("CHOMP_CHARACTERS").unwrap().split(',') {
+        let (name, chosen) = named.split_once(':').map_or((named, None), |(name, k)| (name, Some(k.parse::<usize>().unwrap())));
         let row = (lib.first_assembly as usize..lib.assets.len()).find(|&k| lib.assets[k].name.as_ref() == name).unwrap_or_else(|| panic!("no assembly {name}")) as u32;
         let c = lib.character_of(row).unwrap_or_else(|| panic!("{name} is no character"));
-        let parts = character_parts(&lib, c);
-        let mut log = String::new();
+        let outfits: Vec<_> = build_character_variants(&lib, row).map(|v| v.options.iter().map(|o| o.outfit).collect()).unwrap_or_default();
+        let outfit = chosen.and_then(|k| outfits[k]);
+        let parts = match outfit {
+            Some(_) => character_parts_for_selection(&lib, &mut ModelTextures::new(&lib), c, outfit, &HashMap::new()),
+            None => character_parts(&lib, c),
+        };
+        let name = &named.replace(':', "_");
+        let mut log = format!("outfits {}\n", outfits.len());
         for &k in &c.compositions {
             let a = &lib.assets[k as usize];
             let worn = decoded_resource(&lib, a).map(|d| chomp_vfs::characters::outfit_with_decorations(&d, None).0.len());
@@ -7230,6 +7325,9 @@ fn characters_in_model_preview() {
         for (lods, look) in &parts {
             let Some(a) = lods.first().map(|&l| &lib.assets[l as usize]) else { continue };
             log += &format!("part {} ({}) tint {:?} decorations {}\n", a.name, a.dir, look.tint, look.decorations.len());
+            for (k, r) in look.regions.iter().flatten().enumerate().filter(|(_, r)| r.stops != [0; 3]) {
+                log += &format!(" region {k} stops {:08x?} fabric {:x?}\n", r.stops, r.fabric.map(|f| f.weave_tex));
+            }
             for h in look.textures.iter().copied().chain(look.decorations.iter().map(|d| d.texture)) {
                 let what = ttdb.find(h).map(|(s, i)| { let t = s.texture(i); format!("{}x{}x{} f{} readable {}", t.width, t.height, t.depth, t.format, s.readable(i)) });
                 log += &format!(" look {h:016x} {}\n", what.unwrap_or_else(|| "MISSING".into()));
@@ -7262,7 +7360,7 @@ fn characters_in_model_preview() {
             }
         }
         std::fs::write(dir.join(format!("{name}.txt")), log).unwrap();
-        let (mut model, _) = load_assembly(&lib, lib.assembly(row).unwrap()).unwrap();
+        let (mut model, _) = load_assembly_outfit(&lib, &mut ModelTextures::new(&lib), lib.assembly(row).unwrap(), outfit, &HashMap::new()).unwrap();
         // CHOMP_KEEP_MATERIALS: optional material numbers (commas) to draw alone.
         if let Ok(keep) = std::env::var("CHOMP_KEEP_MATERIALS") {
             let keep: Vec<u16> = keep.split(',').filter_map(|k| k.parse().ok()).collect();
@@ -7660,7 +7758,7 @@ fn append_piece(m: &mut chomp_vfs::mesh::Mesh, piece: &chomp_vfs::mesh::Mesh, at
         m.weights.resize(end, [255, 0, 0, 0, 0, 0, 0, 0]);
     }
     if !m.regions.is_empty() {
-        m.regions.resize(end, 0);
+        m.regions.resize(end, [0; 2]);
     }
     let first = m.indices.len() as u32;
     m.indices.extend(piece.indices.iter().map(|&i| i + start as u32));
@@ -7986,7 +8084,7 @@ pub(crate) struct ModelTextures {
     made: HashMap<u64, Option<Arc<chomp_render::Image>>>,
     /// Pictures changed as a whole ([`remade`]).
     remade: Remade,
-    /// Fabric weaves (whether whole) and the atlases of them.
+    /// Fabric weaves and region maps (whole), and the atlases of the weaves.
     weaves: HashMap<(u64, bool), Option<Arc<chomp_render::WorldTexture>>>,
     fabrics: HashMap<Vec<u64>, Option<Arc<chomp_render::DetailAtlas>>>,
     /// What stands in for a part's missing skin, by its texture and the part.

@@ -3,8 +3,9 @@
 //! [`crate::characters::Worn::palette`]). A garment's ID map splits it into
 //! up to eight regions; a palette lists, per region, a preset, and its own
 //! colours; a preset holds more colours and its fabric textures. A colour
-//! parameter is a name, an ARGB value, a stop (`layer` in the data) and the
-//! region it applies to (all when 0xff).
+//! parameter is a name, a value packed as the shader unpacks it (red in the
+//! low byte, alpha in the high one; kept here as ARGB), a stop (`layer` in
+//! the data) and the region it applies to (all when 0xff).
 //!
 //! The game's garment shader (`ped_standard_muv`) colours a texel from its
 //! region's three main colours: the G channel of the region's fabric
@@ -435,12 +436,18 @@ fn tex_param(v: &Value) -> Option<TexParam> {
     Some(TexParam { name: v.get(NAME)?.int()? as u32, hash, layer: v.get(LAYER)?.int()? as u8, variant: v.get(VARIANT)?.int()? as u8 })
 }
 
+/// A packed colour with its red and blue exchanged.
+fn argb_of(abgr: u32) -> u32 {
+    abgr & 0xff00_ff00 | abgr << 16 & 0x00ff_0000 | abgr >> 16 & 0xff
+}
+
 fn colour(v: &Value) -> Option<Colour> {
-    let argb = match v.get(VALUE)? {
+    let abgr = match v.get(VALUE)? {
         Value::Float(x) => x.to_bits(),
         Value::Int(i) => *i as u32,
         _ => return None,
     };
+    let argb = argb_of(abgr);
     Some(Colour { name: v.get(NAME)?.int()? as u32, argb, layer: v.get(LAYER)?.int()? as u8, variant: v.get(VARIANT)?.int()? as u8 })
 }
 
@@ -450,6 +457,11 @@ mod tests {
 
     fn c(name: u32, argb: u32, layer: u8, variant: u8) -> Colour {
         Colour { name, argb, layer, variant }
+    }
+
+    #[test]
+    fn colours_hold_red_in_their_low_byte() {
+        assert_eq!(argb_of(0x8011_2233), 0x8033_2211);
     }
 
     #[test]
