@@ -25,17 +25,19 @@ enum Side {
 }
 
 /// Vertices at one place as one: geometries and texture seams split them.
-fn welded(positions: &[[f32; 3]]) -> Vec<u32> {
+pub fn welded(positions: &[[f32; 3]]) -> Vec<u32> {
     let mut first: HashMap<[i32; 3], u32> = HashMap::new();
     positions.iter().enumerate().map(|(k, p)| *first.entry(p.map(|v| (v * 20_000.).round() as i32)).or_insert(k as u32)).collect()
 }
 
 /// The outer garment's triangles by cells of `REACH`.
-struct Sheet {
+pub struct Sheet {
     corners: Vec<[Vec3; 3]>,
     facing: Vec<Vec3>,
     /// Which sides (0-1, 1-2, 2-0) are its edges.
     edges: Vec<[bool; 3]>,
+    /// Which are known to be of its inside: a lining, the back of a hem.
+    inside: Vec<bool>,
     cells: HashMap<[i32; 3], Vec<u32>>,
     low: Vec3,
     high: Vec3,
@@ -57,7 +59,7 @@ impl Sheet {
                 *sides.entry(side(w[k], w[(k + 1) % 3])).or_default() += 1;
             }
         }
-        let mut sheet = Sheet { corners: vec![], facing: vec![], edges: vec![], cells: HashMap::new(), low: Vec3::INFINITY, high: Vec3::NEG_INFINITY };
+        let mut sheet = Sheet { corners: vec![], facing: vec![], edges: vec![], inside: vec![], cells: HashMap::new(), low: Vec3::INFINITY, high: Vec3::NEG_INFINITY };
         for t in &triangles {
             let c = t.map(|v| Vec3::from(positions[v as usize]));
             let flat = (c[1] - c[0]).cross(c[2] - c[0]).normalize_or_zero();
@@ -81,7 +83,62 @@ impl Sheet {
             sheet.facing.push(if flat.dot(smooth) < 0. { -flat } else { flat });
             sheet.edges.push(std::array::from_fn(|k| sides[&side(w[k], w[(k + 1) % 3])] == 1));
         }
+        sheet.inside = vec![false; sheet.corners.len()];
         sheet
+    }
+
+    /// How far from `p` along `way`, up to `REACH`, its nearest face is that
+    /// faces as `n` does.
+    fn along(&self, p: Vec3, way: Vec3, n: Vec3) -> Option<f32> {
+        if (p + REACH).cmplt(self.low).any() || (p - REACH).cmpgt(self.high).any() {
+            return None;
+        }
+        let c = cell(p);
+        let mut best: Option<f32> = None;
+        for x in -1..=1 { for y in -1..=1 { for z in -1..=1 {
+            for &t in self.cells.get(&[c[0] + x, c[1] + y, c[2] + z]).into_iter().flatten() {
+                let t = t as usize;
+                if self.inside[t] || self.facing[t].dot(n) < 0.2 {
+                    continue;
+                }
+                let [a, b, c] = self.corners[t];
+                let (ab, ac, s) = (b - a, c - a, p - a);
+                let h = way.cross(ac);
+                let d = ab.dot(h);
+                if d.abs() < 1e-12 {
+                    continue;
+                }
+                let u = s.dot(h) / d;
+                let r = s.cross(ab);
+                let v = way.dot(r) / d;
+                let far = ac.dot(r) / d;
+                if u >= -1e-4 && v >= -1e-4 && u + v <= 1.0002 && (0. ..REACH).contains(&far) && best.is_none_or(|b| far < b) {
+                    best = Some(far);
+                }
+            }
+        } } }
+        best
+    }
+
+    /// Its outside only.
+    pub fn shell(mesh: &chomp_vfs::mesh::Mesh) -> Sheet {
+        let mut sheet = Sheet::new(&mesh.positions, &mesh.normals, &mesh.indices);
+        sheet.inside = sheet.insides();
+        sheet
+    }
+
+    /// Cloth goes round a body, so the middle of what is around a spot is
+    /// on its inner side: what faces there, or is not clearly facing away,
+    /// is taken for the inside.
+    fn insides(&self) -> Vec<bool> {
+        const AROUND: f32 = 0.15;
+        const CLEAR: f32 = 0.003;
+        let middles: Vec<Vec3> = self.corners.iter().map(|c| (c[0] + c[1] + c[2]) / 3.).collect();
+        let some: Vec<Vec3> = middles.iter().copied().step_by(middles.len() / 1500 + 1).collect();
+        middles.par_iter().zip(&self.facing).map(|(&p, facing)| {
+            let (sum, count) = some.iter().filter(|q| q.distance_squared(p) < AROUND * AROUND).fold((Vec3::ZERO, 0f32), |(s, n), &q| (s + q, n + 1.));
+            count == 0. || (p - sum / count).dot(*facing) < CLEAR
+        }).collect()
     }
 
     /// The side of it `p`, facing `n`, is on.
@@ -99,6 +156,15 @@ impl Sheet {
         (up < 0.).then(|| self.facing[t] * (GAP * 0.5 - up))
     }
 
+    /// The triangle nearest `p`, and where on it.
+    fn nearest_any(&self, p: Vec3) -> Option<(usize, Vec3)> {
+        let c = cell(p);
+        (-1..=1).flat_map(|x| (-1..=1).flat_map(move |y| (-1..=1).map(move |z| [c[0] + x, c[1] + y, c[2] + z])))
+            .filter_map(|c| self.cells.get(&c)).flatten()
+            .map(|&t| (t as usize, nearest(p, self.corners[t as usize]).0))
+            .min_by(|a, b| p.distance(a.1).total_cmp(&p.distance(b.1)))
+    }
+
     /// The triangle facing about as `n` nearest `p`, and where on it.
     fn under(&self, p: Vec3, n: Vec3) -> Option<(usize, Vec3)> {
         if (p + REACH).cmplt(self.low).any() || (p - REACH).cmpgt(self.high).any() {
@@ -111,8 +177,8 @@ impl Sheet {
                 for z in -1..=1 {
                     for &t in self.cells.get(&[c[0] + x, c[1] + y, c[2] + z]).into_iter().flatten() {
                         let t = t as usize;
-                        // Its lining, and its far side, face another way.
-                        if self.facing[t].dot(n) < 0.3 {
+                        // Its far side faces another way.
+                        if self.inside[t] || self.facing[t].dot(n) < 0.3 {
                             continue;
                         }
                         let (q, weights) = nearest(p, self.corners[t]);
@@ -173,8 +239,8 @@ fn nearest(p: Vec3, [a, b, c]: [Vec3; 3]) -> (Vec3, [f32; 3]) {
 /// closed in by parts of it that are under: what comes out over an edge of
 /// `outer` (a collar, a cuff), or lies on it whole, is worn so, but for
 /// what barely does, least at the edge.
-pub fn hold(inner: &mut chomp_vfs::mesh::Mesh, outer: &chomp_vfs::mesh::Mesh) {
-    let sheet = Sheet::new(&outer.positions, &outer.normals, &outer.indices);
+pub fn hold(inner: &mut chomp_vfs::mesh::Mesh, outer: &Outer) {
+    let sheet = &outer.sheet;
     if sheet.corners.is_empty() {
         return;
     }
@@ -247,6 +313,203 @@ pub fn hold(inner: &mut chomp_vfs::mesh::Mesh, outer: &chomp_vfs::mesh::Mesh) {
     }
 }
 
+/// The vertices and the middles of the faces of a garment's outside, and
+/// which way they face.
+fn outside(m: &chomp_vfs::mesh::Mesh, sheet: &Sheet) -> Vec<(Vec3, Vec3)> {
+    let at = |v: u32| (Vec3::from(m.positions[v as usize]), Vec3::from(m.normals[v as usize]));
+    let (mut seen, mut points) = (HashSet::new(), Vec::new());
+    let faces = m.indices.chunks_exact(3).filter(|t| t.iter().all(|&v| (v as usize) < m.positions.len().min(m.normals.len())))
+        .filter(|t| { let c = [0, 1, 2].map(|k| at(t[k]).0); (c[1] - c[0]).cross(c[2] - c[0]).normalize_or_zero() != Vec3::ZERO });
+    for (t, _) in faces.zip(&sheet.inside).filter(|f| !f.1) {
+        let c = [0, 1, 2].map(|k| at(t[k]));
+        points.push(((c[0].0 + c[1].0 + c[2].0) / 3., (c[0].1 + c[1].1 + c[2].1).normalize_or_zero()));
+        points.extend(t.iter().filter(|&&v| seen.insert(v)).map(|&v| at(v)));
+    }
+    points
+}
+
+/// A garment as what is under it is held by it.
+pub struct Outer {
+    sheet: Sheet,
+    spots: Vec<(Vec3, Vec3)>,
+}
+
+impl Outer {
+    pub fn of(mesh: &chomp_vfs::mesh::Mesh) -> Outer {
+        Outer { sheet: Sheet::new(&mesh.positions, &mesh.normals, &mesh.indices), spots: outside(mesh, &Sheet::shell(mesh)) }
+    }
+}
+
+/// Takes `inner` in where it comes through `outer`, worn over it, but not
+/// under the skin. What is around is taken along, less the farther it is.
+pub fn settle(inner: &mut chomp_vfs::mesh::Mesh, outer: &Outer, body: &[Sheet]) {
+    const EASE: f32 = 0.25;
+    const ROUNDS: usize = 3;
+    /// How far over the skin cloth is at least.
+    const SKIN: f32 = 0.001;
+    let Outer { sheet: over, spots } = outer;
+    for round in 0..ROUNDS {
+        let own = Sheet::shell(inner);
+        let mine = outside(inner, &own);
+        let mut out: Vec<(Vec3, Vec3, f32)> = mine.par_iter().filter_map(|&(p, n)| over.along(p, -n, n).map(|far| (p, n, far))).collect();
+        // What is over most of where the two meet is worn over it.
+        if round == 0 && out.len() > mine.par_iter().filter(|&&(p, n)| over.along(p, n, n).is_some()).count() {
+            return;
+        }
+        // Where the two are cut differently, vertices of one are under
+        // faces of the other.
+        out.par_extend(spots.par_iter().filter_map(|&(p, n)| own.along(p, n, n).map(|far| (p + n * far, n, far))));
+        let mut moves: Vec<(Vec3, Vec3)> = out.into_par_iter().map(|(p, n, far)| {
+            let room = body.iter().filter_map(|b| b.along(p, -n, n)).map(|b| b - SKIN).fold(f32::MAX, f32::min);
+            (p, -n * (far + GAP).min(room).max(0.))
+        }).collect();
+        moves.retain(|m| m.1.length_squared() > 1e-9);
+        if moves.is_empty() {
+            return;
+        }
+        let mut cells: HashMap<[i32; 3], Vec<u32>> = HashMap::new();
+        const WIDE: f32 = REACH * 4.;
+        let wide = |p: Vec3| (p / WIDE).floor().as_ivec3().to_array();
+        for (k, m) in moves.iter().enumerate() {
+            cells.entry(wide(m.0)).or_default().push(k as u32);
+        }
+        let moved: Vec<[f32; 3]> = inner.positions.par_iter().map(|&at| {
+            let p = Vec3::from(at);
+            let c = wide(p);
+            let mut best = Vec3::ZERO;
+            for x in -1..=1 { for y in -1..=1 { for z in -1..=1 {
+                for &k in cells.get(&[c[0] + x, c[1] + y, c[2] + z]).into_iter().flatten() {
+                    let (q, by) = moves[k as usize];
+                    let far = by.length();
+                    let left = far - p.distance(q) * EASE;
+                    if left > 0. && left * left > best.length_squared() {
+                        best = by * (left / far);
+                    }
+                }
+            } } }
+            (p + best).to_array()
+        }).collect();
+        inner.positions = moved;
+    }
+}
+
+/// The pieces of a garment apart from the rest and no wider than a button,
+/// as where each is and its triangles' numbers.
+fn small_pieces(mesh: &chomp_vfs::mesh::Mesh) -> Vec<(Vec3, Vec<usize>)> {
+    const WIDE: f32 = 0.03;
+    let mut up = welded(&mesh.positions);
+    fn top(up: &mut [u32], mut v: u32) -> u32 {
+        while up[v as usize] != v {
+            up[v as usize] = up[up[v as usize] as usize];
+            v = up[v as usize];
+        }
+        v
+    }
+    let inside = |t: &&[u32]| t.iter().all(|&v| (v as usize) < mesh.positions.len());
+    for t in mesh.indices.chunks_exact(3).filter(inside) {
+        let first = top(&mut up, t[0]);
+        for &v in &t[1..] {
+            let v = top(&mut up, v);
+            up[v as usize] = first;
+        }
+    }
+    let mut pieces: std::collections::BTreeMap<u32, (Vec3, Vec3, Vec<usize>)> = Default::default();
+    for (k, t) in mesh.indices.chunks_exact(3).enumerate().filter(|(_, t)| inside(t)) {
+        let piece = pieces.entry(top(&mut up, t[0])).or_insert((Vec3::INFINITY, Vec3::NEG_INFINITY, Vec::new()));
+        for &v in t {
+            let p = Vec3::from(mesh.positions[v as usize]);
+            (piece.0, piece.1) = (piece.0.min(p), piece.1.max(p));
+        }
+        piece.2.push(k);
+    }
+    pieces.into_values().filter(|(low, high, _)| (*high - *low).max_element() < WIDE).map(|(low, high, t)| ((low + high) * 0.5, t)).collect()
+}
+
+/// Leaves only the triangles `keep` says, by number.
+fn retain(mesh: &mut chomp_vfs::mesh::Mesh, keep: impl Fn(usize) -> bool) {
+    let mut kept = Vec::with_capacity(mesh.indices.len());
+    for p in &mut mesh.parts {
+        let start = kept.len() as u32;
+        for t in p.start as usize / 3..(p.start + p.count) as usize / 3 {
+            if keep(t) {
+                kept.extend_from_slice(&mesh.indices[t * 3..t * 3 + 3]);
+            }
+        }
+        (p.start, p.count) = (start, kept.len() as u32 - start);
+    }
+    mesh.indices = kept;
+}
+
+/// The buttons and such of `whole` in place of the few triangles they are
+/// in `cut`, a coarser one that sinks them in its cloth. They sit on it,
+/// moved from `still` (it at rest), as they do on their own.
+pub fn finer_pieces(mut whole: chomp_vfs::mesh::Mesh, still: &chomp_vfs::mesh::Mesh, cut: &mut chomp_vfs::mesh::Mesh) -> Option<chomp_vfs::mesh::Mesh> {
+    /// How far apart the same piece is in the two.
+    const SAME: f32 = 0.01;
+    if still.indices != cut.indices || still.positions.len() != cut.positions.len() {
+        return None;
+    }
+    let (coarse, fine) = (small_pieces(still), small_pieces(&whole));
+    // One may be several, such as a button and its thread.
+    let mut pairs: std::collections::BTreeMap<usize, Vec<usize>> = Default::default();
+    for (at, triangles) in &fine {
+        let near = (0..coarse.len()).min_by(|&a, &b| coarse[a].0.distance(*at).total_cmp(&coarse[b].0.distance(*at)));
+        if let Some(near) = near.filter(|&c| coarse[c].0.distance(*at) < SAME) {
+            pairs.entry(near).or_default().extend(triangles);
+        }
+    }
+    if pairs.is_empty() {
+        return None;
+    }
+    let cloth = |m: &chomp_vfs::mesh::Mesh, pieces: &[(Vec3, Vec<usize>)]| {
+        let small: HashSet<usize> = pieces.iter().flat_map(|p| p.1.iter().copied()).collect();
+        let indices: Vec<u32> = m.indices.chunks_exact(3).enumerate().filter(|(t, _)| !small.contains(t)).flat_map(|(_, t)| t.iter().copied()).collect();
+        Sheet::new(&m.positions, &m.normals, &indices)
+    };
+    let (own, under) = (cloth(&whole, &fine), cloth(cut, &coarse));
+    let mut by: HashMap<u32, Vec3> = HashMap::new();
+    let (mut gone, mut shown) = (HashSet::new(), HashSet::new());
+    for (c, triangles) in pairs {
+        let corners = |m: &chomp_vfs::mesh::Mesh, triangles: &[usize]| -> Vec<u32> {
+            let mut v: Vec<u32> = triangles.iter().flat_map(|&t| m.indices[t * 3..t * 3 + 3].iter().copied()).collect();
+            v.sort_unstable();
+            v.dedup();
+            v
+        };
+        let moved = {
+            let v = corners(cut, &coarse[c].1);
+            v.iter().map(|&v| Vec3::from(cut.positions[v as usize]) - Vec3::from(still.positions[v as usize])).sum::<Vec3>() / v.len() as f32
+        };
+        let vertices = corners(&whole, &triangles);
+        let at = vertices.iter().map(|&v| Vec3::from(whole.positions[v as usize])).sum::<Vec3>() / vertices.len() as f32;
+        let Some((t, _)) = own.nearest_any(at) else { continue };
+        let out = own.facing[t];
+        // How far it is over each cloth.
+        let over = |sheet: &Sheet, by: Vec3| vertices.iter().filter_map(|&v| {
+            let p = Vec3::from(whole.positions[v as usize]) + by;
+            let (t, q) = sheet.nearest_any(p)?;
+            Some((p - q).dot(sheet.facing[t]))
+        }).fold((0., 0.), |(sum, count): (f32, f32), d| (sum + d, count + 1.));
+        let mean = |(sum, count): (f32, f32)| (count > 0.).then(|| sum / count);
+        let (Some(a), Some(b)) = (mean(over(&own, Vec3::ZERO)), mean(over(&under, moved))) else { continue };
+        let moved = moved + out * (a - b);
+        by.extend(vertices.iter().map(|&v| (v, moved)));
+        gone.extend(coarse[c].1.iter().copied());
+        shown.extend(triangles);
+    }
+    if shown.is_empty() {
+        return None;
+    }
+    retain(cut, |t| !gone.contains(&t));
+    retain(&mut whole, |t| shown.contains(&t));
+    for (v, by) in by {
+        let p = &mut whole.positions[v as usize];
+        *p = (Vec3::from(*p) + by).to_array();
+    }
+    whole.drop_unused_vertices();
+    Some(whole)
+}
+
 /// Lifts what of `over` is sunk in `garment` out to lie on it. What is near
 /// a sunk spot is lifted along, less the farther it is, so nothing tears.
 pub fn lift(over: &mut chomp_vfs::mesh::Mesh, garment: &chomp_vfs::mesh::Mesh) {
@@ -305,7 +568,7 @@ mod tests {
     fn a_spot_that_comes_through_is_held_under() {
         let outer = square(0., |_, _| 0.);
         let mut inner = square(0., |i, j| if i == 5 && j == 5 { 0.006 } else { -0.004 });
-        hold(&mut inner, &outer);
+        hold(&mut inner, &Outer::of(&outer));
         assert!((inner.positions[5 * 11 + 5][2] + GAP).abs() < 1e-5);
         assert_eq!(inner.positions[5 * 11 + 6][2], -0.004);
     }
@@ -335,11 +598,39 @@ mod tests {
         // Goes on past the edge, over it there.
         let mut inner = square(0.05, |i, _| if i > 3 { 0.012 } else { -0.004 });
         let before = inner.positions.clone();
-        hold(&mut inner, &outer);
+        hold(&mut inner, &Outer::of(&outer));
         assert_eq!(inner.positions, before);
         let mut on = square(0., |_, _| 0.004);
         let before = on.positions.clone();
-        hold(&mut on, &outer);
+        hold(&mut on, &Outer::of(&outer));
         assert_eq!(on.positions, before);
+    }
+
+    /// A tube round the z axis, from height 0 to `rows` centimetres.
+    #[test]
+    fn a_coarse_button_gives_way_to_the_fine_one() {
+        let with_button = |fine: bool, height: f32| {
+            let mut mesh = square(0., |_, _| 0.);
+            let first = mesh.positions.len() as u32;
+            let corners: u32 = if fine { 12 } else { 3 };
+            for k in 0..corners {
+                let a = k as f32 / corners as f32 * std::f32::consts::TAU;
+                mesh.positions.push([0.055 + a.cos() * 0.005, 0.055 + a.sin() * 0.005, height]);
+                mesh.normals.push([0., 0., 1.]);
+            }
+            for k in 1..corners - 1 {
+                mesh.indices.extend([first, first + k, first + k + 1]);
+            }
+            mesh.parts.push(chomp_vfs::mesh::Part { start: 0, count: mesh.indices.len() as u32, shader: 0, bones: 0 });
+            mesh
+        };
+        let still = with_button(false, -0.001);
+        let mut cut = with_button(false, -0.001);
+        cut.positions.iter_mut().for_each(|p| p[2] += 0.02);
+        let button = finer_pieces(with_button(true, 0.002), &still, &mut cut).unwrap();
+        assert_eq!(cut.indices.len(), 600);
+        assert_eq!((button.positions.len(), button.indices.len()), (12, 30));
+        // Over the moved cloth as it was over its own.
+        assert!(button.positions.iter().all(|p| (p[2] - 0.022).abs() < 1e-4));
     }
 }

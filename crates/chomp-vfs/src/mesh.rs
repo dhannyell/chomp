@@ -348,6 +348,20 @@ impl Material {
             })
     }
 
+    /// Drawn by a plain surface shader for characters, whose PBR map tells
+    /// metal from the rest. Cloth shaders keep other things in theirs.
+    pub fn is_plain_ped(&self) -> bool {
+        matches!(
+            self.shader_hash,
+            0x7574_b09b // ped_standard
+                | 0x1f74_7353 // ped_standard_alpha
+                | 0x9c0a_0d55 // ped_standard_alpha_secmo
+                | 0xa9df_b1e7 // ped_standard_cutout
+                | 0x8115_3bcc // ped_standard_cutout_secmo
+                | 0x84af_5c61 // ped_standard_secmo
+        )
+    }
+
     /// A numeric parameter's words.
     pub fn constant(&self, name: u32) -> Option<&[u32]> {
         self.constants.iter().find(|(n, _)| *n == name).map(|(_, v)| v.as_slice())
@@ -658,7 +672,7 @@ impl Mesh {
     }
 
     /// Removes the vertices no triangle uses, keeping the others in order.
-    fn drop_unused_vertices(&mut self) {
+    pub fn drop_unused_vertices(&mut self) {
         let n = self.positions.len();
         let mut used = vec![false; n];
         for &i in &self.indices {

@@ -38,6 +38,9 @@ mod browser_extras;
 mod bvh_ui;
 mod channels_ui;
 mod cloth_layers;
+mod cloth_seen;
+#[cfg(test)]
+mod cloth_measure;
 mod export_ui;
 mod floating_preview;
 mod hair_cover;
@@ -4835,6 +4838,13 @@ fn glb_drawables(data: &[u8], a: &Asset) -> Result<Vec<usize>, String> {
     Ok(found)
 }
 
+/// The undivided drawable of a part that is cut, dressed as the cut one is.
+fn whole_mesh(lib: &Library, a: &Asset, look: &Look) -> Option<chomp_vfs::mesh::Mesh> {
+    let data = decoded_resource(lib, a).ok()?;
+    let &[drawable] = glb_drawables(&data, a).ok()?.as_slice() else { return None };
+    shown_mesh(&data, a.size as usize, drawable, &Look { hidden: None, ..look.clone() }, true, None).ok()?
+}
+
 /// A drawable as an assembly shows it: without the body regions its
 /// clothes hide, normals that face away repaired, and none for a lone
 /// triangle among other pieces (a placeholder for hair and brows drawn by
@@ -5334,19 +5344,58 @@ fn follow_skin(hair: &mut chomp_render::Hair, followed: &[([f32; 3], Option<glam
 }
 
 /// Holds what is worn under a garment in where it comes through it, from
-/// the outermost in: each mesh under all those of the layers over its own.
-fn hold_layers(meshes: &mut [chomp_vfs::mesh::Mesh], layers: &[u32]) {
-    // Necklaces, earrings, rings and watches show over clothes too, which
-    // are numbered over them all the same; a head is in none.
+/// the outermost in. Garments say what goes under them by hiding some of it:
+/// a shirt does so for trousers unless it is tucked in them.
+fn hold_layers(meshes: &mut [chomp_vfs::mesh::Mesh], layers: &[u32], covers: &[Vec<u32>]) {
+    // Necklaces, earrings, rings and watches may show over clothes that hide
+    // some of them; a head is in no layer.
     const JEWELLERY: std::ops::RangeInclusive<u32> = 8..=16;
+    const PASSES: usize = 4;
     let garment = |layer: u32| layer != 0 && !JEWELLERY.contains(&layer);
     let mut order: Vec<usize> = (0..meshes.len()).filter(|&k| garment(layers[k])).collect();
     order.sort_by_key(|&k| std::cmp::Reverse(layers[k]));
+    let skin: Vec<usize> = (0..meshes.len()).filter(|&k| layers[k] <= 2).collect();
+    let mut body: Option<Vec<cloth_layers::Sheet>> = None;
+    let mut outers: HashMap<usize, cloth_layers::Outer> = HashMap::new();
     for (n, &inner) in order.iter().enumerate() {
         let mut held = std::mem::take(&mut meshes[inner]);
-        for &outer in order[..n].iter().filter(|&&o| layers[o] > layers[inner]) {
-            cloth_layers::hold(&mut held, &meshes[outer]);
+        let over: Vec<usize> = order[..n].iter().copied().filter(|&o| layers[o] > layers[inner] && covers[o].contains(&layers[inner]) && !cloth_seen::worn_over(&held, &meshes[o])).collect();
+        if over.is_empty() {
+            meshes[inner] = held;
+            continue;
         }
+        let under: Vec<&chomp_vfs::mesh::Mesh> = (0..meshes.len()).filter(|k| !over.contains(k)).map(|k| &meshes[k]).collect();
+        let holders = over.clone();
+        let over: Vec<&chomp_vfs::mesh::Mesh> = over.into_iter().map(|k| &meshes[k]).collect();
+        let skin: Vec<&chomp_vfs::mesh::Mesh> = skin.iter().map(|&k| &meshes[k]).collect();
+        let weld = cloth_layers::welded(&held.positions);
+        let still = held.positions.clone();
+        // What one pass leaves of a spot, the next may hold otherwise.
+        for pass in 0..PASSES {
+            let mut tries = vec![held.positions.clone()];
+            if !cloth_seen::press(&mut held, &weld, &over) {
+                break;
+            }
+            tries.push(held.positions.clone());
+            for &k in &holders {
+                outers.entry(k).or_insert_with(|| cloth_layers::Outer::of(&meshes[k]));
+            }
+            held.positions.clone_from(&tries[0]);
+            holders.iter().for_each(|k| cloth_layers::hold(&mut held, &outers[k]));
+            tries.push(held.positions.clone());
+            // Slow, so only for what the others leave, and once.
+            if pass == 1 {
+                let body = body.get_or_insert_with(|| skin.iter().map(|m| cloth_layers::Sheet::shell(m)).collect());
+                held.positions.clone_from(&tries[0]);
+                holders.iter().for_each(|k| cloth_layers::settle(&mut held, &outers[k], body));
+                tries.push(held.positions.clone());
+            }
+            cloth_seen::choose(&mut held, &still, &tries, &weld, &over, &under);
+            if pass > 0 && held.positions == tries[0] {
+                break;
+            }
+        }
+        drop((over, under, skin));
         meshes[inner] = held;
     }
 }
@@ -5580,6 +5629,7 @@ fn parts_model_posed(lib: &Library, kept: &mut ModelTextures, parts: &[(Vec<u32>
     let mut mesh_region_maps: Vec<Option<u64>> = Vec::new();
     let mut mesh_skin_recolors: Vec<Option<([u8; 3], [u8; 3])>> = Vec::new();
     let mut mesh_layers: Vec<u32> = Vec::new();
+    let mut material_layers: Vec<u32> = Vec::new();
     let mut mesh_covers: Vec<Vec<u32>> = Vec::new();
     // Posed: the parts at rest, and where each of their vertices went.
     let mut rest = Skin::default();
@@ -5592,6 +5642,12 @@ fn parts_model_posed(lib: &Library, kept: &mut ModelTextures, parts: &[(Vec<u32>
             let moves = shape.as_ref().and_then(|s| shape_owner.iter().position(|x| *x == (*piece, drawable)).and_then(|i| s.own.get(i).map(|own| (own, &s.body))));
             let moves = moves.or(pose.map(|p| (&no_moves, p)));
             let Ok(Some(mut mesh)) = shown_mesh(data, a.size as usize, drawable, &look, pieces.len() > 1, moves) else { continue };
+            // The divided one is coarser, down to its buttons: the whole one's
+            // are shown.
+            let finer = (pose.is_none() && !look.whole.is_empty()).then(|| look.whole.iter().filter_map(|&id| lib.assets.get(id as usize).cloned()).collect::<Vec<_>>()).and_then(|whole| {
+                let still = shown_mesh(data, a.size as usize, drawable, &look, pieces.len() > 1, None).ok()??;
+                cloth_layers::finer_pieces(whole_mesh(lib, finest(lib, &whole, &[whole.len()]).first()?, &look)?, &still, &mut mesh)
+            });
             split_decorated_sheets(&mut mesh);
             if let Some(pose) = pose {
                 // Where the skin was, for the hair to follow it.
@@ -5609,12 +5665,16 @@ fn parts_model_posed(lib: &Library, kept: &mut ModelTextures, parts: &[(Vec<u32>
                 && let Some((shape, size)) = &head_shape {
                 let _ = chomp_vfs::head_morph::apply(&mut mesh, shape, *size);
             }
-            if !meshes[first..].iter().any(|m| m.positions == mesh.positions && m.indices == mesh.indices) {
+            for mesh in std::iter::once(mesh).chain(finer) {
+                if meshes[first..].iter().any(|m| m.positions == mesh.positions && m.indices == mesh.indices) {
+                    continue;
+                }
                 mesh_fabrics.extend(std::iter::repeat(look.fabric).take(mesh.materials.len()));
                 mesh_regions.extend(std::iter::repeat(look.regions).take(mesh.materials.len()));
                 mesh_region_maps.extend(std::iter::repeat(look.region_map).take(mesh.materials.len()));
                 mesh_skin_recolors.extend(std::iter::repeat(look.skin_recolor).take(mesh.materials.len()));
                 mesh_layers.push(look.layer);
+                material_layers.extend(std::iter::repeat(look.layer).take(mesh.materials.len()));
                 mesh_covers.push(look.covers.clone());
                 meshes.push(mesh);
             }
@@ -5623,7 +5683,11 @@ fn parts_model_posed(lib: &Library, kept: &mut ModelTextures, parts: &[(Vec<u32>
     if meshes.is_empty() {
         return Err(tr("No part could be read").into());
     }
-    hold_layers(&mut meshes, &mesh_layers);
+    #[cfg(test)]
+    if cloth_measure::measure(&mut meshes, &mesh_layers, &mesh_covers) {
+        return Err(String::new());
+    }
+    hold_layers(&mut meshes, &mesh_layers, &mesh_covers);
     lift_necklaces(&mut meshes, &mesh_layers, &mesh_covers);
     // Fur takes the colour of the skin it grows from: where each mesh's
     // vertices are, with their texture coordinates and materials.
@@ -5667,6 +5731,7 @@ fn parts_model_posed(lib: &Library, kept: &mut ModelTextures, parts: &[(Vec<u32>
         })
         .collect();
     let id_maps: Vec<Option<u64>> = m.materials.iter().map(chomp_vfs::mesh::Material::garment_id_map).collect();
+    let plain: Vec<bool> = m.materials.iter().map(chomp_vfs::mesh::Material::is_plain_ped).collect();
     let (mut model, used) = render_model_from(lib, m, None, VehicleVariantChoice::default(), kept);
     model.hair = hair.map(|(mut hair, grooms)| {
         if let Some(skin) = &skin {
@@ -5739,8 +5804,43 @@ fn parts_model_posed(lib: &Library, kept: &mut ModelTextures, parts: &[(Vec<u32>
             garment,
             ..Default::default()
         });
+        if plain.get(mi) == Some(&true) {
+            metal(&mut model.normal_maps, &mut model.pbr_maps, detail.get_or_insert_default(), mi, material_layers.get(mi).copied().unwrap_or(0), known);
+        }
     }
     Ok((model, used))
+}
+
+/// Draws a character's metal as metal: a material whose PBR map says so, or
+/// jewellery whose map the game's files lack. Of the pieces that have one
+/// nearly all are metal throughout, about as rough.
+fn metal(
+    normals: &mut [Option<Arc<chomp_render::Image>>],
+    pbr: &mut [Option<Arc<chomp_render::Image>>],
+    detail: &mut chomp_render::MaterialDetail,
+    material: usize,
+    layer: u32,
+    known: &mut Remade,
+) {
+    // Necklaces to watches, see `chomp_vfs::characters::layer`.
+    const JEWELLERY: std::ops::RangeInclusive<u32> = 8..=16;
+    const USUAL_ROUGHNESS: u8 = 115;
+    let flat = |rgb: [u8; 3]| Arc::new(chomp_render::Image { width: 1, height: 1, rgba: vec![rgb[0], rgb[1], rgb[2], 255] });
+    // No maps are read at low quality.
+    let (Some(normal), Some(map)) = (normals.get_mut(material), pbr.get_mut(material)) else { return };
+    let made = match map {
+        // The blue is nothing here, where a vehicle's is its occlusion.
+        Some(image) if image.rgba.chunks_exact(4).filter(|p| p[0] > 127).count() * 16 > image.rgba.len() / 4 => {
+            remade(known, image, None, |rgba| rgba.chunks_exact_mut(4).for_each(|p| p[2] = 255))
+        }
+        None if JEWELLERY.contains(&layer) => flat([255, USUAL_ROUGHNESS, 255]),
+        _ => return,
+    };
+    *map = Some(made);
+    normal.get_or_insert_with(|| flat([128, 128, 255]));
+    detail.no_clearcoat = false;
+    detail.subsurface = 0.0;
+    detail.surface = Some(chomp_render::SurfaceRange { metalness: [0.0, 1.0], roughness: [0.0, 1.0], specular: None });
 }
 
 /// `image` changed by `change`, or as it came out the last time.
@@ -6347,6 +6447,8 @@ fn export_found_characters_from_install() {
 #[derive(Clone, Default)]
 struct Look {
     hidden: Option<[[u8; 32]; 2]>,
+    /// The undivided drawables, when it is cut out of one divided for it.
+    whole: Vec<u32>,
     textures: Vec<u64>,
     decorations: Vec<chomp_vfs::characters::DecorationLayer>,
     tint: Option<[u8; 3]>,
@@ -6438,10 +6540,11 @@ fn worn_parts(lib: &Library, kept: &mut ModelTextures, (worn, presets): (Vec<cho
             });
             // What is hidden is cut out of the drawable divided for it,
             // which brings rigs of its own.
+            let mut whole = Vec::new();
             if hidden.is_some() && let Some(cut) = lib.characters.drawable(w.cut) {
-                lods = vec![cut];
+                whole = std::mem::replace(&mut lods, vec![cut]);
             }
-            let look = Look { hidden, textures, decorations, tint, paint, fabric, regions, region_map, skin_recolor: None, hair, fur: false, rig_sets: w.rig_sets.clone(), numbers: w.numbers.clone(), layer: chomp_vfs::characters::layer(w.group).unwrap_or(0), covers: w.hides.iter().filter_map(|h| chomp_vfs::characters::layer(h.0)).collect() };
+            let look = Look { hidden, whole, textures, decorations, tint, paint, fabric, regions, region_map, skin_recolor: None, hair, fur: false, rig_sets: w.rig_sets.clone(), numbers: w.numbers.clone(), layer: chomp_vfs::characters::layer(w.group).unwrap_or(0), covers: w.hides.iter().filter_map(|h| chomp_vfs::characters::layer(h.0)).collect() };
             Some((w.key, (lods, look)))
         })
         .unzip();
@@ -7324,7 +7427,7 @@ fn characters_in_model_preview() {
         log += &format!("ped {:?}\n", c.ped);
         for (lods, look) in &parts {
             let Some(a) = lods.first().map(|&l| &lib.assets[l as usize]) else { continue };
-            log += &format!("part {} ({}) tint {:?} decorations {}\n", a.name, a.dir, look.tint, look.decorations.len());
+            log += &format!("part {} ({}) layer {} covers {:?} hidden {} paint {:?} tint {:?} decorations {}\n", a.name, a.dir, look.layer, look.covers, look.hidden.is_some(), look.paint.as_ref().map(|p| p.colour([0, 128, 0, 255])), look.tint, look.decorations.len());
             for (k, r) in look.regions.iter().flatten().enumerate().filter(|(_, r)| r.stops != [0; 3]) {
                 log += &format!(" region {k} stops {:08x?} fabric {:x?}\n", r.stops, r.fabric.map(|f| f.weave_tex));
             }
