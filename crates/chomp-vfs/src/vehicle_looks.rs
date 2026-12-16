@@ -8,6 +8,9 @@
 //! - a preset (`51019114`) is one look of a vehicle (`fb1f80ff`, its name's
 //!   JOAAT): a list of components (`0caef606`), each a list of effects,
 //!   one of which (`f5e9d7df`) brings further components;
+//! - a recipe (`fc1c7000`) is how the game makes up looks beyond the
+//!   presets: for each slot (`37a6f9ef`) the components it may hold and how
+//!   often, after those of the recipes it starts from (`03ae1cb0`);
 //! - the effect `6225734f` names a set of part numbers, with a priority;
 //! - `501ff112` ties such a name to a colour group: the part's own, or one
 //!   the vehicle's parts share (its primary paint); flags say which of the
@@ -56,6 +59,7 @@
 //! Black is no tint.
 
 use crate::pso::{Document, Value};
+use rayon::prelude::*;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 
@@ -79,6 +83,7 @@ const HAS_LIVERY: u32 = 0x44cc_9d8c;
 const LIVERY: u32 = 0xd62c_0436;
 const GLASS: u32 = 0xec98_2b65;
 const TINT: u32 = 0x40f4_fa58;
+const RECIPE: u32 = 0xfc1c_7000;
 /// The same record in the documents of liveries.
 const LISTED_LIVERY: u32 = 0xb071_76ab;
 
@@ -453,12 +458,28 @@ enum Effect {
     Livery { id: u32, over: bool, bare: bool },
 }
 
+/// What the game puts a look together from.
+#[derive(Debug, Default)]
+struct Recipe {
+    /// Those it starts from; a later one's slot replaces an earlier one's.
+    from: Vec<u32>,
+    /// The components each slot may have, and how often.
+    slots: Vec<(u32, Vec<(u32, f32)>)>,
+}
+
 /// Every vehicle's looks, from the documents given to [`Self::add`].
 #[derive(Debug, Default)]
 pub struct VehicleLooks {
     /// Each vehicle's presets: id and components.
     presets: HashMap<u32, Vec<(u32, Vec<u32>)>>,
     components: HashMap<u32, Vec<u32>>,
+    /// The slot each component goes in.
+    component_slots: HashMap<u32, u32>,
+    recipes: HashMap<u32, Recipe>,
+    /// Each vehicle's own recipes.
+    own_recipes: HashMap<u32, Vec<u32>>,
+    /// See [`Self::made`].
+    made: OnceLock<HashMap<u32, Vec<(u32, Vec<u32>)>>>,
     effects: HashMap<u32, Vec<Effect>>,
     /// Material: the layer wear lays bare, and its surface.
     materials: HashMap<u32, (u32, u32)>,
@@ -542,7 +563,20 @@ impl VehicleLooks {
         match kind {
             PRESET => self.presets.entry(bits(r, 0xfb1f_80ff)).or_default().push((id, ids(r, 0xe89b_8540))),
             COMPONENT => {
+                self.component_slots.insert(id, bits(r, 0x37a6_f9ef));
                 self.components.insert(id, ids(r, 0x61e1_e572));
+            }
+            RECIPE => {
+                let vehicle = bits(r, 0xfb1f_80ff);
+                if vehicle != 0 {
+                    self.own_recipes.entry(vehicle).or_default().push(id);
+                }
+                let slots = r.get(0x59a5_9c3e).map(Value::list).unwrap_or_default().iter().map(|s| {
+                    let options = s.get(0xa12f_f3a2).map(Value::list).unwrap_or_default();
+                    (bits(s, 0x37a6_f9ef), options.iter().map(|o| (bits(o, 0x8e66_12bf), f32::from_bits(bits(o, 0xdc73_2774)))).collect())
+                });
+                let recipe = Recipe { from: ids(r, 0x03ae_1cb0), slots: slots.collect() };
+                self.recipes.insert(id, recipe);
             }
             BUNDLE => effect(Effect::Bundle(ids(r, 0xbf34_0aab))),
             PARTS => effect(Effect::Parts {
@@ -620,9 +654,10 @@ impl VehicleLooks {
         }
     }
 
-    /// How many looks a vehicle has, by its name's JOAAT.
+    /// How many looks a vehicle has, by its name's JOAAT: its presets, then
+    /// those only its recipes make.
     pub fn count(&self, vehicle: u32) -> usize {
-        self.presets.get(&vehicle).map_or(0, Vec::len)
+        self.presets.get(&vehicle).map_or(0, Vec::len) + self.made(vehicle).len()
     }
 
     /// A vehicle's look number `n`, in the data's order.
@@ -666,7 +701,95 @@ impl VehicleLooks {
 
     /// The part of a look its effects name, and the material of each part.
     fn named(&self, vehicle: u32, n: usize) -> Option<(Look, Vec<Option<u32>>)> {
-        let (id, components) = self.presets.get(&vehicle)?.get(n)?;
+        let presets = self.presets.get(&vehicle).map(Vec::as_slice).unwrap_or_default();
+        let (id, components) = presets.get(n).or_else(|| self.made(vehicle).get(n - presets.len()))?;
+        self.worn(*id, components)
+    }
+
+    /// The looks of a vehicle its recipes make and no preset is: each paint
+    /// and each livery once, on the preset nearest to it.
+    fn made(&self, vehicle: u32) -> &[(u32, Vec<u32>)] {
+        let all = self.made.get_or_init(|| self.own_recipes.par_iter().map(|(&v, _)| (v, self.make(v))).collect());
+        all.get(&vehicle).map(Vec::as_slice).unwrap_or_default()
+    }
+
+    fn make(&self, vehicle: u32) -> Vec<(u32, Vec<u32>)> {
+        let presets = self.presets.get(&vehicle).map(Vec::as_slice).unwrap_or_default();
+        // What each slot may hold, and how often.
+        let mut slots: BTreeMap<u32, Vec<(u32, f32)>> = BTreeMap::new();
+        for &r in self.own_recipes.get(&vehicle).into_iter().flatten() {
+            let mut of = BTreeMap::new();
+            self.slots_of(r, 0, &mut of);
+            for (slot, options) in of {
+                let held = slots.entry(slot).or_default();
+                for o in options.iter().filter(|o| o.1 > 0.0 && self.components.contains_key(&o.0)) {
+                    match held.iter_mut().find(|h| h.0 == o.0) {
+                        Some(h) => h.1 = h.1.max(o.1),
+                        None => held.push(*o),
+                    }
+                }
+            }
+        }
+        // Without a preset, what is most often in every slot.
+        let usual: Vec<u32> = match presets {
+            [] => slots.values().filter_map(|o| o.iter().rev().max_by(|a, b| a.1.total_cmp(&b.1))).map(|o| o.0).collect(),
+            _ => Vec::new(),
+        };
+        let mut out = Vec::new();
+        if !usual.is_empty() {
+            out.push((usual[0], usual.clone()));
+        }
+        let bases: Vec<&Vec<u32>> = if presets.is_empty() { vec![&usual] } else { presets.iter().map(|p| &p.1).collect() };
+        let slot = |c: &u32| self.component_slots.get(c).copied();
+        // Each base without its drawings, and whether it had any.
+        let plain: Vec<(Vec<u32>, bool)> = bases.iter().map(|b| {
+            let rest: Vec<u32> = b.iter().copied().filter(|&c| !self.drawn_over(c)).collect();
+            let drawn = rest.len() < b.len();
+            (rest, drawn)
+        }).collect();
+        for (&at, options) in &slots {
+            for &(option, _) in options.iter().filter(|o| self.paints_body(o.0)) {
+                if bases.iter().any(|b| b.contains(&option)) {
+                    continue;
+                }
+                // A paint goes without the drawing that would hide it.
+                let over = self.drawn_over(option);
+                let holds = |b: &[u32]| b.iter().any(|c| slot(c) == Some(at));
+                let Some(k) = (0..bases.len()).min_by_key(|&k| (!over && plain[k].1, !holds(bases[k]))) else { continue };
+                let base = if over { bases[k] } else { &plain[k].0 };
+                let mut look: Vec<u32> = base.iter().copied().filter(|c| slot(c) != Some(at)).collect();
+                look.push(option);
+                out.push((option, look));
+            }
+        }
+        out
+    }
+
+    /// Whether a component has a livery over the paint.
+    fn drawn_over(&self, component: u32) -> bool {
+        self.effects_of(&[component]).iter().any(|e| matches!(e, Effect::Livery { over: true, id, .. } if self.liveries.get(id).is_some_and(|l| !l.layers.is_empty())))
+    }
+
+    /// Whether a component changes the paint the parts share.
+    fn paints_body(&self, component: u32) -> bool {
+        self.effects_of(&[component]).iter().any(|e| match e {
+            Effect::Livery { id, .. } => self.liveries.get(id).is_some_and(|l| !l.layers.is_empty()),
+            Effect::Colour { group, .. } | Effect::Material { group, .. } => SHARED.contains(group),
+            _ => false,
+        })
+    }
+
+    /// What each slot of a recipe may hold.
+    fn slots_of<'a>(&'a self, recipe: u32, depth: usize, out: &mut BTreeMap<u32, &'a [(u32, f32)]>) {
+        let Some(r) = self.recipes.get(&recipe).filter(|_| depth < 16) else { return };
+        for &f in &r.from {
+            self.slots_of(f, depth + 1, out);
+        }
+        out.extend(r.slots.iter().filter(|s| !s.1.is_empty()).map(|s| (s.0, s.1.as_slice())));
+    }
+
+    /// What these components make the parts wear.
+    fn worn(&self, id: u32, components: &[u32]) -> Option<(Look, Vec<Option<u32>>)> {
         let mut parts: Vec<(u32, u32, &[u8])> = Vec::new();
         let mut links: HashMap<u32, Vec<&Link>> = HashMap::new();
         let mut groups: HashMap<u32, Group> = HashMap::new();
@@ -737,7 +860,9 @@ impl VehicleLooks {
                 *tint = worn.iter().find_map(|w| w.1.glass).filter(|&t| t != [0; 3]);
             }
             materials[slot] = worn.iter().find_map(|(l, g)| g.material.filter(|_| l.material)).map(|m| m.0);
-            let Some((at, paint)) = worn.iter().enumerate().find_map(|(k, (l, g))| Some((k, l.colour.then(|| self.paint(g)).flatten()?))) else { continue };
+            // A shared paint a wrap covers needs no colour of its own.
+            let covered = |l: &Link| wrapped.as_ref().filter(|_| SHARED.contains(&l.group)).map(|w| w.paint);
+            let Some((at, paint)) = worn.iter().enumerate().find_map(|(k, (l, g))| Some((k, l.colour.then(|| self.paint(g).or_else(|| covered(l))).flatten()?))) else { continue };
             let from = worn[at].1;
             // Where the coloured group names no material the paint's own
             // surface is meant, not that of the group it paints over.
@@ -762,7 +887,7 @@ impl VehicleLooks {
             *surface = Some(own);
         }
         signs.sort_by_key(|s| s.place.order);
-        Some((Look { id: *id, surfaces, glass, signs }, materials))
+        Some((Look { id, surfaces, glass, signs }, materials))
     }
 
     /// What a livery's coat is made of.
@@ -1308,6 +1433,43 @@ mod tests {
             l.record(&r);
         }
         l
+    }
+
+    /// A recipe's paints and drawings the preset lacks are looks too: a
+    /// drawing over the preset's paint, a paint without its drawing.
+    #[test]
+    fn recipes_make_further_looks() {
+        let component = |id, slot, effect| rec(COMPONENT, id, vec![(0x37a6_f9ef, int(slot)), (0x61e1_e572, list(&[effect]))]);
+        let slot = |slot, options: &[(u32, f32)]| {
+            let options = options.iter().map(|o| Value::Struct(3, vec![(0x8e66_12bf, int(o.0)), (0xdc73_2774, Value::Float(o.1))]));
+            Value::Struct(2, vec![(0x37a6_f9ef, int(slot)), (0xa12f_f3a2, Value::List(options.collect()))])
+        };
+        let colour = |id, c| rec(BODY_COLOUR, id, vec![(0xca20_65a9, int(SHARED[0])), (0xc8d2_7281, int(c))]);
+        let drawing = |id, livery| rec(HAS_LIVERY, id, vec![(0x5eb5_e655, int(livery)), (0xb531_7599, int(1))]);
+        let mut l = VehicleLooks::default();
+        for r in [
+            rec(PRESET, 1, vec![(0xfb1f_80ff, int(7)), (0xe89b_8540, list(&[10, 11, 12]))]),
+            rec(COMPONENT, 10, vec![(0x61e1_e572, list(&[20, 21]))]),
+            parts(20, 50, 1, &[0]),
+            link(21, 50, SHARED[0], 0),
+            component(11, 1, 30), component(12, 2, 32), component(13, 1, 31), component(14, 2, 33), component(15, 3, 20), component(16, 1, 30),
+            colour(30, 40), colour(31, 41), drawing(32, 95), drawing(33, 96),
+            rec(COLOUR, 40, vec![(0x8d7d_1121, int(0xff87_7c77))]),
+            rec(COLOUR, 41, vec![(0x8d7d_1121, int(0xff8c_5500))]),
+            livery(95, 8, 0b10, [0; 3].map(|_| vec![coat(0xff, 41)])),
+            livery(96, 9, 0b10, [0; 3].map(|_| vec![coat(0xff, 41)])),
+            // The vehicle's starts from a shared one. One option is never
+            // taken, and one is no paint.
+            rec(RECIPE, 60, vec![(0x59a5_9c3e, Value::List(vec![slot(1, &[(11, 1.0), (13, 1.0), (16, 0.0)])]))]),
+            rec(RECIPE, 61, vec![(0xfb1f_80ff, int(7)), (0x03ae_1cb0, list(&[60])), (0x59a5_9c3e, Value::List(vec![slot(2, &[(12, 1.0), (14, 1.0)]), slot(3, &[(15, 1.0)])]))]),
+        ] {
+            l.record(&r);
+        }
+        let worn: Vec<_> = (0..l.count(7)).map(|n| {
+            let s = l.look(7, n).unwrap().surface(0).unwrap().clone();
+            (s.paint, s.pattern.map(|p| p.layers[0].texture))
+        }).collect();
+        assert_eq!(worn, [(PAINT, Some(8)), (OTHER, None), (PAINT, Some(9))]);
     }
 
     fn livery(id: u32, texture: u64, shown: u32, stops: [Vec<Value>; 3]) -> Value {

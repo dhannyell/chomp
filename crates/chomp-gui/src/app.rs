@@ -7431,15 +7431,16 @@ fn build_vehicle_variants(
     let mut area: Vec<(u16, f32)> = area.into_iter().collect();
     area.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
     let mut paints: Vec<VehiclePaintOption> = Vec::new();
-    let mut seen: Vec<Vec<Option<chomp_vfs::vehicle_looks::Surface>>> = Vec::new();
+    let mut seen = Vec::new();
     for look in 0..looks.count(hash) {
         let Some(l) = looks.look(hash, look) else { continue };
         // Looks may differ only in what the model does not show (extras).
         let worn: Vec<_> = area.iter().map(|&(slot, _)| l.surface(slot).cloned()).collect();
-        if worn.iter().all(Option::is_none) || seen.contains(&worn) {
+        let shown = (worn, l.glass, l.signs.clone());
+        if shown.0.iter().all(Option::is_none) || seen.contains(&shown) {
             continue;
         }
-        seen.push(worn);
+        seen.push(shown);
         // The two colours that cover the most.
         let mut covers: Vec<([u8; 3], f32)> = Vec::new();
         for &(slot, n) in &area {
