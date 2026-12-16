@@ -8724,6 +8724,8 @@ fn watkins_material_samples(
                 WorldSurface::GroundDecal => "ground decal",
                 WorldSurface::Translucent => "translucent",
                 WorldSurface::ModelTranslucent => "model translucent",
+                WorldSurface::ModelGlassFilter | WorldSurface::ModelGlassShine => "model glass",
+                WorldSurface::ModelSign => "model sign",
                 WorldSurface::Coverage => "coverage",
                 WorldSurface::ModelHair => "model hair",
             };

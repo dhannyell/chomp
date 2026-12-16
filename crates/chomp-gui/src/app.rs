@@ -5782,8 +5782,8 @@ fn encode_glb_with_variant(lib: &Library, name: &str, pieces: &[Asset], skeleton
             } else {
                 None
             };
-            // Wiper-mask filtering, catalog wheels (skinned to wheel bones) and the vehicle's look.
-            mesh.parts.retain(|p| !mesh.materials.get(p.shader as usize).is_some_and(|mat| mat.is_wiper_mask()));
+            // Unseen helper geometry, catalog wheels (skinned to wheel bones) and the vehicle's look.
+            mesh.parts.retain(|p| !mesh.materials.get(p.shader as usize).is_some_and(|mat| mat.is_unseen()));
             if piece == 0 && meshes.len() == first {
                 let mut attached_ranges = attach_vehicle_wheels_with(lib, name, &mut mesh, variant.wheel_style);
                 attached_ranges.extend(attach_selected_vehicle_overlays(lib, name, &mut mesh, variant));
@@ -5801,7 +5801,12 @@ fn encode_glb_with_variant(lib: &Library, name: &str, pieces: &[Asset], skeleton
                     }
                 }
             }
-            dress_vehicle(lib, name, &mut mesh, variant.paint);
+            let signs = dress_vehicle(lib, name, &mut mesh, variant.paint);
+            if let Some(joints) = &mut joints {
+                let of_signs: Vec<_> = signs.iter().filter_map(|&i| joints.get(i as usize).copied()).collect();
+                joints.extend(of_signs);
+            }
+            clear_glass(lib, &mut mesh);
             meshes.push(mesh);
             mapped.push(joints);
             owner.push(piece);
@@ -5849,6 +5854,11 @@ fn encode_glb_with_variant(lib: &Library, name: &str, pieces: &[Asset], skeleton
                 .collect()
         })
         .collect();
+    // Without a picture a sign shows nothing.
+    for (mesh, textures) in meshes.iter_mut().zip(&textures) {
+        let chomp_vfs::mesh::Mesh { parts, materials, .. } = mesh;
+        parts.retain(|p| materials.get(p.shader as usize).is_none_or(|mat| mat.sign.is_none()) || textures.get(p.shader as usize).is_some_and(Option::is_some));
+    }
     let mut normals = HashMap::new();
     let normal_maps: Vec<Vec<Option<Vec<u8>>>> = meshes.iter().map(|mesh| {
         mesh.materials.iter().map(|material| {
@@ -5883,9 +5893,12 @@ fn encode_glb_with_variant(lib: &Library, name: &str, pieces: &[Asset], skeleton
     let roughness_maps: Vec<Vec<Option<Vec<u8>>>> = meshes.iter().map(|mesh| {
         mesh.materials.iter().map(|material| {
             if let Some(s) = &material.surface {
-                if let Some((_, made)) = livery_textures(&ttdb, material, s, &mut decoded, MODEL_TEXTURE_SIDE) {
+                if let Some(LiveryTextures { surface: made, specular, .. }) = livery_textures(&ttdb, material, s, &mut decoded, MODEL_TEXTURE_SIDE) {
                     return livery_maps.entry(Arc::as_ptr(&made) as usize).or_insert_with(|| {
-                        let rgba = made.rgba.chunks_exact(4).flat_map(|p| [0, p[1], p[0], 255]).collect();
+                        // glTF's metals reflect their own colour: what
+                        // reflects another is none.
+                        let metal = |k: usize, m: u8| specular.as_ref().map_or(m, |s| (u32::from(m) * u32::from(255 - s.rgba[4 * k + 3]) / 255) as u8);
+                        let rgba = made.rgba.chunks_exact(4).enumerate().flat_map(|(k, p)| [0, p[1], metal(k, p[0]), 255]).collect();
                         let mut png = std::io::Cursor::new(Vec::new());
                         image::DynamicImage::ImageRgba8(image::RgbaImage::from_raw(made.width, made.height, rgba)?).write_to(&mut png, image::ImageFormat::Png).ok()?;
                         Some(png.into_inner())
@@ -5894,14 +5907,15 @@ fn encode_glb_with_variant(lib: &Library, name: &str, pieces: &[Asset], skeleton
                 // Each end of the surface's ranges, along the mask: glTF has
                 // roughness in green and metalness in blue.
                 let hash = material.pbr_map()?;
-                let ends = [s.metalness, s.roughness].map(|r| r.map(f32::to_bits));
+                let metalness = if s.specular.is_some() { [0.0; 2] } else { s.metalness };
+                let ends = [metalness, s.roughness].map(|r| r.map(f32::to_bits));
                 return surface_maps.entry((hash, [ends[0][0], ends[0][1], ends[1][0], ends[1][1]])).or_insert_with(|| {
                     let (store, index) = ttdb.find(hash)?;
                     let image = decode_model_texture(store, index, MODEL_TEXTURE_SIDE)?;
                     let mut rgba = image.rgba;
                     for pixel in rgba.chunks_exact_mut(4) {
                         let along = |[lo, hi]: [f32; 2], at: u8| (255.0 * lo + (hi - lo) * f32::from(at)).round() as u8;
-                        pixel.copy_from_slice(&[0, along(s.roughness, pixel[1]), along(s.metalness, pixel[0]), 255]);
+                        pixel.copy_from_slice(&[0, along(s.roughness, pixel[1]), along(metalness, pixel[0]), 255]);
                     }
                     let rgba = image::RgbaImage::from_raw(image.width, image.height, rgba)?;
                     let mut png = std::io::Cursor::new(Vec::new());
@@ -5931,6 +5945,23 @@ fn encode_glb_with_variant(lib: &Library, name: &str, pieces: &[Asset], skeleton
             }).clone()
         }).collect()
     }).collect();
+    let mut specular_pngs: HashMap<usize, Option<Vec<u8>>> = HashMap::new();
+    let specular_maps: Vec<Vec<Option<Vec<u8>>>> = meshes.iter().map(|mesh| {
+        mesh.materials.iter().map(|material| {
+            let made = livery_textures(&ttdb, material, material.surface.as_ref()?, &mut decoded, MODEL_TEXTURE_SIDE)?.specular?;
+            specular_pngs.entry(Arc::as_ptr(&made) as usize).or_insert_with(|| {
+                // Where the coats have none, what any surface reflects.
+                let rgba = made.rgba.chunks_exact(4).flat_map(|p| {
+                    let plain = 0.04 * (1.0 - f32::from(p[3]) / 255.0);
+                    let [r, g, b] = [p[0], p[1], p[2]].map(|c| chomp_vfs::gltf::linear_to_srgb(chomp_vfs::gltf::srgb_to_linear(c) + plain));
+                    [r, g, b, 255]
+                }).collect();
+                let mut png = std::io::Cursor::new(Vec::new());
+                image::DynamicImage::ImageRgba8(image::RgbaImage::from_raw(made.width, made.height, rgba)?).write_to(&mut png, image::ImageFormat::Png).ok()?;
+                Some(png.into_inner())
+            }).clone()
+        }).collect()
+    }).collect();
     let names: Vec<String> = if separate {
         (0..meshes.len())
             .map(|i| {
@@ -5949,7 +5980,7 @@ fn encode_glb_with_variant(lib: &Library, name: &str, pieces: &[Asset], skeleton
     let bound: Vec<(&chomp_vfs::mesh::Mesh, &[[u16; 8]])> = meshes.iter().zip(&mapped).filter_map(|(m, j)| Some((m, j.as_deref()?))).collect();
     skeleton.adopt_stand_ins(&bound);
     let bones = (!skeleton.bones.is_empty()).then_some(skeleton.bones.as_slice());
-    Ok((chomp_vfs::gltf::glb_scene_with_material_maps(&objects, bones, &normal_maps, &roughness_maps), skeleton.missing))
+    Ok((chomp_vfs::gltf::glb_scene_with_material_maps(&objects, bones, &normal_maps, &roughness_maps, &specular_maps), skeleton.missing))
 }
 
 #[cfg(test)]
@@ -6060,7 +6091,7 @@ fn export_found_vehicles_from_install() {
     // CHOMP_VEHICLES: names to export, or `name:look`, separated by commas;
     // CHOMP_VERIFY_DIR: where the .glb files go.
     let mut install = chomp_vfs::open_install(std::env::var_os("CHOMP_GAME_ROOT").unwrap()).unwrap();
-    install.archives.retain(|path| ["levels.rpf", "packs.rpf"].iter().any(|n| path.to_string_lossy().eq_ignore_ascii_case(n)));
+    install.archives.retain(|path| ["levels.rpf", "packs.rpf", "data.rpf"].iter().any(|n| path.to_string_lossy().eq_ignore_ascii_case(n)));
     let captures = chomp_vfs::Captures::load(&chomp_vfs::Captures::default_dirs());
     let index = chomp_vfs::index_with_saved_names(&install, &captures);
     let lib = Library::build(install, index);
@@ -6969,7 +7000,7 @@ fn vehicles_in_model_preview() {
         let choice = VehicleVariantChoice { paint: Some(chosen), ..Default::default() };
         let (model, ..) = load_model_level_with(&lib, body, 0, choice).unwrap();
         let id = viewer.show(Arc::new(model));
-        for (k, yaw) in [0.8f32, 2.4].into_iter().enumerate() {
+        for (k, yaw) in [0.8f32, 2.4, 4.0].into_iter().enumerate() {
             viewer.view(chomp_render::View { width: 1024, height: 640, yaw, pitch: 0.25, ..Default::default() });
             let deadline = std::time::Instant::now() + Duration::from_secs(60);
             let frame = loop {
@@ -7328,8 +7359,9 @@ fn attach_selected_vehicle_overlays(
             m.uvs.push(piece.uvs.get(i).copied().unwrap_or([0., 0.]));
             m.world_tints.push([255; 4]);
         }
-        for set in &mut m.uv_sets {
+        for (set, of) in m.uv_sets.iter_mut().zip(&piece.uv_sets) {
             if !set.is_empty() {
+                set.extend(of);
                 set.resize(m.positions.len(), [0., 0.]);
             }
         }
@@ -7337,6 +7369,16 @@ fn attach_selected_vehicle_overlays(
             m.vehicle_slots.resize(v_base as usize, chomp_vfs::mesh::NO_VEHICLE_SLOT);
             m.vehicle_slots.extend(&piece.vehicle_slots);
             m.vehicle_slots.resize(m.positions.len(), chomp_vfs::mesh::NO_VEHICLE_SLOT);
+        }
+        if !(m.sign_areas.is_empty() && piece.sign_areas.is_empty()) {
+            m.sign_areas.resize(v_base as usize, chomp_vfs::mesh::NO_VEHICLE_SLOT);
+            m.sign_areas.extend(&piece.sign_areas);
+            m.sign_areas.resize(m.positions.len(), chomp_vfs::mesh::NO_VEHICLE_SLOT);
+        }
+        if !(m.glass_at.is_empty() && piece.glass_at.is_empty()) {
+            m.glass_at.resize(v_base as usize, [0; 3]);
+            m.glass_at.extend(&piece.glass_at);
+            m.glass_at.resize(m.positions.len(), [0; 3]);
         }
         if !m.joints.is_empty() {
             m.joints.resize(m.positions.len(), [0; 8]);
@@ -7442,15 +7484,20 @@ fn build_vehicle_variants(
 /// Dresses a vehicle in one of its looks, its first unless `paint` names
 /// another. `name` is the model's: the vehicle is the one with that name or
 /// level of detail. Called once its wheels are on: the look covers them too.
-fn dress_vehicle(lib: &Library, name: &str, m: &mut chomp_vfs::mesh::Mesh, paint: Option<usize>) {
+/// Returns what [`chomp_vfs::mesh::Mesh::wear`] does.
+fn dress_vehicle(lib: &Library, name: &str, m: &mut chomp_vfs::mesh::Mesh, paint: Option<usize>) -> Vec<u32> {
     if m.vehicle_slots.iter().all(|&s| s == chomp_vfs::mesh::NO_VEHICLE_SLOT) {
-        return;
+        return Vec::new();
     }
     let vehicle = lib.vehicles.iter().find(|v| v.name == name || v.lods.iter().any(|&k| lib.assets.get(k as usize).is_some_and(|a| a.name.as_ref() == name)));
     let hash = chomp_vfs::rpf9::joaat(vehicle.map_or(name, |v| v.name.as_str()));
-    if let Some(look) = lib.vehicle_looks().look(hash, paint.unwrap_or(0)) {
-        m.wear(&look);
-    }
+    let looks = lib.vehicle_looks();
+    let look = looks.look(hash, paint.unwrap_or(0)).or_else(|| {
+        let catalog = vehicle?.catalog;
+        let beside: Vec<u32> = lib.vehicles.iter().filter(|v| v.catalog == catalog).map(|v| chomp_vfs::rpf9::joaat(&v.name)).collect();
+        looks.class_look(hash, &beside)
+    });
+    look.map_or_else(Vec::new, |look| m.wear(&look))
 }
 
 /// Attaches default (or user-selected) rim + tyre wheel meshes to a vehicle body's skeleton wheel bones
@@ -7608,8 +7655,9 @@ fn attach_vehicle_wheels_with(lib: &Library, name: &str, m: &mut chomp_vfs::mesh
             m.uvs.push(piece.uvs.get(i).copied().unwrap_or([0., 0.]));
             m.world_tints.push(tint);
         }
-        for set in &mut m.uv_sets {
+        for (set, of) in m.uv_sets.iter_mut().zip(&piece.uv_sets) {
             if !set.is_empty() {
+                set.extend(of);
                 set.resize(m.positions.len(), [0., 0.]);
             }
         }
@@ -7617,6 +7665,16 @@ fn attach_vehicle_wheels_with(lib: &Library, name: &str, m: &mut chomp_vfs::mesh
             m.vehicle_slots.resize(v_base as usize, chomp_vfs::mesh::NO_VEHICLE_SLOT);
             m.vehicle_slots.extend(&piece.vehicle_slots);
             m.vehicle_slots.resize(m.positions.len(), chomp_vfs::mesh::NO_VEHICLE_SLOT);
+        }
+        if !(m.sign_areas.is_empty() && piece.sign_areas.is_empty()) {
+            m.sign_areas.resize(v_base as usize, chomp_vfs::mesh::NO_VEHICLE_SLOT);
+            m.sign_areas.extend(&piece.sign_areas);
+            m.sign_areas.resize(m.positions.len(), chomp_vfs::mesh::NO_VEHICLE_SLOT);
+        }
+        if !(m.glass_at.is_empty() && piece.glass_at.is_empty()) {
+            m.glass_at.resize(v_base as usize, [0; 3]);
+            m.glass_at.extend(&piece.glass_at);
+            m.glass_at.resize(m.positions.len(), [0; 3]);
         }
         if !m.joints.is_empty() {
             m.joints.resize(m.positions.len(), [0; 8]);
@@ -7672,8 +7730,9 @@ fn render_model_with_variant(lib: &Library, mut m: chomp_vfs::mesh::Mesh, asset_
         attach_selected_vehicle_overlays(lib, name, &mut m, choice);
         dress_vehicle(lib, name, &mut m, choice.paint);
     }
-    // Drop windscreen wiper rain-mask helper geometry (invisible on dry glass).
-    m.parts.retain(|p| !m.materials.get(p.shader as usize).is_some_and(|mat| mat.is_wiper_mask()));
+    // Helper geometry is never seen.
+    m.parts.retain(|p| !m.materials.get(p.shader as usize).is_some_and(|mat| mat.is_unseen()));
+    clear_glass(lib, &mut m);
     let fidelity = settings::fidelity("model_fidelity");
     let side = model_texture_side(fidelity);
     let ttdb = lib.ttdb.unopened();
@@ -7702,8 +7761,8 @@ fn render_model_with_variant(lib: &Library, mut m: chomp_vfs::mesh::Mesh, asset_
     for part in &m.parts {
         let Some(pattern) = m.materials.get(part.shader as usize).and_then(|mat| mat.surface.as_ref()?.pattern.as_ref()) else { continue };
         for &index in &m.indices[part.start as usize..(part.start + part.count) as usize] {
-            if let (Some(target), Some(source)) = (m.uvs.get_mut(index as usize), m.uv_sets[1].get(index as usize)) {
-                *target = source.map(|c| c * pattern.tiling);
+            if let (Some(target), Some(source)) = (m.uvs.get_mut(index as usize), m.uv_sets[pattern.uv_set()].get(index as usize)) {
+                *target = source.map(|c| c * pattern.tiling());
             }
         }
     }
@@ -7715,7 +7774,7 @@ fn render_model_with_variant(lib: &Library, mut m: chomp_vfs::mesh::Mesh, asset_
         height: 1,
         rgba: vec![255, 255, 255, 255],
     });
-    let textures = m
+    let textures: Vec<Option<Arc<chomp_render::Image>>> = m
         .materials
         .iter()
         .enumerate()
@@ -7799,10 +7858,12 @@ fn render_model_with_variant(lib: &Library, mut m: chomp_vfs::mesh::Mesh, asset_
         pbr_maps.resize(m.materials.len(), None);
         for (k, (mat, detail)) in m.materials.iter().zip(&mut details).enumerate() {
             let Some(s) = &mat.surface else { continue };
-            if let Some((_, made)) = livery_textures(&ttdb, mat, s, &mut decoded, side) {
+            if let Some(made) = livery_textures(&ttdb, mat, s, &mut decoded, side) {
                 normal_maps[k] = Some(no_bump.clone());
-                pbr_maps[k] = Some(made);
-                detail.get_or_insert_default().surface = Some(chomp_render::SurfaceRange { metalness: [0.0, 1.0], roughness: [0.0, 1.0], specular: None });
+                pbr_maps[k] = Some(made.surface);
+                let detail = detail.get_or_insert_default();
+                detail.surface = Some(chomp_render::SurfaceRange { metalness: [0.0, 1.0], roughness: [0.0, 1.0], specular: None });
+                detail.specular_map = made.specular.map(|s| Arc::new(chomp_render::WorldTexture::from_image(chomp_render::Image { width: s.width, height: s.height, rgba: s.rgba.clone() })));
                 continue;
             }
             normal_maps[k].get_or_insert_with(|| no_bump.clone());
@@ -7814,6 +7875,16 @@ fn render_model_with_variant(lib: &Library, mut m: chomp_vfs::mesh::Mesh, asset_
             detail.get_or_insert_default().surface = Some(chomp_render::SurfaceRange { metalness: s.metalness, roughness: s.roughness, specular });
         }
     }
+    for (detail, mat) in details.iter_mut().zip(&m.materials) {
+        if mat.clear {
+            detail.get_or_insert_default().glass = true;
+        }
+        if mat.sign.is_some() {
+            detail.get_or_insert_default().sign = true;
+        }
+    }
+    // Without a picture a sign shows nothing.
+    m.parts.retain(|p| m.materials.get(p.shader as usize).is_none_or(|mat| mat.sign.is_none()) || textures.get(p.shader as usize).is_some_and(Option::is_some));
     let model = chomp_render::Model { hair: None, normal_maps, pbr_maps, details, tints: m.world_tints, positions: m.positions, normals: m.normals, uvs: m.uvs, indices: m.indices, parts: m.parts.iter().map(|p| (p.start, p.count, p.shader)).collect(), textures };
     (model, used)
 }
@@ -8008,9 +8079,12 @@ fn undecorated_color_texture(
     decoded: &mut HashMap<u64, Option<Arc<chomp_render::Image>>>,
     side: u32,
 ) -> Option<Arc<chomp_render::Image>> {
+    if let Some(sign) = &material.sign {
+        return sign_texture(ttdb, &sign.design, decoded, side);
+    }
     if let Some(surface) = &material.surface {
-        if let Some((colour, _)) = livery_textures(ttdb, material, surface, decoded, side) {
-            return Some(colour);
+        if let Some(made) = livery_textures(ttdb, material, surface, decoded, side) {
+            return Some(made.colour);
         }
         return Some(vehicle_surface_texture(lib, ttdb, material, surface.paint, decoded, side));
     }
@@ -8136,53 +8210,215 @@ fn paint_gradient(ttdb: &chomp_vfs::ttdb::Database, material: &chomp_vfs::mesh::
     })
 }
 
-/// A liveried part's colour and surface (R metalness, G roughness) over one
-/// repeat of its livery's texture: each texel's region's coat over the
-/// part's own paint. A surface is taken halfway along its ranges: the
-/// part's mask follows other coordinates.
+/// A sign's picture, as the vehicle shaders mix it. Where the design has no
+/// colours and its texture holds none either, there is nothing to show.
+fn sign_texture(
+    ttdb: &chomp_vfs::ttdb::Database,
+    design: &chomp_vfs::vehicle_looks::Design,
+    decoded: &mut HashMap<u64, Option<Arc<chomp_render::Image>>>,
+    side: u32,
+) -> Option<Arc<chomp_render::Image>> {
+    use std::hash::{Hash, Hasher};
+    let mut key = std::hash::DefaultHasher::new();
+    ("sign", design.texture, design.tints).hash(&mut key);
+    decoded.entry(key.finish()).or_insert_with(|| {
+        let (store, index) = ttdb.find(design.texture)?;
+        if design.tints.is_none() && !is_srgb(store.texture(index).format) {
+            return None;
+        }
+        let image = decode_model_texture(store, index, side)?;
+        let mut rgba = image.rgba;
+        for p in rgba.chunks_exact_mut(4) {
+            let cover = f32::from(p[3]) / 255.0;
+            match design.tints {
+                Some(tints) => {
+                    let amounts: [f32; 3] = std::array::from_fn(|k| f32::from(p[k]) / 255.0 * f32::from(tints[k][3]) / 255.0);
+                    let mixed = |c: usize| (0..3).map(|k| amounts[k] * f32::from(tints[k][c])).sum::<f32>() * cover;
+                    let made = [mixed(0), mixed(1), mixed(2), amounts.iter().sum::<f32>().min(1.0) * cover * 255.0];
+                    p.copy_from_slice(&made.map(|c| c.round().min(255.0) as u8));
+                }
+                None => {
+                    for c in &mut p[..3] {
+                        *c = chomp_vfs::gltf::linear_to_srgb(chomp_vfs::gltf::srgb_to_linear(*c) * cover);
+                    }
+                }
+            }
+        }
+        Some(Arc::new(chomp_render::Image { width: image.width, height: image.height, rgba }))
+    }).clone()
+}
+
+/// A liveried part's pictures, over one repeat of its livery.
+struct LiveryTextures {
+    colour: Arc<chomp_render::Image>,
+    /// R metalness, G roughness.
+    surface: Arc<chomp_render::Image>,
+    /// The specular colour by how far it takes the place of the surface's
+    /// own reflectance, which A says. None where no coat has one.
+    specular: Option<Arc<chomp_render::Image>>,
+}
+
+/// Each layer's coats over the part's own paint. A surface is taken halfway
+/// along its ranges: the part's mask follows other coordinates.
 fn livery_textures(
     ttdb: &chomp_vfs::ttdb::Database,
     material: &chomp_vfs::mesh::Material,
     own: &chomp_vfs::vehicle_looks::Surface,
     decoded: &mut HashMap<u64, Option<Arc<chomp_render::Image>>>,
     side: u32,
-) -> Option<(Arc<chomp_render::Image>, Arc<chomp_render::Image>)> {
+) -> Option<LiveryTextures> {
+    use chomp_vfs::vehicle_looks::{region, Surface};
+    use rayon::prelude::*;
     use std::hash::{Hash, Hasher};
     let pattern = own.pattern.as_deref()?;
-    let mut keys = [0u64; 2];
+    let coats = pattern.layers.iter().flat_map(|l| &l.coats).flatten().flat_map(|c| &c.stops);
+    let reflects = coats.clone().chain([own]).any(|s| s.specular.is_some());
+    let mut keys = [0u64; 3];
     for (k, key) in keys.iter_mut().enumerate() {
         let mut h = std::hash::DefaultHasher::new();
-        (pattern.texture, material.vehicle_palette(), k).hash(&mut h);
-        for s in std::iter::once(own).chain(pattern.coats.iter().map(|c| c.as_ref().unwrap_or(own))) {
-            (s.paint, [s.metalness, s.roughness].map(|r| r.map(f32::to_bits))).hash(&mut h);
+        (material.vehicle_palette(), k).hash(&mut h);
+        let mut surface = |s: &Surface| (s.paint, s.specular, [s.metalness, s.roughness].map(|r| r.map(f32::to_bits))).hash(&mut h);
+        surface(own);
+        coats.clone().for_each(&mut surface);
+        for l in &pattern.layers {
+            (l.texture, l.uv_set, l.fade.is_some(), l.tiling.to_bits(), l.coats.each_ref().map(|c| c.as_ref().map(|c| c.raised))).hash(&mut h);
         }
+        pattern.spread.iter().flatten().flatten().for_each(|c| c.to_bits().hash(&mut h));
         *key = h.finish();
     }
     if !decoded.contains_key(&keys[0]) {
-        let (store, index) = ttdb.find(pattern.texture)?;
-        let image = decode_model_texture(store, index, side)?;
-        let wear = |s: &chomp_vfs::vehicle_looks::Surface| {
-            let halfway = |[lo, hi]: [f32; 2]| ((lo + hi) * 127.5).round() as u8;
-            (paint_gradient(ttdb, material, s.paint), [halfway(s.metalness), halfway(s.roughness), 255])
+        let wear = |s: &Surface| {
+            let halfway = |[lo, hi]: [f32; 2]| ((lo + hi) * 127.5).round();
+            let opaque = |[r, g, b]: [u8; 3]| [r, g, b, 255].map(f32::from);
+            (paint_gradient(ttdb, material, s.paint).map(opaque), [halfway(s.metalness), halfway(s.roughness), 255.0, 255.0], s.specular.map_or([0.0; 4], opaque))
         };
-        let (paint, surface) = wear(own);
-        let coats = pattern.coats.each_ref().map(|c| c.as_ref().map(wear));
-        let [mut colours, mut surfaces] = [(); 2].map(|()| Vec::with_capacity(image.rgba.len()));
-        for p in image.rgba.chunks_exact(4) {
-            let (mut colour, mut made) = (paint[128], surface);
-            if let Some((gradient, coat)) = &coats[chomp_vfs::vehicle_looks::region(p[2])] {
-                let t = chomp_vfs::vehicle_looks::coverage(p[0]);
-                let mix = |a: [u8; 3], b: [u8; 3]| std::array::from_fn(|c| (f32::from(a[c]) + (f32::from(b[c]) - f32::from(a[c])) * t).round() as u8);
-                (colour, made) = (mix(colour, gradient[p[1] as usize]), mix(made, *coat));
+        let mix = |a: [f32; 4], b: [f32; 4], t: f32| -> [f32; 4] { std::array::from_fn(|c| a[c] + (b[c] - a[c]) * t) };
+        let layers: Vec<_> = pattern.layers.iter().filter_map(|l| {
+            let (store, index) = ttdb.find(l.texture)?;
+            let image = decode_model_texture(store, index, side)?;
+            // Each region's colour and surface by the texel's G.
+            let coats: Vec<Option<Vec<[[f32; 4]; 3]>>> = l.coats.iter().map(|c| {
+                let stops = c.as_ref()?.stops.each_ref().map(wear);
+                Some((0..256).map(|g| {
+                    let at = g as f32 / 127.5;
+                    let (k, t) = if at < 1.0 { (0, at) } else { (1, at - 1.0) };
+                    [mix(stops[k].0[g], stops[k + 1].0[g], t), mix(stops[k].1, stops[k + 1].1, t), mix(stops[k].2, stops[k + 1].2, t)]
+                }).collect())
+            }).collect();
+            Some((l, image, coats))
+        }).collect();
+        let [width, height] = [|i: &chomp_render::Image| i.width, |i: &chomp_render::Image| i.height].map(|f| layers.iter().map(|l| f(&l.1)).max());
+        // A fade has no texture to take its size from.
+        let least = if pattern.fade().is_some() { side.min(1024) } else { 1 };
+        let (width, height) = (width?.max(least), height?.max(least));
+        let (paint, surface, specular) = wear(own);
+        let whole = pattern.tiling();
+        let spread = (!pattern.spread.is_empty()).then(|| spread_map(&pattern.spread, width, height));
+        let texels: Vec<[[u8; 4]; 3]> = (0..width * height).into_par_iter().map(|i| {
+            let mut made = [paint[128], surface, specular];
+            for (layer, image, coats) in &layers {
+                // A layer on the other set goes where that set has the texel.
+                let place = spread.as_ref().map(|map| map[i as usize]);
+                let at = match place {
+                    Some([x, y, _]) if layer.uv_set != pattern.uv_set() => [x, y],
+                    _ => [(i % width) as f32 + 0.5, (i / width) as f32 + 0.5],
+                };
+                let along_fade = place.map(|p| p[2]).filter(|_| layer.fade.is_some());
+                if at[0].is_nan() || along_fade.is_some_and(f32::is_nan) {
+                    continue;
+                }
+                let along = |at: f32, size: u32, texels: u32| {
+                    let at = at / size as f32 * (layer.tiling / whole);
+                    ((at.rem_euclid(1.0) * texels as f32) as u32).min(texels - 1)
+                };
+                let texel = 4 * (along(at[1], height, image.height) * image.width + along(at[0], width, image.width)) as usize;
+                let [r, g, b] = [0, 1, 2].map(|c| image.rgba[texel + c]);
+                let g = along_fade.map_or(g, |t| (t.clamp(0.0, 1.0) * 255.0).round() as u8);
+                if let (Some(coat), Some(wears)) = (&layer.coats[region(b)], &coats[region(b)]) {
+                    let t = coat.coverage(r);
+                    made = std::array::from_fn(|k| mix(made[k], wears[g as usize][k], t));
+                }
             }
-            colours.extend([colour[0], colour[1], colour[2], 255]);
-            surfaces.extend([made[0], made[1], made[2], 255]);
-        }
-        for (key, rgba) in keys.into_iter().zip([colours, surfaces]) {
-            decoded.insert(key, Some(Arc::new(chomp_render::Image { width: image.width, height: image.height, rgba })));
+            made.map(|m| m.map(|c| c.round() as u8))
+        }).collect();
+        for (k, key) in keys.into_iter().enumerate() {
+            let rgba = texels.iter().flat_map(|t| t[k]).collect();
+            decoded.insert(key, Some(Arc::new(chomp_render::Image { width, height, rgba })));
         }
     }
-    Some((decoded.get(&keys[0])?.clone()?, decoded.get(&keys[1])?.clone()?))
+    let [colour, surface, specular] = keys.map(|k| decoded.get(&k).cloned().flatten());
+    Some(LiveryTextures { colour: colour?, surface: surface?, specular: specular.filter(|_| reflects) })
+}
+
+/// Gives the vertices of glass the light it passes, by their place in its
+/// palette.
+fn clear_glass(lib: &Library, m: &mut chomp_vfs::mesh::Mesh) {
+    if m.glass_at.is_empty() {
+        return;
+    }
+    let ttdb = lib.ttdb.unopened();
+    let mut decoded = HashMap::new();
+    for part in &m.parts {
+        let Some(material) = m.materials.get_mut(part.shader as usize) else { continue };
+        let Some(glass) = material.glass() else { continue };
+        let Some((store, index)) = ttdb.find(glass.palette) else { continue };
+        let Some(palette) = model_color_image(lib, glass.palette, store, index, &mut decoded, MODEL_TEXTURE_SIDE).filter(|p| p.height == 4) else { continue };
+        material.clear = true;
+        m.world_tints.resize(m.positions.len(), [255; 4]);
+        for &v in &m.indices[part.start as usize..(part.start + part.count) as usize] {
+            let Some(&at) = m.glass_at.get(v as usize) else { continue };
+            let (passed, scattered) = glass.light(&palette.rgba, at, m.glass_tints[usize::from(at[2]).min(m.glass_tints.len() - 1)]);
+            let [r, g, b] = passed.map(chomp_vfs::gltf::linear_to_srgb);
+            let kept = 1.0 - scattered.iter().sum::<f32>() / 3.0;
+            m.world_tints[v as usize] = [r, g, b, (kept * 255.0).round() as u8];
+        }
+    }
+}
+
+/// For each texel of a picture on one set of coordinates, its place on the
+/// other (in texels too) and along the fade, by the triangles on both; NaN
+/// where there are none near.
+fn spread_map(triangles: &[[[f32; 5]; 3]], width: u32, height: u32) -> Vec<[f32; 3]> {
+    let (w, h) = (width as i32, height as i32);
+    let mut map = vec![[f32::NAN; 3]; (width * height) as usize];
+    let at = |x: i32, y: i32| (y.rem_euclid(h) * w + x.rem_euclid(w)) as usize;
+    for t in triangles {
+        let [a, b, c] = t.map(|[x, y, u, v, f]| [x * width as f32, y * height as f32, u * width as f32, v * height as f32, f]);
+        let area = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+        // Broken coordinates would cover the picture many times over.
+        let range = |k: usize, size: u32| {
+            let (lo, hi) = (a[k].min(b[k]).min(c[k]), a[k].max(b[k]).max(c[k]));
+            (hi - lo <= 2.0 * size as f32).then(|| lo.floor() as i32..=hi.ceil() as i32)
+        };
+        let (Some(xs), Some(ys)) = (range(0, width), range(1, height)) else { continue };
+        if area.abs() < 1e-6 {
+            continue;
+        }
+        for y in ys {
+            for x in xs.clone() {
+                let p = [x as f32 + 0.5, y as f32 + 0.5];
+                let side = |m: [f32; 5], n: [f32; 5]| ((n[0] - m[0]) * (p[1] - m[1]) - (n[1] - m[1]) * (p[0] - m[0])) / area;
+                let [i, j, k] = [side(b, c), side(c, a), side(a, b)];
+                if i.min(j).min(k) >= 0.0 {
+                    map[at(x, y)] = [2, 3, 4].map(|n| a[n] * i + b[n] * j + c[n] * k);
+                }
+            }
+        }
+    }
+    // A few texels past the edges, for the sampler's filter.
+    for _ in 0..4 {
+        let from = map.clone();
+        for y in 0..h {
+            for x in 0..w {
+                if from[at(x, y)][0].is_nan()
+                    && let Some(near) = [(1, 0), (-1, 0), (0, 1), (0, -1)].iter().map(|d| from[at(x + d.0, y + d.1)]).find(|p| !p[0].is_nan())
+                {
+                    map[at(x, y)] = near;
+                }
+            }
+        }
+    }
+    map
 }
 
 /// One row of a palette texture's array layer, sRGB.
@@ -9222,3 +9458,12 @@ fn short_count(n: usize) -> String {
 }
 
 
+
+#[test]
+fn spreads_one_set_of_coordinates_over_another() {
+    // The lower left half of the picture, shown twice as large on the other set.
+    let map = spread_map(&[[[0.0, 0.0, 0.0, 0.0, 0.0], [0.5, 0.0, 1.0, 0.0, 1.0], [0.0, 0.5, 0.0, 1.0, 0.0]]], 32, 32);
+    assert_eq!(map[2 * 32 + 3], [7.0, 5.0, 0.21875]);
+    assert!(map[31 * 32 + 20][0].is_nan() && map[12 * 32 + 12][0].is_nan());
+    assert!(!map[18][0].is_nan());
+}

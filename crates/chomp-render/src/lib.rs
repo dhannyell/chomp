@@ -399,6 +399,12 @@ pub struct MaterialDetail {
     pub emissive: Option<MaterialEmissive>,
     /// True for glass/headlight lenses drawn in the translucent pass in model preview.
     pub translucent: bool,
+    /// Glass whose light is known: each vertex's tint is what passes it, its
+    /// alpha what it does not scatter. It filters what is behind it.
+    pub glass: bool,
+    /// Drawn over the model's opaque surfaces, by its texture's alpha;
+    /// over its glass where `glass` is set too.
+    pub sign: bool,
     /// A 4-layer material's height blend.
     pub layers: Option<LayerBlend>,
     /// Ped subsurface scattering strength (e.g. `0.55` from ped skin shaders).
@@ -411,6 +417,10 @@ pub struct MaterialDetail {
     pub garment: Option<GarmentRegions>,
     /// A vehicle part's surface, as its look gives it.
     pub surface: Option<SurfaceRange>,
+    /// A liveried vehicle part's specular colour where it varies, sRGB,
+    /// multiplied by its alpha: how far it takes the place of the surface's
+    /// own reflectance. Goes with `surface`.
+    pub specular_map: Option<Arc<WorldTexture>>,
 }
 
 /// A vehicle part's metalness and roughness at both ends of the range its
@@ -520,7 +530,8 @@ struct DetailU {
     /// Emissive: linear RGB tint in XYZ, calibrated HDR strength in W (`> 0` enables).
     emissive: [f32; 4],
     /// A vehicle surface: metalness and roughness ranges; the specular
-    /// colour with 1 in W when there is a surface, 2 when it has that colour.
+    /// colour with 1 in W when there is a surface, 2 when it has that colour,
+    /// 3 when a map gives it.
     surface: [f32; 4],
     surface_specular: [f32; 4],
     /// Garment regions: x = 1 when present.
@@ -556,7 +567,11 @@ impl DetailU {
             ],
             emissive: m.emissive.as_ref().map_or([0.; 4], |e| [e.color[0], e.color[1], e.color[2], e.strength]),
             surface: m.surface.map_or([0.; 4], |s| [s.metalness[0], s.metalness[1], s.roughness[0], s.roughness[1]]),
-            surface_specular: m.surface.map_or([0.; 4], |s| s.specular.map_or([0., 0., 0., 1.], |[r, g, b]| [r, g, b, 2.])),
+            surface_specular: m.surface.map_or([0.; 4], |s| match s.specular {
+                _ if m.specular_map.is_some() => [0., 0., 0., 3.],
+                Some([r, g, b]) => [r, g, b, 2.],
+                None => [0., 0., 0., 1.],
+            }),
             garment: [f32::from(u8::from(m.garment.is_some())), 0., 0., 0.],
             garment_stops: m.garment.as_ref().map_or([[0; 4]; 6], |g| {
                 let flat: Vec<u32> = g.stops.iter().flatten().copied().collect();
@@ -616,6 +631,11 @@ pub enum WorldSurface {
     Translucent,
     /// Translucent glass/lenses in standalone Model Preview (Standard-Z `LessEqual`).
     ModelTranslucent,
+    /// A model's glass in two draws: what it lets through, then what it adds.
+    ModelGlassFilter,
+    ModelGlassShine,
+    /// A picture over a model's opaque surfaces.
+    ModelSign,
     Coverage,
     /// Strand hair in standalone Model Preview: each strand covers a share
     /// of a pixel's samples, as the game's strand renderer weights strands
@@ -1794,6 +1814,7 @@ struct DetailU {
 // 4-layer masks, array layer per layer: G roughness, B height, A tint mask.
 @group(1) @binding(13) var layer_masks: texture_2d_array<f32>;
 // A garment's region ID map (R); garments keep their fabrics in `layer_masks`.
+// For a vehicle's livery, its specular colour.
 @group(1) @binding(14) var garment_id: texture_2d<f32>;
 @group(2) @binding(0) var sun_depth: texture_depth_2d_array;
 @group(2) @binding(1) var sun_sampler: sampler_comparison;
@@ -2148,6 +2169,13 @@ fn garment_albedo(uv: vec2<f32>, tx: vec2<f32>, ty: vec2<f32>) -> vec3<f32> {
     return srgb_to_linear(mix(vec3<f32>(g), colour, c1.a));
 }
 
+// The direction to the camera. `camera_position` is only where it is in
+// flight; the projection tells it around a model too (the point of w 0).
+fn to_eye(world: vec3<f32>) -> vec3<f32> {
+    let eye = u.inv_mvp * vec4<f32>(0.0, 0.0, 1.0, 0.0);
+    return normalize(eye.xyz / eye.w - world);
+}
+
 fn shaded(i: VOut, front: bool, cutout_cutoff: f32) -> vec4<f32> {
     if (u.isolate_min.w > 0.5 && (any(i.world < u.isolate_min.xyz) || any(i.world > u.isolate_max.xyz))) { discard; }
     let geom_n = normalize(i.n);
@@ -2419,22 +2447,18 @@ fn shaded(i: VOut, front: bool, cutout_cutoff: f32) -> vec4<f32> {
                 n = perturb_normal(n, clamp(vec2<f32>(gx, gy), vec2<f32>(-0.42), vec2<f32>(0.42)), px, py, tx, ty);
             }
         }
-        let to_cam = u.camera_position.xyz - i.world;
-        var v = normalize(select(vec3<f32>(0.0, 0.0, 1.0), to_cam, dot(to_cam, to_cam) > 1e-6));
-        // `camera_position` is only where the camera is in flight; around a
-        // model the line of sight comes from the projection.
-        if (detail.surface_specular.w > 0.5) {
-            let clip = u.mvp * vec4<f32>(i.world, 1.0);
-            let near = u.inv_mvp * vec4<f32>(clip.xy / clip.w, 0.0, 1.0);
-            v = normalize(near.xyz / near.w - i.world);
-        }
+        let v = to_eye(i.world);
         let l_key = normalize(u.light.xyz);
         let l_fill = normalize(u.eye.xyz);
         let ndotv = max(dot(n, v), 0.001);
         var f0 = mix(vec3<f32>(eff_f0), strand_base, eff_metalness);
         var kd = (vec3<f32>(1.0) - f0) * (1.0 - eff_metalness);
         // A vehicle's specular colour replaces both, as its shaders do.
-        if (detail.surface_specular.w > 1.5) {
+        if (detail.surface_specular.w > 2.5) {
+            let own = textureSampleGrad(garment_id, smp, i.uv, tx, ty);
+            f0 = f0 * (1.0 - own.a) + own.rgb;
+            kd = mix(kd, vec3<f32>(1.0 - max(f0.r, max(f0.g, f0.b))), own.a);
+        } else if (detail.surface_specular.w > 1.5) {
             f0 = detail.surface_specular.rgb;
             kd = vec3<f32>(1.0 - max(f0.r, max(f0.g, f0.b)));
         }
@@ -2536,6 +2560,9 @@ fn shaded(i: VOut, front: bool, cutout_cutoff: f32) -> vec4<f32> {
     let c = shaded(i, front, 0.35);
     if c.a < 0.35 || is_horizon_clipped(i.world) { discard; }
     return vec4<f32>(c.rgb, 1.0);
+}
+@fragment fn model_sign(i: VOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+    return shaded(i, front, 0.002);
 }
 @fragment fn cutout(i: VOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     let c = shaded(i, front, 0.025);
@@ -2690,7 +2717,17 @@ struct HairDraw { points: u32, strands: u32, widen: f32, pad: u32 };
     let c = shaded(lit, front, 0.0);
     return vec4<f32>(c.rgb, c.a * clamp(i.ao, 0.0, 1.0));
 }
-@fragment fn translucent(i: VOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+struct GlassLight {
+    /// Reflected by its surface.
+    mirrored: vec3<f32>,
+    highlight: vec3<f32>,
+    fresnel: f32,
+    /// Falling on it.
+    light: vec3<f32>,
+    albedo: vec3<f32>,
+    alpha: f32,
+};
+fn glass_light(i: VOut, front: bool) -> GlassLight {
     if (u.isolate_min.w > 0.5 && (any(i.world < u.isolate_min.xyz) || any(i.world > u.isolate_max.xyz))) { discard; }
     var n = normalize(i.n);
     if (!front) { n = -n; }
@@ -2714,8 +2751,7 @@ struct HairDraw { points: u32, strands: u32, widen: f32, pad: u32 };
             roughness = clamp(pbr.g * 0.45, 0.06, 0.45);
         }
     }
-    let to_cam = u.camera_position.xyz - i.world;
-    let v = normalize(select(vec3<f32>(0.0, 0.0, 1.0), to_cam, dot(to_cam, to_cam) > 1e-6));
+    let v = to_eye(i.world);
     let l = normalize(u.light.xyz);
     let ndotv = max(dot(n, v), 0.001);
     let fresnel = 0.06 + 0.94 * pow(1.0 - ndotv, 5.0);
@@ -2727,10 +2763,29 @@ struct HairDraw { points: u32, strands: u32, widen: f32, pad: u32 };
     let sun_vis = select(1.0, sun_visibility(i.world, normalize(i.n), i.pos.xy), u.eye.w > 0.5);
     let light_rgb = select(vec3<f32>(1.15, 1.12, 1.08), u.sun_color.rgb, u.eye.w > 0.5);
     let sun_spec = ggx_specular(n, v, l, roughness, vec3<f32>(0.08)) * light_rgb * sun_vis;
-    let glass_tint = albedo * i.tint * (skylight * ao + max(dot(n, l), 0.0) * 0.5 * u.sun_color.rgb * sun_vis);
-    let rgb = mix(glass_tint, env_sky * 1.15, clamp(fresnel * 1.15, 0.10, 0.88)) + sun_spec;
-    let alpha = clamp(max(tex_alpha, fresnel * 0.80), 0.14, 0.94);
+    let light = skylight * ao + max(dot(n, l), 0.0) * 0.5 * u.sun_color.rgb * sun_vis;
+    return GlassLight(env_sky * 1.15, sun_spec, fresnel, light, albedo, tex_alpha);
+}
+@fragment fn translucent(i: VOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+    let g = glass_light(i, front);
+    let rgb = mix(g.albedo * i.tint * g.light, g.mirrored, clamp(g.fresnel * 1.15, 0.10, 0.88)) + g.highlight;
+    let alpha = clamp(max(g.alpha, g.fresnel * 0.80), 0.14, 0.94);
     return vec4<f32>(mix(rgb, u.fog_color.rgb, distance_haze(i.world)), alpha);
+}
+// What is behind glass, through it.
+@fragment fn glass_filter(i: VOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+    if (u.isolate_min.w > 0.5 && (any(i.world < u.isolate_min.xyz) || any(i.world > u.isolate_max.xyz))) { discard; }
+    let n = normalize(i.n);
+    let mirrored = 0.04 + 0.96 * pow(1.0 - max(abs(dot(n, to_eye(i.world))), 0.001), 5.0);
+    return vec4<f32>(i.tint * (1.0 - mirrored), 1.0);
+}
+// What glass adds: its reflection, and the light it scatters.
+@fragment fn glass_shine(i: VOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+    var lit = i;
+    lit.ao = 1.0;
+    let g = glass_light(lit, front);
+    let scattered = clamp(1.0 - i.ao, 0.0, 1.0);
+    return vec4<f32>(g.mirrored * (g.fresnel - 0.02) + g.highlight + g.light * scattered, 1.0);
 }
 "#;
 
@@ -3632,6 +3687,9 @@ struct SampledPipelines {
     ground_decal_pipeline: wgpu::RenderPipeline,
     translucent_pipeline: wgpu::RenderPipeline,
     model_translucent_pipeline: wgpu::RenderPipeline,
+    glass_filter_pipeline: wgpu::RenderPipeline,
+    glass_shine_pipeline: wgpu::RenderPipeline,
+    sign_pipeline: wgpu::RenderPipeline,
     coverage_pipeline: wgpu::RenderPipeline,
     hair_pipeline: wgpu::RenderPipeline,
     hair_strands_pipeline: wgpu::RenderPipeline,
@@ -4011,7 +4069,8 @@ impl MeshUploader {
                         .then(|| m.details.get(mat as usize).and_then(Option::as_ref).and_then(|d| d.garment.as_ref()))
                         .flatten()
                         .filter(|g| g.id_map.width > 0 && g.id_map.height > 0);
-                    let garment_id = garment.map(|g| view_of_world(&g.id_map, false));
+                    let specular = m.details.get(mat as usize).and_then(Option::as_ref).and_then(|d| d.specular_map.as_ref());
+                    let garment_id = garment.map(|g| view_of_world(&g.id_map, false)).or_else(|| specular.map(|s| view_of_world(s, true)));
                     let layer_masks = layers.as_ref()
                         .and(m.details.get(mat as usize).and_then(Option::as_ref))
                         .and_then(|d| d.layers.as_ref())
@@ -4082,25 +4141,37 @@ impl MeshUploader {
             });
             let mut solid_parts = Vec::with_capacity(m.parts.len());
             let mut trans_parts = Vec::new();
+            let (mut signs, mut on_glass) = (Vec::new(), Vec::new());
             for &(start, count, mat) in m.parts {
                 let (tint, textured) = &appearances[&mat];
                 let detail = m.details.get(mat as usize).and_then(Option::as_ref);
                 let is_trans = detail.is_some_and(|d| d.translucent);
                 let is_hair = detail.is_some_and(|d| d.is_hair);
+                let is_sign = detail.is_some_and(|d| d.sign);
                 let part = DrawPart {
                     start, count, material: mat, tint: tint.clone(), textured: textured.clone(),
                     layered_terrain: false, instances: 0..1,
-                    surface: if is_trans { Some(WorldSurface::ModelTranslucent) } else if is_hair { Some(WorldSurface::ModelHair) } else { None },
+                    surface: if is_sign { Some(WorldSurface::ModelSign) } else if is_trans { Some(WorldSurface::ModelTranslucent) } else if is_hair { Some(WorldSurface::ModelHair) } else { None },
                     visibility: None, bounds: None, page: 0, baked_solid: false,
                 };
-                if is_trans {
+                if is_sign && detail.is_some_and(|d| d.glass) {
+                    on_glass.push(part);
+                } else if detail.is_some_and(|d| d.glass) {
+                    trans_parts.push(DrawPart { surface: Some(WorldSurface::ModelGlassFilter), tint: part.tint.clone(), textured: part.textured.clone(), instances: 0..1, visibility: None, bounds: None, ..part });
+                    trans_parts.push(DrawPart { surface: Some(WorldSurface::ModelGlassShine), ..part });
+                } else if is_sign {
+                    signs.push(part);
+                } else if is_trans {
                     trans_parts.push(part);
                 } else {
                     solid_parts.push(part);
                 }
             }
             let solid_end = solid_parts.len();
+            // Glass goes over what is behind it.
+            solid_parts.extend(signs);
             solid_parts.extend(trans_parts);
+            solid_parts.extend(on_glass);
             let n_parts = solid_parts.len();
             let parts = solid_parts;
             let plain = self.tint(CLAY, None);
@@ -4830,11 +4901,16 @@ impl Gpu {
                 let cable = surface == Some(WorldSurface::Cable);
                 let overlay = matches!(surface, Some(WorldSurface::Overlay | WorldSurface::GroundDecal));
                 let translucent = matches!(surface, Some(WorldSurface::Translucent | WorldSurface::ModelTranslucent));
-                let blended = overlay || translucent;
+                let glass = matches!(surface, Some(WorldSurface::ModelGlassFilter | WorldSurface::ModelGlassShine));
+                let sign = surface == Some(WorldSurface::ModelSign);
+                let blended = overlay || translucent || glass || sign;
                 let fragment = match surface {
                     Some(WorldSurface::Overlay) => "overlay",
                     Some(WorldSurface::GroundDecal) => "ground_decal",
                     Some(WorldSurface::Translucent | WorldSurface::ModelTranslucent) => "translucent",
+                    Some(WorldSurface::ModelGlassFilter) => "glass_filter",
+                    Some(WorldSurface::ModelGlassShine) => "glass_shine",
+                    Some(WorldSurface::ModelSign) => "model_sign",
                     Some(WorldSurface::Solid) if horizon_clip => "solid_horizon",
                     Some(WorldSurface::Solid | WorldSurface::Coverage) => "solid",
                     Some(WorldSurface::Cable) => "cable_fs",
@@ -4844,6 +4920,13 @@ impl Gpu {
                 };
                 let mut color = wgpu::ColorTargetState::from(HDR_COLOR);
                 if blended { color.blend = Some(wgpu::BlendState::ALPHA_BLENDING); }
+                if glass {
+                    let filter = surface == Some(WorldSurface::ModelGlassFilter);
+                    let (src_factor, dst_factor) = if filter { (wgpu::BlendFactor::Zero, wgpu::BlendFactor::Src) } else { (wgpu::BlendFactor::One, wgpu::BlendFactor::One) };
+                    let component = wgpu::BlendComponent { src_factor, dst_factor, operation: wgpu::BlendOperation::Add };
+                    color.blend = Some(wgpu::BlendState { color: component, alpha: component });
+                    color.write_mask = wgpu::ColorWrites::COLOR;
+                }
                 if surface == Some(WorldSurface::Cutout) {
                     color.write_mask = wgpu::ColorWrites::COLOR;
                 }
@@ -4885,7 +4968,7 @@ impl Gpu {
                     depth_compare: Some(match surface {
                         Some(WorldSurface::Coverage) => wgpu::CompareFunction::Equal,
                         Some(WorldSurface::Overlay | WorldSurface::GroundDecal | WorldSurface::Translucent) => wgpu::CompareFunction::GreaterEqual,
-                        Some(WorldSurface::ModelTranslucent) => wgpu::CompareFunction::LessEqual,
+                        Some(WorldSurface::ModelSign | WorldSurface::ModelTranslucent | WorldSurface::ModelGlassFilter | WorldSurface::ModelGlassShine) => wgpu::CompareFunction::LessEqual,
                         Some(WorldSurface::ModelHair) => wgpu::CompareFunction::Less,
                         Some(_) => wgpu::CompareFunction::Greater,
                         None => wgpu::CompareFunction::Less,
@@ -4893,6 +4976,8 @@ impl Gpu {
                     stencil: Default::default(),
                     bias: if overlay {
                         wgpu::DepthBiasState { constant: 4, slope_scale: 1., clamp: 0. }
+                    } else if sign {
+                        wgpu::DepthBiasState { constant: -4, slope_scale: -1., clamp: 0. }
                     } else { Default::default() },
                 }),
                 multisample: wgpu::MultisampleState {
@@ -4913,6 +4998,9 @@ impl Gpu {
             let overlay_pipeline = make_pipeline(Some(WorldSurface::Overlay), false, false);
             let ground_decal_pipeline = make_pipeline(Some(WorldSurface::GroundDecal), false, false);
             let translucent_pipeline = make_pipeline(Some(WorldSurface::Translucent), false, false);
+            let glass_filter_pipeline = make_pipeline(Some(WorldSurface::ModelGlassFilter), false, false);
+            let glass_shine_pipeline = make_pipeline(Some(WorldSurface::ModelGlassShine), false, false);
+            let sign_pipeline = make_pipeline(Some(WorldSurface::ModelSign), false, false);
             let model_translucent_pipeline = make_pipeline(Some(WorldSurface::ModelTranslucent), false, false);
             let coverage_pipeline = make_pipeline(Some(WorldSurface::Coverage), false, false);
             let hair_pipeline = make_pipeline(Some(WorldSurface::ModelHair), false, false);
@@ -5097,7 +5185,7 @@ impl Gpu {
             let post_pipeline = make_post_pipeline("aces gtao post", "post_fs", output_format.into());
             SampledPipelines {
                 pipeline, solid_pipeline, horizon_solid_pipeline, terrain_pipeline, cutout_pipeline, cable_pipeline,
-                overlay_pipeline, ground_decal_pipeline, translucent_pipeline, model_translucent_pipeline, coverage_pipeline, hair_pipeline, hair_strands_pipeline, hair_strands_reversed_pipeline,
+                overlay_pipeline, ground_decal_pipeline, translucent_pipeline, model_translucent_pipeline, glass_filter_pipeline, glass_shine_pipeline, sign_pipeline, coverage_pipeline, hair_pipeline, hair_strands_pipeline, hair_strands_reversed_pipeline,
                 line_pipeline, wire_pipeline, grid_pipeline, sky_pipeline,
                 bloom_extract_pipeline, bloom_blur_pipeline, post_pipeline, post_layout,
             }
@@ -5607,6 +5695,9 @@ impl Gpu {
                     Some(WorldSurface::GroundDecal) => &p.ground_decal_pipeline,
                     Some(WorldSurface::Translucent) => &p.translucent_pipeline,
                     Some(WorldSurface::ModelTranslucent) => &p.model_translucent_pipeline,
+                    Some(WorldSurface::ModelGlassFilter) => &p.glass_filter_pipeline,
+                    Some(WorldSurface::ModelGlassShine) => &p.glass_shine_pipeline,
+                    Some(WorldSurface::ModelSign) => &p.sign_pipeline,
                     Some(WorldSurface::Coverage) => &p.coverage_pipeline,
                     Some(WorldSurface::ModelHair) => &p.hair_pipeline,
                     _ => &p.pipeline,

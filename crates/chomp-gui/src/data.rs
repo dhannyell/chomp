@@ -308,17 +308,29 @@ impl Library {
     /// told apart from the others by their layout. They are among the
     /// biggest, so the biggest are looked at first.
     pub fn vehicle_looks(&self) -> &chomp_vfs::vehicle_looks::VehicleLooks {
+        use rayon::prelude::*;
         self.vehicle_looks.get_or_init(|| {
             let mut docs: Vec<&Asset> = self.assets.iter().filter(|a| a.kind == AssetKind::Data && (a.format.contains("PSO") || a.format.starts_with("resource"))).collect();
             docs.sort_by_key(|a| std::cmp::Reverse(a.size));
             let mut looks = chomp_vfs::vehicle_looks::VehicleLooks::default();
+            let mut of_looks: Vec<&Asset> = Vec::new();
             for a in docs {
                 if looks.is_complete() {
                     break;
                 }
-                if let Ok(data) = a.read(&self.file_path(a)) {
-                    looks.add(&data);
+                if a.read(&self.file_path(a)).is_ok_and(|data| looks.add(&data)) {
+                    of_looks.push(a);
                 }
+            }
+            // Most liveries are in small documents of their own, beside the
+            // looks and of the same format.
+            let liveries: Vec<_> = self.assets.par_iter().filter(|a| of_looks.iter().any(|d| d.file == a.file && d.dir == a.dir && d.format == a.format)).filter_map(|a| Some(chomp_vfs::vehicle_looks::liveries(&a.read(&self.file_path(a)).ok()?))).collect();
+            for found in liveries {
+                looks.add_liveries(found);
+            }
+            let places: Vec<_> = self.assets.par_iter().filter(|a| a.kind == AssetKind::Data && a.format.contains("PSO")).filter_map(|a| Some(chomp_vfs::vehicle_looks::sign_places(&a.read(&self.file_path(a)).ok()?))).collect();
+            for found in places {
+                looks.add_sign_places(found);
             }
             looks
         })

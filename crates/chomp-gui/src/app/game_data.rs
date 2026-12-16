@@ -139,6 +139,8 @@ pub(super) fn material_detail(
         vertex_contrast: d.vertex_contrast,
         color: d.color,
         levels: d.levels,
+        glass: false,
+        sign: false,
         mask,
         dirt: dirt.map(|(dirt, texture)| chomp_render::MaterialDirt {
             texture,
@@ -159,7 +161,7 @@ pub(super) fn material_detail(
         no_clearcoat: false,
         is_hair: false,
         garment: None,
-        surface: None,
+        surface: None, specular_map: None,
     }
 }
 
