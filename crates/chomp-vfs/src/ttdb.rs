@@ -191,17 +191,15 @@ impl Store {
             t.mips = 1;
             return t;
         }
-        // The descriptor occasionally undercounts mips. A unique fit to the
-        // next 4 KiB page can recover the count for an ordinary 2D texture.
+        // The descriptor occasionally undercounts mips. The space up to the
+        // next texture tells the count of an ordinary 2D one: where several
+        // fit, they differ only in mips of the tail, and lie alike.
         let spacing = e.end.saturating_sub(e.page).saturating_mul(PAGE);
         let fits = |texture: &Texture| crate::texture::Layout::tiled(texture, codec)
             .is_ok_and(|layout| (layout.byte_len() as u64 * texture.depth as u64).next_multiple_of(PAGE) == spacing);
         if e.tile_mode <= 3 && spacing <= 128 << 20 && !fits(&t) {
             let max_mips = (32 - t.width.max(t.height).leading_zeros()).min(16);
-            let mut matches = (1..=max_mips).filter(|&mips| {
-                fits(&Texture { mips, ..t })
-            });
-            if let Some(mips) = matches.next() && matches.next().is_none() {
+            if let Some(mips) = (t.mips..=max_mips).find(|&mips| fits(&Texture { mips, ..t })) {
                 t.mips = mips;
             }
         }
