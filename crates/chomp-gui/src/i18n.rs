@@ -852,6 +852,8 @@ static PT: &[(&str, &str)] = &[
     (" · face {}", " · face {}"),
     (" · layer {}/{}", " · camada {}/{}"),
     ("Shaded", "Sombreado"),
+    ("Realistic", "Realista"),
+    ("Sunlight, shadows and light through skin; slower to draw", "Luz do sol, sombras e luz na pele; mais lento de desenhar"),
     ("Wireframe", "Arame"),
     ("Normals", "Normais"),
     ("Vertex color", "Cor vért."),

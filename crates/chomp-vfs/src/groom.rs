@@ -81,7 +81,138 @@ pub struct Groom {
     /// Per guide (the f16 pairs at +0x08): where its root lies on the
     /// texture of the skin it grows from.
     pub root_uvs: Vec<[f32; 2]>,
+    /// Per root triangle (the bytes at +0x4c): the region it is in, as a
+    /// garment's ([`crate::mesh::Mesh::regions`]); 0: never hidden.
+    pub regions: Vec<u8>,
+    /// Per root triangle: nothing grows from it ([`Groom::hide`]).
+    pub bare: Vec<bool>,
+    /// The two f16 at +0xec of the resource: no strand is longer than the
+    /// second, or where [`Groom::length_map`] is dark, than nearer the first.
+    /// Guides are stored longer than that: stubble is cut to size here.
+    pub limits: Option<[f32; 2]>,
+    /// The map its outfit trims it by, if any.
+    pub length_map: Option<std::sync::Arc<LengthMap>>,
+    /// How its loose strands and its clumps stray from the guides (the
+    /// twelve f16 at +0xf8 of the resource).
+    pub stray: [Stray; 2],
+    /// The four words at +0x80, which seed how clumped strands stray: each
+    /// strand takes one of them.
+    pub stray_seeds: [u32; 4],
+    /// How much of a clump's width is left past its roots, across the hair
+    /// and along it (the bytes at +0x12a of the resource).
+    pub pressed: [f32; 2],
 }
+
+/// How strands stray from the guides they follow, as the game's strand
+/// pass moves them; all 0: not at all.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Stray {
+    /// How far off its course it drifts, in one direction, per length run.
+    pub drift: f32,
+    /// How far along it the two below set in.
+    pub from: f32,
+    /// How far it wanders, and to how many points per quarter metre.
+    pub wander: f32,
+    pub wander_rate: f32,
+    /// How wide it winds, and how many turns per metre.
+    pub wind: f32,
+    pub wind_rate: f32,
+}
+
+impl Stray {
+    fn read(b: &[u8], at: usize) -> Option<Stray> {
+        let v = |k: usize| u16_at(b, at + 2 * k).map(f16).filter(|v| v.is_finite());
+        Some(Stray { drift: v(0)?, from: v(1)?, wander: v(2)?, wind: v(3)?, wander_rate: v(4)?, wind_rate: v(5)? })
+    }
+
+    /// How far aside it is `run` along, across the strand.
+    fn aside(&self, seed: u32, run: f32) -> [f32; 2] {
+        let mut out = [0.0; 2];
+        if self.wander != 0.0 && self.wander_rate != 0.0 {
+            let at = 4.0 * run * self.wander_rate;
+            let (a, b) = (disc(seed.wrapping_add(at as u32)), disc(seed.wrapping_add(at as u32).wrapping_add(1)));
+            out = [0, 1].map(|k| (a[k] + (b[k] - a[k]) * at.fract()) * self.wander);
+        }
+        if self.wind != 0.0 && self.wind_rate != 0.0 {
+            let turn = (unit(pcg(seed).1) + self.wind_rate * run).fract() * std::f32::consts::TAU;
+            out = [out[0] + turn.sin() * self.wind, out[1] + turn.cos() * self.wind];
+        }
+        let set_in = if self.from != 0.0 { (2.0 * run / self.from - 1.0).clamp(0.0, 1.0) } else { 1.0 };
+        out.map(|v| v * set_in)
+    }
+}
+
+/// The place in the game's table a seed picks.
+fn disc(seed: u32) -> [f32; 2] {
+    DISCS[(pcg(seed).1 & 63) as usize]
+}
+
+/// Two directions over the skin at `roots` (a triangle's corners): across
+/// hair that leaves it along `way`, and along it. Off a triangle of no
+/// size, across `way` itself.
+fn skin_axes(roots: [[f32; 3]; 3], way: [f32; 3]) -> [[f32; 3]; 2] {
+    let way = normalize(way);
+    let side = sub(roots[1], roots[0]);
+    let flat = cross(side, sub(roots[2], roots[0]));
+    let size = dist(flat, [0.0; 3]);
+    let up = if size < 1e-12 {
+        way
+    } else {
+        let s = if flat[0] * way[0] + flat[1] * way[1] + flat[2] * way[2] < 0.0 { -size } else { size };
+        flat.map(|v| v / s)
+    };
+    let lean = cross(way, up);
+    let across = if dist(lean, [0.0; 3]) > 0.0447 {
+        normalize(lean)
+    } else if size < 1e-12 {
+        normalize(cross(way, if way[1].abs() < 0.9 { [0.0, 1.0, 0.0] } else { [1.0, 0.0, 0.0] }))
+    } else {
+        normalize(side)
+    };
+    [across, cross(up, across)]
+}
+
+/// [`DISC`] as numbers.
+pub const DISCS: [[f32; 2]; 64] = {
+    let mut out = [[0.0; 2]; 64];
+    let mut k = 0;
+    while k < 64 {
+        out[k] = [f32::from_bits(DISC[2 * k]), f32::from_bits(DISC[2 * k + 1])];
+        k += 1;
+    }
+    out
+};
+
+/// How long hair may be over the skin it grows from, 0 (a groom's least)
+/// to 255 (its most): the green of the texture a length preset names.
+#[derive(Debug, Clone, Default)]
+pub struct LengthMap {
+    pub width: usize,
+    pub height: usize,
+    pub shares: Vec<u8>,
+}
+
+impl LengthMap {
+    /// The share at a texture coordinate, between the nearest texels; the
+    /// texture repeats.
+    fn at(&self, uv: [f32; 2]) -> f32 {
+        if self.shares.is_empty() || self.shares.len() != self.width * self.height {
+            return 1.0;
+        }
+        let (x, y) = (uv[0] * self.width as f32 - 0.5, uv[1] * self.height as f32 - 0.5);
+        let texel = |x: f32, y: f32| {
+            let (x, y) = (x.rem_euclid(self.width as f32) as usize % self.width, y.rem_euclid(self.height as f32) as usize % self.height);
+            f32::from(self.shares[y * self.width + x]) / 255.0
+        };
+        let (left, top) = (x.floor(), y.floor());
+        let (fx, fy) = (x - left, y - top);
+        let row = |y: f32| texel(left, y) * (1.0 - fx) + texel(left + 1.0, y) * fx;
+        row(top) * (1.0 - fy) + row(top + 1.0) * fy
+    }
+}
+
+/// The game grows nothing from a groom whose most is no longer than this.
+const SHORTEST: f32 = 1.0 / 1024.0;
 
 fn u16_at(b: &[u8], at: usize) -> Option<u16> {
     Some(u16::from_le_bytes(b.get(at..at + 2)?.try_into().ok()?))
@@ -188,6 +319,7 @@ pub fn parse(b: &[u8]) -> Option<Groom> {
     let root_uvs = array(0x08, guides, 4)
         .map(|d| d.chunks_exact(4).map(|c| [f16(u16::from_le_bytes([c[0], c[1]])), f16(u16::from_le_bytes([c[2], c[3]]))]).collect())
         .unwrap_or_default();
+    let regions = array(0x4c, triangles.len(), 1).map(<[u8]>::to_vec).unwrap_or_default();
     // The guides as stored are not drawn by the game: each takes a shade by
     // its own shares and a roll from its number.
     let longest = lengths.iter().copied().fold(0.0f32, f32::max);
@@ -218,6 +350,14 @@ pub fn parse(b: &[u8]) -> Option<Groom> {
         guide_info,
         shades,
         root_uvs,
+        regions,
+        bare: Vec::new(),
+        limits: u16_at(b, 0xec).zip(u16_at(b, 0xee)).map(|(least, most)| [f16(least), f16(most)])
+            .filter(|l| l.iter().all(|v| v.is_finite())),
+        length_map: None,
+        stray: [0xf8, 0x104].map(|at| Stray::read(b, at).unwrap_or_default()),
+        pressed: [0x12a, 0x12b].map(|at| b.get(at).map_or(1.0, |&v| f32::from(v) / 255.0)),
+        stray_seeds: [0, 4, 8, 12].map(|k| u32_at(b, t + 0x80 + k).unwrap_or_default()),
     })
 }
 
@@ -236,11 +376,33 @@ fn span_of(points: &[[f32; 3]], flags: u32, longest: f32) -> f32 {
 }
 
 impl Groom {
+    /// Grows nothing from the regions `hidden` has bits for (bit `b`, region
+    /// `b + 1`), as the game does under what is worn over them.
+    pub fn hide(&mut self, hidden: &[[u8; 32]]) {
+        self.bare = self.regions.iter().map(|&r| r != 0 && hidden.iter().any(|set| set[(r as usize - 1) / 8] >> ((r - 1) % 8) & 1 != 0)).collect();
+    }
+
+    /// The longest a strand may be whose root blends the roots of guides
+    /// `corners` by `weights`.
+    fn cap(&self, corners: &[usize; 3], weights: &[f32; 3]) -> f32 {
+        let Some([least, most]) = self.limits else { return f32::MAX };
+        let Some(map) = self.length_map.as_ref().filter(|_| self.root_uvs.len() == self.strands.len()) else { return most };
+        let uv = [0, 1].map(|c| (0..3).map(|k| weights[k] * self.root_uvs[corners[k]][c]).sum::<f32>());
+        least + (most - least) * map.at(uv)
+    }
+
     /// The strands the game grows from it at full detail: loose ones,
     /// the density words' first bytes summed, and clumped ones, their
     /// second bytes, or the guides' first ([`Groom::kind`] 1).
     pub fn expected(&self) -> usize {
         (0..2).map(|set| self.weights(set).iter().map(|&w| w as usize).sum::<usize>()).sum()
+    }
+
+    /// About how many of them [`Groom::hide`] leaves.
+    pub fn shown(&self) -> usize {
+        let all: u64 = self.density.iter().map(|d| u64::from(d & 255) + u64::from(d >> 8 & 255)).sum();
+        let bare: u64 = self.density.iter().zip(&self.bare).filter(|(_, b)| **b).map(|(d, _)| u64::from(d & 255) + u64::from(d >> 8 & 255)).sum();
+        (self.expected() as u64 * (all - bare)).checked_div(all).unwrap_or(0) as usize
     }
 
     /// What set `set` (0 loose, 1 clumped) picks from and how likely each
@@ -459,6 +621,10 @@ pub struct Planned {
     pub clump: Option<([f32; 2], f32)>,
     /// Which of its hair colour's four gradients it takes.
     pub shade: u8,
+    /// Which way it drifts and what seeds the rest of its straying
+    /// ([`Groom::stray`]), shared by a clump's strands.
+    pub drift: [f32; 2],
+    pub seed: u32,
 }
 
 impl Groom {
@@ -482,10 +648,25 @@ impl Groom {
 /// The strands [`grow`] grows, in the same order, as they are drawn: none
 /// when the groom does not grow strands.
 pub fn plan(groom: &Groom, scale: f32) -> Vec<Planned> {
-    if !groom.grows() {
+    if !groom.grows() || groom.limits.is_some_and(|[_, most]| most <= SHORTEST) {
         return Vec::new();
     }
     let guides = groom.strands.len();
+    // A guide is bare when every triangle it is a corner of is.
+    let mut bare_guides = vec![groom.bare.contains(&true); guides];
+    for (t, _) in groom.triangles.iter().zip(&groom.bare).filter(|(_, bare)| !**bare) {
+        t.iter().for_each(|&g| bare_guides[g as usize] = false);
+    }
+    // A triangle at each guide, which tells the skin it stands on.
+    let mut beside: Vec<[usize; 3]> = (0..guides).map(|g| [g; 3]).collect();
+    for t in &groom.triangles {
+        let t = t.map(|g| g as usize);
+        for k in 0..3 {
+            if beside[t[k]][1] == t[k] {
+                beside[t[k]] = [t[k], t[(k + 1) % 3], t[(k + 2) % 3]];
+            }
+        }
+    }
     let mut out = Vec::new();
     for set in 0..2u32 {
         let clumped = set == 1;
@@ -504,31 +685,38 @@ pub fn plan(groom: &Groom, scale: f32) -> Vec<Planned> {
             (true, 2) => 3,
             (true, _) => 1,
         };
-        let slots = weights.len() * weights.iter().copied().max().unwrap_or(0) as usize;
+        // As many slots as leave the count the bytes add up to: a slot finds
+        // one in four tries, each as likely as they are on average.
+        let count: f32 = weights.iter().map(|&w| w as f32).sum();
+        let found = 1.0 - (1.0 - count / (weights.len().max(1) as f32 * top)).powi(4);
+        let slots = if found > 0.0 { count / found } else { 0.0 };
         // Each strand is drawn from its own number alone: grow them at once.
-        let grown: Vec<Planned> = (0..(slots as f32 * scale) as u32).into_par_iter().filter_map(|id| {
+        let grown: Vec<Planned> = (0..(slots * scale).round() as u32).into_par_iter().filter_map(|id| {
             let Some((which, hash, next)) = pick(id, weights.len(), salt, |t| weights[t] as f32 / top) else {
                 return None;
             };
+            if !around_guides && groom.bare.get(which) == Some(&true) || around_guides && bare_guides.get(which) == Some(&true) {
+                return None;
+            }
             // The guides the strand blends and its weights on them.
-            let corners = if around_guides { [which; 3] } else { groom.triangles[which].map(|g| g as usize) };
+            let corners = if around_guides { beside[which] } else { groom.triangles[which].map(|g| g as usize) };
             let blend = |w: &[f32; 3], v: &dyn Fn(usize) -> f32| {
                 (0..3).map(|k| w[k] * v(corners[k])).sum::<f32>()
             };
             let info = |g: usize, byte: u32| groom.guide_info.get(g).map_or(0, |i| (i >> (8 * byte)) & 255) as f32;
             // `own` seeds what is drawn for this strand alone.
-            let (w, length, start, own) = if !clumped {
+            let (w, length, start, own, drift, stray) = if !clumped {
                 let seed = 961u32
                     .wrapping_mul(which as u32)
                     .wrapping_add(groom.seed.wrapping_mul(566_029))
                     .wrapping_add(next.wrapping_mul(31));
                 let w = barycentric(seed);
                 let length = vary(
-                    blend(&w, &|g| groom.lengths[g]),
+                    blend(&w, &|g| groom.lengths[g]).min(groom.cap(&corners, &w)),
                     groom.variation,
                     unit(pcg(seed).1),
                 );
-                (w, length, None, seed)
+                (w, length, None, seed, disc(seed), seed)
             } else {
                 let cs = groom.clump_seed.wrapping_mul(658_489);
                 // The clump: its seed, where its middle strand grows and how
@@ -559,7 +747,7 @@ pub fn plan(groom: &Groom, scale: f32) -> Vec<Planned> {
                 let clump_roll =
                     rxs(1_192_405_134u32.wrapping_add((-93_469_191i32 as u32).wrapping_mul(seed)));
                 let clump_length = vary(
-                    blend(&w, &|g| groom.lengths[g]),
+                    blend(&w, &|g| groom.lengths[g]).min(groom.cap(&corners, &w)),
                     groom.clump_variation,
                     unit(clump_roll),
                 );
@@ -574,6 +762,8 @@ pub fn plan(groom: &Groom, scale: f32) -> Vec<Planned> {
                         radius,
                     )),
                     strand.wrapping_add(next),
+                    disc(seed),
+                    seed.wrapping_sub(cs).wrapping_add(groom.stray_seeds[(next & 3) as usize].wrapping_mul(658_489)),
                 )
             };
             // The gradient: the third number of the strand's generator
@@ -585,7 +775,7 @@ pub fn plan(groom: &Groom, scale: f32) -> Vec<Planned> {
             } else {
                 0
             };
-            Some(Planned { corners, weights: w, length, clump: start, shade })
+            Some(Planned { corners, weights: w, length, clump: start, shade, drift, seed: stray })
         }).collect();
         out.extend(grown);
     }
@@ -596,7 +786,8 @@ pub fn plan(groom: &Groom, scale: f32) -> Vec<Planned> {
 /// guides do. `longest` is [`Groom::longest`].
 pub fn follow(groom: &Groom, planned: &Planned, longest: f32) -> Strand {
     let n = groom.per_guide;
-    let Planned { corners, weights: w, length, clump: start, shade } = *planned;
+    let Planned { corners, weights: w, length, clump: start, shade, drift, seed } = *planned;
+    let stray = groom.stray[usize::from(start.is_some())];
     // Point by point: each step goes where the blended guides do, no
     // further than the length left; steps under a millimetre are dropped.
     let at = |p: usize| -> [f32; 3] {
@@ -607,6 +798,9 @@ pub fn follow(groom: &Groom, planned: &Planned, longest: f32) -> Strand {
         })
     };
     let mut prev = at(0);
+    // Across its first step, then carried along it.
+    let mut across = [0.0f32; 3];
+    let mut sides = [[0.0f32; 3]; 2];
     let mut points = vec![prev];
     let mut along = vec![0.0f32];
     let mut used = 0.0f32;
@@ -618,30 +812,41 @@ pub fn follow(groom: &Groom, planned: &Planned, longest: f32) -> Strand {
         let go = if go > 1.0 / 1024.0 { go } else { 0.0 };
         used += go;
         let last = *points.last().unwrap();
-        points.push([0, 1, 2].map(|c| last[c] + step[c] / span * go));
+        let mut dir = step.map(|v| v / span);
+        if p == 1 {
+            across = normalize(cross(dir, if dir[1].abs() < 0.9 { [0.0, 1.0, 0.0] } else { [1.0, 0.0, 0.0] }));
+            sides = [cross(dir, across), across];
+        }
+        let binormal = normalize(cross(dir, across));
+        across = cross(binormal, dir);
+        if stray.drift != 0.0 && go > 0.0 {
+            let off = [0, 1, 2].map(|c| (drift[0] * binormal[c] + drift[1] * across[c]) * stray.drift * go);
+            dir = normalize([0, 1, 2].map(|c| dir[c] * span + off[c]));
+        }
+        points.push([0, 1, 2].map(|c| last[c] + dir[c] * go));
         along.push(used);
         prev = here;
     }
-    // A clumped strand: off the middle across the root's direction, by
-    // as much as the profile leaves at each point.
+    // A clumped strand: off the middle over the skin, where its clump's
+    // strands stand side by side, by as much as the profile leaves at each
+    // point.
     if let Some(([x, y], radius)) = start {
-        let up = normalize(sub(at(n - 1), at(0)));
-        let u = normalize(cross(
-            up,
-            if up[1].abs() < 0.9 {
-                [0.0, 1.0, 0.0]
-            } else {
-                [1.0, 0.0, 0.0]
-            },
-        ));
-        let v = cross(up, u);
-        let off = [0, 1, 2].map(|c| (x * u[c] + y * v[c]) * radius);
-        for (point, &a) in points.iter_mut().zip(&along) {
-            let left = 1.0
+        let [u, v] = skin_axes(corners.map(|g| groom.rest[g * n]), sub(at(1), at(0)));
+        for (p, (point, &a)) in points.iter_mut().zip(&along).enumerate() {
+            let left = radius * (1.0
                 - profile(&groom.profile, if length > 0.0 { a / length } else { 0.0 })
-                    / 255.0;
+                    / 255.0);
+            let [x, y] = if p == 0 { [x, y] } else { [x * groom.pressed[0], y * groom.pressed[1]] };
             for c in 0..3 {
-                point[c] += off[c] * left;
+                point[c] += (x * u[c] + y * v[c]) * left;
+            }
+        }
+    }
+    if stray.wander != 0.0 || stray.wind != 0.0 {
+        for (point, &a) in points.iter_mut().zip(&along).filter(|(_, a)| **a > 0.0) {
+            let [x, y] = stray.aside(seed, a);
+            for c in 0..3 {
+                point[c] += x * sides[0][c] + y * sides[1][c];
             }
         }
     }
@@ -922,7 +1127,19 @@ mod tests {
         for (k, z) in [0x3800u16, 0x37d7, 0x37d7, 0x3800, 0x37d7, 0x37ae].iter().enumerate() {
             b[0xc0 + k * 8 + 4..0xc0 + k * 8 + 6].copy_from_slice(&z.to_le_bytes());
         }
-        let g = parse(&b).unwrap();
+        // Its triangle is in region 3, at 0x30 + 0x170.
+        b[0x7c..0x80].copy_from_slice(&0x170u32.to_le_bytes());
+        b[0x1a0] = 3;
+        let mut g = parse(&b).unwrap();
+        assert_eq!(g.regions, [3]);
+        let mut hidden = [0u8; 32];
+        hidden[0] = 0b011;
+        g.hide(&[hidden]);
+        assert_eq!(g.bare, [false]);
+        hidden[0] = 0b100;
+        g.hide(&[hidden]);
+        assert_eq!(g.bare, [true]);
+        assert_eq!(g.shown(), 0);
         assert_eq!(g.strands.len(), 2);
         assert_eq!(g.strands[0].points, vec![[0.0, 0.0, 0.5], [0.0, 0.0, f16(0x37d7)]]);
         assert_eq!(g.strands[1].points.len(), 3);
@@ -1067,6 +1284,36 @@ mod tests {
     }
 
     #[test]
+    fn strands_stop_at_the_grooms_limit_and_its_length_map() {
+        let corners = [[0.0f32, 0.0], [1.0, 0.0], [0.0, 1.0]];
+        let rest: Vec<[f32; 3]> = corners.iter().flat_map(|&[x, y]| (0..3).map(move |k| [x, y, 0.0025 * k as f32])).collect();
+        let g = Groom {
+            strands: rest.chunks(3).map(|c| Strand { points: c.to_vec(), ..Default::default() }).collect(),
+            triangles: vec![[0, 1, 2]],
+            rest,
+            per_guide: 3,
+            density: vec![200],
+            lengths: vec![0.005; 3],
+            root_uvs: corners.to_vec(),
+            limits: Some([0.001, 0.002]),
+            ..Default::default()
+        };
+        let tips = |g: &Groom| grow(g, 1.0).iter().map(|s| (s.points[0][0], s.points.last().unwrap()[2])).collect::<Vec<_>>();
+        let near = |a: f32, b: f32| (a - b).abs() < 1e-6;
+        assert!(!tips(&g).is_empty() && tips(&g).iter().all(|t| near(t.1, 0.002)));
+        // Dark on the left half, white on the right: the least, then the most.
+        let map = LengthMap { width: 4, height: 1, shares: vec![0, 0, 255, 255] };
+        let mapped = tips(&Groom { length_map: Some(std::sync::Arc::new(map)), ..g.clone() });
+        assert!(mapped.iter().any(|t| t.0 < 0.3) && mapped.iter().any(|t| t.0 > 0.7));
+        assert!(mapped.iter().filter(|t| (0.15..0.35).contains(&t.0)).all(|t| near(t.1, 0.001)));
+        assert!(mapped.iter().filter(|t| (0.65..0.85).contains(&t.0)).all(|t| near(t.1, 0.002)));
+        // Nothing grows from one limited to nothing.
+        assert!(tips(&Groom { limits: Some([0.0, 0.0005]), ..g.clone() }).is_empty());
+        // Without limits guides' own lengths hold.
+        assert!(tips(&Groom { limits: None, ..g }).iter().all(|t| near(t.1, 0.005)));
+    }
+
+    #[test]
     fn clumps_gather_where_the_groom_kind_says() {
         let corners = [[0.0f32, 0.0], [0.1, 0.0], [0.0, 0.1]];
         let rest: Vec<[f32; 3]> = corners
@@ -1103,5 +1350,43 @@ mod tests {
         let grown = grow(&guided, 1.0);
         assert!(!grown.is_empty());
         assert!(grown.iter().all(|s| near(s, [0.0, 0.0], 0.002 * std::f32::consts::SQRT_2)));
+    }
+
+    #[test]
+    fn strands_stray_as_far_as_their_groom_says() {
+        let still = Stray::default();
+        assert_eq!(still.aside(7, 0.1), [0.0; 2]);
+        let far = |s: &Stray, seed, run| { let [x, y] = s.aside(seed, run); x.hypot(y) };
+        // Winds on a circle of its width, and turns with the length run.
+        let wind = Stray { wind: 0.003, wind_rate: 5.0, ..still };
+        assert!((0..50).all(|k| (far(&wind, 7, k as f32 * 0.01) - 0.003).abs() < 1e-6));
+        let (a, b) = (wind.aside(7, 0.0), wind.aside(7, 0.1));
+        assert!((a[0] + b[0]).abs() < 1e-6 && (a[1] + b[1]).abs() < 1e-6, "half a turn: {a:?} {b:?}");
+        // Wanders without jumps, no farther than the table's places.
+        let wander = Stray { wander: 0.005, wander_rate: 4.0, ..still };
+        let most = DISCS.iter().map(|[x, y]| x.hypot(*y)).fold(0.0, f32::max) * 0.005;
+        for k in 0..300 {
+            let (a, b) = (wander.aside(9, k as f32 * 0.001), wander.aside(9, (k + 1) as f32 * 0.001));
+            assert!(a[0].hypot(a[1]) <= most * 1.0001 && (a[0] - b[0]).hypot(a[1] - b[1]) < most * 0.05);
+        }
+        // Sets in along the first stretch.
+        let late = Stray { from: 0.05, ..wind };
+        assert!(far(&late, 7, 0.02) == 0.0 && (far(&late, 7, 0.06) - 0.003).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_clump_spreads_over_the_skin_it_grows_from() {
+        let roots = [[0.0, 0.0, 0.0], [0.1, 0.0, 0.0], [0.0, 0.1, 0.0]];
+        let [across, along] = skin_axes(roots, [1.0, 0.0, 1.0]);
+        assert!(across[1].abs() > 0.999 && across[2].abs() < 1e-6);
+        assert!(along[0].abs() > 0.999 && along[2].abs() < 1e-6);
+        // Straight up from the skin, and where there is no triangle to tell.
+        for (roots, way) in [(roots, [0.0, 0.0, 1.0]), ([[0.0; 3]; 3], [0.0, 1.0, 0.0])] {
+            let [u, v] = skin_axes(roots, way);
+            for a in [u, v] {
+                assert!((dist(a, [0.0; 3]) - 1.0).abs() < 1e-5);
+                assert!((a[0] * way[0] + a[1] * way[1] + a[2] * way[2]).abs() < 1e-5);
+            }
+        }
     }
 }

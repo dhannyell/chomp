@@ -14,11 +14,14 @@
 //! Two more define what the strands are made of: materials (a fibre's
 //! thickness and roughness) and presets of four of those, one per gradient.
 //! Fur's are keyed like its colours, by the creature's name.
+//!
+//! The last names length maps: what an outfit trims hair by (see
+//! [`crate::groom::LengthMap`]).
 
 use std::collections::HashMap;
 
 use crate::rbf;
-use crate::rpf9::joaat;
+use crate::rpf9::{hash64, joaat};
 
 pub const STEPS: usize = 16;
 
@@ -26,13 +29,17 @@ const COLOURS: &str = "rage__crsmHairStrandColorDatabase";
 const PRESETS: &str = "rage__crsmHairStrandColorPresetDatabase";
 const MATERIALS: &str = "rage__crsmHairStrandMaterialDatabase";
 const MATERIAL_PRESETS: &str = "rage__crsmHairStrandMaterialPresetDatabase";
+const LENGTH_PRESETS: &str = "rage__crsmHairStrandLengthPresetDatabase";
 
 /// What one kind of strand is made of.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Fibre {
-    /// Its width at the root, in metres.
+    /// Its mean width along its length, in metres.
     pub thickness: f32,
-    /// How broad its highlights are, 0 (sharp) to 1.
+    /// How thick it is along a strand, root to tip in even steps, as a
+    /// share of `thickness`.
+    pub taper: [f32; STEPS],
+    /// How broad its highlights are, 0 (sharp) to 1, also the mean.
     pub roughness: f32,
 }
 
@@ -70,10 +77,12 @@ pub struct HairColours {
     presets: HashMap<u32, [u32; 4]>,
     materials: HashMap<u32, Fibre>,
     material_presets: HashMap<u32, [u32; 4]>,
+    /// The hash of each length preset's texture.
+    length_maps: HashMap<u32, u64>,
 }
 
 impl HairColours {
-    /// Takes in a document, when it is one of the two.
+    /// Takes in a document, when it is one of them.
     pub fn add(&mut self, data: &[u8]) -> bool {
         let head = &data[..data.len().min(96)];
         if !rbf::is_rbf(data) || !head.windows(20).any(|w| w == b"rage__crsmHairStrand") {
@@ -101,19 +110,31 @@ impl HairColours {
                 self.material_presets.extend(list.children.iter().filter_map(|i| preset(i, "Materials")));
                 true
             }
+            LENGTH_PRESETS => {
+                let Some(list) = root.child("Presets") else { return false };
+                self.length_maps.extend(list.children.iter().filter_map(|i| {
+                    Some((joaat(i.attribute("key")?), hash64(&i.child("LengthMapName")?.text())))
+                }));
+                true
+            }
             _ => false,
         }
     }
 
-    /// Whether all four documents have been taken in.
+    /// The texture of the length preset whose name hashes to `preset`.
+    pub fn length_map(&self, preset: u32) -> Option<u64> {
+        self.length_maps.get(&preset).copied()
+    }
+
+    /// Whether all five documents have been taken in.
     pub fn is_complete(&self) -> bool {
-        !self.colours.is_empty() && !self.presets.is_empty() && !self.materials.is_empty() && !self.material_presets.is_empty()
+        !self.colours.is_empty() && !self.presets.is_empty() && !self.materials.is_empty() && !self.material_presets.is_empty() && !self.length_maps.is_empty()
     }
 
     /// The fibres of the material preset whose name hashes to `preset`.
     pub fn fibres(&self, preset: u32) -> Option<[Fibre; 4]> {
         let names = self.material_presets.get(&preset)?;
-        let mut out = [Fibre { thickness: 0.0, roughness: 0.0 }; 4];
+        let mut out = [Fibre { thickness: 0.0, taper: [1.0; STEPS], roughness: 0.0 }; 4];
         for (f, name) in out.iter_mut().zip(names) {
             *f = *self.materials.get(name)?;
         }
@@ -166,7 +187,55 @@ fn colour(item: &rbf::Node) -> Option<(u32, Colour)> {
 
 fn material(item: &rbf::Node) -> Option<(u32, Fibre)> {
     let value = |n: &str| item.child(n)?.attribute("value")?.trim().parse::<f32>().ok();
-    Some((joaat(item.attribute("key")?), Fibre { thickness: value("Thickness")?, roughness: value("Roughness")? }))
+    // Each is scaled along the strand by a curve of cubic pieces.
+    let mean = |n: &str| item.child(n).and_then(|c| curve_mean(&c.data)).unwrap_or(1.0);
+    let mid = mean("ThicknessBezierPoints");
+    let taper = item.child("ThicknessBezierPoints").and_then(|c| curve(&c.data)).filter(|_| mid > 0.0);
+    Some((joaat(item.attribute("key")?), Fibre {
+        taper: taper.map_or([1.0; STEPS], |line| std::array::from_fn(|k| height(&line, k as f32 / (STEPS - 1) as f32) / mid)),
+        thickness: value("Thickness")? * mean("ThicknessBezierPoints"),
+        roughness: value("Roughness")? * mean("RoughnessBezierPoints"),
+    }))
+}
+
+/// The mean height of a curve given as Bezier pieces, each ending where the
+/// next starts: (x, y) pairs of f32.
+fn curve_mean(data: &[u8]) -> Option<f32> {
+    let line = curve(data)?;
+    let area: f32 = line.windows(2).map(|w| (w[1][0] - w[0][0]) * (w[0][1] + w[1][1]) * 0.5).sum();
+    let width = line.last()?[0] - line[0][0];
+    (width > 0.0 && area.is_finite()).then(|| area / width)
+}
+
+/// How high `line` is at `x`.
+fn height(line: &[[f32; 2]], x: f32) -> f32 {
+    let Some(next) = line.iter().position(|p| p[0] >= x) else { return line.last().map_or(0.0, |p| p[1]) };
+    let (a, b) = (line[next.saturating_sub(1)], line[next]);
+    let span = b[0] - a[0];
+    if span > 0.0 { a[1] + (b[1] - a[1]) * (x - a[0]) / span } else { b[1] }
+}
+
+/// Points along such a curve.
+fn curve(data: &[u8]) -> Option<Vec<[f32; 2]>> {
+    let at = |k: usize| Some(f32::from_le_bytes(data.get(4 * k..4 * k + 4)?.try_into().ok()?));
+    let points = data.len() / 8;
+    let mut line = Vec::new();
+    for piece in (0..points.saturating_sub(3)).step_by(3) {
+        let p = |t: f32| -> Option<[f32; 2]> {
+            let s = 1.0 - t;
+            let share = [s * s * s, 3.0 * s * s * t, 3.0 * s * t * t, t * t * t];
+            let mut out = [0.0; 2];
+            for (k, w) in share.iter().enumerate() {
+                out[0] += w * at(2 * (piece + k))?;
+                out[1] += w * at(2 * (piece + k) + 1)?;
+            }
+            Some(out)
+        };
+        for k in 0..=16 {
+            line.push(p(k as f32 / 16.0)?);
+        }
+    }
+    (!line.is_empty()).then_some(line)
 }
 
 fn preset(item: &rbf::Node, list: &str) -> Option<(u32, [u32; 4])> {
@@ -232,5 +301,16 @@ mod tests {
         assert!((remap(&ease, 0.5) - 0.5).abs() < 1e-3);
         assert!((remap(&ease, 1.0) - 1.0).abs() < 1e-3);
         assert!(remap(&ease, 0.2) < 0.2);
+    }
+
+    #[test]
+    fn a_curve_means_its_area_over_its_width() {
+        let bytes = |points: &[[f32; 2]]| points.iter().flatten().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>();
+        // Flat, then straight down to nothing: 1 over half, 0.5 over the rest.
+        let flat = [[0.0, 1.0], [0.2, 1.0], [0.3, 1.0], [0.5, 1.0]];
+        let down = [[0.5 + 0.5 / 3.0, 2.0 / 3.0], [0.5 + 1.0 / 3.0, 1.0 / 3.0], [1.0, 0.0]];
+        assert!((curve_mean(&bytes(&flat)).unwrap() - 1.0).abs() < 1e-4);
+        assert!((curve_mean(&bytes(&[&flat[..], &down].concat())).unwrap() - 0.75).abs() < 1e-3);
+        assert_eq!(curve_mean(&[]), None);
     }
 }

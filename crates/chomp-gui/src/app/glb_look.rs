@@ -22,10 +22,14 @@ fn texels(t: &WorldTexture) -> Option<&[u8]> {
     }
 }
 
-/// `atlas`'s green at `uv` (wrapping) of `layer`, over about `footprint`
-/// of its texels.
-fn fabric_green(atlas: &DetailAtlas, layer: usize, uv: [f32; 2], footprint: f32) -> f32 {
-    let level = footprint.max(1.0).log2().min((atlas.mips.len() - 1) as f32);
+/// A texture of a garment, where `uv` of the garment falls on it through its
+/// own UV's rows, averaged over a texel of a picture of the garment `size`
+/// large. `without` where there is none.
+fn cloth_texture(atlas: Option<&DetailAtlas>, (layer, rows): (i32, [[f32; 3]; 2]), uv: [f32; 2], size: [f32; 2], without: [f32; 4]) -> [f32; 4] {
+    let Some((atlas, layer)) = atlas.zip(usize::try_from(layer).ok()) else { return without };
+    let step = |k: usize| rows[0][k].hypot(rows[1][k]) / size[k] * atlas.width as f32;
+    let uv = rows.map(|r| r[0] * uv[0] + r[1] * uv[1] + r[2]);
+    let level = step(0).max(step(1)).max(1.0).log2().min((atlas.mips.len() - 1) as f32);
     let at = |mip: usize| {
         let side = (atlas.width as usize >> mip).max(1);
         let plane = &atlas.mips[mip][layer * side * side * 4..];
@@ -34,15 +38,36 @@ fn fabric_green(atlas: &DetailAtlas, layer: usize, uv: [f32; 2], footprint: f32)
         let (fx, fy) = (x - x0, y - y0);
         let texel = |i: f32, j: f32| {
             let [i, j] = [i, j].map(|c| (c as isize).rem_euclid(side as isize) as usize);
-            f32::from(plane[(j * side + i) * 4 + 1])
+            let at = (j * side + i) * 4;
+            std::array::from_fn::<f32, 4, _>(|c| f32::from(plane[at + c]) / 255.0)
         };
-        let row = |j: f32| texel(x0, j) * (1.0 - fx) + texel(x0 + 1.0, j) * fx;
-        (row(y0) * (1.0 - fy) + row(y0 + 1.0) * fy) / 255.0
+        let row = |j: f32| mix(texel(x0, j), texel(x0 + 1.0, j), fx);
+        mix(row(y0), row(y0 + 1.0), fy)
     };
     let low = level as usize;
-    let high = (low + 1).min(atlas.mips.len() - 1);
-    let f = level - low as f32;
-    at(low) * (1.0 - f) + at(high) * f
+    mix(at(low), at((low + 1).min(atlas.mips.len() - 1)), level - low as f32)
+}
+
+fn mix<const N: usize>(a: [f32; N], b: [f32; N], t: f32) -> [f32; N] {
+    std::array::from_fn(|k| a[k] + (b[k] - a[k]) * t)
+}
+
+/// A tiling picture's red, green and blue at `uv`, between its texels.
+fn smooth(texels: &[u8], width: usize, height: usize, uv: [f32; 2]) -> [f32; 3] {
+    let (x, y) = (uv[0] * width as f32 - 0.5, uv[1] * height as f32 - 0.5);
+    let at = |dx: isize, dy: isize| {
+        let i = (x.floor() as isize + dx).rem_euclid(width as isize) as usize;
+        let j = (y.floor() as isize + dy).rem_euclid(height as isize) as usize;
+        std::array::from_fn::<f32, 3, _>(|c| f32::from(texels[(j * width + i) * 4 + c]) / 255.0)
+    };
+    let (fx, fy) = (x - x.floor(), y - y.floor());
+    mix(mix(at(0, 0), at(1, 0), fx), mix(at(0, 1), at(1, 1), fx), fy)
+}
+
+/// The shade of a colour the threads' tone picks (`cloth_tone`).
+fn cloth_tone(c: &[f32; 4], tone: f32) -> [f32; 3] {
+    let [dark, plain, light] = chomp_vfs::palettes::tones([c[0], c[1], c[2]]);
+    if tone < 0.5 { mix(dark, plain, 2.0 * tone) } else { mix(plain, light, 2.0 * tone - 1.0) }
 }
 
 /// The region an ID map's red names.
@@ -51,42 +76,62 @@ fn region(red: u8) -> usize {
 }
 
 /// A garment's colours by region as one picture, by the renderer's rule
-/// (`garment_albedo`), at most `side` wide: a weave finer than its texels is
-/// averaged. `base` gives its alpha.
-pub(super) fn garment_picture(garment: &GarmentRegions, base: Option<&Image>, side: u32) -> Option<Image> {
+/// (`garment_cloth`), at most `side` wide: a weave finer than its texels is
+/// averaged. `base` gives its alpha, `own` its wash, seams and mottle.
+pub(super) fn garment_picture(garment: &GarmentRegions, own: Option<&WorldTexture>, base: Option<&Image>, side: u32) -> Option<Image> {
     use rayon::prelude::*;
     let map = &garment.id_map;
     let ids = texels(map)?;
     let (mut width, mut height) = (map.width, map.height);
-    if garment.fabric.iter().any(|f| f.0 >= 0) {
+    if garment.textures.is_some() {
         while width.max(height) * 2 <= side {
             (width, height) = (width * 2, height * 2);
         }
     }
     let size = [width as f32, height as f32];
-    let fabrics = garment.fabrics.as_deref();
-    let regions: [_; chomp_vfs::palettes::REGIONS] = std::array::from_fn(|r| {
-        let (layer, uv) = garment.fabric[r];
-        let fabric = fabrics.zip(usize::try_from(layer).ok()).map(|(atlas, layer)| {
-            let step = |k: usize| (uv[0][k].hypot(uv[1][k])) / size[k] * atlas.width as f32;
-            (atlas, layer, uv, step(0).max(step(1)))
-        });
-        let stops = garment.stops[r].map(|c| [c >> 16, c >> 8, c, c >> 24].map(|c| (c & 255) as f32 / 255.0));
-        (fabric, stops)
-    });
+    let own = own.and_then(|t| Some((t, texels(t)?)));
+    let textures = garment.textures.as_deref();
+    let srgb = |c: f32| if c <= 0.003_130_8 { c * 12.92 } else { 1.055 * c.powf(1.0 / 2.4) - 0.055 };
     let mut rgba = vec![255u8; width as usize * height as usize * 4];
     rgba.par_chunks_exact_mut(width as usize * 4).enumerate().for_each(|(y, row)| {
         for (x, px) in row.chunks_exact_mut(4).enumerate() {
             let uv = [(x as f32 + 0.5) / size[0], (y as f32 + 0.5) / size[1]];
             let nearest = |w: u32, h: u32| ((uv[1] * h as f32) as usize * w as usize + (uv[0] * w as f32) as usize) * 4;
             let id = ids[nearest(map.width, map.height)];
-            let (fabric, [c0, c1, c2]) = &regions[region(id)];
-            let g = fabric.map_or(0.5, |(atlas, layer, rows, footprint)| {
-                fabric_green(atlas, layer, rows.map(|r| r[0] * uv[0] + r[1] * uv[1] + r[2]), footprint)
-            });
+            let r = &garment.regions[region(id)];
+            let tone = cloth_texture(textures, r.threads, uv, size, [0.5; 4])[1];
+            let mut colour = mix([tone; 3], cloth_tone(&r.colour, tone), r.colour[3]);
+            let wear = &r.wear;
+            let own = own.map(|(t, texels)| smooth(texels, t.width as usize, t.height as usize, uv));
+            let mut faded = mix([tone; 3], cloth_tone(&wear.colour, tone), wear.colour[3]);
+            for (&(layer, rows, turned, yarn), pale) in r.yarns.iter().zip(&wear.yarns).filter(|y| y.0.0 >= 0) {
+                let mask = cloth_texture(textures, (layer, rows), uv, size, [0.0; 4]);
+                colour = if r.printed {
+                    let over = [0, 1, 2].map(|k| {
+                        let ink = linear_part(mask[k]);
+                        if tone < 0.5 { 2.0 * tone * ink } else { 1.0 - 2.0 * (1.0 - tone) * (1.0 - ink) }
+                    });
+                    mix(colour, over, (mask[3] * yarn[3]).clamp(0.0, 1.0))
+                } else {
+                    let shown = if turned { 1.0 - mask[0] } else { mask[0] };
+                    faded = mix(faded, cloth_tone(pale, tone), pale[3] * shown);
+                    mix(colour, cloth_tone(&yarn, tone), yarn[3] * shown)
+                };
+            }
+            if let Some([red, g, b]) = own {
+                if !r.printed && wear.colour[3] > 0.0 {
+                    colour = mix(colour, faded, (red * wear.wash).clamp(0.0, 1.0));
+                }
+                let [seams, contrast, level] = wear.seams;
+                let cut = 0.5 * (2.0 * g.min(1.0 - g)).powf(contrast);
+                let g = linear_part(if g < 0.5 { cut } else { 1.0 - cut });
+                let over = colour.map(|c| if c < level { c * g / level.max(1e-4) } else { 1.0 - (1.0 - c) * (1.0 - g) / (1.0 - level).max(1e-4) });
+                colour = mix(colour, over, seams);
+                let [mottle, level] = wear.mottle;
+                colour = mix(colour, colour.map(|c| (c + 2.0 * (b - level)).clamp(0.0, 1.0)), mottle);
+            }
             for k in 0..3 {
-                let colour = if g < 0.5 { c0[k] + (c1[k] - c0[k]) * 2.0 * g } else { c1[k] + (c2[k] - c1[k]) * (2.0 * g - 1.0) };
-                px[k] = ((g + (colour - g) * c1[3]) * 255.0).round().clamp(0.0, 255.0) as u8;
+                px[k] = (srgb(colour[k].max(0.0)) * 255.0).round().min(255.0) as u8;
             }
             if let Some(base) = base {
                 px[3] = base.rgba[nearest(base.width, base.height) + 3];
@@ -127,13 +172,17 @@ pub(super) fn png(image: &Image) -> Option<Vec<u8>> {
 /// a share of the strands, wider for it, as the renderer draws hair from
 /// afar. Each
 /// strand moves with the skin under its root: `joints` are `meshes`'s.
-/// `textures` are the meshes' colour pictures, one after the other.
+/// `skins` tells which meshes are the body's own;
+/// `textures` are the meshes' colour pictures, one after the other;
+/// `skin_moves`, where the body's shape took its skin.
 pub(super) fn grown_hair(
     lib: &Library,
     parts: &[(Vec<u32>, Look)],
     meshes: &[chomp_vfs::mesh::Mesh],
+    skins: &[bool],
     joints: &[Option<Vec<[u16; 8]>>],
     textures: &[Option<Arc<Image>>],
+    skin_moves: &[([f32; 3], Option<glam::Mat4>)],
 ) -> Option<(chomp_vfs::mesh::Mesh, Vec<[u16; 8]>)> {
     /// The strands written: all that are drawn are millions of triangles.
     const WRITTEN: usize = 150_000;
@@ -148,7 +197,8 @@ pub(super) fn grown_hair(
         if let Some(skin) = &skin {
             skin.colour(&mut hair, &grooms, textures);
         }
-        under_headwear(&mut hair, &worn);
+        follow_skin(&mut hair, skin_moves);
+        under_headwear(&mut hair, &worn, skins, &grooms);
         let all = hair.strands.len();
         hair.strands.truncate(WRITTEN);
         let widen = (all as f32 / hair.strands.len() as f32).sqrt();
@@ -255,21 +305,36 @@ mod tests {
 
     #[test]
     fn a_garment_takes_its_regions_colours() {
-        // Two regions: one plain, one whose fabric is dark to the left.
+        // Two regions: one plain, one with yarns of another colour.
         let id_map = Arc::new(WorldTexture::from_image(Image { width: 2, height: 1, rgba: vec![0, 0, 0, 255, 5, 0, 0, 255] }));
         assert_eq!((region(0), region(5), region(255)), (0, 1, 7));
-        let mut stops = [[0u32; 3]; chomp_vfs::palettes::REGIONS];
-        stops[0] = [0xff00_0000, 0xff10_2030, 0xffff_ffff];
-        stops[1] = [0xffff_0000, 0xff00_ff00, 0xff00_00ff];
-        let mut fabric = [(-1, [[0.; 3]; 2]); 8];
-        fabric[1] = (0, [[1., 0., 0.], [0., 1., 0.]]);
-        let fabrics = Some(Arc::new(DetailAtlas { width: 1, height: 1, layers: 1, mips: vec![vec![0, 255, 0, 255]] }));
-        let garment = GarmentRegions { id_map, fabrics, stops, fabric };
+        let mut regions = [chomp_render::GarmentRegion::default(); 8];
+        regions[0].colour = linear(0xff10_2030);
+        regions[1].colour = linear(0xff00_ff00);
+        let rows = [[1., 0., 0.], [0., 1., 0.]];
+        regions[1].yarns[2] = (0, rows, false, [0., 0., 1., 1.]);
+        let textures = Some(Arc::new(DetailAtlas { width: 1, height: 1, layers: 1, mips: vec![vec![255, 0, 0, 255]] }));
+        let mut garment = GarmentRegions { id_map, textures, regions };
         let base = Image { width: 1, height: 1, rgba: vec![9, 9, 9, 40] };
-        let made = garment_picture(&garment, Some(&base), 2).unwrap();
+        let made = garment_picture(&garment, None, Some(&base), 2).unwrap();
         assert_eq!((made.width, made.height), (2, 1));
-        // The middle colour where nothing is woven, the last at green 1.
+        // Its own colour where nothing is woven, the yarns' over the other.
         assert_eq!(made.rgba, [0x10, 0x20, 0x30, 40, 0, 0, 255, 40]);
+        // Turned over, the mask hides them.
+        garment.regions[1].yarns[2].2 = true;
+        assert_eq!(garment_picture(&garment, None, Some(&base), 2).unwrap().rgba[4..], [0, 255, 0, 40]);
+        // Threads of no tone leave a tenth of the colour.
+        garment.regions[1].threads = (0, rows);
+        let dark = garment_picture(&garment, None, None, 2).unwrap().rgba;
+        assert_eq!(dark[4..], [0, 89, 0, 255]);
+        // Its own detail: a seam darkens the cloth, red shows it washed out.
+        garment.regions[1].threads.0 = -1;
+        garment.regions[1].wear = chomp_render::GarmentWear { seams: [1.0, 1.0, linear_part(0.5)], mottle: [0.0, 0.5], wash: 1.0, colour: [0.0, 0.0, 1.0, 1.0], yarns: [[0.0; 4]; 4] };
+        let own = |rgb: [u8; 3]| WorldTexture::from_image(Image { width: 1, height: 1, rgba: vec![rgb[0], rgb[1], rgb[2], 255] });
+        let at = |rgb| garment_picture(&garment, Some(&own(rgb)), None, 2).unwrap().rgba[4..7].to_vec();
+        let (plain, washed) = (at([0, 128, 128]), at([255, 128, 128]));
+        assert!(plain[1] > 250 && plain[2] < 10, "{plain:?}");
+        assert!(washed[2] > 250 && washed[1] < 10, "{washed:?}");
     }
 
     #[test]

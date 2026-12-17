@@ -167,6 +167,12 @@ impl ShapeData {
         self.drawables.get(&drawable).into_iter().flatten().filter_map(|id| self.records.get(id)).flatten().copied()
     }
 
+    /// Every hash a drawable lists: rig sets, value records, and the
+    /// material its hair is made of ([`crate::hair_colour::HairColours::fibres`]).
+    pub fn lists(&self, drawable: u64) -> &[u32] {
+        self.drawables.get(&drawable).map_or(&[], Vec::as_slice)
+    }
+
     /// What each drawable's rigs read, of what all of them list: a drawable
     /// tells the others about itself (how thick a shirt is, that a necklace
     /// goes over it), so each reads the nearest under it, or for what it does

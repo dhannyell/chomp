@@ -7,13 +7,15 @@
 //! low byte, alpha in the high one; kept here as ARGB), a stop (`layer` in
 //! the data) and the region it applies to (all when 0xff).
 //!
-//! The game's garment shader (`ped_standard_muv`) colours a texel from its
-//! region's three main colours: the G channel of the region's fabric
-//! texture picks a point on the c0, c1, c2 gradient, and c1's alpha mixes
-//! that colour over the fabric's grey ([`Palettes::regions`]).
+//! The game's garment shader (`ped_standard_muv`) draws each region as cloth
+//! ([`Palettes::regions`]): a preset names the cloth it is made of, whose two
+//! small tiling textures are its threads (R roughness, G tone, and their
+//! normal map). The tone picks a point between a dark, the plain and a light
+//! shade of the region's colour ([`tones`]); up to four layers of yarns of
+//! other colours, or a print, go over it.
 
 use crate::pso::{Document, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 // The layout the palette PSO describes.
 const PRESETS: u32 = 0x4a1e_bc36;
@@ -39,9 +41,52 @@ const FABRIC_UV_SCALE: u32 = 0x5bb2_0a63;
 const FABRIC_UV_OFFSET: u32 = 0xb364_3800;
 /// Radians.
 const FABRIC_UV_ROTATION: u32 = 0x3c72_fd1c;
-/// Fabric base roughness per layer.
-const FABRIC_ROUGHNESS: u32 = 0x2830_b00c;
 const ALL: u8 = 0xff;
+
+/// The cloth a preset is made of, whose parameters it takes unless it has
+/// its own.
+const CLOTH: u32 = 0x03e5_2760;
+/// A cloth's threads: R roughness, G tone.
+const THREAD_TEX: u32 = 0xc380_e141;
+/// Their normal map.
+const THREAD_NORMAL: u32 = 0x1b68_9ba7;
+/// How often both repeat, along U and V alike.
+const THREAD_SCALE: u32 = 0x01ae_45d3;
+/// Their turn in radians, and offset (U at layer 0, V at 1).
+const THREAD_ROTATION: u32 = 0x8bbc_e09b;
+const THREAD_OFFSET: u32 = 0x9dfe_6abf;
+/// How strong the normal map is (1 unless given; below 0 turns it inside
+/// out).
+const THREAD_RELIEF: u32 = 0x545a_21f2;
+/// What the threads' roughness is multiplied by.
+const THREAD_ROUGHNESS: u32 = 0xba09_f178;
+/// How much of a metal a cloth is, unless its flags (bit 16) leave it to
+/// the threads' B.
+const CLOTH_METALNESS: u32 = 0x6c75_b6b2;
+const CLOTH_FLAGS: [u32; 2] = [0x521a_cac3, 0x424e_c6e2];
+/// Per yarn layer, its colour and how much of it there is. Its mask is the
+/// layer of [`WEAVE_TEX`]; bit 2 of its UV flags turns the mask over.
+const YARN_COLOUR: u32 = 0x587b_7f6d;
+const YARN_AMOUNT: u32 = 0x568f_d269;
+/// How a garment's own detail texture (R wash, G seams, B mottle) marks its
+/// cloth ([`Wear`]): of a new garment at layer 0, of a worn out one at 1.
+const SEAMS: u32 = 0x5864_5355;
+/// Its square is the strength.
+const MOTTLE: u32 = 0x2830_b00c;
+const WASH: u32 = 0x8dff_d2cd;
+const SEAM_CONTRAST: u32 = 0xfb7f_02d8;
+/// The G and B that mark nothing, the first sRGB.
+const SEAM_LEVEL: u32 = 0x8d9c_4984;
+const MOTTLE_LEVEL: u32 = 0x7d57_8005;
+/// The stop of the washed out main colour, and the first of its yarns'.
+const WASHED: u8 = 2;
+/// How worn garments are shown, 0 to 1: the game has a number for each
+/// person, which its files do not tell.
+const WORN: f32 = 0.0;
+/// A printed picture, in place of the yarns in the garments whose flags
+/// (bit 0) say so; it lies as the first yarn layer.
+const PRINT_TEX: u32 = 0xf4f6_bfcc;
+const FLAGS: u32 = 0xc897_af02;
 
 /// Ped texture catalog PSO root map (`Struct(0x2868_9f25)` values keyed by 64-bit texture hash).
 const SKIN_CATALOG_MAP: u32 = 0x4eeb_5ccd;
@@ -168,12 +213,79 @@ pub struct TexParam {
 /// How many regions a garment's ID map tells apart.
 pub const REGIONS: usize = 8;
 
-/// One region of a garment: its three main colours, ARGB (0 where it has
-/// none), and its fabric.
+/// One region of a garment, as its shader draws it.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Region {
-    pub stops: [u32; 3],
-    pub fabric: Option<Fabric>,
+    /// ARGB, 0 for none.
+    pub colour: u32,
+    pub threads: Option<Threads>,
+    pub yarns: [Option<Yarns>; YARNS],
+    pub print: Option<Print>,
+    pub wear: Wear,
+}
+
+/// How the garment's own detail texture marks a region.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Wear {
+    /// How much its G, with what contrast, darkens or lightens the cloth
+    /// away from a level (linear).
+    pub seams: f32,
+    pub contrast: f32,
+    pub seam_level: f32,
+    /// How much its B does, added, away from a level.
+    pub mottle: f32,
+    pub mottle_level: f32,
+    /// How much its R shows the cloth's washed out colours: the region's
+    /// and its yarns', ARGB, 0 for none.
+    pub wash: f32,
+    pub colour: u32,
+    pub yarns: [u32; YARNS],
+}
+
+/// How many yarn layers go over a region's colour.
+pub const YARNS: usize = 4;
+
+/// The threads of a region's cloth.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Threads {
+    /// R roughness, G tone.
+    pub texture: u64,
+    pub normal: u64,
+    /// The textures' UV from the garment's, as [`Fabric::uv`].
+    pub uv: [[f32; 3]; 2],
+    pub relief: f32,
+    pub roughness: f32,
+    /// How much of a metal it is; none leaves it to the texture's B.
+    pub metalness: Option<f32>,
+}
+
+/// Yarns of another colour over a region's.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Yarns {
+    /// R: where they show.
+    pub mask: u64,
+    pub uv: [[f32; 3]; 2],
+    pub inverted: bool,
+    /// ARGB.
+    pub colour: u32,
+    pub amount: f32,
+}
+
+/// A picture printed on a region.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Print {
+    pub texture: u64,
+    pub uv: [[f32; 3]; 2],
+    pub amount: f32,
+}
+
+/// A colour's dark, plain and light shades, between which the tone of the
+/// threads picks: a tenth as bright; as it is; and 45% of the way to full
+/// brightness at 55% of its saturation. All linear.
+pub fn tones(c: [f32; 3]) -> [[f32; 3]; 3] {
+    let value = c[0].max(c[1]).max(c[2]);
+    let light = 0.55 * value + 0.45;
+    [c.map(|x| 0.1 * x), c, c.map(|x| if value > 0.0 { light * (1.0 - 0.55 * (1.0 - x / value)) } else { light })]
 }
 
 /// Fabric weave texture and shading parameters resolved from a garment's palette/preset.
@@ -183,7 +295,6 @@ pub struct Fabric {
     /// The texture's UV from the garment's: `u' = uv[0] · (u, v, 1)`,
     /// `v' = uv[1] · (u, v, 1)`.
     pub uv: [[f32; 3]; 2],
-    pub roughness: f32,
 }
 
 impl Fabric {
@@ -219,6 +330,12 @@ pub struct Palettes {
     /// Per-palette and per-preset texture parameters (fabric weave/knit/rib).
     palette_textures: HashMap<u32, Vec<TexParam>>,
     preset_textures: HashMap<u32, Vec<TexParam>>,
+    /// Each preset's cloth, and the cloths' parameters.
+    cloth_of: HashMap<u32, u32>,
+    cloth_floats: HashMap<u32, Vec<FloatParam>>,
+    cloth_textures: HashMap<u32, Vec<TexParam>>,
+    /// The palettes whose garments are printed on.
+    printed: HashSet<u32>,
 }
 
 impl Palettes {
@@ -248,8 +365,19 @@ impl Palettes {
                         if !textures.is_empty() {
                             out.palette_textures.insert(key as u32, textures);
                         }
+                        if matches!(v.get(FLAGS), Some(Value::Bytes(b)) if b.first().is_some_and(|b| b & 1 != 0)) {
+                            out.printed.insert(key as u32);
+                        }
+                    }
+                    // A cloth: parameters and textures without colours.
+                    None if v.get(COLOURS).is_none() => {
+                        out.cloth_floats.insert(key as u32, floats);
+                        out.cloth_textures.insert(key as u32, textures);
                     }
                     None => {
+                        if let Some(cloth) = v.get(CLOTH).and_then(Value::int).filter(|&c| c != 0) {
+                            out.cloth_of.insert(key as u32, cloth as u32);
+                        }
                         out.presets.insert(key as u32, colours);
                         if !floats.is_empty() {
                             out.preset_floats.insert(key as u32, floats);
@@ -296,15 +424,121 @@ impl Palettes {
         self.colour(palette, 0, 0)
     }
 
-    /// A palette's regions, in ID map order: each one's three main colours
-    /// (ARGB, 0 where it has none) and fabric. None when no region has a
+    /// A palette's regions, in ID map order. None when no region has a
     /// colour.
     pub fn regions(&self, palette: u32) -> Option<[Region; REGIONS]> {
-        let regions: [Region; REGIONS] = std::array::from_fn(|r| Region {
-            stops: std::array::from_fn(|stop| self.argb(palette, r as u8, stop as u8).unwrap_or(0)),
-            fabric: self.fabric_of(palette, r as u8),
+        let regions: [Region; REGIONS] = std::array::from_fn(|r| {
+            let r = r as u8;
+            let print = self.print_of(palette, r);
+            Region {
+                colour: self.argb(palette, r, 0).unwrap_or(0),
+                threads: self.threads_of(palette, r),
+                yarns: std::array::from_fn(|k| if print.is_some() { None } else { self.yarns_of(palette, r, k as u8) }),
+                print,
+                wear: self.wear_of(palette, r),
+            }
         });
-        regions.iter().any(|r| r.stops.iter().any(|&c| c != 0)).then_some(regions)
+        regions.iter().any(|r| r.colour != 0).then_some(regions)
+    }
+
+    /// A region's parameter: the palette's own for the region, then for all
+    /// regions, then those of the region's preset, then those of the cloth
+    /// the preset is made of.
+    fn pick<P, T>(&self, palette: u32, region: u8, [own, presets, cloths]: [&HashMap<u32, Vec<P>>; 3], is: impl Fn(&P, u8) -> Option<T>) -> Option<T> {
+        let preset = self.palettes.get(&palette)?.0.get(region as usize).copied();
+        let cloth = preset.and_then(|p| self.cloth_of.get(&p)).copied();
+        [own.get(&palette), preset.and_then(|p| presets.get(&p)), cloth.and_then(|c| cloths.get(&c))]
+            .into_iter()
+            .flatten()
+            .find_map(|list| [region, ALL].into_iter().find_map(|v| list.iter().find_map(|p| is(p, v))))
+    }
+
+    fn texture(&self, palette: u32, region: u8, name: u32, layer: u8) -> Option<u64> {
+        self.pick(palette, region, [&self.palette_textures, &self.preset_textures, &self.cloth_textures], |t, v| {
+            (t.name == name && (t.layer == layer || t.layer == ALL) && t.variant == v && t.hash != 0).then_some(t.hash)
+        })
+    }
+
+    fn float(&self, palette: u32, region: u8, name: u32, layer: u8) -> Option<f32> {
+        self.pick(palette, region, [&self.palette_floats, &self.preset_floats, &self.cloth_floats], |f, v| {
+            (f.name == name && (f.layer == layer || f.layer == ALL) && f.variant == v).then_some(f.value)
+        })
+    }
+
+    /// [`Palettes::float`] where it is a number to reckon with.
+    fn number(&self, palette: u32, region: u8, name: u32, layer: u8, else_: f32) -> f32 {
+        self.float(palette, region, name, layer).filter(|v| v.is_finite()).unwrap_or(else_)
+    }
+
+    /// The UV transform of a region's yarn layer, and whether its mask is
+    /// turned over.
+    fn yarn_uv(&self, palette: u32, region: u8, k: u8) -> ([[f32; 3]; 2], bool) {
+        let flags = self.float(palette, region, FABRIC_UV_FLAGS, k).map_or(0, f32::to_bits);
+        let pair = |name, else_| [0, 1].map(|c| self.number(palette, region, name, 2 * k + c, else_));
+        let rotation = self.number(palette, region, FABRIC_UV_ROTATION, k, 0.0);
+        (fabric_uv(flags, pair(FABRIC_UV_SCALE, 1.0), pair(FABRIC_UV_OFFSET, 0.0), rotation), flags & 4 != 0)
+    }
+
+    fn threads_of(&self, palette: u32, region: u8) -> Option<Threads> {
+        let n = |name, layer, else_| self.number(palette, region, name, layer, else_);
+        let scale = n(THREAD_SCALE, 0, 1.0);
+        Some(Threads {
+            texture: self.texture(palette, region, THREAD_TEX, 0)?,
+            normal: self.texture(palette, region, THREAD_NORMAL, 0).unwrap_or(0),
+            uv: fabric_uv(0, [scale; 2], [n(THREAD_OFFSET, 0, 0.0), n(THREAD_OFFSET, 1, 0.0)], n(THREAD_ROTATION, 0, 0.0)),
+            relief: n(THREAD_RELIEF, 0, 1.0),
+            roughness: n(THREAD_ROUGHNESS, 0, 1.0),
+            metalness: CLOTH_FLAGS.iter().all(|&f| self.float(palette, region, f, 0).map_or(0, f32::to_bits) & 1 << 16 == 0).then(|| n(CLOTH_METALNESS, 0, 0.0)),
+        })
+    }
+
+    fn wear_of(&self, palette: u32, region: u8) -> Wear {
+        let n = |name, else_| self.number(palette, region, name, 0, else_);
+        let worn = |name| {
+            let [new, old] = [0, 1].map(|k| self.number(palette, region, name, k, 0.0));
+            new + (old - new) * WORN
+        };
+        let level = n(SEAM_LEVEL, 0.5);
+        Wear {
+            seams: worn(SEAMS),
+            contrast: n(SEAM_CONTRAST, 1.0),
+            seam_level: if level <= 0.04045 { level / 12.92 } else { ((level + 0.055) / 1.055).powf(2.4) },
+            mottle: worn(MOTTLE).powi(2),
+            mottle_level: n(MOTTLE_LEVEL, 0.5),
+            wash: worn(WASH),
+            colour: self.argb(palette, region, WASHED).unwrap_or(0),
+            yarns: std::array::from_fn(|k| self.yarn_colour(palette, region, (YARNS + k) as u8).unwrap_or(0)),
+        }
+    }
+
+    fn yarn_colour(&self, palette: u32, region: u8, k: u8) -> Option<u32> {
+        let (presets, own) = self.palettes.get(&palette)?;
+        let preset = presets.get(region as usize).and_then(|p| self.presets.get(p));
+        [Some(own), preset].into_iter().flatten()
+            .find_map(|list| [region, ALL].into_iter().find_map(|v| list.iter().find(|c| c.name == YARN_COLOUR && (c.layer == k || c.layer == ALL) && c.variant == v)))
+            .map(|c| c.argb)
+            .filter(|c| c >> 24 != 0)
+    }
+
+    fn yarns_of(&self, palette: u32, region: u8, k: u8) -> Option<Yarns> {
+        let colour = self.yarn_colour(palette, region, k)?;
+        let amount = self.number(palette, region, YARN_AMOUNT, k, 1.0);
+        if amount == 0.0 {
+            return None;
+        }
+        let (uv, inverted) = self.yarn_uv(palette, region, k);
+        Some(Yarns { mask: self.texture(palette, region, WEAVE_TEX, k)?, uv, inverted, colour, amount })
+    }
+
+    fn print_of(&self, palette: u32, region: u8) -> Option<Print> {
+        if !self.printed.contains(&palette) {
+            return None;
+        }
+        Some(Print {
+            texture: self.texture(palette, region, PRINT_TEX, 0)?,
+            uv: self.yarn_uv(palette, region, 0).0,
+            amount: self.number(palette, region, YARN_AMOUNT, 0, 1.0),
+        })
     }
 
     /// The fabric weave texture and shading parameters of region 0.
@@ -349,8 +583,7 @@ impl Palettes {
         let offset = [0, 1].map(|l| pick_at(FABRIC_UV_OFFSET, l).and_then(finite).unwrap_or(0.0));
         let rotation = pick_f(FABRIC_UV_ROTATION).and_then(finite).unwrap_or(0.0);
         let uv = fabric_uv(flags, scale, offset, rotation);
-        let roughness = pick_f(FABRIC_ROUGHNESS).filter(|v| v.is_finite() && *v > 0.0).unwrap_or(0.88).clamp(0.72, 0.98);
-        Some(Fabric { weave_tex, uv, roughness })
+        Some(Fabric { weave_tex, uv })
     }
 }
 
@@ -491,19 +724,46 @@ mod tests {
     }
 
     #[test]
-    fn regions_read_each_regions_preset_and_own_stops() {
+    fn regions_are_the_cloth_their_preset_is_made_of() {
+        let f = |name, value, layer, variant| FloatParam { name, value, layer, variant };
+        let t = |name, hash, layer| TexParam { name, hash, layer, variant: ALL };
         let mut p = Palettes::default();
-        p.presets.insert(7, vec![c(MAIN, 0xff10_2030, 0, ALL), c(MAIN, 0x8040_5060, 1, ALL), c(MAIN, 0xff70_8090, 2, ALL)]);
-        p.presets.insert(8, vec![c(MAIN, 0xffaa_bbcc, 1, ALL)]);
-        p.palettes.insert(1, (vec![7, 8, 7], vec![c(MAIN, 0xff00_00ff, 2, 2)]));
+        p.presets.insert(7, vec![c(MAIN, 0xff10_2030, 0, ALL), c(YARN_COLOUR, 0xff11_1111, 1, ALL), c(YARN_COLOUR, 0x0022_2222, 2, ALL)]);
+        p.cloth_of.insert(7, 70);
+        p.cloth_floats.insert(70, vec![f(THREAD_SCALE, 100.0, ALL, ALL), f(THREAD_ROUGHNESS, 0.5, ALL, ALL)]);
+        p.cloth_textures.insert(70, vec![t(THREAD_TEX, 700, ALL), t(THREAD_NORMAL, 701, ALL)]);
+        p.preset_floats.insert(7, vec![f(THREAD_SCALE, 150.0, ALL, ALL), f(YARN_AMOUNT, 0.25, 1, ALL), f(FABRIC_UV_SCALE, 9.0, 2, ALL)]);
+        p.preset_textures.insert(7, vec![t(WEAVE_TEX, 1, 0), t(WEAVE_TEX, 2, 1), t(WEAVE_TEX, 3, 2)]);
+        p.palettes.insert(1, (vec![7, 7], vec![c(MAIN, 0xff00_00ff, 0, 1)]));
+        p.palette_floats.insert(1, vec![f(THREAD_RELIEF, 2.0, ALL, 1)]);
         let r = p.regions(1).unwrap();
-        assert_eq!(r[0].stops, [0xff10_2030, 0x8040_5060, 0xff70_8090]);
-        assert_eq!(r[1].stops, [0, 0xffaa_bbcc, 0]);
-        // Region 2's own stop wins over its preset's.
-        assert_eq!(r[2].stops, [0xff10_2030, 0x8040_5060, 0xff00_00ff]);
-        // No preset: no colour.
-        assert_eq!(r[3].stops, [0, 0, 0]);
+        assert_eq!((r[0].colour, r[1].colour, r[2].colour), (0xff10_2030, 0xff00_00ff, 0));
+        // The preset's scale wins over its cloth's, whose other numbers stay.
+        let threads = r[0].threads.unwrap();
+        assert_eq!((threads.texture, threads.normal, threads.uv[0][0], threads.roughness, threads.relief), (700, 701, 150.0, 0.5, 1.0));
+        assert_eq!(r[1].threads.unwrap().relief, 2.0);
+        assert!(r[2].threads.is_none());
+        // Layer 0 has no colour and layer 2's does not show.
+        let yarns = r[0].yarns;
+        assert_eq!(yarns.map(|y| y.is_some()), [false, true, false, false]);
+        assert_eq!(yarns[1].map(|y| (y.mask, y.colour, y.amount, y.uv[0][0], y.uv[1][1])), Some((2, 0xff11_1111, 0.25, 9.0, 1.0)));
+        // A print takes the place of the yarns where the palette is printed.
+        p.palette_textures.insert(1, vec![t(PRINT_TEX, 5, ALL)]);
+        assert!(p.regions(1).unwrap()[0].print.is_none());
+        p.printed.insert(1);
+        let r = p.regions(1).unwrap();
+        assert_eq!((r[0].print.map(|p| p.texture), r[0].yarns), (Some(5), [None; YARNS]));
         assert!(p.regions(2).is_none());
+    }
+
+    #[test]
+    fn tones_go_from_a_tenth_to_a_pale_shade() {
+        let near = |a: [f32; 3], b: [f32; 3]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-6);
+        let [dark, plain, light] = tones([0.5, 0.25, 0.0]);
+        assert!(near(dark, [0.05, 0.025, 0.0]) && near(plain, [0.5, 0.25, 0.0]));
+        // 0.55 · 0.5 + 0.45 as bright, 0.55 as saturated.
+        assert!(near(light, [0.725, 0.725 * 0.725, 0.725 * 0.45]));
+        assert!(near(tones([0.0; 3])[2], [0.45; 3]));
     }
 
     #[test]
