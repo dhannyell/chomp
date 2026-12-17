@@ -66,6 +66,8 @@ const WINDOW_SHADERS: [u32; 3] = [0xfa9c_c069, 0x886e_660c, 0x4917_c9a9];
 /// The ped garment shader's ID map: its R channel numbers the texel's
 /// region, `min(7, 63 · R)` ([`crate::palettes::Region`]).
 pub const GARMENT_ID_MAP: u32 = 0x8adb_8480;
+/// A garment's own detail: R wash, G seams, B mottle.
+pub const GARMENT_DETAIL: u32 = 0xc6f4_6e79;
 
 /// Texture parameters whose sRGB textures are not a surface's base colour
 /// (`VEHICLE_PALETTE` and `0xcc155f4b` livery/damage overlay on vehicle shaders).
@@ -329,12 +331,18 @@ impl Material {
         !self.is_cable() && self.render_bucket & (4 | 8) == 0 && self.render_bucket & 2 != 0
     }
 
-    /// Normal map texture hash from standard and multi-layer RAGE9 bump/normal sampler parameters.
+    /// A garment's own detail texture ([`GARMENT_DETAIL`]), when it has one.
+    pub fn garment_detail(&self) -> Option<u64> {
+        let slot = self.texture_parameters.iter().position(|&p| p == GARMENT_DETAIL)?;
+        self.textures.get(slot).copied().filter(|&hash| hash != 0)
+    }
+
     /// A garment's region ID map ([`GARMENT_ID_MAP`]), when it has one.
     pub fn garment_id_map(&self) -> Option<u64> {
         self.texture_parameters.iter().zip(&self.textures).find(|(p, h)| **p == GARMENT_ID_MAP && **h != 0).map(|(_, h)| *h)
     }
 
+    /// Normal map texture hash from standard and multi-layer RAGE9 bump/normal sampler parameters.
     pub fn normal_map(&self) -> Option<u64> {
         self.normal_map_candidates().next()
     }

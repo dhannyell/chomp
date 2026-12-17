@@ -585,6 +585,8 @@ const SHAPE_WHOLE: u32 = 0x3631_3cc7;
 const RIG_SETS: u32 = 0xa2c6_e7b9;
 /// `animblackboardpresets`: value records for the rigs while it is worn.
 const BLACKBOARD_PRESETS: u32 = 0x179c_8d5c;
+/// The length preset a slot trims its hair by.
+const LENGTH_PRESET: u32 = 0x81e3_31b5;
 const MEMBER: u32 = 0x67e5_4cb2;
 const ID: u32 = 1;
 const MEMBERS: u32 = 2;
@@ -631,6 +633,9 @@ pub struct Worn {
     /// The value records it gives the rigs (see [`crate::body_shape`]):
     /// what a garment says of how others sit on it.
     pub numbers: Vec<u32>,
+    /// The length preset its slot trims its hair by
+    /// ([`crate::hair_colour::HairColours::length_map`]); 0: none.
+    pub length_preset: u32,
 }
 
 /// A slot's tint: its palette and the colour index of each of three layers.
@@ -658,6 +663,7 @@ struct Record {
     triggered_states: Vec<u32>,
     rig_sets: Vec<u32>,
     numbers: Vec<u32>,
+    length_preset: u32,
 }
 
 /// The drawable divided into regions that a record's use of a part names.
@@ -749,6 +755,15 @@ pub fn hair_presets(data: &[u8], requested: Option<u32>) -> HashMap<u32, u32> {
     resolve_outfit(data, requested).2
 }
 
+/// The preset of `category`'s hair among an outfit's [`hair_presets`]. Most
+/// outfits that show body hair colour it as the brows; for one that does not
+/// say, that is our guess, then the beard's.
+pub fn hair_preset(presets: &HashMap<u32, u32>, category: u32) -> Option<u32> {
+    use crate::rpf9::joaat;
+    let like: &[&str] = if category == joaat("bodyhair") { &["brows", "beard"] } else { &[] };
+    presets.get(&category).or_else(|| like.iter().find_map(|kind| presets.get(&joaat(kind)))).copied()
+}
+
 /// The value records (see [`crate::body_shape`]) that give the outfit its
 /// body's shape, each with whether it is for the whole body rather than one
 /// region. The default outfit when `requested` is none.
@@ -779,6 +794,7 @@ fn resolve_outfit(data: &[u8], requested: Option<u32>) -> (Vec<Worn>, Vec<u32>, 
         shape: Option<(u32, bool)>,
         rig_sets: Vec<u32>,
         numbers: Vec<u32>,
+        length_preset: u32,
     }
     let mut slots: HashMap<u32, Slot> = HashMap::new();
     let mut outfits: Vec<(u32, Vec<(u32, u32)>)> = Vec::new();
@@ -806,6 +822,7 @@ fn resolve_outfit(data: &[u8], requested: Option<u32>) -> (Vec<Worn>, Vec<u32>, 
                     .map(|r| Record {
                         rig_sets: attribute(r, RIG_SETS),
                         numbers: attribute(r, BLACKBOARD_PRESETS),
+                        length_preset: attribute(r, LENGTH_PRESET).first().copied().unwrap_or(0),
                         state: int(r, RECORD_STATE) as u32,
                         key: r.get(USE).map_or(0, |u| int(u, KEY)),
                         cut: r.get(USE).map_or(0, cut),
@@ -864,6 +881,7 @@ fn resolve_outfit(data: &[u8], requested: Option<u32>) -> (Vec<Worn>, Vec<u32>, 
                     hair,
                     rig_sets: attribute(v, RIG_SETS),
                     numbers: attribute(v, BLACKBOARD_PRESETS),
+                    length_preset: attribute(v, LENGTH_PRESET).first().copied().unwrap_or(0),
                     overrides: int(v, OVERRIDES) as u32,
                     records,
                     first_person,
@@ -935,6 +953,9 @@ fn resolve_outfit(data: &[u8], requested: Option<u32>) -> (Vec<Worn>, Vec<u32>, 
                 if got.numbers.is_empty() {
                     got.numbers = r.numbers.clone();
                 }
+                if got.length_preset == 0 {
+                    got.length_preset = r.length_preset;
+                }
                 triggered.extend(r.triggered_states.iter().copied());
             }
             if got.rig_sets.is_empty() {
@@ -942,6 +963,9 @@ fn resolve_outfit(data: &[u8], requested: Option<u32>) -> (Vec<Worn>, Vec<u32>, 
             }
             if got.numbers.is_empty() {
                 got.numbers = entry.numbers.clone();
+            }
+            if got.length_preset == 0 {
+                got.length_preset = entry.length_preset;
             }
             slot = entry.overrides;
         }
@@ -992,7 +1016,7 @@ fn resolve_outfit(data: &[u8], requested: Option<u32>) -> (Vec<Worn>, Vec<u32>, 
             }
         }
         if got.key != 0 && !worn.iter().any(|w| w.key == got.key) {
-            worn.push(Worn { key: got.key, slot: id, state, first_person: got_fp, group: got.group, cut: got.cut, hides: got.hides, palette, tint, category, textures: got.textures, rig_sets: got.rig_sets, numbers: got.numbers });
+            worn.push(Worn { key: got.key, slot: id, state, first_person: got_fp, group: got.group, cut: got.cut, hides: got.hides, palette, tint, category, textures: got.textures, rig_sets: got.rig_sets, numbers: got.numbers, length_preset: got.length_preset });
         }
     }
     // Apply clothing-triggered state transitions (`0x8369_8d93`): e.g. pants/shorts
@@ -1065,6 +1089,7 @@ pub fn slot_options(data: &[u8]) -> Vec<Worn> {
         category: u32,
         rig_sets: Vec<u32>,
         numbers: Vec<u32>,
+        length_preset: u32,
     }
     fn walk<'v>(v: &'v Value, out: &mut Vec<&'v Value>) {
         match v {
@@ -1113,6 +1138,7 @@ pub fn slot_options(data: &[u8]) -> Vec<Worn> {
                 triggered_states: Vec::new(),
                 rig_sets: attribute(r, RIG_SETS),
                 numbers: attribute(r, BLACKBOARD_PRESETS),
+                length_preset: attribute(r, LENGTH_PRESET).first().copied().unwrap_or(0),
             })
             .collect();
         let first_person = v.get(ATTRIBUTES).map(Value::map).unwrap_or_default().iter().any(|(k, values)| {
@@ -1131,6 +1157,7 @@ pub fn slot_options(data: &[u8]) -> Vec<Worn> {
             category: int(v, DECORATION_CATEGORY) as u32,
             rig_sets: attribute(v, RIG_SETS),
             numbers: attribute(v, BLACKBOARD_PRESETS),
+            length_preset: attribute(v, LENGTH_PRESET).first().copied().unwrap_or(0),
         });
     }
     let mut seen_keys = HashSet::new();
@@ -1180,12 +1207,18 @@ pub fn slot_options(data: &[u8]) -> Vec<Worn> {
                 if got.numbers.is_empty() {
                     got.numbers = r.numbers.clone();
                 }
+                if got.length_preset == 0 {
+                    got.length_preset = r.length_preset;
+                }
             }
             if got.rig_sets.is_empty() {
                 got.rig_sets = entry.rig_sets.clone();
             }
             if got.numbers.is_empty() {
                 got.numbers = entry.numbers.clone();
+            }
+            if got.length_preset == 0 {
+                got.length_preset = entry.length_preset;
             }
             slot = entry.overrides;
         }
@@ -1204,6 +1237,7 @@ pub fn slot_options(data: &[u8]) -> Vec<Worn> {
                 textures: got.textures,
                 rig_sets: got.rig_sets,
                 numbers: got.numbers,
+                length_preset: got.length_preset,
             });
         }
     }

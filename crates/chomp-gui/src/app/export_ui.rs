@@ -124,9 +124,9 @@ impl Chomp {
             }
         }
         // From any of a character's parts, or its composition.
-        if let Some(c) = id.zip(self.lib.as_ref()).and_then(|(id, lib)| lib.character_of(id)).filter(|c| !c.pool) {
-            out.push((Choice::CharacterGlb(true), trf("Character {} as GLB, as shown", &[&c.name]).into()));
-            out.push((Choice::CharacterGlb(false), trf("Character {} as GLB, for mods", &[&c.name]).into()));
+        if id.zip(self.lib.as_ref()).and_then(|(id, lib)| lib.character_of(id)).is_some_and(|c| !c.pool) {
+            out.push((Choice::CharacterGlb(true), tr("Character as GLB, with deformation").into()));
+            out.push((Choice::CharacterGlb(false), tr("Character as GLB, as in the game").into()));
         }
         if let Some(bank) = self.sounds.as_ref().filter(|s| Some(s.id) == id).and_then(|s| s.bank.as_ref()) {
             let shown = self.sounds.as_ref().and_then(|s| bank.sounds.get(s.index));
@@ -300,15 +300,16 @@ impl Chomp {
                 })),
         );
         if open {
-            // The button sits at the bottom of the panel: the menu opens upwards.
+            // The button sits at the bottom right of the window: the menu
+            // opens upwards, and what is wider than the button to its left.
             let menu = div()
                 .id("export-menu")
                 .occlude()
                 .absolute()
                 .bottom(px(38.))
-                .left_0()
+                .right_0()
                 .min_w(px(220.))
-                .when(fill, |d| d.right_0())
+                .when(fill, |d| d.min_w_full())
                 .p(px(4.))
                 .rounded(px(3.))
                 .border_1()
