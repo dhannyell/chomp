@@ -940,14 +940,14 @@ pub enum Shading {
     Uv,
     /// As `Textured`, in sunlight: cast shadows, occlusion, light scattered
     /// in skin and the filmic curve. Only a lone model is lit so.
-    Realistic,
+    Rendered,
 }
 
 impl Shading {
     /// The mode the mesh shader draws instead of lighting: 0 for none.
     fn debug_code(self) -> f32 {
         match self {
-            Shading::Textured | Shading::Materials | Shading::Clay | Shading::Realistic => 0.,
+            Shading::Textured | Shading::Materials | Shading::Clay | Shading::Rendered => 0.,
             Shading::Normals => 1.,
             Shading::VertexColor => 2.,
             Shading::Uv => 3.,
@@ -957,7 +957,7 @@ impl Shading {
 
     /// Whether it draws the materials' textures.
     fn textured(self) -> bool {
-        matches!(self, Shading::Textured | Shading::Realistic)
+        matches!(self, Shading::Textured | Shading::Rendered)
     }
 }
 
@@ -1393,7 +1393,7 @@ pub struct Frame {
     /// GPU execution time of the frame's commands, from timestamp queries.
     /// None when the adapter cannot time command encoders.
     pub gpu_ms: Option<f32>,
-    /// How many passes it blends: a realistic model at rest is drawn again
+    /// How many passes it blends: a rendered model at rest is drawn again
     /// up to [`STILL_PASSES`] times, each frame smoother than the last.
     pub passes: u32,
 }
@@ -1572,7 +1572,7 @@ impl Viewer {
     }
 }
 
-/// A realistic model seen from a camera at rest, drawn over and over and
+/// A rendered model seen from a camera at rest, drawn over and over and
 /// averaged, as the game blends each frame with those before it: strands and
 /// threads thinner than a pixel merge instead of standing out one by one.
 struct Still {
@@ -1927,7 +1927,7 @@ fn run(rx: Receiver<Cmd>, shared: Arc<Mutex<Shared>>, target: Option<Box<dyn Sur
             let start = std::time::Instant::now();
             let (fw, fh, bgra, gpu_ms) = g.draw(&v);
             drawn = Some((*id, v));
-            still = (v.shading == Shading::Realistic && v.fly_eye.is_none() && matches!(scene, Scene::Model(_))).then(|| Still::new(&bgra));
+            still = (v.shading == Shading::Rendered && v.fly_eye.is_none() && matches!(scene, Scene::Model(_))).then(|| Still::new(&bgra));
             shared.lock().unwrap().frame = Some(Frame {
                 width: fw,
                 height: fh,
@@ -2491,9 +2491,9 @@ struct Cloth {
 // garment's weave would be gone, where it shows in the game (which draws at a
 // lower resolution and puts its frames together).
 const CLOTH_SHARPNESS: f32 = 0.5;
-// Lit realistically, their relief and the yarns are as sharp as a photo of the
+// In the rendered mode, their relief and the yarns are as sharp as a photo of the
 // game measures. The threads' tone is not: it would only draw moiré.
-const REALISTIC_CLOTH_SHARPNESS: f32 = 0.28;
+const RENDERED_CLOTH_SHARPNESS: f32 = 0.28;
 
 // A cloth texture under a UV transform given by its rows; none is `without`.
 fn cloth_texture(row_u: vec4<f32>, row_v: vec4<f32>, layer: f32, uv: vec2<f32>, tx: vec2<f32>, ty: vec2<f32>, sharpness: f32, without: vec4<f32>) -> vec4<f32> {
@@ -2526,7 +2526,7 @@ fn garment_cloth(uv: vec2<f32>, tx: vec2<f32>, ty: vec2<f32>, own_detail: vec4<f
     let u_row = garment_regions[r];
     let v_row = garment_regions[r + 1u];
     let how = garment_regions[r + 2u];
-    let sharpness = select(CLOTH_SHARPNESS, REALISTIC_CLOTH_SHARPNESS, u.debug.y > 0.5);
+    let sharpness = select(CLOTH_SHARPNESS, RENDERED_CLOTH_SHARPNESS, u.debug.y > 0.5);
     let threads = cloth_texture(u_row, v_row, u_row.w, uv, tx, ty, CLOTH_SHARPNESS, vec4<f32>(0.85, 0.5, 0.0, 1.0));
     let bump = cloth_texture(u_row, v_row, v_row.w, uv, tx, ty, sharpness, vec4<f32>(0.5)).rg * 2.0 - 1.0;
     let tone = threads.g;
@@ -6642,7 +6642,7 @@ impl Gpu {
             }
         }
         // A lone model in sunlight: one shadow map over what the view shows of it.
-        let model_sun = main.filter(|_| v.shading == Shading::Realistic && v.fly_eye.is_none()).map(|mesh| {
+        let model_sun = main.filter(|_| v.shading == Shading::Rendered && v.fly_eye.is_none()).map(|mesh| {
             let (center, radius) = mesh.sphere;
             let mid = render_cam.inverse().project_point3(Vec3::new(0., 0., 0.5));
             let eye = {
@@ -7420,7 +7420,7 @@ fn camera((center, radius): (Vec3, f32), v: &View) -> (Mat4, Vec3, Vec3) {
             3 => Vec3::new(-0.96, 0.18, 0.12).normalize(),
             _ => Vec3::new(-0.5, -0.4, 1.).normalize(),
         }
-    } else if v.shading == Shading::Realistic {
+    } else if v.shading == Shading::Rendered {
         // The sun stays as high in the sky however the camera climbs: lit
         // from overhead, hair seen from above would show the skin under it.
         (dir.with_z(0.).normalize_or(up) - right * 0.6 + Vec3::Z * 1.2).normalize()

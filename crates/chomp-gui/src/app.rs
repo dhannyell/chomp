@@ -7494,8 +7494,8 @@ fn vehicles_in_model_preview() {
     let dir = std::path::PathBuf::from(std::env::var_os("CHOMP_VERIFY_DIR").unwrap());
     std::fs::create_dir_all(&dir).unwrap();
     let ttdb = lib.ttdb.unopened();
-    // CHOMP_REALISTIC: light them as the realistic mode does.
-    let shading = if std::env::var_os("CHOMP_REALISTIC").is_some() { chomp_render::Shading::Realistic } else { Default::default() };
+    // CHOMP_RENDERED: light them as the rendered mode does.
+    let shading = if std::env::var_os("CHOMP_RENDERED").is_some() { chomp_render::Shading::Rendered } else { Default::default() };
     let mut viewer = chomp_render::Viewer::new();
     let t = std::time::Instant::now();
     println!("looks complete: {}, {:.1} s", lib.vehicle_looks().is_complete(), t.elapsed().as_secs_f32());
@@ -7661,14 +7661,14 @@ fn characters_in_model_preview() {
                 }
             }
         }
-        // CHOMP_REALISTIC: light them as the realistic mode does.
-        let shading = if std::env::var_os("CHOMP_REALISTIC").is_some() { chomp_render::Shading::Realistic } else { Default::default() };
+        // CHOMP_RENDERED: light them as the rendered mode does.
+        let shading = if std::env::var_os("CHOMP_RENDERED").is_some() { chomp_render::Shading::Rendered } else { Default::default() };
         let id = viewer.show(Arc::new(model));
         for (k, &[yaw, pitch, zoom, px, py]) in views.iter().enumerate() {
             viewer.view(chomp_render::View { width: 1280, height: 1280, yaw, pitch, zoom, pan: [px, py], shading, ..Default::default() });
             let deadline = std::time::Instant::now() + Duration::from_secs(90);
             let frame = loop {
-                if let Some(f) = viewer.take_frame().filter(|f| f.model == id && f.view.yaw == yaw && f.view.zoom == zoom && f.view.pan == [px, py] && (f.view.shading != chomp_render::Shading::Realistic || f.passes == chomp_render::STILL_PASSES)) { break f; }
+                if let Some(f) = viewer.take_frame().filter(|f| f.model == id && f.view.yaw == yaw && f.view.zoom == zoom && f.view.pan == [px, py] && (f.view.shading != chomp_render::Shading::Rendered || f.passes == chomp_render::STILL_PASSES)) { break f; }
                 assert!(std::time::Instant::now() < deadline && viewer.error().is_none(), "{:?}", viewer.error());
                 std::thread::sleep(Duration::from_millis(8));
             };

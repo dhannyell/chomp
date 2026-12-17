@@ -51,7 +51,7 @@ impl State {
 /// The render modes, in the order shown: label and the shading it selects.
 const MODES: [(&str, Shading); 6] = [
     ("Shaded", Shading::Textured),
-    ("Realistic", Shading::Realistic),
+    ("Rendered", Shading::Rendered),
     ("Wireframe", Shading::Wireframe),
     ("Normals", Shading::Normals),
     ("Vertex color", Shading::VertexColor),
@@ -734,7 +734,7 @@ impl Chomp {
         let Some(a) = self.current().cloned() else { return };
         let stem = a.name.rsplit('/').next().unwrap_or(&a.name).split('.').next().unwrap_or("model").to_string();
         let mode = match m.view.shading {
-            Shading::Realistic => "_realistic",
+            Shading::Rendered => "_rendered",
             Shading::Wireframe => "_wireframe",
             Shading::Normals => "_normals",
             Shading::VertexColor => "_vertex-color",
@@ -809,7 +809,7 @@ impl Chomp {
 
         // Top left: the render modes, and what the mode shows.
         let on_mode = mode_of(shading);
-        // A narrow dock keeps the modes that fit: shaded, realistic, wireframe and UV.
+        // A narrow dock keeps the modes that fit: shaded, rendered, wireframe and UV.
         let modes = ui::seg(t).children(MODES.iter().enumerate().filter(|&(_, &(_, s))| !compact || !matches!(s, Shading::Normals | Shading::VertexColor)).map(|(i, &(label, s))| {
             let enabled = match s {
                 Shading::VertexColor => m.viewer.has_colors,
@@ -837,7 +837,7 @@ impl Chomp {
         let caption: Option<AnyElement> = match (m.viewer.hint, shading) {
             (Some(4), _) => Some(ui::any(ui::stage_plate(t).text_size(px(11.)).text_color(t.text_muted).child(tr("This model has no vertex colors")))),
             (Some(5), _) => Some(ui::any(ui::stage_plate(t).text_size(px(11.)).text_color(t.text_muted).child(tr("This model has no texture coordinates")))),
-            (_, Shading::Realistic) => Some(ui::any(ui::stage_plate(t).text_size(px(11.)).text_color(t.text_muted).child(tr("Sunlight, shadows and light through skin; slower to draw")))),
+            (_, Shading::Rendered) => Some(ui::any(ui::stage_plate(t).text_size(px(11.)).text_color(t.text_muted).child(tr("Sunlight, shadows and light through skin; slower to draw")))),
             (_, Shading::Normals) => Some(ui::any(ui::stage_plate(t).text_size(px(11.)).text_color(t.text_muted).child(tr("Mesh normal as RGB (X, Y, Z)")))),
             (_, Shading::VertexColor) => Some(ui::any(ui::stage_plate(t).text_size(px(11.)).text_color(t.text_muted).child(tr("Raw vertex color, no textures: often holds AO and masks")))),
             (_, Shading::Uv) => Some(ui::any(ui::stage_plate(t).text_size(px(11.)).text_color(t.text_muted).child(tr("Texture coordinates: red is U, green is V")))),
@@ -1234,7 +1234,7 @@ mod tests {
             assert!(is_shaded(s));
             assert_eq!(mode_of(s), 0);
         }
-        assert!(![Shading::Realistic, Shading::Wireframe, Shading::Normals, Shading::VertexColor, Shading::Uv].iter().any(|&s| is_shaded(s)));
+        assert!(![Shading::Rendered, Shading::Wireframe, Shading::Normals, Shading::VertexColor, Shading::Uv].iter().any(|&s| is_shaded(s)));
         // The surface button cycles through all three and back.
         let mut s = Shading::Textured;
         for _ in 0..3 {
