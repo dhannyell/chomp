@@ -6421,7 +6421,7 @@ fn export_found_vehicles_from_install() {
     // CHOMP_VEHICLES: names to export, or `name:look`, separated by commas;
     // CHOMP_VERIFY_DIR: where the .glb files go.
     let mut install = chomp_vfs::open_install(std::env::var_os("CHOMP_GAME_ROOT").unwrap()).unwrap();
-    install.archives.retain(|path| ["levels.rpf", "packs.rpf", "data.rpf"].iter().any(|n| path.to_string_lossy().eq_ignore_ascii_case(n)));
+    install.archives.retain(|path| ["levels.rpf", "common.rpf", "data.rpf", "packs.rpf"].iter().any(|n| path.to_string_lossy().eq_ignore_ascii_case(n)));
     let captures = chomp_vfs::Captures::load(&chomp_vfs::Captures::default_dirs());
     let index = chomp_vfs::index_with_saved_names(&install, &captures);
     let lib = Library::build(install, index);

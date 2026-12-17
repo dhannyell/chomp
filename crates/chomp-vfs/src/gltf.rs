@@ -157,6 +157,22 @@ pub fn linear_to_srgb(c: f32) -> u8 {
     (c.clamp(0.0, 1.0) * 255.0).round() as u8
 }
 
+/// Thin glass as the colour and opacity that, blended over what is behind,
+/// let `passed` of its light through (per colour, linear) and add what is
+/// `scattered`. Both its faces reflect a little of it even when clear.
+/// Blending lights the colour even over the dark, which a filter does not:
+/// the fainter the tint, the less of it is kept.
+fn pane(passed: [f32; 3], scattered: f32) -> [f32; 4] {
+    const REFLECTED: f32 = 0.08;
+    let passed = passed.map(|c| c * (1.0 - REFLECTED));
+    let behind = passed.into_iter().fold(1.0, f32::min);
+    let opacity = 1.0 - behind;
+    let most = passed.into_iter().fold(0.0, f32::max);
+    let tinted = if most > 0.0 { (most - behind) / most } else { 0.0 };
+    let [r, g, b] = passed.map(|c| (((c - behind) * tinted + scattered) / opacity).min(1.0));
+    [r, g, b, opacity]
+}
+
 fn is_skinned(mesh: &Mesh) -> bool {
     mesh.weights.len() == mesh.positions.len() && mesh.weights.iter().any(|w| w.iter().any(|&x| x != 0))
 }
@@ -306,7 +322,6 @@ pub fn glb_scene_with_material_maps(
     let mut uses_clearcoat = false;
     let mut uses_specular = false;
     let mut uses_transform = false;
-    let mut uses_transmission = false;
     // Each image once, however many materials use it; materials name them.
     let mut pictures: Vec<&Vec<u8>> = Vec::new();
     for ((object_index, object), skin) in objects.iter().zip(&skins) {
@@ -353,13 +368,21 @@ pub fn glb_scene_with_material_maps(
             let _ = write!(attrs, ",\"TEXCOORD_{k}\":{a}");
         }
         // Per-vertex colour (e.g. vehicle paint / wheel tints) in linear space per glTF 2.0.
-        if mesh.world_tints.len() == n && mesh.world_tints.iter().any(|&c| c != [255; 4]) {
+        if mesh.world_tints.len() == n && (mesh.world_tints.iter().any(|&c| c != [255; 4]) || mesh.materials.iter().any(|m| m.clear)) {
             buf.clear();
-            for &[r, g, b, a] in &mesh.world_tints {
-                f32s(&mut buf, srgb_to_linear(r));
-                f32s(&mut buf, srgb_to_linear(g));
-                f32s(&mut buf, srgb_to_linear(b));
-                f32s(&mut buf, f32::from(a) / 255.0);
+            let mut glass = vec![false; n];
+            for p in mesh.parts.iter().filter(|p| mesh.materials.get(p.shader as usize).is_some_and(|m| m.clear && m.sign.is_none())) {
+                for &v in &mesh.indices[p.start as usize..(p.start + p.count) as usize] {
+                    glass[v as usize] = true;
+                }
+            }
+            for (&[r, g, b, a], glass) in mesh.world_tints.iter().zip(glass) {
+                let colour = [r, g, b].map(srgb_to_linear);
+                let a = f32::from(a) / 255.0;
+                let [r, g, b, a] = if glass { pane(colour, 1.0 - a) } else { [colour[0], colour[1], colour[2], a] };
+                for x in [r, g, b, a] {
+                    f32s(&mut buf, x);
+                }
             }
             let a = add(&mut bin, &buf, format!("\"componentType\":5126,\"count\":{n},\"type\":\"VEC4\""));
             let _ = write!(attrs, ",\"COLOR_0\":{a}");
@@ -439,8 +462,8 @@ pub fn glb_scene_with_material_maps(
                 let alpha_mode = if translucent || sign { ",\"alphaMode\":\"BLEND\"" } else if cutout { ",\"alphaMode\":\"MASK\",\"alphaCutoff\":0.35" } else { "" };
                 let clear = !sign && mat.is_some_and(|m| m.clear);
                 let color = match (index, tint) {
-                    // The vertices' colour filters what is behind.
-                    _ if clear => format!(",\"pbrMetallicRoughness\":{{\"metallicFactor\":0,\"roughnessFactor\":{roughness}}}"),
+                    // Its vertices carry how much of it is seen ([`pane`]).
+                    _ if clear => format!(",\"pbrMetallicRoughness\":{{\"metallicFactor\":0,\"roughnessFactor\":{roughness}}},\"alphaMode\":\"BLEND\""),
                     (Some(i), _) if translucent => format!(
                         ",\"pbrMetallicRoughness\":{{\"baseColorTexture\":{{\"index\":{i}{tiled}}},\"baseColorFactor\":[1,1,1,0.5],\"metallicFactor\":{metallic},\"roughnessFactor\":{roughness}{roughness_map}}}{alpha_mode}"
                     ),
@@ -468,8 +491,7 @@ pub fn glb_scene_with_material_maps(
                 };
                 let sides = if mat.is_some_and(|m| m.double_sided) { ",\"doubleSided\":true" } else { "" };
                 let coat = if clear {
-                    uses_transmission = true;
-                    r#","extensions":{"KHR_materials_transmission":{"transmissionFactor":1}}"#.to_string()
+                    String::new()
                 } else if let Some(i) = specular_index {
                     uses_specular = true;
                     format!(r#","extensions":{{"KHR_materials_specular":{{"specularColorFactor":[25,25,25],"specularColorTexture":{{"index":{i}{tiled}}}}}}}"#)
@@ -593,7 +615,7 @@ pub fn glb_scene_with_material_maps(
         bin.push(0);
     }
     let materials = if materials.is_empty() { String::new() } else { format!(",\"materials\":[{}]", materials.join(",")) };
-    let used: Vec<String> = [(uses_clearcoat, "KHR_materials_clearcoat"), (uses_specular, "KHR_materials_specular"), (uses_transform, "KHR_texture_transform"), (uses_transmission, "KHR_materials_transmission")]
+    let used: Vec<String> = [(uses_clearcoat, "KHR_materials_clearcoat"), (uses_specular, "KHR_materials_specular"), (uses_transform, "KHR_texture_transform")]
         .into_iter()
         .filter_map(|(used, name)| used.then(|| format!("\"{name}\"")))
         .collect();
@@ -1254,6 +1276,20 @@ mod tests {
         // shared picture once.
         assert_eq!((count("meshes"), count("nodes"), count("materials"), count("images")), (2, 4, 2, 1));
         assert_eq!(read(&g).unwrap_err(), "joint 0 is not named b<number>");
+    }
+
+    #[test]
+    fn glass_blends_to_what_it_lets_through() {
+        let over = |[r, g, b, a]: [f32; 4], behind: f32| [r, g, b].map(|c| c * a + behind * (1.0 - a));
+        // Over white, what passes is seen.
+        let seen = over(super::pane([1.0, 0.0, 0.0], 0.0), 1.0);
+        assert!((seen[0] - 0.92).abs() < 1e-5 && seen[1].abs() < 1e-5);
+        // A faint tint does not glow over the dark.
+        assert!(over(super::pane([0.86, 0.89, 0.89], 0.0), 0.0).iter().all(|&c| c < 0.002));
+        assert_eq!(super::pane([1.0; 3], 0.0)[..3], [0.0; 3]);
+        assert!((super::pane([1.0; 3], 0.0)[3] - 0.08).abs() < 1e-5);
+        // What is scattered is seen over anything.
+        assert!((over(super::pane([0.5; 3], 0.2), 0.0)[0] - 0.2).abs() < 1e-5);
     }
 
     #[test]
