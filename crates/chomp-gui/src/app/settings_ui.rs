@@ -498,7 +498,7 @@ impl Chomp {
         let detail = if state.confirm_clear {
             div().mt(px(4.)).text_size(px(13.)).text_color(t.danger).child(trf("Delete {} files ({})? They are rebuilt as needed.", &[&group(files), &human_size(bytes)]))
         } else {
-            about(t, tr("Map indexes, file format caches, text search and references. Settings, mods and name lists are kept."))
+            about(t, tr("Map indexes, file format caches, text search, references and the file names found. Settings, mods and your own name lists are kept."))
         };
         div()
             .flex()
@@ -526,6 +526,9 @@ impl Chomp {
         let (files, bytes) = world_catalog::clear_all_caches();
         self.world = None;
         self.refs = None;
+        // The names found go too: they are looked for again next time the game opens.
+        self.stop_names();
+        self.names_found = 0;
         self.text = None;
         self.text_hits.clear();
         self.settings_ui.confirm_clear = false;

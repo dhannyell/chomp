@@ -1358,8 +1358,17 @@ fn prune_stale_cache(dir: &Path, family_prefix: &str, current_prefix: &str) {
     }
 }
 
-/// Clears all regenerable caches (`map/`, `formats/`, `text/`, `refs.bin`) under `%LOCALAPPDATA%\chomp`
-/// without touching user settings, mods, harvested names, or TOC/cipher profiles.
+/// The regenerable files outside the cache folders: references and the names
+/// Chomp found (the user's own name lists stay).
+fn loose_caches(root: &std::path::Path) -> Vec<PathBuf> {
+    let mut v = vec![root.join("refs.bin")];
+    v.extend(chomp_vfs::harvest::kept_files());
+    v
+}
+
+/// Clears all regenerable caches (`map/`, `formats/`, `text/`, `refs.bin`, the
+/// names found) under `%LOCALAPPDATA%\chomp` without touching user settings,
+/// mods, the user's name lists, or TOC/cipher profiles.
 pub(super) fn clear_all_caches() -> (usize, u64) {
     let Some(base) = std::env::var_os("LOCALAPPDATA") else {
         return (0, 0);
@@ -1382,13 +1391,14 @@ pub(super) fn clear_all_caches() -> (usize, u64) {
             }
         }
     }
-    let refs = root.join("refs.bin");
-    if let Ok(meta) = std::fs::metadata(&refs)
-        && meta.is_file()
-        && std::fs::remove_file(&refs).is_ok()
-    {
-        files += 1;
-        bytes = bytes.saturating_add(meta.len());
+    for file in loose_caches(&root) {
+        if let Ok(meta) = std::fs::metadata(&file)
+            && meta.is_file()
+            && std::fs::remove_file(&file).is_ok()
+        {
+            files += 1;
+            bytes = bytes.saturating_add(meta.len());
+        }
     }
     (files, bytes)
 }
@@ -1413,8 +1423,10 @@ pub(super) fn cache_usage() -> (usize, u64) {
             entries.flatten().filter_map(|e| e.metadata().ok()).for_each(&mut count);
         }
     }
-    if let Ok(meta) = std::fs::metadata(root.join("refs.bin")) {
-        count(meta);
+    for file in loose_caches(&root) {
+        if let Ok(meta) = std::fs::metadata(file) {
+            count(meta);
+        }
     }
     (files, bytes)
 }

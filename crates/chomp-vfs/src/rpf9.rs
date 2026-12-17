@@ -234,30 +234,75 @@ pub fn joaat(path: &str) -> u32 {
 
 /// The index's 64-bit path hash (lowercased; murmur3-128 lanes, folded).
 pub fn hash64(path: &str) -> u64 {
+    PathHash::default().finish(&path.to_ascii_lowercase().into_bytes())
+}
+
+/// [`hash64`] in two parts, for many lowercase paths that start the same: the
+/// whole 16-byte blocks of the start are taken in once.
+#[derive(Clone, Copy, Default)]
+pub struct PathHash {
+    a: u64,
+    b: u64,
+    /// Bytes taken in.
+    done: usize,
+}
+
+impl PathHash {
     const C1: u64 = 0x87c3_7b91_1142_53d5;
     const C2: u64 = 0x4cf5_ad43_2745_937f;
-    let lane_a = |k: u64| k.wrapping_mul(C1).rotate_left(31).wrapping_mul(C2);
-    let lane_b = |k: u64| k.wrapping_mul(C2).rotate_left(33).wrapping_mul(C1);
-    let data = path.to_ascii_lowercase().into_bytes();
-    let (mut a, mut b) = (0u64, 0u64);
-    let mut chunks = data.chunks_exact(16);
-    for c in &mut chunks {
-        a = (a ^ lane_a(u64_at(c, 0))).rotate_left(27).wrapping_add(b).wrapping_mul(5).wrapping_add(0x52dc_e729);
-        b = (b ^ lane_b(u64_at(c, 8))).rotate_left(31).wrapping_add(a).wrapping_mul(5).wrapping_add(0x3849_5ab5);
+
+    #[inline]
+    fn lane_a(k: u64) -> u64 {
+        k.wrapping_mul(Self::C1).rotate_left(31).wrapping_mul(Self::C2)
     }
-    let mut tail = [0u8; 16];
-    tail[..chunks.remainder().len()].copy_from_slice(chunks.remainder());
-    let len = (data.len() & 255) as u64;
-    a ^= lane_a(u64_at(&tail, 0)) ^ len;
-    b ^= lane_b(u64_at(&tail, 8)) ^ len;
-    a = a.wrapping_add(b);
-    b = b.wrapping_add(a);
-    let mix = |mut v: u64| {
-        v = (v ^ (v >> 33)).wrapping_mul(0xff51_afd7_ed55_8ccd);
-        v = (v ^ (v >> 33)).wrapping_mul(0xc4ce_b9fe_1a85_ec53);
-        v ^ (v >> 33)
-    };
-    mix(a).wrapping_add(mix(b))
+
+    #[inline]
+    fn lane_b(k: u64) -> u64 {
+        k.wrapping_mul(Self::C2).rotate_left(33).wrapping_mul(Self::C1)
+    }
+
+    /// Takes in the whole blocks of `text` past those already taken.
+    #[inline]
+    pub fn advance(&mut self, text: &[u8]) {
+        while self.done + 16 <= text.len() {
+            let c = &text[self.done..self.done + 16];
+            self.a = (self.a ^ Self::lane_a(u64_at(c, 0))).rotate_left(27).wrapping_add(self.b).wrapping_mul(5).wrapping_add(0x52dc_e729);
+            self.b = (self.b ^ Self::lane_b(u64_at(c, 8))).rotate_left(31).wrapping_add(self.a).wrapping_mul(5).wrapping_add(0x3849_5ab5);
+            self.done += 16;
+        }
+    }
+
+    /// The hash of `text`, which starts with the blocks taken in so far.
+    pub fn finish(mut self, text: &[u8]) -> u64 {
+        self.advance(text);
+        let rest = &text[self.done..];
+        let mut tail = [0u8; 16];
+        tail[..rest.len()].copy_from_slice(rest);
+        self.last(&tail, text.len())
+    }
+
+    /// [`PathHash::finish`] of the first `len` bytes of `text`, which is zeros
+    /// from there for a block at least.
+    #[inline]
+    pub fn finish_padded(mut self, text: &[u8], len: usize) -> u64 {
+        self.advance(&text[..len]);
+        self.last(&text[self.done..self.done + 16], len)
+    }
+
+    #[inline]
+    fn last(self, tail: &[u8], len: usize) -> u64 {
+        let len = (len & 255) as u64;
+        let mut a = self.a ^ Self::lane_a(u64_at(tail, 0)) ^ len;
+        let mut b = self.b ^ Self::lane_b(u64_at(tail, 8)) ^ len;
+        a = a.wrapping_add(b);
+        b = b.wrapping_add(a);
+        let mix = |mut v: u64| {
+            v = (v ^ (v >> 33)).wrapping_mul(0xff51_afd7_ed55_8ccd);
+            v = (v ^ (v >> 33)).wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+            v ^ (v >> 33)
+        };
+        mix(a).wrapping_add(mix(b))
+    }
 }
 
 #[cfg(test)]

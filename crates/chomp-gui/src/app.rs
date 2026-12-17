@@ -195,6 +195,9 @@ impl Bar {
 
 /// Panel widths and what fits, from the window width. Panels shrink in steps
 /// and drop what does not fit instead of being cut at the window edge.
+/// Window width from which the home screen puts its details in a second column.
+const HOME_WIDE: f32 = 1800.;
+
 #[derive(Clone, Copy)]
 struct Layout {
     w: f32,
@@ -417,6 +420,10 @@ pub struct Chomp {
     refs_job: Option<Arc<chomp_vfs::refs::Job>>,
     /// Stored bytes the full scan has read so far.
     refs_done: Arc<std::sync::atomic::AtomicU64>,
+    /// The search for the entries' names, while it runs.
+    naming: Option<Arc<chomp_vfs::harvest::Progress>>,
+    /// Entries whose name was found after the library was put together.
+    names_found: usize,
     /// What the selected entry cites, read from it alone.
     entry_uses: Option<(u32, Vec<u32>)>,
     refs_busy: bool,
@@ -586,6 +593,8 @@ impl Chomp {
             refs_busy: false,
             refs_job: None,
             refs_done: Default::default(),
+            naming: None,
+            names_found: 0,
             entry_uses: None,
             text: None,
             text_busy: false,
@@ -700,12 +709,13 @@ impl Chomp {
                     };
                     progress.set_stage(chomp_vfs::Stage::Catalog);
                     let job = chomp_vfs::refs::Job::new(&ix);
+                    let names = Some(chomp_vfs::harvest::Job::new(&ix)).filter(|job| !job.done());
                     let world = chomp_vfs::worldpos::Job::new(&ix);
                     let text = chomp_vfs::textindex::Job::new(&ix, &settings::text_langs());
                     if cancel_worker.load(Ordering::Relaxed) {
                         return Ok(None);
                     }
-                    Ok(Some((Library::build_with(install, ix, &progress.catalog), job, text, world)))
+                    Ok(Some((Library::build_with(install, ix, &progress.catalog), job, text, world, names)))
                 })
                 .await;
             this.update(cx, |this, cx| {
@@ -714,7 +724,7 @@ impl Chomp {
                 }
                 this.indexing = None;
                 match lib {
-                    Ok(Some((lib, job, text, world))) => {
+                    Ok(Some((lib, job, text, world, names))) => {
                         if remember {
                             let _ = settings::set_game_dir(&lib.install.root);
                         }
@@ -766,6 +776,7 @@ impl Chomp {
                         this.text = None;
                         this.text_hits.clear();
                         this.start_text(text, cx);
+                        this.start_names(names, cx);
                         this.selected = None;
                         this.tree_sel = None;
                         this.expanded.clear();
@@ -861,6 +872,85 @@ impl Chomp {
             .ok();
         })
         .detach();
+    }
+
+    /// Finds the entries' names, off the UI thread, the first time a version of
+    /// the game is opened. The library keeps the names it has until the user
+    /// asks for the new ones.
+    fn start_names(&mut self, job: Option<chomp_vfs::harvest::Job>, cx: &mut Context<Self>) {
+        self.stop_names();
+        self.names_found = 0;
+        let Some(job) = job else { return };
+        let progress = Arc::new(chomp_vfs::harvest::Progress::default());
+        self.naming = Some(progress.clone());
+        let is_current = |this: &Self, progress: &Arc<_>| this.naming.as_ref().is_some_and(|p| Arc::ptr_eq(p, progress));
+        // Repaints the progress while it runs.
+        let watched = progress.clone();
+        cx.spawn(async move |this, cx| {
+            let mut shown = None;
+            loop {
+                cx.background_executor().timer(Duration::from_millis(500)).await;
+                let running = this.update(cx, |this, cx| {
+                    let running = is_current(this, &watched);
+                    if running && shown.replace(watched.percent()) != Some(watched.percent()) {
+                        cx.notify();
+                    }
+                    running
+                });
+                if !running.unwrap_or(false) {
+                    break;
+                }
+            }
+        })
+        .detach();
+        let worker = progress.clone();
+        cx.spawn(async move |this, cx| {
+            let found = cx.background_executor().spawn(async move { job.run(&worker).map(|names| job.named_by(&names)) }).await;
+            this.update(cx, |this, cx| {
+                if is_current(this, &progress) {
+                    this.naming = None;
+                    this.names_found = found.unwrap_or(0);
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn stop_names(&mut self) {
+        if let Some(progress) = self.naming.take() {
+            progress.cancelled.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Opens the installation again, now with the names found.
+    fn show_names(&mut self, cx: &mut Context<Self>) {
+        self.names_found = 0;
+        if let Some(dir) = self.lib.as_ref().map(|lib| lib.install.root.clone()) {
+            self.open_folder(dir, false, cx);
+        }
+    }
+
+    /// The name search in the bottom bar: its progress, then its result.
+    fn names_note(&self, t: &Theme, cx: &mut Context<Self>) -> Option<Div> {
+        if self.indexing.is_some() {
+            return None;
+        }
+        let row = |note: String| div().flex().flex_none().items_center().gap(px(10.)).text_size(px(12.)).text_color(t.text_muted).child(note);
+        let button = |id: &'static str, label: &str| ui::button(t, id, label, Variant::Secondary).h(px(26.)).px(px(10.));
+        if let Some(progress) = &self.naming {
+            return Some(row(trf("Finding file names (first time only)… {}%", &[&progress.percent()])).child(
+                button("names-stop", tr("Cancel")).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.stop_names();
+                    cx.notify();
+                })),
+            ));
+        }
+        (self.names_found > 0).then(|| {
+            row(trf("{} more files have names", &[&group(self.names_found)]))
+                .child(button("names-show", tr("Reload to show")).on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.show_names(cx))))
+        })
     }
 
     /// Reads the text inside the entries, off the UI thread (cached per archive file).
@@ -2732,7 +2822,7 @@ impl Render for Chomp {
             }))
             .child(self.titlebar(&t, l, window, cx))
             .child(div().flex().flex_1().min_h_0().children((!self.rail_hidden).then(|| self.rail(&t, cx))).child(div().flex_1().min_w_0().flex().child(body)))
-            .child(self.prompt_bar(&t, l, window))
+            .child(self.prompt_bar(&t, l, window, cx))
             .children(floating)
             .children(texture)
             .into_any_element()
@@ -2976,7 +3066,7 @@ impl Chomp {
         prompts
     }
 
-    fn prompt_bar(&self, t: &Theme, l: Layout, window: &Window) -> Div {
+    fn prompt_bar(&self, t: &Theme, l: Layout, window: &Window, cx: &mut Context<Self>) -> Div {
         let mut bar = div()
             .flex()
             .flex_none()
@@ -3017,6 +3107,7 @@ impl Chomp {
                 .text_color(t.text_faint)
                 .child(left),
         );
+        bar = bar.children(self.names_note(t, cx));
         let prompts: Vec<(&str, &str)> = match self.screen {
             Screen::Home if self.assets_ready() => vec![(tr("Search"), "Ctrl K"), (tr("Open"), "⏎")],
             Screen::Home => Vec::new(),
@@ -3049,19 +3140,24 @@ impl Chomp {
 impl Chomp {
     fn home(&self, t: &Theme, l: Layout, cx: &mut Context<Self>) -> Stateful<Div> {
         let roomy = l.w >= 1280.;
+        let wide = l.w >= HOME_WIDE;
         let page = |body: Div| {
             div()
                 .id("home")
                 .flex_1()
                 .min_w_0()
                 .flex()
+                // The body as tall as what it holds, so all of it scrolls into
+                // view, and in the middle of a window taller than that.
+                .items_start()
+                .when(wide, |d| d.justify_center())
                 .px(px(if roomy { 56. } else { 28. }))
                 .py(px(if roomy { 40. } else { 28. }))
                 .overflow_y_scroll()
-                .child(body.flex_1().min_w_0().max_w(px(1180.)).flex().flex_col())
+                .child(body.flex_1().min_w_0().my_auto().max_w(px(if wide { 1760. } else { 1180. })).flex().flex_col())
         };
         match self.lib.as_ref().filter(|_| self.assets_ready()) {
-            Some(lib) => page(div().gap(px(18.)).child(self.home_header(t, lib, cx)).child(self.home_body(t, lib, roomy, cx))),
+            Some(lib) => page(div().gap(px(18.)).child(self.home_header(t, lib, cx)).child(self.home_body(t, lib, roomy, wide, cx))),
             None if self.indexing.is_some() => page(div().gap(px(18.)).child(self.home_indexing_header(t, cx)).child(self.home_progress(t)).child(self.home_entries(t, cx, false))),
             None => page(div().gap(px(18.)).child(self.home_setup(t, cx))),
         }
@@ -3279,7 +3375,7 @@ impl Chomp {
 
     /// Entry cards, index status, content by type, reading and known names,
     /// with the shortcuts beside them when there is room.
-    fn home_body(&self, t: &Theme, lib: &Library, roomy: bool, cx: &mut Context<Self>) -> Div {
+    fn home_body(&self, t: &Theme, lib: &Library, roomy: bool, wide: bool, cx: &mut Context<Self>) -> Div {
         let card = || div().flex().flex_col().gap(px(10.)).p(px(16.)).bg(t.bg_surface).rounded(px(4.)).border_1().border_color(t.border);
         let entries = self.home_entries(t, cx, true);
 
@@ -3368,9 +3464,42 @@ impl Chomp {
                             .items_baseline()
                             .gap(px(10.))
                             .child(ui::display(t, format!("{pct:.0}%"), 20.))
-                            .child(div().text_size(px(12.)).text_color(t.text_muted).child(trf("{} of {} · the rest shows as hash", &[&group(lib.named), &group(total)]))),
+                            .child(div().flex_1().min_w_0().text_size(px(12.)).text_color(t.text_muted).child(trf("{} of {} files have a name · the rest show as a code (hash)", &[&group(lib.named), &group(total)]))),
                     )
-                    .child(div().h(px(6.)).bg(t.text.opacity(0.07)).child(div().h_full().w(gpui::relative(frac.clamp(0., 1.))).bg(t.mint))),
+                    .child(div().h(px(6.)).bg(t.text.opacity(0.07)).child(div().h_full().w(gpui::relative(frac.clamp(0., 1.))).bg(t.mint)))
+                    .child(div().text_size(px(12.)).text_color(t.text_faint).child(tr(
+                        "The game's archives keep a code (hash) for each file, not its name. Files with a name can be searched and browsed by it.",
+                    )))
+                    .children(self.naming.as_ref().map(|p| {
+                        let done = p.percent() as f32 / 100.;
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.))
+                            .mt(px(6.))
+                            .child(div().text_size(px(13.)).text_color(t.text).child(trf("Finding the other names in the game's files… {}%", &[&p.percent()])))
+                            .child(div().h(px(4.)).bg(t.text.opacity(0.07)).child(div().h_full().w(gpui::relative(done.clamp(0., 1.))).bg(t.text_muted)))
+                            .child(div().text_size(px(12.)).text_color(t.text_faint).child(tr(
+                                "Only once for each version of the game, in the background: it takes several minutes and Chomp can be used meanwhile. The names are kept for next time.",
+                            )))
+                    }))
+                    .when(self.names_found > 0, |d| {
+                        d.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(10.))
+                                .text_size(px(12.))
+                                .text_color(t.text_muted)
+                                .child(trf("{} more files have names", &[&group(self.names_found)]))
+                                .child(
+                                    ui::button(t, "home-names-show", tr("Reload to show"), Variant::Secondary)
+                                        .h(px(26.))
+                                        .px(px(10.))
+                                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.show_names(cx))),
+                                ),
+                        )
+                    }),
             )
         });
 
@@ -3406,10 +3535,10 @@ impl Chomp {
             .gap(px(18.))
             .child(entries)
             .child(status)
-            .child(content)
-            .child(reading)
-            .children(known);
-        let side = div().flex().flex_col().flex_none().when(roomy, |d| d.w(px(320.))).gap(px(18.)).child(shortcuts);
+            .child(content);
+        // With room beside the rest, the details go there, under the shortcuts.
+        let side = div().flex().flex_col().flex_none().when(roomy, |d| d.w(px(if wide { 520. } else { 400. }))).gap(px(18.)).child(shortcuts);
+        let (main, side) = if roomy { (main, side.child(reading).children(known)) } else { (main.child(reading).children(known), side) };
         div().flex().gap(px(24.)).when(!roomy, |d| d.flex_col()).child(main).child(side)
     }
 
