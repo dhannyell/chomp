@@ -33,8 +33,9 @@
 //!
 //! Clothes hide what is under them: a record also names its part's group
 //! (the bare feet, the hands, a full-body suit) and maps groups to 256-bit
-//! sets of the body regions it hides in them. A vertex's region is a byte
-//! of its own ([`crate::mesh::Mesh::regions`]).
+//! sets of the body regions it hides in them. A part can also be left
+//! without regions of itself. A vertex has a region for each
+//! ([`crate::mesh::Mesh::regions`]).
 
 use crate::pso::{Document, Value};
 use crate::{Index, Kind};
@@ -212,6 +213,8 @@ pub struct Characters {
     /// The collision volumes (fragments) of parts, by the tag that names
     /// them in a part's tags.
     bounds: HashMap<u32, u32>,
+    /// Every drawable by its 64-bit name hash.
+    drawables: HashMap<u64, u32>,
 }
 
 impl Characters {
@@ -229,6 +232,11 @@ impl Characters {
     /// strand hair rests against): those its tags name.
     pub fn bounds(&self, key: u64) -> Vec<u32> {
         self.tags(key).iter().filter_map(|t| self.bounds.get(t).copied()).collect()
+    }
+
+    /// A drawable by its 64-bit name hash, as [`Worn::cut`] names it.
+    pub fn drawable(&self, hash: u64) -> Option<u32> {
+        self.drawables.get(&hash).copied()
     }
 
     /// A catalog entry's name and drawables, by its key.
@@ -492,6 +500,7 @@ impl Scan {
         }).collect();
         let mut out = group(named);
         out.bounds = bounds;
+        out.drawables.clone_from(&self.drawables);
         out.by_key = by_key;
         out.tags_by_key = tags_by_key;
         let by_hash: HashMap<u32, usize> = out.list.iter().enumerate().filter(|(_, c)| !c.pool).map(|(k, c)| (crate::rpf9::joaat(&c.name), k)).collect();
@@ -572,6 +581,10 @@ const HAIR_COLOUR_PRESET: u32 = 0xb28c_2b3f;
 /// A body shape slot's value record: one region's, or the whole body's.
 const SHAPE_REGION: u32 = 0x6b3f_b5a6;
 const SHAPE_WHOLE: u32 = 0x3631_3cc7;
+/// `rigsets`: the rigs that put a part in its place, by rig set name.
+const RIG_SETS: u32 = 0xa2c6_e7b9;
+/// `animblackboardpresets`: value records for the rigs while it is worn.
+const BLACKBOARD_PRESETS: u32 = 0x179c_8d5c;
 const MEMBER: u32 = 0x67e5_4cb2;
 const ID: u32 = 1;
 const MEMBERS: u32 = 2;
@@ -594,21 +607,30 @@ pub struct Worn {
     /// `isfpasset`): a stand-in body seen from the camera, drawn instead
     /// of the full one.
     pub first_person: bool,
-    /// The group its regions are hidden by (0: none).
+    /// The group its regions are hidden by (0: none): how far out it is
+    /// worn ([`layer`]).
     pub group: u32,
+    /// The same part divided into those regions (its own drawable is whole),
+    /// drawn in its place when something worn hides some; 0: none.
+    pub cut: u64,
     /// The regions it hides, per group: bit `b` of the set hides region `b + 1`.
     pub hides: Vec<(u32, [u8; 32])>,
     /// The colour palette its slot names (see [`crate::palettes`]); 0: none.
     pub palette: u32,
-    /// The tint its slot names: a palette of the character settings'
-    /// (see [`crate::palettes::TintPalettes`]) and an index into it per
-    /// layer. None when the slot names no tint palette.
+    /// The tint its slot names: a palette (see
+    /// [`crate::palettes::SlotPaint`]) and an index into it per layer. None when the slot names no tint palette.
     pub tint: Option<SlotTint>,
     /// The slot category that decoration presets target.
     pub category: u32,
     /// Textures its record puts in place of the drawable's own (a skin's
     /// colour, normals), by hash.
     pub textures: Vec<u64>,
+    /// The rig sets it brings besides its drawable's (see
+    /// [`crate::body_shape`]): which wrist a watch is on.
+    pub rig_sets: Vec<u32>,
+    /// The value records it gives the rigs (see [`crate::body_shape`]):
+    /// what a garment says of how others sit on it.
+    pub numbers: Vec<u32>,
 }
 
 /// A slot's tint: its palette and the colour index of each of three layers.
@@ -629,10 +651,28 @@ fn slot_tint(v: &Value) -> Option<SlotTint> {
 struct Record {
     state: u32,
     key: u64,
+    cut: u64,
     group: u32,
     hides: Vec<(u32, [u8; 32])>,
     textures: Vec<u64>,
     triggered_states: Vec<u32>,
+    rig_sets: Vec<u32>,
+    numbers: Vec<u32>,
+}
+
+/// The drawable divided into regions that a record's use of a part names.
+fn cut(u: &Value) -> u64 {
+    u.get(VARIANTS).map(Value::map).unwrap_or_default().iter()
+        .find(|(k, _)| k.int() == Some(u64::from(CUT)))
+        .and_then(|(_, v)| v.get(VARIANT_DRAWABLE)?.int()).unwrap_or(0)
+}
+
+/// The names an attribute of a slot or of its record lists.
+fn attribute(v: &Value, name: u32) -> Vec<u32> {
+    v.get(ATTRIBUTES).map(Value::map).unwrap_or_default().iter()
+        .find(|(k, _)| k.int() == Some(u64::from(name)))
+        .into_iter().flat_map(|(_, values)| values.list())
+        .filter_map(|x| x.int().map(|n| n as u32)).filter(|&n| n != 0).collect()
 }
 
 /// The parts of a composition's default outfit, each once, in order.
@@ -737,6 +777,8 @@ fn resolve_outfit(data: &[u8], requested: Option<u32>) -> (Vec<Worn>, Vec<u32>, 
         /// The category it colours and the preset, when it is a hair colour.
         hair: Option<(u32, u32)>,
         shape: Option<(u32, bool)>,
+        rig_sets: Vec<u32>,
+        numbers: Vec<u32>,
     }
     let mut slots: HashMap<u32, Slot> = HashMap::new();
     let mut outfits: Vec<(u32, Vec<(u32, u32)>)> = Vec::new();
@@ -762,8 +804,11 @@ fn resolve_outfit(data: &[u8], requested: Option<u32>) -> (Vec<Worn>, Vec<u32>, 
                     .unwrap_or_default()
                     .iter()
                     .map(|r| Record {
+                        rig_sets: attribute(r, RIG_SETS),
+                        numbers: attribute(r, BLACKBOARD_PRESETS),
                         state: int(r, RECORD_STATE) as u32,
                         key: r.get(USE).map_or(0, |u| int(u, KEY)),
+                        cut: r.get(USE).map_or(0, cut),
                         textures: r.get(USE).map_or_else(Vec::new, |u| {
                             let slots = TEXTURES.map(|field| int(u, field));
                             let count = slots.iter().rposition(|&hash| hash != 0).map_or(0, |index| index + 1);
@@ -817,6 +862,8 @@ fn resolve_outfit(data: &[u8], requested: Option<u32>) -> (Vec<Worn>, Vec<u32>, 
                 slots.insert(int(v, SLOT_ID) as u32, Slot {
                     shape,
                     hair,
+                    rig_sets: attribute(v, RIG_SETS),
+                    numbers: attribute(v, BLACKBOARD_PRESETS),
                     overrides: int(v, OVERRIDES) as u32,
                     records,
                     first_person,
@@ -871,6 +918,7 @@ fn resolve_outfit(data: &[u8], requested: Option<u32>) -> (Vec<Worn>, Vec<u32>, 
             if let Some(r) = entry.records.iter().find(|r| r.state == state) {
                 if got.key == 0 {
                     got.key = r.key;
+                    got.cut = r.cut;
                 }
                 if got.group == 0 {
                     got.group = r.group;
@@ -881,7 +929,19 @@ fn resolve_outfit(data: &[u8], requested: Option<u32>) -> (Vec<Worn>, Vec<u32>, 
                 if got.textures.is_empty() {
                     got.textures = r.textures.clone();
                 }
+                if got.rig_sets.is_empty() {
+                    got.rig_sets = r.rig_sets.clone();
+                }
+                if got.numbers.is_empty() {
+                    got.numbers = r.numbers.clone();
+                }
                 triggered.extend(r.triggered_states.iter().copied());
+            }
+            if got.rig_sets.is_empty() {
+                got.rig_sets = entry.rig_sets.clone();
+            }
+            if got.numbers.is_empty() {
+                got.numbers = entry.numbers.clone();
             }
             slot = entry.overrides;
         }
@@ -932,7 +992,7 @@ fn resolve_outfit(data: &[u8], requested: Option<u32>) -> (Vec<Worn>, Vec<u32>, 
             }
         }
         if got.key != 0 && !worn.iter().any(|w| w.key == got.key) {
-            worn.push(Worn { key: got.key, slot: id, state, first_person: got_fp, group: got.group, hides: got.hides, palette, tint, category, textures: got.textures });
+            worn.push(Worn { key: got.key, slot: id, state, first_person: got_fp, group: got.group, cut: got.cut, hides: got.hides, palette, tint, category, textures: got.textures, rig_sets: got.rig_sets, numbers: got.numbers });
         }
     }
     // Apply clothing-triggered state transitions (`0x8369_8d93`): e.g. pants/shorts
@@ -959,6 +1019,7 @@ fn resolve_outfit(data: &[u8], requested: Option<u32>) -> (Vec<Worn>, Vec<u32>, 
                 let (got, _, _, _, _, _, _) = resolve_state(w.slot, new_state);
                 if got.key != 0 {
                     w.key = got.key;
+                    w.cut = got.cut;
                     w.state = new_state;
                     if got.group != 0 {
                         w.group = got.group;
@@ -1002,6 +1063,8 @@ pub fn slot_options(data: &[u8]) -> Vec<Worn> {
         palette: u32,
         tint: Option<SlotTint>,
         category: u32,
+        rig_sets: Vec<u32>,
+        numbers: Vec<u32>,
     }
     fn walk<'v>(v: &'v Value, out: &mut Vec<&'v Value>) {
         match v {
@@ -1030,6 +1093,7 @@ pub fn slot_options(data: &[u8]) -> Vec<Worn> {
             .map(|r| Record {
                 state: int(r, RECORD_STATE) as u32,
                 key: r.get(USE).map_or(0, |u| int(u, KEY)),
+                cut: r.get(USE).map_or(0, cut),
                 textures: r.get(USE).map_or_else(Vec::new, |u| {
                     let s = TEXTURES.map(|field| int(u, field));
                     let count = s.iter().rposition(|&hash| hash != 0).map_or(0, |index| index + 1);
@@ -1047,6 +1111,8 @@ pub fn slot_options(data: &[u8]) -> Vec<Worn> {
                     })
                     .collect(),
                 triggered_states: Vec::new(),
+                rig_sets: attribute(r, RIG_SETS),
+                numbers: attribute(r, BLACKBOARD_PRESETS),
             })
             .collect();
         let first_person = v.get(ATTRIBUTES).map(Value::map).unwrap_or_default().iter().any(|(k, values)| {
@@ -1063,6 +1129,8 @@ pub fn slot_options(data: &[u8]) -> Vec<Worn> {
             palette: int(v, PALETTE) as u32,
             tint: slot_tint(v),
             category: int(v, DECORATION_CATEGORY) as u32,
+            rig_sets: attribute(v, RIG_SETS),
+            numbers: attribute(v, BLACKBOARD_PRESETS),
         });
     }
     let mut seen_keys = HashSet::new();
@@ -1094,6 +1162,7 @@ pub fn slot_options(data: &[u8]) -> Vec<Worn> {
             if let Some(r) = rec {
                 if got.key == 0 {
                     got.key = r.key;
+                    got.cut = r.cut;
                     got.state = r.state;
                 }
                 if got.group == 0 {
@@ -1105,6 +1174,18 @@ pub fn slot_options(data: &[u8]) -> Vec<Worn> {
                 if got.textures.is_empty() {
                     got.textures = r.textures.clone();
                 }
+                if got.rig_sets.is_empty() {
+                    got.rig_sets = r.rig_sets.clone();
+                }
+                if got.numbers.is_empty() {
+                    got.numbers = r.numbers.clone();
+                }
+            }
+            if got.rig_sets.is_empty() {
+                got.rig_sets = entry.rig_sets.clone();
+            }
+            if got.numbers.is_empty() {
+                got.numbers = entry.numbers.clone();
             }
             slot = entry.overrides;
         }
@@ -1115,11 +1196,14 @@ pub fn slot_options(data: &[u8]) -> Vec<Worn> {
                 state: got.state,
                 first_person: false,
                 group: got.group,
+                cut: got.cut,
                 hides: got.hides,
                 palette,
                 tint,
                 category,
                 textures: got.textures,
+                rig_sets: got.rig_sets,
+                numbers: got.numbers,
             });
         }
     }
@@ -1144,9 +1228,70 @@ pub fn category_name<'a>(category: u32, names: impl IntoIterator<Item = &'a str>
     None
 }
 
+/// One picture of a decoration (a tattoo, a scar, make-up) on a body part.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DecorationLayer {
+    pub texture: u64,
+    /// The colours of a texture that is a mask (one not stored in sRGB): its
+    /// ink, then what its R and its B lay over it. RGBA, none where A is 0.
+    pub colours: [[u8; 4]; 3],
+    pub opacity: f32,
+    /// Where in the picture a point of the part's decoration UVs falls:
+    /// `[a, b, c]` for `a*u + b*v + c`, for U and for V. Outside the picture
+    /// there is nothing.
+    pub place: [[f32; 3]; 2],
+}
+
+impl DecorationLayer {
+    /// Where in the picture the decoration UV (`u`, `v`) falls, if it does.
+    pub fn at(&self, u: f32, v: f32) -> Option<[f32; 2]> {
+        let at = self.place.map(|[a, b, c]| a * u + b * v + c);
+        at.iter().all(|x| (0.0..=1.0).contains(x)).then_some(at)
+    }
+
+    /// How many times larger the part is than the picture on it.
+    pub fn scale(&self) -> f32 {
+        let [[a, b, _], [c, d, _]] = self.place;
+        (a * d - b * c).abs().sqrt()
+    }
+
+    /// A texel's colour and coverage. `mask` is for a texture not in sRGB.
+    pub fn colour(&self, texel: [u8; 4], mask: bool) -> [u8; 4] {
+        let [ink, over_r, over_b] = self.colours;
+        let mut out = [texel[0], texel[1], texel[2]];
+        if mask && ink[3] != 0 {
+            out = [ink[0], ink[1], ink[2]];
+            for (over, t) in [(over_r, texel[0]), (over_b, texel[2])] {
+                let t = f32::from(t) / 255.0 * f32::from(over[3]) / 255.0;
+                out = std::array::from_fn(|c| (f32::from(out[c]) + (f32::from(over[c]) - f32::from(out[c])) * t).round() as u8);
+            }
+        }
+        [out[0], out[1], out[2], (f32::from(texel[3]) * self.opacity.clamp(0.0, 1.0)).round() as u8]
+    }
+}
+
+/// A colour from hue, saturation and value, each over 0..=255. The catalog
+/// keeps inks so: greys have neither hue nor saturation.
+fn from_hsv(h: u8, s: u8, v: u8) -> [u8; 3] {
+    let (h, s, v) = (f32::from(h) / 255.0 * 6.0, f32::from(s) / 255.0, f32::from(v));
+    [5.0, 3.0, 1.0].map(|n: f32| {
+        let k = (n + h) % 6.0;
+        (v * (1.0 - s * k.min(4.0 - k).clamp(0.0, 1.0))).round() as u8
+    })
+}
+
 /// Direct-UV colour layers from the decoration preset catalog, by preset ID.
 /// The target category is shared with the drawable slots in a composition.
-pub fn decoration_atlases(data: &[u8]) -> Option<HashMap<u32, (u32, Vec<u64>)>> {
+pub fn decoration_atlases(data: &[u8]) -> Option<HashMap<u32, (u32, Vec<DecorationLayer>)>> {
+    // A texture's place: points are rows, times the matrix.
+    let matrix = |v: Option<&Value>| match v {
+        Some(Value::Matrix(m)) => [[m[0], m[4], m[8]], [m[1], m[5], m[9]]],
+        _ => [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+    };
+    let bits = |v: &Value| match v {
+        Value::Float(x) => x.to_bits(),
+        v => v.int().unwrap_or(0) as u32,
+    };
     let document = Document::parse(data)?;
     if !document.structures.contains_key(&0x40e7_9f52)
         || !document.structures.contains_key(&0x77f0_121d)
@@ -1163,7 +1308,9 @@ pub fn decoration_atlases(data: &[u8]) -> Option<HashMap<u32, (u32, Vec<u64>)>> 
             continue;
         }
         let Some(layers) = preset.get(0xef88_8d7e) else { continue };
-        let textures: Vec<u64> = layers.list().iter().filter_map(|layer| {
+        // The preset's stretch of the part's UVs, in which its layers lie.
+        let region = matrix(preset.get(0x6e82_49bf));
+        let textures: Vec<DecorationLayer> = layers.list().iter().filter_map(|layer| {
             // Mode zero uses ordinary source-over. Other modes need the shader's
             // multiply, screen or overlay operations and are not baked here.
             match layer.get(0x4b62_1302)? {
@@ -1171,7 +1318,22 @@ pub fn decoration_atlases(data: &[u8]) -> Option<HashMap<u32, (u32, Vec<u64>)>> 
                 Value::Int(0) => {}
                 _ => return None,
             }
-            layer.get(0x5ada_ff50)?.list().first()?.int().filter(|&hash| hash != 0)
+            let texture = layer.get(0x5ada_ff50)?.list().first()?.int().filter(|&hash| hash != 0)?;
+            let colours = layer.get(0x0d23_ee2d).map(Value::list).unwrap_or_default();
+            let place = matrix(layer.get(0x8b42_4621)).map(|[a, b, c]| {
+                let [x, y] = region;
+                [a * x[0] + b * y[0], a * x[1] + b * y[1], a * x[2] + b * y[2] + c]
+            });
+            Some(DecorationLayer {
+                texture,
+                colours: std::array::from_fn(|k| {
+                    let [h, s, v, a] = colours.get(k).map_or(0, bits).to_le_bytes();
+                    let [r, g, b] = from_hsv(h, s, v);
+                    [r, g, b, a]
+                }),
+                opacity: layer.get(0xc88b_9e6d).map_or(1.0, |v| f32::from_bits(bits(v))),
+                place,
+            })
         }).collect();
         if !textures.is_empty() {
             atlases.insert(id as u32, (category as u32, textures));
@@ -1184,6 +1346,10 @@ pub fn decoration_atlases(data: &[u8]) -> Option<HashMap<u32, (u32, Vec<u64>)>> 
 /// Their other layouts match the ones embedded in fully described compositions.
 fn add_implicit_outfit_layout(doc: &mut Document<'_>) {
     use crate::pso::{ELEMENT, Field, Structure};
+    let field = |name, offset, kind, aux, reference| Field { name, offset, kind, sub: 0, aux, reference };
+    // No composition describes this one, whatever else it describes.
+    doc.structures.entry(VARIANT).or_insert(Structure { size: 0x10, fields: vec![field(VARIANT_DRAWABLE, 8, 0x4f, 0, 0)] });
+
     const ROOT: u32 = 0x8dcb_4cf5;
     const SLOT_LIST: u32 = 0x60bc_b6f3;
     const OUTFIT_LIST: u32 = 0x4c70_a132;
@@ -1197,7 +1363,6 @@ fn add_implicit_outfit_layout(doc: &mut Document<'_>) {
         return;
     }
 
-    let field = |name, offset, kind, aux, reference| Field { name, offset, kind, sub: 0, aux, reference };
     for (name, size, fields) in [
         (ROOT, 0xc0, vec![
             field(ELEMENT, 0, 0x05, 0, SLOT_LIST),
@@ -1211,11 +1376,15 @@ fn add_implicit_outfit_layout(doc: &mut Document<'_>) {
             field(ELEMENT, 0, 0x05, 0, RECORD),
             field(RECORDS, 8, 0x5c, 2, 0),
             field(DECORATION_CATEGORY, 0x18, 0x4a, 0, 0),
+            field(TINT_PALETTE, 0x1c, 0x4a, 0, 0),
+            field(TINT_INDICES[0], 0x20, 0x11, 0, 0),
+            field(TINT_INDICES[1], 0x21, 0x11, 0, 0),
+            field(TINT_INDICES[2], 0x22, 0x11, 0, 0),
             field(PALETTE, 0x24, 0x4a, 0, 0),
             field(ELEMENT, 0, 0x4a, 0, 0),
             field(ELEMENT, 0, 0x4a, 0, 0),
-            field(ELEMENT, 0, 0x5c, 6, 0),
-            field(ATTRIBUTES, 0x28, 0x71, 0, 0x0007_0005),
+            field(ELEMENT, 0, 0x5c, 11, 0),
+            field(ATTRIBUTES, 0x28, 0x71, 0, 0x000c_000a),
         ]),
         (RECORD, 0xb8, vec![
             field(RECORD_STATE, 0, 0x4a, 0, 0),
@@ -1226,26 +1395,39 @@ fn add_implicit_outfit_layout(doc: &mut Document<'_>) {
             field(ELEMENT, 0, 0x4a, 0, 0),
             field(ELEMENT, 0, 0x65, 256, 0),
             field(HIDES, 0x58, 0x71, 0, 0x0006_0005),
+            field(ELEMENT, 0, 0x4a, 0, 0),
+            field(ELEMENT, 0, 0x4a, 0, 0),
+            field(ELEMENT, 0, 0x5c, 9, 0),
+            field(ATTRIBUTES, 0xa0, 0x71, 0, 0x000a_0008),
         ]),
         (DRAWABLE_USE, 0x38, vec![
             field(KEY, 0, 0x4f, 0, 0),
             field(TEXTURES[0], 8, 0x4f, 0, 0),
             field(TEXTURES[1], 0x10, 0x4f, 0, 0),
             field(TEXTURES[2], 0x18, 0x4f, 0, 0),
+            field(ELEMENT, 0, 0x4a, 0, 0),
+            field(ELEMENT, 0, 0x07, 0, 0),
+            field(VARIANTS, 0x20, 0x71, 0, 0x0005_0004),
         ]),
     ] {
         doc.structures.entry(name).or_insert(Structure { size, fields });
     }
 }
 
-/// The regions hidden in each group by everything worn.
-pub fn hidden(worn: &[Worn]) -> HashMap<u32, [u8; 32]> {
-    let mut out: HashMap<u32, [u8; 32]> = HashMap::new();
-    for (group, bits) in worn.iter().flat_map(|w| &w.hides) {
-        let set = out.entry(*group).or_insert([0; 32]);
+/// For each part worn, the regions it is drawn without: those the others
+/// hide in its group, and those of itself ([`crate::mesh::Mesh::regions`]).
+/// None: it is whole.
+pub fn hidden(worn: &[Worn]) -> Vec<Option<[[u8; 32]; 2]>> {
+    let mut groups: HashMap<u32, [u8; 32]> = HashMap::new();
+    for (group, bits) in worn.iter().flat_map(|w| &w.hides).filter(|(group, _)| *group != SELF) {
+        let set = groups.entry(*group).or_insert([0; 32]);
         set.iter_mut().zip(bits).for_each(|(a, b)| *a |= b);
     }
-    out
+    worn.iter().map(|w| {
+        let others = groups.get(&w.group).copied().filter(|_| w.group != 0).unwrap_or_default();
+        let own = w.hides.iter().find(|(group, _)| *group == SELF).map_or([0; 32], |(_, bits)| *bits);
+        Some([others, own]).filter(|sets| sets.iter().flatten().any(|&b| b != 0))
+    }).collect()
 }
 
 // The slots' layout, as the resident PSO describes it.
@@ -1256,9 +1438,26 @@ const RECORDS: u32 = 0xebac_f18c;
 const RECORD_STATE: u32 = 0x3ead_dcd7;
 const USE: u32 = 0xe7cb_9e1b;
 const KEY: u32 = 0x41ac_f8eb;
+/// What else a part is drawn as, by use.
+const VARIANTS: u32 = 0xb70a_22c1;
+/// The use of a part divided into regions, and the structure that names it.
+const CUT: u32 = 0x46e1_a048;
+const VARIANT: u32 = 0x3d78_0b74;
+/// Our name for that structure's drawable: the game's is not in the files.
+const VARIANT_DRAWABLE: u32 = 1;
 const GROUP: u32 = 0x1d52_bc91;
 const TRIGGERED_STATES: u32 = 0x8369_8d93;
 const HIDES: u32 = 0x35ff_19d7;
+/// How far out parts of a group are worn. The groups are named "layer_0"
+/// (a head) to "layer_110" (glasses) and on, inner ones first.
+pub fn layer(group: u32) -> Option<u32> {
+    static LAYERS: std::sync::LazyLock<HashMap<u32, u32>> = std::sync::LazyLock::new(|| (0..256).map(|n| (crate::rpf9::joaat(&format!("layer_{n}")), n)).collect());
+    LAYERS.get(&group).copied()
+}
+
+/// joaat("self"): the group of what a part hides of itself, such as all
+/// but one of the necklaces modelled together.
+const SELF: u32 = 0x2758_22c4;
 const ATTRIBUTES: u32 = 0x12f8_5293;
 const PALETTE: u32 = 0xe13e_baf8;
 const DECORATION_CATEGORY: u32 = 0xb536_67be;
@@ -1393,6 +1592,12 @@ mod tests {
     }
 
     #[test]
+    fn groups_are_numbered_layers() {
+        assert_eq!(layer(crate::rpf9::joaat("layer_54")), Some(54));
+        assert_eq!(layer(SELF), None);
+    }
+
+    #[test]
     fn groups_parts_by_the_tagged_prefix_of_their_names() {
         let c = group(vec![
             ("cs_danny_head_mr1_000_full".into(), entry(1, "cs_danny_head")),
@@ -1422,5 +1627,31 @@ mod tests {
         assert_eq!(c.of(2).map(|c| c.name.as_str()), Some("cs_danny"));
         assert!(c.of(8).is_none() && c.of(9).is_none());
         assert!(c.of(10).unwrap().pool && !c.of(1).unwrap().pool);
+    }
+
+    #[test]
+    fn inks_are_kept_as_hue_saturation_and_value() {
+        assert_eq!(super::from_hsv(0, 0, 0xe6), [0xe6; 3]);
+        assert_eq!(super::from_hsv(0, 255, 255), [255, 0, 0]);
+        assert_eq!(super::from_hsv(85, 255, 200), [0, 200, 0]);
+        let [r, g, b] = super::from_hsv(0x82, 0x89, 0x43);
+        assert!(r < g && g.abs_diff(b) < 4);
+    }
+
+    #[test]
+    fn a_decoration_is_placed_and_takes_its_ink() {
+        let layer = super::DecorationLayer {
+            texture: 1,
+            colours: [[10, 20, 30, 255], [200, 0, 0, 255], [0; 4]],
+            opacity: 0.5,
+            place: [[2.0, 0.0, -0.5], [0.0, 2.0, 0.0]],
+        };
+        assert_eq!(layer.at(0.5, 0.25), Some([0.5, 0.5]));
+        assert_eq!(layer.at(0.1, 0.25), None);
+        assert_eq!(layer.scale(), 2.0);
+        // A mask gives where, not what colour; a picture keeps its own.
+        assert_eq!(layer.colour([0, 128, 255, 200], true), [10, 20, 30, 100]);
+        assert_eq!(layer.colour([255, 128, 0, 255], true)[..3], [200, 0, 0]);
+        assert_eq!(layer.colour([0, 128, 0, 200], false), [0, 128, 0, 100]);
     }
 }

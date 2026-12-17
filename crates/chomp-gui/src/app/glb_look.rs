@@ -1,0 +1,290 @@
+//! What an exported character takes from its outfit: the colours, metal and
+//! grown hair the renderer works out as it draws, made into what a .glb holds.
+
+use super::*;
+use chomp_render::{DetailAtlas, GarmentRegions, HairStrand, Image, WorldTexture, WorldTextureData};
+
+/// An export of a character as the preview shows it, not as its parts are
+/// stored: the outfit it wears and whose it is.
+pub(super) struct AsShown {
+    pub character: usize,
+    pub selected: Option<(u32, u32)>,
+    pub parts: Vec<(Vec<u32>, Look)>,
+}
+
+/// What the preview does not draw of a picture, 0 to 1.
+pub(super) const CUTOFF: f32 = 0.35;
+
+fn texels(t: &WorldTexture) -> Option<&[u8]> {
+    match &t.data {
+        WorldTextureData::Rgba(rgba) if rgba.len() == t.width as usize * t.height as usize * 4 => Some(rgba),
+        _ => None,
+    }
+}
+
+/// `atlas`'s green at `uv` (wrapping) of `layer`, over about `footprint`
+/// of its texels.
+fn fabric_green(atlas: &DetailAtlas, layer: usize, uv: [f32; 2], footprint: f32) -> f32 {
+    let level = footprint.max(1.0).log2().min((atlas.mips.len() - 1) as f32);
+    let at = |mip: usize| {
+        let side = (atlas.width as usize >> mip).max(1);
+        let plane = &atlas.mips[mip][layer * side * side * 4..];
+        let [x, y] = uv.map(|c| c.rem_euclid(1.0) * side as f32 - 0.5);
+        let (x0, y0) = (x.floor(), y.floor());
+        let (fx, fy) = (x - x0, y - y0);
+        let texel = |i: f32, j: f32| {
+            let [i, j] = [i, j].map(|c| (c as isize).rem_euclid(side as isize) as usize);
+            f32::from(plane[(j * side + i) * 4 + 1])
+        };
+        let row = |j: f32| texel(x0, j) * (1.0 - fx) + texel(x0 + 1.0, j) * fx;
+        (row(y0) * (1.0 - fy) + row(y0 + 1.0) * fy) / 255.0
+    };
+    let low = level as usize;
+    let high = (low + 1).min(atlas.mips.len() - 1);
+    let f = level - low as f32;
+    at(low) * (1.0 - f) + at(high) * f
+}
+
+/// The region an ID map's red names.
+fn region(red: u8) -> usize {
+    (usize::from(red) * 63 / 255).min(chomp_vfs::palettes::REGIONS - 1)
+}
+
+/// A garment's colours by region as one picture, by the renderer's rule
+/// (`garment_albedo`), at most `side` wide: a weave finer than its texels is
+/// averaged. `base` gives its alpha.
+pub(super) fn garment_picture(garment: &GarmentRegions, base: Option<&Image>, side: u32) -> Option<Image> {
+    use rayon::prelude::*;
+    let map = &garment.id_map;
+    let ids = texels(map)?;
+    let (mut width, mut height) = (map.width, map.height);
+    if garment.fabric.iter().any(|f| f.0 >= 0) {
+        while width.max(height) * 2 <= side {
+            (width, height) = (width * 2, height * 2);
+        }
+    }
+    let size = [width as f32, height as f32];
+    let fabrics = garment.fabrics.as_deref();
+    let regions: [_; chomp_vfs::palettes::REGIONS] = std::array::from_fn(|r| {
+        let (layer, uv) = garment.fabric[r];
+        let fabric = fabrics.zip(usize::try_from(layer).ok()).map(|(atlas, layer)| {
+            let step = |k: usize| (uv[0][k].hypot(uv[1][k])) / size[k] * atlas.width as f32;
+            (atlas, layer, uv, step(0).max(step(1)))
+        });
+        let stops = garment.stops[r].map(|c| [c >> 16, c >> 8, c, c >> 24].map(|c| (c & 255) as f32 / 255.0));
+        (fabric, stops)
+    });
+    let mut rgba = vec![255u8; width as usize * height as usize * 4];
+    rgba.par_chunks_exact_mut(width as usize * 4).enumerate().for_each(|(y, row)| {
+        for (x, px) in row.chunks_exact_mut(4).enumerate() {
+            let uv = [(x as f32 + 0.5) / size[0], (y as f32 + 0.5) / size[1]];
+            let nearest = |w: u32, h: u32| ((uv[1] * h as f32) as usize * w as usize + (uv[0] * w as f32) as usize) * 4;
+            let id = ids[nearest(map.width, map.height)];
+            let (fabric, [c0, c1, c2]) = &regions[region(id)];
+            let g = fabric.map_or(0.5, |(atlas, layer, rows, footprint)| {
+                fabric_green(atlas, layer, rows.map(|r| r[0] * uv[0] + r[1] * uv[1] + r[2]), footprint)
+            });
+            for k in 0..3 {
+                let colour = if g < 0.5 { c0[k] + (c1[k] - c0[k]) * 2.0 * g } else { c1[k] + (c2[k] - c1[k]) * (2.0 * g - 1.0) };
+                px[k] = ((g + (colour - g) * c1[3]) * 255.0).round().clamp(0.0, 255.0) as u8;
+            }
+            if let Some(base) = base {
+                px[3] = base.rgba[nearest(base.width, base.height) + 3];
+            }
+        }
+    });
+    Some(Image { width, height, rgba })
+}
+
+/// Whether a plain character material's PBR map has metal in it.
+pub(super) fn has_metal(map: &Image) -> bool {
+    map.rgba.chunks_exact(4).filter(|p| p[0] > 127).count() * 16 > map.rgba.len() / 4
+}
+
+/// A plain character material's metal and roughness as glTF has them
+/// (roughness in green, metal in blue), from its PBR map; a piece of
+/// jewellery without one is metal all the same (see [`metal`]).
+pub(super) fn metal_picture(map: Option<Image>, layer: u32) -> Option<Image> {
+    match map {
+        Some(mut map) if has_metal(&map) => {
+            map.rgba.chunks_exact_mut(4).for_each(|p| p.copy_from_slice(&[0, p[1], p[0], 255]));
+            Some(map)
+        }
+        None if JEWELLERY.contains(&layer) => Some(Image { width: 1, height: 1, rgba: vec![0, USUAL_ROUGHNESS, 255, 255] }),
+        _ => None,
+    }
+}
+
+/// A picture as PNG.
+pub(super) fn png(image: &Image) -> Option<Vec<u8>> {
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgba8(image::RgbaImage::from_raw(image.width, image.height, image.rgba.clone())?)
+        .write_to(&mut png, image::ImageFormat::Png).ok()?;
+    Some(png.into_inner())
+}
+
+/// The hair of a character as the preview grows it, as ribbons: of its head's
+/// a share of the strands, wider for it, as the renderer draws hair from
+/// afar. Each
+/// strand moves with the skin under its root: `joints` are `meshes`'s.
+/// `textures` are the meshes' colour pictures, one after the other.
+pub(super) fn grown_hair(
+    lib: &Library,
+    parts: &[(Vec<u32>, Look)],
+    meshes: &[chomp_vfs::mesh::Mesh],
+    joints: &[Option<Vec<[u16; 8]>>],
+    textures: &[Option<Arc<Image>>],
+) -> Option<(chomp_vfs::mesh::Mesh, Vec<[u16; 8]>)> {
+    /// The strands written: all that are drawn are millions of triangles.
+    const WRITTEN: usize = 150_000;
+    let (head, body) = character_grooms_split(lib, parts);
+    let colours = groom_colours(lib, parts);
+    let skin = parts.iter().any(|p| p.1.fur).then(|| Skin::of(meshes));
+    let worn: Vec<_> = if skin.is_some() || head.is_empty() { Vec::new() } else { meshes.iter().map(|m| (m.positions.clone(), m.indices.clone())).collect() };
+    let mut m = chomp_vfs::mesh::Mesh::default();
+    let mut bones = Vec::new();
+    for (head, body) in [(&head[..], &[][..]), (&[], &body[..])] {
+        let Some((mut hair, grooms)) = gpu_hair_and_grooms(lib, head, body, &colours, HAIR_STRANDS, 0) else { continue };
+        if let Some(skin) = &skin {
+            skin.colour(&mut hair, &grooms, textures);
+        }
+        under_headwear(&mut hair, &worn);
+        let all = hair.strands.len();
+        hair.strands.truncate(WRITTEN);
+        let widen = (all as f32 / hair.strands.len() as f32).sqrt();
+        add_ribbons(&mut m, &mut bones, &hair, widen, meshes, joints)?;
+    }
+    m.parts = vec![chomp_vfs::mesh::Part { start: 0, count: m.indices.len() as u32, shader: 0, bones: 0 }];
+    let mut strands = chomp_vfs::mesh::Material::default();
+    strands.tint = Some([255; 3]);
+    strands.double_sided = true;
+    m.materials = vec![strands];
+    (!m.indices.is_empty()).then_some((m, bones))
+}
+
+/// A strand's points without those that lie on the line between their
+/// neighbours, but for what is far thinner than a hair is drawn.
+fn bends(points: &[[f32; 4]]) -> Vec<[f32; 4]> {
+    const OFF: f32 = 0.0001;
+    let at = |k: usize| glam::Vec3::from_slice(&points[k][..3]);
+    let mut kept = vec![points[0]];
+    let mut from = 0;
+    for next in 2..points.len() {
+        let (a, along) = (at(from), at(next) - at(from));
+        let far = (from + 1..next).any(|k| {
+            let t = ((at(k) - a).dot(along) / along.length_squared().max(1e-12)).clamp(0.0, 1.0);
+            at(k).distance(a + along * t) > OFF
+        });
+        if far {
+            from = next - 1;
+            kept.push(points[from]);
+        }
+    }
+    kept.push(points[points.len() - 1]);
+    kept
+}
+
+/// Adds `hair`'s strands to `m` as ribbons `widen` times as wide, with the
+/// joints of their vertices.
+fn add_ribbons(
+    m: &mut chomp_vfs::mesh::Mesh,
+    bones: &mut Vec<[u16; 8]>,
+    hair: &chomp_render::Hair,
+    widen: f32,
+    meshes: &[chomp_vfs::mesh::Mesh],
+    joints: &[Option<Vec<[u16; 8]>>],
+) -> Option<()> {
+    use rayon::prelude::*;
+    // What skinned vertex each guide grows by.
+    let vertices: Vec<(glam::Vec3, usize, usize)> = meshes.iter().enumerate().filter(|(k, _)| joints.get(*k).is_some_and(Option::is_some))
+        .flat_map(|(k, m)| m.positions.iter().enumerate().map(move |(v, p)| (glam::Vec3::from(*p), k, v)))
+        .filter(|&(_, k, v)| meshes[k].weights[v].iter().any(|&w| w > 0)).collect();
+    let main = |s: &HairStrand| s.corners[(0..3).max_by(|&a, &b| s.weights[a].total_cmp(&s.weights[b])).unwrap_or(0)];
+    let mut guides: Vec<(u32, u32)> = hair.strands.iter().map(|s| (s.groom, main(s))).collect();
+    guides.sort_unstable();
+    guides.dedup();
+    let held: HashMap<(u32, u32), ([u16; 8], [u8; 8])> = guides.par_iter().filter_map(|&(groom, guide)| {
+        let g = &hair.grooms[groom as usize];
+        let [x, y, z, _] = *hair.guides.get((g.first + guide * g.per_guide) as usize)?;
+        let root = glam::Vec3::new(x, y, z);
+        let &(_, k, v) = vertices.iter().min_by(|a, b| a.0.distance_squared(root).total_cmp(&b.0.distance_squared(root)))?;
+        Some(((groom, guide), (joints[k].as_ref()?[v], meshes[k].weights[v])))
+    }).collect();
+    let (per, points) = chomp_render::grow_hair(hair).ok()?;
+    for (s, points) in hair.strands.iter().zip(points.chunks_exact(per)) {
+        let g = &hair.grooms[s.groom as usize];
+        // The tip repeats to the end.
+        let n = (1..per).take_while(|&k| points[k] != points[k - 1]).count() + 1;
+        if n < 2 {
+            continue;
+        }
+        let points = bends(&points[..n]);
+        let n = points.len();
+        let at = |k: usize| glam::Vec3::from_slice(&points[k][..3]);
+        let fibre = g.thickness[(s.shade & 3) as usize];
+        let width = if fibre > 0.0 { fibre } else { g.width } * widen;
+        let first = m.positions.len() as u32;
+        let (joint, weight) = held.get(&(s.groom, main(s))).copied().unwrap_or_default();
+        for k in 0..n {
+            let along = at((k + 1).min(n - 1)) - at(k.saturating_sub(1));
+            let out = (at(k) - glam::Vec3::from(g.centre)).normalize_or_zero();
+            let side = along.cross(out).normalize_or_zero();
+            let v = k as f32 / (n - 1) as f32;
+            let half = width * 0.5 * (1.0 - 0.7 * v);
+            let [r, green, b, _] = points[k][3].to_bits().to_le_bytes();
+            for sign in [-1.0, 1.0] {
+                m.positions.push((at(k) + side * sign * half).to_array());
+                m.normals.push((out + side * sign * 0.42).normalize_or_zero().to_array());
+                m.uvs.push([(sign + 1.0) * 0.5, v]);
+                m.world_tints.push([r, green, b, 255]);
+                m.weights.push(weight);
+                bones.push(joint);
+            }
+        }
+        for k in 0..n as u32 - 1 {
+            let a = first + 2 * k;
+            m.indices.extend([a, a + 1, a + 2, a + 1, a + 3, a + 2]);
+        }
+    }
+    Some(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_garment_takes_its_regions_colours() {
+        // Two regions: one plain, one whose fabric is dark to the left.
+        let id_map = Arc::new(WorldTexture::from_image(Image { width: 2, height: 1, rgba: vec![0, 0, 0, 255, 5, 0, 0, 255] }));
+        assert_eq!((region(0), region(5), region(255)), (0, 1, 7));
+        let mut stops = [[0u32; 3]; chomp_vfs::palettes::REGIONS];
+        stops[0] = [0xff00_0000, 0xff10_2030, 0xffff_ffff];
+        stops[1] = [0xffff_0000, 0xff00_ff00, 0xff00_00ff];
+        let mut fabric = [(-1, [[0.; 3]; 2]); 8];
+        fabric[1] = (0, [[1., 0., 0.], [0., 1., 0.]]);
+        let fabrics = Some(Arc::new(DetailAtlas { width: 1, height: 1, layers: 1, mips: vec![vec![0, 255, 0, 255]] }));
+        let garment = GarmentRegions { id_map, fabrics, stops, fabric };
+        let base = Image { width: 1, height: 1, rgba: vec![9, 9, 9, 40] };
+        let made = garment_picture(&garment, Some(&base), 2).unwrap();
+        assert_eq!((made.width, made.height), (2, 1));
+        // The middle colour where nothing is woven, the last at green 1.
+        assert_eq!(made.rgba, [0x10, 0x20, 0x30, 40, 0, 0, 255, 40]);
+    }
+
+    #[test]
+    fn a_strand_keeps_its_bends() {
+        let strand = [[0., 0., 0., 1.], [1., 0., 0., 2.], [2., 0., 0., 3.], [2., 1., 0., 4.], [2., 2., 0., 5.]];
+        assert_eq!(bends(&strand), [strand[0], strand[2], strand[4]]);
+        assert_eq!(bends(&strand[..2]), strand[..2]);
+    }
+
+    #[test]
+    fn metal_is_told_from_the_rest() {
+        let map = |r| Image { width: 1, height: 1, rgba: vec![r, 60, 7, 9] };
+        assert_eq!(metal_picture(Some(map(255)), 0).unwrap().rgba, [0, 60, 255, 255]);
+        assert!(metal_picture(Some(map(0)), 0).is_none());
+        assert!(metal_picture(None, 0).is_none());
+        assert_eq!(metal_picture(None, 8).unwrap().rgba, [0, USUAL_ROUGHNESS, 255, 255]);
+    }
+}

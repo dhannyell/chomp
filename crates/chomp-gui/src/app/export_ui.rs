@@ -22,7 +22,8 @@ enum Choice {
     Glb,
     ToggleGlbPiece,
     AssembledGlb,
-    CharacterGlb,
+    /// As the preview shows it, or (false) as its files store it.
+    CharacterGlb(bool),
     ClearGlbPieces,
     Sound(Format),
     Channels,
@@ -124,7 +125,8 @@ impl Chomp {
         }
         // From any of a character's parts, or its composition.
         if let Some(c) = id.zip(self.lib.as_ref()).and_then(|(id, lib)| lib.character_of(id)).filter(|c| !c.pool) {
-            out.push((Choice::CharacterGlb, trf("Character {} as GLB", &[&c.name]).into()));
+            out.push((Choice::CharacterGlb(true), trf("Character {} as GLB, as shown", &[&c.name]).into()));
+            out.push((Choice::CharacterGlb(false), trf("Character {} as GLB, for mods", &[&c.name]).into()));
         }
         if let Some(bank) = self.sounds.as_ref().filter(|s| Some(s.id) == id).and_then(|s| s.bank.as_ref()) {
             let shown = self.sounds.as_ref().and_then(|s| bank.sounds.get(s.index));
@@ -158,7 +160,7 @@ impl Chomp {
             Choice::Textures(to) => self.export_textures(to, cx),
             Choice::Glb => self.export_glb(false, cx),
             Choice::AssembledGlb => self.export_glb(true, cx),
-            Choice::CharacterGlb => self.export_character_glb(cx),
+            Choice::CharacterGlb(as_shown) => self.export_character_glb(as_shown, cx),
             Choice::ClearGlbPieces => self.glb_pieces.clear(),
             Choice::ToggleGlbPiece => {
                 if let Some(id) = self.current_id() {
@@ -216,7 +218,13 @@ impl Chomp {
         let id = self.current_id();
         let hover = t.accent_hover;
         let assembly = self.current().is_some_and(|a| a.kind.is_assembly());
-        let choices = if assembly { Vec::new() } else { choices };
+        // A character can be written in two ways; a vehicle in one.
+        let both = assembly && choices.iter().any(|(c, _)| matches!(c, Choice::CharacterGlb(_)));
+        let choices = match (assembly, both) {
+            (true, true) => choices.into_iter().filter(|(c, _)| matches!(c, Choice::CharacterGlb(_))).collect(),
+            (true, false) => Vec::new(),
+            _ => choices,
+        };
         let open = !choices.is_empty() && id.is_some() && self.export_menu == id;
         let mut button = div()
             .id("export")
@@ -253,10 +261,15 @@ impl Chomp {
                         (false, false) => tr("Export"),
                     }, 15.))
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        if both {
+                            this.export_menu = if this.export_menu == id { None } else { id };
+                            cx.notify();
+                            return;
+                        }
                         this.export_menu = None;
                         // An assembly has no bytes of its own: it is exported put together.
                         if assembly {
-                            this.export_character_glb(cx);
+                            this.export_character_glb(true, cx);
                         } else {
                             this.extract(cx);
                         }

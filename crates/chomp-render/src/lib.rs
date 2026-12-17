@@ -18,6 +18,7 @@ use std::sync::{Arc, Mutex, Weak};
 
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3, Vec4};
+use rayon::prelude::*;
 
 /// Strand hair the GPU grows from its guides, as the game does: each
 /// strand follows the guides it blends once, when uploaded, and every frame
@@ -399,6 +400,12 @@ pub struct MaterialDetail {
     pub emissive: Option<MaterialEmissive>,
     /// True for glass/headlight lenses drawn in the translucent pass in model preview.
     pub translucent: bool,
+    /// Glass whose light is known: each vertex's tint is what passes it, its
+    /// alpha what it does not scatter. It filters what is behind it.
+    pub glass: bool,
+    /// Drawn over the model's opaque surfaces, by its texture's alpha;
+    /// over its glass where `glass` is set too.
+    pub sign: bool,
     /// A 4-layer material's height blend.
     pub layers: Option<LayerBlend>,
     /// Ped subsurface scattering strength (e.g. `0.55` from ped skin shaders).
@@ -409,6 +416,24 @@ pub struct MaterialDetail {
     pub is_hair: bool,
     /// A ped garment coloured by region, as the game's `ped_standard_muv` does.
     pub garment: Option<GarmentRegions>,
+    /// A vehicle part's surface, as its look gives it.
+    pub surface: Option<SurfaceRange>,
+    /// A liveried vehicle part's specular colour where it varies, sRGB,
+    /// multiplied by its alpha: how far it takes the place of the surface's
+    /// own reflectance. Goes with `surface`.
+    pub specular_map: Option<Arc<WorldTexture>>,
+}
+
+/// A vehicle part's metalness and roughness at both ends of the range its
+/// mask covers (the PBR map: R metalness, G roughness, B occlusion), as the
+/// vehicle shaders read them.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SurfaceRange {
+    pub metalness: [f32; 2],
+    pub roughness: [f32; 2],
+    /// Linear RGB reflected head-on: it takes the place of the surface's own
+    /// reflectance, and what it reflects the diffuse light loses.
+    pub specular: Option<[f32; 3]>,
 }
 
 /// A ped garment's colour by region (the game's `ped_standard_muv`): its ID
@@ -505,6 +530,11 @@ struct DetailU {
     k: [f32; 4],
     /// Emissive: linear RGB tint in XYZ, calibrated HDR strength in W (`> 0` enables).
     emissive: [f32; 4],
+    /// A vehicle surface: metalness and roughness ranges; the specular
+    /// colour with 1 in W when there is a surface, 2 when it has that colour,
+    /// 3 when a map gives it.
+    surface: [f32; 4],
+    surface_specular: [f32; 4],
     /// Garment regions: x = 1 when present.
     garment: [f32; 4],
     /// Per region c0, c1, c2 (ARGB), packed four to a vector.
@@ -537,6 +567,12 @@ impl DetailU {
                 f32::from(u8::from(m.is_hair)),
             ],
             emissive: m.emissive.as_ref().map_or([0.; 4], |e| [e.color[0], e.color[1], e.color[2], e.strength]),
+            surface: m.surface.map_or([0.; 4], |s| [s.metalness[0], s.metalness[1], s.roughness[0], s.roughness[1]]),
+            surface_specular: m.surface.map_or([0.; 4], |s| match s.specular {
+                _ if m.specular_map.is_some() => [0., 0., 0., 3.],
+                Some([r, g, b]) => [r, g, b, 2.],
+                None => [0., 0., 0., 1.],
+            }),
             garment: [f32::from(u8::from(m.garment.is_some())), 0., 0., 0.],
             garment_stops: m.garment.as_ref().map_or([[0; 4]; 6], |g| {
                 let flat: Vec<u32> = g.stops.iter().flatten().copied().collect();
@@ -596,6 +632,11 @@ pub enum WorldSurface {
     Translucent,
     /// Translucent glass/lenses in standalone Model Preview (Standard-Z `LessEqual`).
     ModelTranslucent,
+    /// A model's glass in two draws: what it lets through, then what it adds.
+    ModelGlassFilter,
+    ModelGlassShine,
+    /// A picture over a model's opaque surfaces.
+    ModelSign,
     Coverage,
     /// Strand hair in standalone Model Preview: each strand covers a share
     /// of a pixel's samples, as the game's strand renderer weights strands
@@ -1194,6 +1235,7 @@ enum Cmd {
     Lines(u64, Arc<Vec<[f32; 3]>>),
     WorldTile(u64, u64, Option<Box<WorldUpload>>),
     Clear,
+    Prepare,
     View(View),
 }
 
@@ -1299,6 +1341,11 @@ impl Viewer {
         let _ = self.tx.send(Cmd::Lines(model, points));
     }
 
+    /// Readies the GPU before there is a model, so the first need not wait.
+    pub fn prepare(&self) {
+        let _ = self.tx.send(Cmd::Prepare);
+    }
+
     /// Frees the shown model.
     pub fn clear(&self) {
         let _ = self.tx.send(Cmd::Clear);
@@ -1340,6 +1387,7 @@ fn run(rx: Receiver<Cmd>, shared: Arc<Mutex<Shared>>, target: Option<Box<dyn Sur
     // The model whose edges the GPU holds, and whether they follow a pose.
     let mut wired: Option<u64> = None;
     let mut surface_retry = false;
+    let mut prepare = false;
     loop {
         if target.as_ref().is_some_and(|t| t.is_closed()) {
             break;
@@ -1366,9 +1414,12 @@ fn run(rx: Receiver<Cmd>, shared: Arc<Mutex<Shared>>, target: Option<Box<dyn Sur
         for cmd in first.into_iter().chain(rx.try_iter()) {
             match cmd {
                 Cmd::Show(id, scene) => {
+                    let of_model = matches!(scene, Scene::Model(_));
                     model = Some((id, scene));
                     if let Some(g) = gpu.as_mut() {
-                        g.mesh = None;
+                        if !of_model {
+                            g.mesh = None;
+                        }
                         g.tiles.clear();
                         g.sun_cached_clip = [None; 3];
                         g.reset_taa();
@@ -1418,7 +1469,12 @@ fn run(rx: Receiver<Cmd>, shared: Arc<Mutex<Shared>>, target: Option<Box<dyn Sur
                     pending_tiles.clear();
                 }
                 Cmd::View(v) => view = Some(v),
+                Cmd::Prepare => prepare = true,
             }
+        }
+        // A failure is told when there is something to draw.
+        if std::mem::take(&mut prepare) && gpu.is_none() && target.is_none() {
+            gpu = Gpu::new().ok();
         }
         let mut idx = 0;
         while idx < building.len() {
@@ -1758,6 +1814,10 @@ struct DetailU {
     j: vec4<f32>,
     k: vec4<f32>,
     emissive: vec4<f32>,
+    // A vehicle surface: metalness and roughness ranges; its specular colour
+    // with 1 in W when there is a surface, 2 when it has that colour.
+    surface: vec4<f32>,
+    surface_specular: vec4<f32>,
     // Garment regions (`ped_standard_muv`): x = 1 when present; per region
     // c0, c1, c2 (ARGB); per region its fabric UV's U row with the fabric
     // layer (< 0: none) in W, then its V row.
@@ -1770,6 +1830,7 @@ struct DetailU {
 // 4-layer masks, array layer per layer: G roughness, B height, A tint mask.
 @group(1) @binding(13) var layer_masks: texture_2d_array<f32>;
 // A garment's region ID map (R); garments keep their fabrics in `layer_masks`.
+// For a vehicle's livery, its specular colour.
 @group(1) @binding(14) var garment_id: texture_2d<f32>;
 @group(2) @binding(0) var sun_depth: texture_depth_2d_array;
 @group(2) @binding(1) var sun_sampler: sampler_comparison;
@@ -2010,6 +2071,19 @@ fn sample_sky_env(dir: vec3<f32>, roughness: f32, skylight: vec3<f32>) -> vec3<f
     return mix(sharp, skylight, roughness * roughness);
 }
 
+// What a vehicle mirrors in the model preview: a dark floor, a dim room,
+// a soft box overhead and a strip along either side. Rough surfaces see
+// their edges blurred.
+fn vehicle_studio(dir: vec3<f32>, roughness: f32) -> vec3<f32> {
+    let blur = 0.04 + roughness * 0.6;
+    let room = mix(vec3<f32>(0.025, 0.025, 0.028), vec3<f32>(0.16, 0.17, 0.19), smoothstep(-blur, 0.25 + blur, dir.z));
+    let top = smoothstep(0.80 - blur, 0.80 + blur, dir.z);
+    let strip = smoothstep(0.10 - blur, 0.10 + blur, dir.z) * (1.0 - smoothstep(0.34 - blur, 0.34 + blur, dir.z));
+    let side = smoothstep(0.35 - blur, 0.75 + blur, abs(dir.x));
+    // Spread wider, the same light is dimmer.
+    return room + (vec3<f32>(1.5, 1.52, 1.56) * top + vec3<f32>(0.75, 0.78, 0.82) * strip * side) / (1.0 + 2.0 * roughness);
+}
+
 fn ggx_specular(n: vec3<f32>, v: vec3<f32>, l: vec3<f32>, roughness: f32, f0: vec3<f32>) -> vec3<f32> {
     let ndotl = max(dot(n, l), 0.0);
     if (ndotl <= 0.0) { return vec3<f32>(0.0); }
@@ -2111,6 +2185,13 @@ fn garment_albedo(uv: vec2<f32>, tx: vec2<f32>, ty: vec2<f32>) -> vec3<f32> {
     return srgb_to_linear(mix(vec3<f32>(g), colour, c1.a));
 }
 
+// The direction to the camera. `camera_position` is only where it is in
+// flight; the projection tells it around a model too (the point of w 0).
+fn to_eye(world: vec3<f32>) -> vec3<f32> {
+    let eye = u.inv_mvp * vec4<f32>(0.0, 0.0, 1.0, 0.0);
+    return normalize(eye.xyz / eye.w - world);
+}
+
 fn shaded(i: VOut, front: bool, cutout_cutoff: f32) -> vec4<f32> {
     if (u.isolate_min.w > 0.5 && (any(i.world < u.isolate_min.xyz) || any(i.world > u.isolate_max.xyz))) { discard; }
     let geom_n = normalize(i.n);
@@ -2152,6 +2233,7 @@ fn shaded(i: VOut, front: bool, cutout_cutoff: f32) -> vec4<f32> {
     var roughness = 0.80;
     var spec_f0 = 0.04;
     var metalness = 0.0;
+    var surface_ao = 1.0;
     var sss = 0.0;
 
     if (tint.w == 2.0 || tint.w == 5.0) {
@@ -2251,6 +2333,11 @@ fn shaded(i: VOut, front: bool, cutout_cutoff: f32) -> vec4<f32> {
             } else {
                 metalness = clamp(pbr.r - detail.g.y * dirt_amount, 0.0, 1.0);
             }
+            if (detail.surface_specular.w > 0.5) {
+                metalness = mix(detail.surface.x, detail.surface.y, pbr.r);
+                roughness = clamp(mix(detail.surface.z, detail.surface.w, pbr.g), 0.04, 1.0);
+                surface_ao = pbr.b;
+            }
         }
     }
     // A hair strand of a known fibre is as rough as that fibre.
@@ -2270,7 +2357,8 @@ fn shaded(i: VOut, front: bool, cutout_cutoff: f32) -> vec4<f32> {
         }
         base_color = mix(base_color, c, weight);
     }
-    let ao = mix(0.28, 1.0, clamp(i.ao, 0.0, 1.0));
+    // A vehicle's occlusion is its mask's alone.
+    let ao = select(mix(0.28, 1.0, clamp(i.ao, 0.0, 1.0)), surface_ao, detail.surface_specular.w > 0.5);
     var c: vec3<f32>;
     if (u.eye.w > 0.5) {
         let is_foliage = cutout_cutoff > 0.0;
@@ -2375,26 +2463,40 @@ fn shaded(i: VOut, front: bool, cutout_cutoff: f32) -> vec4<f32> {
                 n = perturb_normal(n, clamp(vec2<f32>(gx, gy), vec2<f32>(-0.42), vec2<f32>(0.42)), px, py, tx, ty);
             }
         }
-        let to_cam = u.camera_position.xyz - i.world;
-        let v = normalize(select(vec3<f32>(0.0, 0.0, 1.0), to_cam, dot(to_cam, to_cam) > 1e-6));
+        let v = to_eye(i.world);
         let l_key = normalize(u.light.xyz);
         let l_fill = normalize(u.eye.xyz);
         let ndotv = max(dot(n, v), 0.001);
-        let f0 = mix(vec3<f32>(eff_f0), strand_base, eff_metalness);
-        let kd = (vec3<f32>(1.0) - f0) * (1.0 - eff_metalness);
+        var f0 = mix(vec3<f32>(eff_f0), strand_base, eff_metalness);
+        var kd = (vec3<f32>(1.0) - f0) * (1.0 - eff_metalness);
+        // A vehicle's specular colour replaces both, as its shaders do.
+        if (detail.surface_specular.w > 2.5) {
+            let own = textureSampleGrad(garment_id, smp, i.uv, tx, ty);
+            f0 = f0 * (1.0 - own.a) + own.rgb;
+            kd = mix(kd, vec3<f32>(1.0 - max(f0.r, max(f0.g, f0.b))), own.a);
+        } else if (detail.surface_specular.w > 1.5) {
+            f0 = detail.surface_specular.rgb;
+            kd = vec3<f32>(1.0 - max(f0.r, max(f0.g, f0.b)));
+        }
         let key_ndotl = max(dot(n, l_key), 0.0);
         let fill_ndotl = max(dot(n, l_fill), 0.0);
         let hemi = mix(vec3<f32>(0.11, 0.11, 0.12), vec3<f32>(0.32, 0.34, 0.38), n.z * 0.5 + 0.5);
         let refl = reflect(-v, n);
         let studio_up = smoothstep(-0.15, 0.85, refl.z);
         let studio_band = exp(-abs(refl.z - 0.18) * 6.0) * 0.55;
-        let studio_env = mix(
+        let is_vehicle = detail.surface_specular.w > 0.5;
+        var studio_env = mix(
             mix(vec3<f32>(0.08, 0.08, 0.09), vec3<f32>(0.42, 0.44, 0.48), studio_up) + vec3<f32>(studio_band),
             hemi,
             eff_roughness * eff_roughness,
         );
+        if (is_vehicle) {
+            studio_env = vehicle_studio(refl, eff_roughness);
+        }
         let fresnel_env = f0 + (max(vec3<f32>(1.0 - eff_roughness), f0) - f0) * pow(1.0 - ndotv, 5.0);
-        let diff = kd * strand_base * (hemi * ao + key_ndotl * vec3<f32>(1.05, 1.02, 0.98) + fill_ndotl * vec3<f32>(0.36, 0.40, 0.46));
+        // A vehicle's lights leave its white paint short of clipping.
+        let light_scale = select(1.0, 0.62, is_vehicle);
+        let diff = kd * strand_base * light_scale * (hemi * ao + key_ndotl * vec3<f32>(1.05, 1.02, 0.98) + fill_ndotl * vec3<f32>(0.36, 0.40, 0.46));
         var sss_scatter = vec3<f32>(0.0);
         if (skin_sss > 0.05) {
             let wrap = skin_sss * 0.52;
@@ -2406,7 +2508,7 @@ fn shaded(i: VOut, front: bool, cutout_cutoff: f32) -> vec4<f32> {
         let spec_scale = select(1.0, select(select(0.18, 0.22, is_skin), 0.08, is_hair), is_character);
         let env_scale = select(1.0, select(select(0.18, 0.22, is_skin), 0.06, is_hair), is_character);
         let spec_key = ggx_specular(n, v, l_key, eff_roughness, f0) * vec3<f32>(1.45, 1.40, 1.32) * spec_scale;
-        let spec_fill = ggx_specular(n, v, l_fill, max(eff_roughness, 0.22), f0) * vec3<f32>(0.45, 0.50, 0.58) * spec_scale;
+        let spec_fill = ggx_specular(n, v, l_fill, max(eff_roughness, 0.22), f0) * vec3<f32>(0.45, 0.50, 0.58) * spec_scale * select(1.0, 0.0, is_vehicle);
         // Kajiya-Kay / Marschner-inspired dual-lobe anisotropic hair sheen + backlit rim transmission.
         var hair_sheen = vec3<f32>(0.0);
         if (is_hair) {
@@ -2441,8 +2543,9 @@ fn shaded(i: VOut, front: bool, cutout_cutoff: f32) -> vec4<f32> {
             hair_sheen = (vec3<f32>(0.42, 0.37, 0.31) * lobe_r * 0.08 + warm_tint * (lobe_r + lobe_trt + rim_tt * 0.58)) * tip_w * ao;
         }
         var env_spec = studio_env * fresnel_env * ao * env_scale;
-        // Clearcoat sheen on smooth/glossy surfaces (car paint, lacquered trim), disabled on characters.
-        let coat_w = select(smoothstep(0.38, 0.10, eff_roughness) * 0.65, 0.0, is_character);
+        // Clearcoat sheen on smooth/glossy surfaces (lacquered trim), disabled on characters. A vehicle's
+        // surface is already that of its lacquer.
+        let coat_w = select(smoothstep(0.38, 0.10, eff_roughness) * 0.65, 0.0, is_character || is_vehicle);
         if (coat_w > 0.01) {
             let coat_f = 0.04 + 0.96 * pow(1.0 - ndotv, 5.0);
             let coat_spec = ggx_specular(n, v, l_key, 0.08, vec3<f32>(0.04)) * 1.4;
@@ -2473,6 +2576,9 @@ fn shaded(i: VOut, front: bool, cutout_cutoff: f32) -> vec4<f32> {
     let c = shaded(i, front, 0.35);
     if c.a < 0.35 || is_horizon_clipped(i.world) { discard; }
     return vec4<f32>(c.rgb, 1.0);
+}
+@fragment fn model_sign(i: VOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+    return shaded(i, front, 0.002);
 }
 @fragment fn cutout(i: VOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     let c = shaded(i, front, 0.025);
@@ -2627,7 +2733,17 @@ struct HairDraw { points: u32, strands: u32, widen: f32, pad: u32 };
     let c = shaded(lit, front, 0.0);
     return vec4<f32>(c.rgb, c.a * clamp(i.ao, 0.0, 1.0));
 }
-@fragment fn translucent(i: VOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+struct GlassLight {
+    /// Reflected by its surface.
+    mirrored: vec3<f32>,
+    highlight: vec3<f32>,
+    fresnel: f32,
+    /// Falling on it.
+    light: vec3<f32>,
+    albedo: vec3<f32>,
+    alpha: f32,
+};
+fn glass_light(i: VOut, front: bool) -> GlassLight {
     if (u.isolate_min.w > 0.5 && (any(i.world < u.isolate_min.xyz) || any(i.world > u.isolate_max.xyz))) { discard; }
     var n = normalize(i.n);
     if (!front) { n = -n; }
@@ -2651,8 +2767,7 @@ struct HairDraw { points: u32, strands: u32, widen: f32, pad: u32 };
             roughness = clamp(pbr.g * 0.45, 0.06, 0.45);
         }
     }
-    let to_cam = u.camera_position.xyz - i.world;
-    let v = normalize(select(vec3<f32>(0.0, 0.0, 1.0), to_cam, dot(to_cam, to_cam) > 1e-6));
+    let v = to_eye(i.world);
     let l = normalize(u.light.xyz);
     let ndotv = max(dot(n, v), 0.001);
     let fresnel = 0.06 + 0.94 * pow(1.0 - ndotv, 5.0);
@@ -2664,10 +2779,29 @@ struct HairDraw { points: u32, strands: u32, widen: f32, pad: u32 };
     let sun_vis = select(1.0, sun_visibility(i.world, normalize(i.n), i.pos.xy), u.eye.w > 0.5);
     let light_rgb = select(vec3<f32>(1.15, 1.12, 1.08), u.sun_color.rgb, u.eye.w > 0.5);
     let sun_spec = ggx_specular(n, v, l, roughness, vec3<f32>(0.08)) * light_rgb * sun_vis;
-    let glass_tint = albedo * i.tint * (skylight * ao + max(dot(n, l), 0.0) * 0.5 * u.sun_color.rgb * sun_vis);
-    let rgb = mix(glass_tint, env_sky * 1.15, clamp(fresnel * 1.15, 0.10, 0.88)) + sun_spec;
-    let alpha = clamp(max(tex_alpha, fresnel * 0.80), 0.14, 0.94);
+    let light = skylight * ao + max(dot(n, l), 0.0) * 0.5 * u.sun_color.rgb * sun_vis;
+    return GlassLight(env_sky * 1.15, sun_spec, fresnel, light, albedo, tex_alpha);
+}
+@fragment fn translucent(i: VOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+    let g = glass_light(i, front);
+    let rgb = mix(g.albedo * i.tint * g.light, g.mirrored, clamp(g.fresnel * 1.15, 0.10, 0.88)) + g.highlight;
+    let alpha = clamp(max(g.alpha, g.fresnel * 0.80), 0.14, 0.94);
     return vec4<f32>(mix(rgb, u.fog_color.rgb, distance_haze(i.world)), alpha);
+}
+// What is behind glass, through it.
+@fragment fn glass_filter(i: VOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+    if (u.isolate_min.w > 0.5 && (any(i.world < u.isolate_min.xyz) || any(i.world > u.isolate_max.xyz))) { discard; }
+    let n = normalize(i.n);
+    let mirrored = 0.04 + 0.96 * pow(1.0 - max(abs(dot(n, to_eye(i.world))), 0.001), 5.0);
+    return vec4<f32>(i.tint * (1.0 - mirrored), 1.0);
+}
+// What glass adds: its reflection, and the light it scatters.
+@fragment fn glass_shine(i: VOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+    var lit = i;
+    lit.ao = 1.0;
+    let g = glass_light(lit, front);
+    let scattered = clamp(1.0 - i.ao, 0.0, 1.0);
+    return vec4<f32>(g.mirrored * (g.fresnel - 0.02) + g.highlight + g.light * scattered, 1.0);
 }
 "#;
 
@@ -3569,6 +3703,9 @@ struct SampledPipelines {
     ground_decal_pipeline: wgpu::RenderPipeline,
     translucent_pipeline: wgpu::RenderPipeline,
     model_translucent_pipeline: wgpu::RenderPipeline,
+    glass_filter_pipeline: wgpu::RenderPipeline,
+    glass_shine_pipeline: wgpu::RenderPipeline,
+    sign_pipeline: wgpu::RenderPipeline,
     coverage_pipeline: wgpu::RenderPipeline,
     hair_pipeline: wgpu::RenderPipeline,
     hair_strands_pipeline: wgpu::RenderPipeline,
@@ -3666,6 +3803,10 @@ struct Gpu {
 
 type TextureCache = Arc<Mutex<std::collections::HashMap<(u64, u32, u32, bool), Weak<wgpu::TextureView>>>>;
 
+/// The pictures on the GPU by where they are in memory, so the next model
+/// uploads only those the one before it did not have.
+type ImageCache = Arc<Mutex<std::collections::HashMap<(usize, bool), (Weak<Image>, Weak<wgpu::TextureView>)>>>;
+
 #[derive(Clone)]
 struct MeshUploader {
     device: wgpu::Device,
@@ -3684,6 +3825,7 @@ struct MeshUploader {
     layer_masks: Arc<Mutex<std::collections::HashMap<usize, (std::sync::Weak<DetailAtlas>, Weak<wgpu::TextureView>)>>>,
     bc_supported: bool,
     cache: TextureCache,
+    images: ImageCache,
     hair_grow: wgpu::ComputePipeline,
     hair_grow_layout: wgpu::BindGroupLayout,
     hair_draw_layout: wgpu::BindGroupLayout,
@@ -3815,6 +3957,21 @@ impl MeshUploader {
         })
     }
 
+    /// A picture on this device, and whether it was not there yet.
+    fn image_view(&self, img: &Arc<Image>, srgb: bool) -> (Arc<wgpu::TextureView>, bool) {
+        let key = (Arc::as_ptr(img) as usize, srgb);
+        let kept = self.images.lock().unwrap().get(&key)
+            .and_then(|(of, view)| of.upgrade().filter(|of| Arc::ptr_eq(of, img)).and(view.upgrade()));
+        if let Some(view) = kept {
+            return (view, false);
+        }
+        let view = Arc::new(upload_pixels(&self.device, &self.queue, img, srgb));
+        let mut images = self.images.lock().unwrap();
+        images.retain(|_, (_, view)| view.strong_count() > 0);
+        images.insert(key, (Arc::downgrade(img), Arc::downgrade(&view)));
+        (view, true)
+    }
+
     fn upload_cached_world_texture(&self, tex: &WorldTexture, srgb: bool) -> (Arc<wgpu::TextureView>, usize) {
         if tex.key != 0 {
             let key = (tex.key, tex.width, tex.height, srgb);
@@ -3845,10 +4002,28 @@ impl MeshUploader {
         let mut part_pbrs: std::collections::HashMap<u16, Arc<wgpu::TextureView>> = std::collections::HashMap::new();
         let mut part_details: std::collections::HashMap<u16, (DetailU, Option<Arc<wgpu::TextureView>>, Option<Arc<wgpu::TextureView>>, Option<Arc<wgpu::TextureView>>)> = std::collections::HashMap::new();
         let batch_bytes = std::cell::Cell::new(0usize);
+        // A model's pictures go up side by side: their mips take the time.
+        let _early: Vec<Arc<wgpu::TextureView>> = if streamed {
+            Vec::new()
+        } else {
+            let mut pictures: Vec<(&Arc<Image>, bool)> = Vec::new();
+            for (source, srgb) in [(&m.textures, true), (&m.normal_maps, false), (&m.pbr_maps, false)] {
+                let TextureSource::Images(list) = source else { continue };
+                for img in m.parts.iter().filter_map(|p| list.get(p.2 as usize)?.as_ref()) {
+                    if img.width > 0 && img.height > 0 && !pictures.iter().any(|(i, s)| *s == srgb && Arc::ptr_eq(i, img)) {
+                        pictures.push((img, srgb));
+                    }
+                }
+            }
+            pictures.par_iter().map(|(img, srgb)| self.image_view(img, *srgb).0).collect()
+        };
         let mut view_of_img = |img: &Arc<Image>, srgb: bool| -> Arc<wgpu::TextureView> {
             uploaded_img.entry((Arc::as_ptr(img), srgb))
                 .or_insert_with(|| {
-                    let view = Arc::new(upload_pixels(&self.device, &self.queue, img, srgb));
+                    let (view, new) = self.image_view(img, srgb);
+                    if !new {
+                        return view;
+                    }
                     let total = batch_bytes.get() + img.rgba.len();
                     if streamed && total >= 2 << 20 {
                         self.queue.submit([]);
@@ -3948,7 +4123,8 @@ impl MeshUploader {
                         .then(|| m.details.get(mat as usize).and_then(Option::as_ref).and_then(|d| d.garment.as_ref()))
                         .flatten()
                         .filter(|g| g.id_map.width > 0 && g.id_map.height > 0);
-                    let garment_id = garment.map(|g| view_of_world(&g.id_map, false));
+                    let specular = m.details.get(mat as usize).and_then(Option::as_ref).and_then(|d| d.specular_map.as_ref());
+                    let garment_id = garment.map(|g| view_of_world(&g.id_map, false)).or_else(|| specular.map(|s| view_of_world(s, true)));
                     let layer_masks = layers.as_ref()
                         .and(m.details.get(mat as usize).and_then(Option::as_ref))
                         .and_then(|d| d.layers.as_ref())
@@ -4019,28 +4195,41 @@ impl MeshUploader {
             });
             let mut solid_parts = Vec::with_capacity(m.parts.len());
             let mut trans_parts = Vec::new();
+            let (mut signs, mut on_glass) = (Vec::new(), Vec::new());
             for &(start, count, mat) in m.parts {
                 let (tint, textured) = &appearances[&mat];
                 let detail = m.details.get(mat as usize).and_then(Option::as_ref);
                 let is_trans = detail.is_some_and(|d| d.translucent);
                 let is_hair = detail.is_some_and(|d| d.is_hair);
+                let is_sign = detail.is_some_and(|d| d.sign);
                 let part = DrawPart {
                     start, count, material: mat, tint: tint.clone(), textured: textured.clone(),
                     layered_terrain: false, instances: 0..1,
-                    surface: if is_trans { Some(WorldSurface::ModelTranslucent) } else if is_hair { Some(WorldSurface::ModelHair) } else { None },
+                    surface: if is_sign { Some(WorldSurface::ModelSign) } else if is_trans { Some(WorldSurface::ModelTranslucent) } else if is_hair { Some(WorldSurface::ModelHair) } else { None },
                     visibility: None, bounds: None, page: 0, baked_solid: false,
                 };
-                if is_trans {
+                if is_sign && detail.is_some_and(|d| d.glass) {
+                    on_glass.push(part);
+                } else if detail.is_some_and(|d| d.glass) {
+                    trans_parts.push(DrawPart { surface: Some(WorldSurface::ModelGlassFilter), tint: part.tint.clone(), textured: part.textured.clone(), instances: 0..1, visibility: None, bounds: None, ..part });
+                    trans_parts.push(DrawPart { surface: Some(WorldSurface::ModelGlassShine), ..part });
+                } else if is_sign {
+                    signs.push(part);
+                } else if is_trans {
                     trans_parts.push(part);
                 } else {
                     solid_parts.push(part);
                 }
             }
             let solid_end = solid_parts.len();
+            // Glass goes over what is behind it.
+            solid_parts.extend(signs);
             solid_parts.extend(trans_parts);
+            solid_parts.extend(on_glass);
             let n_parts = solid_parts.len();
             let parts = solid_parts;
             let plain = self.tint(CLAY, None);
+            texture_refs.extend(uploaded_img.into_values());
             return Mesh {
                 vertices: vec![(0, vbuf, None)], ibuf, instance_buffer, parts,
                 layer_ranges: [0..solid_end, solid_end..solid_end, solid_end..n_parts],
@@ -4456,6 +4645,7 @@ impl MeshUploader {
         let l0_end = parts.partition_point(|p| surface_layer(p.surface) == 0);
         let l1_end = parts.partition_point(|p| surface_layer(p.surface) <= 1);
         let layer_ranges = [0..l0_end, l0_end..l1_end, l1_end..parts.len()];
+        texture_refs.extend(uploaded_img.into_values());
         let plain = self.tint(CLAY, None);
         Mesh {
             vertices, ibuf, instance_buffer, parts,
@@ -4767,11 +4957,16 @@ impl Gpu {
                 let cable = surface == Some(WorldSurface::Cable);
                 let overlay = matches!(surface, Some(WorldSurface::Overlay | WorldSurface::GroundDecal));
                 let translucent = matches!(surface, Some(WorldSurface::Translucent | WorldSurface::ModelTranslucent));
-                let blended = overlay || translucent;
+                let glass = matches!(surface, Some(WorldSurface::ModelGlassFilter | WorldSurface::ModelGlassShine));
+                let sign = surface == Some(WorldSurface::ModelSign);
+                let blended = overlay || translucent || glass || sign;
                 let fragment = match surface {
                     Some(WorldSurface::Overlay) => "overlay",
                     Some(WorldSurface::GroundDecal) => "ground_decal",
                     Some(WorldSurface::Translucent | WorldSurface::ModelTranslucent) => "translucent",
+                    Some(WorldSurface::ModelGlassFilter) => "glass_filter",
+                    Some(WorldSurface::ModelGlassShine) => "glass_shine",
+                    Some(WorldSurface::ModelSign) => "model_sign",
                     Some(WorldSurface::Solid) if horizon_clip => "solid_horizon",
                     Some(WorldSurface::Solid | WorldSurface::Coverage) => "solid",
                     Some(WorldSurface::Cable) => "cable_fs",
@@ -4781,6 +4976,13 @@ impl Gpu {
                 };
                 let mut color = wgpu::ColorTargetState::from(HDR_COLOR);
                 if blended { color.blend = Some(wgpu::BlendState::ALPHA_BLENDING); }
+                if glass {
+                    let filter = surface == Some(WorldSurface::ModelGlassFilter);
+                    let (src_factor, dst_factor) = if filter { (wgpu::BlendFactor::Zero, wgpu::BlendFactor::Src) } else { (wgpu::BlendFactor::One, wgpu::BlendFactor::One) };
+                    let component = wgpu::BlendComponent { src_factor, dst_factor, operation: wgpu::BlendOperation::Add };
+                    color.blend = Some(wgpu::BlendState { color: component, alpha: component });
+                    color.write_mask = wgpu::ColorWrites::COLOR;
+                }
                 if surface == Some(WorldSurface::Cutout) {
                     color.write_mask = wgpu::ColorWrites::COLOR;
                 }
@@ -4822,7 +5024,7 @@ impl Gpu {
                     depth_compare: Some(match surface {
                         Some(WorldSurface::Coverage) => wgpu::CompareFunction::Equal,
                         Some(WorldSurface::Overlay | WorldSurface::GroundDecal | WorldSurface::Translucent) => wgpu::CompareFunction::GreaterEqual,
-                        Some(WorldSurface::ModelTranslucent) => wgpu::CompareFunction::LessEqual,
+                        Some(WorldSurface::ModelSign | WorldSurface::ModelTranslucent | WorldSurface::ModelGlassFilter | WorldSurface::ModelGlassShine) => wgpu::CompareFunction::LessEqual,
                         Some(WorldSurface::ModelHair) => wgpu::CompareFunction::Less,
                         Some(_) => wgpu::CompareFunction::Greater,
                         None => wgpu::CompareFunction::Less,
@@ -4830,6 +5032,8 @@ impl Gpu {
                     stencil: Default::default(),
                     bias: if overlay {
                         wgpu::DepthBiasState { constant: 4, slope_scale: 1., clamp: 0. }
+                    } else if sign {
+                        wgpu::DepthBiasState { constant: -4, slope_scale: -1., clamp: 0. }
                     } else { Default::default() },
                 }),
                 multisample: wgpu::MultisampleState {
@@ -4850,6 +5054,9 @@ impl Gpu {
             let overlay_pipeline = make_pipeline(Some(WorldSurface::Overlay), false, false);
             let ground_decal_pipeline = make_pipeline(Some(WorldSurface::GroundDecal), false, false);
             let translucent_pipeline = make_pipeline(Some(WorldSurface::Translucent), false, false);
+            let glass_filter_pipeline = make_pipeline(Some(WorldSurface::ModelGlassFilter), false, false);
+            let glass_shine_pipeline = make_pipeline(Some(WorldSurface::ModelGlassShine), false, false);
+            let sign_pipeline = make_pipeline(Some(WorldSurface::ModelSign), false, false);
             let model_translucent_pipeline = make_pipeline(Some(WorldSurface::ModelTranslucent), false, false);
             let coverage_pipeline = make_pipeline(Some(WorldSurface::Coverage), false, false);
             let hair_pipeline = make_pipeline(Some(WorldSurface::ModelHair), false, false);
@@ -5034,7 +5241,7 @@ impl Gpu {
             let post_pipeline = make_post_pipeline("aces gtao post", "post_fs", output_format.into());
             SampledPipelines {
                 pipeline, solid_pipeline, horizon_solid_pipeline, terrain_pipeline, cutout_pipeline, cable_pipeline,
-                overlay_pipeline, ground_decal_pipeline, translucent_pipeline, model_translucent_pipeline, coverage_pipeline, hair_pipeline, hair_strands_pipeline, hair_strands_reversed_pipeline,
+                overlay_pipeline, ground_decal_pipeline, translucent_pipeline, model_translucent_pipeline, glass_filter_pipeline, glass_shine_pipeline, sign_pipeline, coverage_pipeline, hair_pipeline, hair_strands_pipeline, hair_strands_reversed_pipeline,
                 line_pipeline, wire_pipeline, grid_pipeline, sky_pipeline,
                 bloom_extract_pipeline, bloom_blur_pipeline, post_pipeline, post_layout,
             }
@@ -5227,6 +5434,7 @@ impl Gpu {
             layer_masks: Default::default(),
             bc_supported,
             cache: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            images: Default::default(),
         };
         let timer = GpuTimer::new(&device, &queue);
         Ok(Self {
@@ -5250,8 +5458,10 @@ impl Gpu {
     }
 
     fn upload(&mut self, id: u64, m: UploadMesh<'_>, world: Option<&WorldInstances>) {
-        self.mesh = None;
+        // Kept until then: the new one may share its textures.
+        let before = self.mesh.take();
         self.mesh = Some((id, self.uploader.make_mesh(m, world, false)));
+        drop(before);
         self.sun_cached_clip = [None; 3];
         self.reset_taa();
     }
@@ -5544,6 +5754,9 @@ impl Gpu {
                     Some(WorldSurface::GroundDecal) => &p.ground_decal_pipeline,
                     Some(WorldSurface::Translucent) => &p.translucent_pipeline,
                     Some(WorldSurface::ModelTranslucent) => &p.model_translucent_pipeline,
+                    Some(WorldSurface::ModelGlassFilter) => &p.glass_filter_pipeline,
+                    Some(WorldSurface::ModelGlassShine) => &p.glass_shine_pipeline,
+                    Some(WorldSurface::ModelSign) => &p.sign_pipeline,
                     Some(WorldSurface::Coverage) => &p.coverage_pipeline,
                     Some(WorldSurface::ModelHair) => &p.hair_pipeline,
                     _ => &p.pipeline,
@@ -6206,9 +6419,12 @@ fn srgb_mip_tables() -> &'static SrgbMipTables {
 }
 
 /// The next mip of linear data: each channel the plain mean of its 2x2 block.
+/// The fewest texels of a mip worth a thread of their own.
+const MIP_TEXELS: usize = 1 << 14;
+
 fn downsample_linear(level: &[u8], width: u32, height: u32, next: &mut [u8]) {
     let next_width = (width / 2).max(1);
-    for (index, pixel) in next.chunks_exact_mut(4).enumerate() {
+    next.par_chunks_exact_mut(4).with_min_len(MIP_TEXELS).enumerate().for_each(|(index, pixel)| {
         let x = 2 * (index as u32 % next_width);
         let y = 2 * (index as u32 / next_width);
         let right = (x + 1).min(width - 1);
@@ -6218,13 +6434,13 @@ fn downsample_linear(level: &[u8], width: u32, height: u32, next: &mut [u8]) {
             let sum: u32 = offsets.iter().map(|&i| u32::from(level[i + c])).sum();
             *out = ((sum + 2) / 4) as u8;
         }
-    }
+    });
 }
 
 fn downsample_srgb(level: &[u8], width: u32, height: u32, next: &mut [u8]) {
     let tables = srgb_mip_tables();
     let next_width = (width / 2).max(1);
-    for (index, pixel) in next.chunks_exact_mut(4).enumerate() {
+    next.par_chunks_exact_mut(4).with_min_len(MIP_TEXELS).enumerate().for_each(|(index, pixel)| {
         let x = 2 * (index as u32 % next_width);
         let y = 2 * (index as u32 / next_width);
         let right = (x + 1).min(width - 1);
@@ -6251,7 +6467,7 @@ fn downsample_srgb(level: &[u8], width: u32, height: u32, next: &mut [u8]) {
             pixel[c] = tables.srgb[slot];
         }
         pixel[3] = (alpha / 4) as u8;
-    }
+    });
 }
 
 fn upload_world_texture(

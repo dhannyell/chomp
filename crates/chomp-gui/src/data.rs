@@ -137,14 +137,22 @@ pub struct Library {
     /// when a character is first exported.
     /// The clothing palettes, found when a character is first shown.
     palettes: std::sync::OnceLock<Option<chomp_vfs::palettes::Palettes>>,
+    /// The textures each part is worn with; see [`Library::worn_textures`].
+    worn_textures: std::sync::OnceLock<HashMap<u64, (u32, Vec<u64>)>>,
+    /// The tint palettes' pictures (RGBA and width), by id; none where the
+    /// game has no such palette.
+    tint_palettes: std::sync::Mutex<HashMap<u32, Option<std::sync::Arc<(Vec<u8>, usize)>>>>,
     /// Ped body-part skin texture catalogs (`0x4eeb_5ccd` PSOs), loaded lazily
     /// when a character references a skin texture hash absent from TTDB.
     skin_catalogs: std::sync::OnceLock<chomp_vfs::palettes::SkinCatalogs>,
-    decoration_atlases: std::sync::OnceLock<Option<HashMap<u32, (u32, Vec<u64>)>>>,
+    decoration_atlases: std::sync::OnceLock<Option<HashMap<u32, (u32, Vec<chomp_vfs::characters::DecorationLayer>)>>>,
     /// Every part people can wear, by body rig, read when a character is first shown.
     wardrobe: std::sync::OnceLock<crate::wardrobe::Wardrobe>,
     /// The vehicles' colours, found when a vehicle is first shown.
-    recipe_tints: std::sync::OnceLock<Option<chomp_vfs::recipe_tints::RecipeTints>>,
+    vehicle_looks: std::sync::OnceLock<chomp_vfs::vehicle_looks::VehicleLooks>,
+    /// The finest level of detail of each model the vehicles' catalogs list,
+    /// by the path hash of its plainest.
+    vehicle_models: std::sync::OnceLock<HashMap<u64, u32>>,
     /// The hair colour documents, found when a character is first shown.
     hair_colours: std::sync::OnceLock<chomp_vfs::hair_colour::HairColours>,
     pub rigs: std::sync::OnceLock<Vec<(u32, std::collections::HashSet<u32>)>>,
@@ -161,6 +169,8 @@ pub struct Library {
     format_search: Vec<Box<str>>,
     /// The models' textures, outside the archives.
     pub ttdb: chomp_vfs::ttdb::Database,
+    /// What the model on screen was made from, for its other looks.
+    pub model_textures: std::sync::Mutex<Option<crate::app::ModelTextures>>,
     /// The mod's pictures by texture hash: the 3D view shows these instead.
     pub mod_pictures: std::sync::Mutex<std::collections::HashMap<u64, std::path::PathBuf>>,
 }
@@ -251,6 +261,61 @@ impl Library {
             .as_ref()
     }
 
+    /// Each part's slot category and the first textures any composition puts
+    /// on it, by the part's key: what is laid out for its UVs.
+    pub fn worn_textures(&self) -> &HashMap<u64, (u32, Vec<u64>)> {
+        use rayon::prelude::*;
+        self.worn_textures.get_or_init(|| {
+            let read: Vec<Vec<chomp_vfs::characters::Worn>> = self.assets.par_iter().filter(|a| a.format.starts_with("resource 0x71 ")).filter_map(|a| {
+                let data = a.read(&self.file_path(a)).ok()?;
+                let mut worn = chomp_vfs::characters::slot_options(&data);
+                worn.extend(chomp_vfs::characters::outfit_with_decorations(&data, None).0);
+                Some(worn)
+            }).collect();
+            // The tints they ask for sit in one dictionary, found by looking
+            // through all: now, while nobody waits for it.
+            if let Some(tint) = read.iter().flatten().find_map(|w| w.tint.as_ref()) {
+                self.tint_palette(tint.palette);
+            }
+            let mut out: HashMap<u64, (u32, Vec<u64>)> = HashMap::new();
+            for w in read.into_iter().flatten().filter(|w| !w.first_person) {
+                let Some(&first) = w.textures.first().filter(|&&h| h != 0) else { continue };
+                let textures = &mut out.entry(w.key).or_insert((w.category, Vec::new())).1;
+                if !textures.contains(&first) {
+                    textures.push(first);
+                }
+            }
+            out
+        })
+    }
+
+    /// A tint palette's picture: the texture its id names, wherever among
+    /// the texture dictionaries it is. They sit together, so the others of
+    /// the dictionary that has it are kept too.
+    pub fn tint_palette(&self, id: u32) -> Option<std::sync::Arc<(Vec<u8>, usize)>> {
+        use chomp_vfs::texture;
+        use rayon::prelude::*;
+        if let Some(known) = self.tint_palettes.lock().unwrap().get(&id) {
+            return known.clone();
+        }
+        let found = self.assets.par_iter().filter(|a| a.format.contains("texture dictionary")).find_map_any(|a| {
+            let data = a.read(&self.file_path(a)).ok()?;
+            let textures = texture::dictionary(&data, a.size as usize).ok()?;
+            let size = textures.iter().find(|t| t.hash == Some(id)).map(|t| (t.width, t.height, t.format))?;
+            Some(textures.iter().filter(|t| (t.width, t.height, t.format) == size).filter_map(|t| {
+                let codec = texture::Codec::of(t.format)?;
+                let layout = texture::Layout::tiled(t, codec).ok()?;
+                let rgba = texture::picture(data.get(t.data..)?, t, codec, &layout).ok()?;
+                Some((t.hash?, std::sync::Arc::new((rgba, t.width as usize))))
+            }).collect::<Vec<_>>())
+        });
+        let mut known = self.tint_palettes.lock().unwrap();
+        for (hash, picture) in found.into_iter().flatten() {
+            known.insert(hash, Some(picture));
+        }
+        known.entry(id).or_insert(None).clone()
+    }
+
     /// Ped skin/body-part texture catalogs (`0x4eeb_5ccd` PSOs), parsed in
     /// parallel once on demand when a character has a missing/unreadable skin hash.
     pub fn skin_catalogs(&self) -> &chomp_vfs::palettes::SkinCatalogs {
@@ -291,7 +356,7 @@ impl Library {
     }
 
     /// Finds the decoration catalog by its metadata schema.
-    pub fn decoration_atlases(&self) -> Option<&HashMap<u32, (u32, Vec<u64>)>> {
+    pub fn decoration_atlases(&self) -> Option<&HashMap<u32, (u32, Vec<chomp_vfs::characters::DecorationLayer>)>> {
         self.decoration_atlases.get_or_init(|| {
             let mut candidates: Vec<_> = self.assets.iter()
                 .filter(|asset| asset.kind == AssetKind::Data && asset.format.contains("PSO"))
@@ -304,18 +369,70 @@ impl Library {
         }).as_ref()
     }
 
-    /// The vehicles' colours: the XML document that is theirs. It is among
-    /// the biggest, so the biggest are looked at first.
-    pub fn recipe_tints(&self) -> Option<&chomp_vfs::recipe_tints::RecipeTints> {
-        self.recipe_tints
-            .get_or_init(|| {
-                let mut docs: Vec<&Asset> = self.assets.iter().filter(|a| a.kind == AssetKind::Data && a.format.contains("XML")).collect();
-                docs.sort_by_key(|a| std::cmp::Reverse(a.size));
-                docs.into_iter().find_map(|a| {
-                    chomp_vfs::recipe_tints::RecipeTints::parse(&a.read(&self.file_path(a)).ok()?)
-                })
-            })
-            .as_ref()
+    /// The looks of every vehicle: the metadata documents that list them,
+    /// told apart from the others by their layout. They are among the
+    /// biggest, so the biggest are looked at first.
+    pub fn vehicle_looks(&self) -> &chomp_vfs::vehicle_looks::VehicleLooks {
+        use rayon::prelude::*;
+        self.vehicle_looks.get_or_init(|| {
+            let mut docs: Vec<&Asset> = self.assets.iter().filter(|a| a.kind == AssetKind::Data && (a.format.contains("PSO") || a.format.starts_with("resource"))).collect();
+            docs.sort_by_key(|a| std::cmp::Reverse(a.size));
+            let mut looks = chomp_vfs::vehicle_looks::VehicleLooks::default();
+            let mut of_looks: Vec<&Asset> = Vec::new();
+            for a in docs {
+                if looks.is_complete() {
+                    break;
+                }
+                if a.read(&self.file_path(a)).is_ok_and(|data| looks.add(&data)) {
+                    of_looks.push(a);
+                }
+            }
+            // Most liveries are in small documents of their own, beside the
+            // looks and of the same format.
+            let liveries: Vec<_> = self.assets.par_iter().filter(|a| of_looks.iter().any(|d| d.file == a.file && d.dir == a.dir && d.format == a.format)).filter_map(|a| Some(chomp_vfs::vehicle_looks::liveries(&a.read(&self.file_path(a)).ok()?))).collect();
+            for found in liveries {
+                looks.add_liveries(found);
+            }
+            // One document, again among the biggest, places every sign.
+            let mut docs: Vec<&Asset> = self.assets.iter().filter(|a| a.kind == AssetKind::Data && a.format.contains("PSO")).collect();
+            docs.sort_by_key(|a| std::cmp::Reverse(a.size));
+            let places = docs.par_iter().with_max_len(1).find_map_first(|a| {
+                let found = chomp_vfs::vehicle_looks::sign_places(&a.read(&self.file_path(a)).ok()?);
+                (!found.is_empty()).then_some(found)
+            });
+            if let Some(found) = places {
+                looks.add_sign_places(found);
+            }
+            looks
+        })
+    }
+
+    /// The asset of a model vehicles are put together from, in its finest
+    /// level of detail.
+    pub fn vehicle_model(&self, hash: u64) -> Option<u32> {
+        use rayon::prelude::*;
+        let models = self.vehicle_models.get_or_init(|| {
+            let plain = self.vehicle_looks().models();
+            let models = || self.assets.iter().enumerate().filter(|(_, a)| a.format.contains("fragment") || a.format.contains("drawable"));
+            // A model is listed by a catalog of its own archive.
+            let archives: std::collections::HashSet<u32> = models().filter(|(_, a)| a.hash64.is_some_and(|h| plain.contains(&h))).map(|(_, a)| a.archive).collect();
+            let listed: Vec<(u64, u64)> = self.assets.par_iter()
+                .filter(|a| a.kind == AssetKind::Data && a.format.contains("PSO") && archives.contains(&a.archive))
+                .flat_map_iter(|a| a.read(&self.file_path(a)).map(|d| chomp_vfs::vehicles::finest(&d)).unwrap_or_default())
+                .filter(|l| plain.contains(&l.0))
+                .chain(plain.par_iter().map(|&h| (h, h)))
+                .collect();
+            let wanted: std::collections::HashSet<u64> = listed.iter().map(|l| l.1).collect();
+            let assets: HashMap<u64, u32> = models().filter_map(|(k, a)| Some((a.hash64.filter(|h| wanted.contains(h))?, k as u32))).collect();
+            let mut out = HashMap::new();
+            for (name, finest) in &listed {
+                if let Some(&k) = assets.get(finest) {
+                    out.entry(*name).or_insert(k);
+                }
+            }
+            out
+        });
+        models.get(&hash).copied()
     }
 
     /// The hair colours: the two RBF documents that define them, told apart
@@ -350,19 +467,28 @@ impl Library {
                 chomp_vfs::body_shape::may_define(&bytes).then_some(bytes)
             }).collect();
             for bytes in matches { data.add(&bytes); }
+            let found: Vec<Vec<_>> = self.assets.par_iter().filter(|a| a.format.contains("rig v")).filter_map(|a| {
+                let bytes = a.read(&self.file_path(a)).ok()?;
+                let name = chomp_vfs::animation::dictionary(&bytes).ok()?.name.to_ascii_lowercase();
+                Some(chomp_vfs::rig::dictionary(&bytes).into_iter().filter_map(|(path, range)| Some(((name.clone(), path), bytes.get(range)?.to_vec()))).collect())
+            }).collect();
             let mut records = HashMap::new();
-            for a in self.assets.iter().filter(|a| a.format.contains("rig v")) {
-                let Ok(bytes) = a.read(&self.file_path(a)) else { continue };
-                let Ok(dict) = chomp_vfs::animation::dictionary(&bytes) else { continue };
-                let name = dict.name.to_ascii_lowercase();
-                for (path, range) in chomp_vfs::rig::dictionary(&bytes) {
-                    if let Some(record) = bytes.get(range) {
-                        records.entry((name.clone(), path)).or_insert_with(|| record.to_vec());
-                    }
-                }
+            for (at, record) in found.into_iter().flatten() {
+                records.entry(at).or_insert(record);
             }
             BodyShapeResources { data, records }
         })
+    }
+
+    /// Reads what every character needs, so the first one opened need not
+    /// wait for it.
+    pub fn prepare_characters(&self) {
+        self.palettes();
+        self.decoration_atlases();
+        self.skin_catalogs();
+        self.worn_textures();
+        self.hair_colours();
+        self.body_shapes();
     }
 
     /// The assembly an asset stands for.
@@ -550,7 +676,7 @@ impl Library {
         }
         by_kind.sort_by_key(|&(_, n)| std::cmp::Reverse(n));
         let named = assets[..first_assembly as usize].iter().filter(|a| !is_hash_name(a)).count();
-        Self { install, assets, tree, bvh, characters, vehicles, grooms, assemblies, first_assembly, population_models, palettes: Default::default(), skin_catalogs: Default::default(), decoration_atlases: Default::default(), wardrobe: Default::default(), recipe_tints: Default::default(), hair_colours: Default::default(), rigs: Default::default(), body_shapes: Default::default(), subtitle_files, text_tables, movie_subtitles: Default::default(), index_ms: ix.millis, indexed, families, kind_counts: by_kind, named, archive_search, format_search, ttdb, mod_pictures: Default::default() }
+        Self { install, assets, tree, bvh, characters, vehicles, grooms, assemblies, first_assembly, population_models, palettes: Default::default(), worn_textures: Default::default(), tint_palettes: Default::default(), skin_catalogs: Default::default(), decoration_atlases: Default::default(), wardrobe: Default::default(), vehicle_looks: Default::default(), vehicle_models: Default::default(), hair_colours: Default::default(), rigs: Default::default(), body_shapes: Default::default(), subtitle_files, text_tables, movie_subtitles: Default::default(), index_ms: ix.millis, indexed, families, kind_counts: by_kind, named, archive_search, format_search, ttdb, model_textures: Default::default(), mod_pictures: Default::default() }
     }
 }
 

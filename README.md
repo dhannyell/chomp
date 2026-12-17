@@ -49,7 +49,7 @@ Chomp is an open-source Windows desktop tool for browsing local RPF9 archives, p
 ## Features
 
 - **Archive browser:** browse RPF9 archives and nested archives, search by name, type or format, filter and sort results, and switch between list and grid views.
-- **3D models and assemblies:** export a drawable, a set of selected model parts, or a supported character in its default outfit as a binary glTF (GLB). Character exports preserve separate objects for the parts and bind compatible meshes to a shared skeleton. Supported base-color textures are embedded when available. Cataloged vehicles can be previewed and their bodies exported as GLB.
+- **3D models and assemblies:** export a drawable, a set of selected model parts, or a supported character in the chosen outfit as a binary glTF (GLB). Character exports preserve separate objects for the parts and bind compatible meshes to a shared skeleton. Supported base-color textures are embedded when available. Cataloged vehicles can be previewed and their bodies exported as GLB.
 - **Collision viewer:** overlay supported BVH v6 collision geometry on the matching model, choose the hierarchy level, and navigate between related model and BVH entries.
 - **Texture viewer and export:** inspect RGBA, RGB, or individual channels, preview two-channel normal maps with reconstructed blue, and browse array layers and cubemap faces. Export the current view as PNG or save supported textures as DDS with their mipmaps and layers. Export entire dictionaries as PNG or DDS. Volume textures are currently unsupported.
 - **Audio player and export:** browse and play supported sounds in AWC banks, including multitrack playback. Export individual sounds or whole banks as WAV or Ogg Opus where supported, or save all tracks of a multitrack sound as channels in one WAV.
@@ -73,7 +73,7 @@ Many entries appear under their hashes until Chomp can resolve a name from local
 3. Once Chomp has a usable index, open **Search** to browse the archives or use the search bar. Indexing runs in the background and can be cancelled.
 4. Select an asset. **Export** saves the entry in its native format. Open the arrow beside it for the available conversions and batch exports. The save location follows your extraction preferences.
 
-For a manually assembled GLB, add the pieces through the export menu, then choose **GLB assembly**. For a character recognized in the part catalogs, choose **Character … as GLB** from the same menu. If a skinned model requires a different rig, choose a compatible skeleton under **Animation reference**. Some character materials depend on game-specific texture composition and may export without a base-color image.
+For a manually assembled GLB, add the pieces through the export menu, then choose **GLB assembly**. For a character recognized in the part catalogs, the same menu writes it in two ways: **Character … as GLB, as shown** has its face, the fit of its clothes and accessories and its hair as the preview shows them, for using the model elsewhere; **Character … as GLB, for mods** keeps every part's geometry exactly as the game stores it, with the hair as its guide strands. Both have the outfit's colours. If a skinned model requires a different rig, choose a compatible skeleton under **Animation reference**.
 
 If you made texture replacement patches before the mip-tail fix, regenerate them so the smallest mipmaps are written to the correct locations.
 

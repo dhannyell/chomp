@@ -474,75 +474,77 @@ pub fn picture_with(pixels: &[u8], t: &Texture, c: Codec, layout: &Layout, blue:
         }
         return Ok(out);
     }
-    let mut block = [0u8; 4 * 4 * 4];
+    if c != Codec::Bc6 {
+        use rayon::prelude::*;
+        // Each row of blocks alone, at once.
+        out.par_chunks_mut(w * 4 * 4).take(layout.rows as usize).enumerate().try_for_each(|(by, rows)| -> Result<(), String> {
+            let mut block = [0u8; 4 * 4 * 4];
+            let mut one = [0u8; 16];
+            let mut two = [0u8; 32];
+            for bx in 0..layout.cols {
+                let e = elem(bx, by as u32)?;
+                match c {
+                    Codec::Bc1 => bcdec_rs::bc1(e, &mut block, 16),
+                    Codec::Bc2 => bcdec_rs::bc2(e, &mut block, 16),
+                    Codec::Bc3 => bcdec_rs::bc3(e, &mut block, 16),
+                    Codec::Bc7 => bcdec_rs::bc7(e, &mut block, 16),
+                    Codec::Bc4 => {
+                        bcdec_rs::bc4(e, &mut one, 4, false);
+                        for (i, &v) in one.iter().enumerate() {
+                            block[i * 4..i * 4 + 4].copy_from_slice(&[v, v, v, 255]);
+                        }
+                    }
+                    Codec::Bc5 => {
+                        bcdec_rs::bc5(e, &mut two, 8, false);
+                        for i in 0..16 {
+                            // Normal maps: blue from the other two.
+                            let (r, g) = (two[i * 2], two[i * 2 + 1]);
+                            block[i * 4..i * 4 + 4].copy_from_slice(&[r, g, if blue { normal_blue(r, g) } else { 0 }, 255]);
+                        }
+                    }
+                    _ => unreachable!(),
+                }
+                let x = bx as usize * 4;
+                if x >= w {
+                    break;
+                }
+                let n = 4 * (w - x).min(4);
+                for (row, texels) in rows.chunks_exact_mut(w * 4).zip(block.chunks_exact(16)) {
+                    row[x * 4..][..n].copy_from_slice(&texels[..n]);
+                }
+            }
+            Ok(())
+        })?;
+        return Ok(out);
+    }
     let mut half = [0u16; 4 * 4 * 3];
-    let mut one = [0u8; 16];
-    let mut two = [0u8; 32];
-    let mut hdr = if c == Codec::Bc6 { vec![0f32; w * h * 3] } else { Vec::new() };
+    let mut hdr = vec![0f32; w * h * 3];
     for by in 0..layout.rows {
         for bx in 0..layout.cols {
             let e = elem(bx, by)?;
-            match c {
-                Codec::Bc1 => bcdec_rs::bc1(e, &mut block, 16),
-                Codec::Bc2 => bcdec_rs::bc2(e, &mut block, 16),
-                Codec::Bc3 => bcdec_rs::bc3(e, &mut block, 16),
-                Codec::Bc7 => bcdec_rs::bc7(e, &mut block, 16),
-                Codec::Bc4 => {
-                    bcdec_rs::bc4(e, &mut one, 4, false);
-                    for (i, &v) in one.iter().enumerate() {
-                        block[i * 4..i * 4 + 4].copy_from_slice(&[v, v, v, 255]);
-                    }
-                }
-                Codec::Bc5 => {
-                    bcdec_rs::bc5(e, &mut two, 8, false);
-                    for i in 0..16 {
-                        // Normal maps: blue from the other two.
-                        let (r, g) = (two[i * 2], two[i * 2 + 1]);
-                        block[i * 4..i * 4 + 4].copy_from_slice(&[r, g, if blue { normal_blue(r, g) } else { 0 }, 255]);
-                    }
-                }
-                Codec::Bc6 => {
-                    bcdec_rs::bc6h_half(e, &mut half, 12, t.format == 96);
-                    for py in 0..4 {
-                        for px in 0..4 {
-                            let (x, y) = (bx as usize * 4 + px, by as usize * 4 + py);
-                            if x < w && y < h {
-                                for ch in 0..3 {
-                                    hdr[(y * w + x) * 3 + ch] = f16_to_f32(half[(py * 4 + px) * 3 + ch]).max(0.);
-                                }
-                            }
-                        }
-                    }
-                    continue;
-                }
-                _ => unreachable!(),
-            }
+            bcdec_rs::bc6h_half(e, &mut half, 12, t.format == 96);
             for py in 0..4 {
-                let y = by as usize * 4 + py;
-                if y >= h {
-                    break;
-                }
                 for px in 0..4 {
-                    let x = bx as usize * 4 + px;
-                    if x < w {
-                        out[(y * w + x) * 4..][..4].copy_from_slice(&block[(py * 4 + px) * 4..][..4]);
+                    let (x, y) = (bx as usize * 4 + px, by as usize * 4 + py);
+                    if x < w && y < h {
+                        for ch in 0..3 {
+                            hdr[(y * w + x) * 3 + ch] = f16_to_f32(half[(py * 4 + px) * 3 + ch]).max(0.);
+                        }
                     }
                 }
             }
         }
     }
-    if c == Codec::Bc6 {
-        // HDR: scaled so the brightest values (99th percentile) reach white,
-        // then gamma.
-        let mut sorted: Vec<f32> = hdr.iter().copied().filter(|v| v.is_finite()).collect();
-        sorted.sort_by(f32::total_cmp);
-        let top = sorted.get(sorted.len() * 99 / 100).copied().unwrap_or(1.).max(1e-6);
-        for (i, px) in out.chunks_exact_mut(4).enumerate() {
-            for ch in 0..3 {
-                px[ch] = ((hdr[i * 3 + ch] / top).clamp(0., 1.).powf(1. / 2.2) * 255.) as u8;
-            }
-            px[3] = 255;
+    // HDR: scaled so the brightest values (99th percentile) reach white,
+    // then gamma.
+    let mut sorted: Vec<f32> = hdr.iter().copied().filter(|v| v.is_finite()).collect();
+    sorted.sort_by(f32::total_cmp);
+    let top = sorted.get(sorted.len() * 99 / 100).copied().unwrap_or(1.).max(1e-6);
+    for (i, px) in out.chunks_exact_mut(4).enumerate() {
+        for ch in 0..3 {
+            px[ch] = ((hdr[i * 3 + ch] / top).clamp(0., 1.).powf(1. / 2.2) * 255.) as u8;
         }
+        px[3] = 255;
     }
     Ok(out)
 }

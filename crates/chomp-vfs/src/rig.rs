@@ -21,6 +21,9 @@ pub const SCALE: u16 = 770;
 /// A named number.
 pub const NUMBER: u16 = 256;
 
+/// A number an animation drives on a bone; zero at rest.
+pub const CONTROL: u16 = 771;
+
 const REGISTERS: usize = 1 << 16;
 
 #[derive(Debug, Clone, Copy)]
@@ -113,6 +116,11 @@ fn nlerp(a: Quat, b: Quat, t: f32) -> Quat {
     normalized(std::array::from_fn(|i| a[i] * (1.0 - t) + b[i] * sign * t))
 }
 
+/// The shortest rotation from one direction to another.
+fn arc(a: Vec3, b: Vec3) -> Quat {
+    glam::Quat::from_rotation_arc(glam::Vec3::from(a).normalize_or(glam::Vec3::X), glam::Vec3::from(b).normalize_or(glam::Vec3::X)).to_array()
+}
+
 struct Registers {
     values: Vec<f32>,
     written: Vec<bool>,
@@ -171,9 +179,14 @@ impl<'a> Rig<'a> {
         self.ops.iter().any(|&(c, _)| c == 0x84)
     }
 
-    /// Whether it reads how joints are bent. Those readers are not decoded.
-    pub fn reads_pose(&self) -> bool {
-        self.ops.iter().any(|&(c, _)| c == 0x70 || c == 0x71)
+    /// Whether every value it reads is of a kind that is known here.
+    pub fn is_known(&self) -> bool {
+        self.inputs.iter().all(|c| matches!(c.kind, TRANSLATION | ROTATION | SCALE | NUMBER | CONTROL))
+    }
+
+    /// The bones it reads.
+    pub fn bones(&self) -> impl Iterator<Item = u32> + '_ {
+        self.inputs.iter().filter(|c| matches!(c.kind, TRANSLATION | ROTATION | SCALE)).map(|c| c.id)
     }
 
     /// The named numbers it reads.
@@ -216,11 +229,35 @@ impl<'a> Rig<'a> {
                     }
                 }
                 0x84 => self.blend(o, blend_base, &mut r)?,
+                // Constants: a number, a vector, a rotation.
+                0x20..=0x22 => {
+                    let to = u16_at(d, o)? as usize;
+                    for i in 0..[1, 3, 4][code as usize - 0x20] {
+                        r.set(to + i, &[f32_at(d, o + 2 + 4 * i)?]);
+                    }
+                }
+                // Copies: a number, a vector, a rotation.
+                0x23..=0x25 => {
+                    let (from, to) = (u16_at(d, o)? as usize, u16_at(d, o + 2)? as usize);
+                    let v: Quat = r.get(from);
+                    r.set(to, &v[..[1, 3, 4][code as usize - 0x23]]);
+                }
+                // Between two vectors or two rotations, by a number.
+                0x55 | 0x56 => {
+                    let [a, b, t, out] = [0, 2, 4, 6].map(|k| u16_at(d, o + k));
+                    let (a, b, t, out) = (a? as usize, b? as usize, r.get::<1>(t? as usize)[0], out? as usize);
+                    if code == 0x56 {
+                        let v = nlerp(r.get(a), r.get(b), t);
+                        r.set(out, &v);
+                    } else {
+                        let (x, y): (Vec3, Vec3) = (r.get(a), r.get(b));
+                        let v: Vec3 = std::array::from_fn(|i| x[i] + (y[i] - x[i]) * t);
+                        r.set(out, &v);
+                    }
+                }
                 0x81..=0x83 => self.curve(code, o, &mut r)?,
                 // Pose readers, at rest.
                 0x70 | 0x71 => r.set(u16_at(d, o + 22)? as usize, &[0.0]),
-                // Goes with the readers; nothing else depends on it.
-                0x60 => {}
                 _ => {
                     let (a, b, out) = (u16_at(d, o)? as usize, u16_at(d, o + 2)? as usize, u16_at(d, o + 4)? as usize);
                     match code {
@@ -228,6 +265,12 @@ impl<'a> Rig<'a> {
                         0x54 => { let v = mul(conjugate(r.get(a)), r.get(b)); r.set(out, &v) }
                         0x50 => { let v = rotate(r.get(a), r.get(b)); r.set(out, &v) }
                         0x53 => { let v = rotate(conjugate(r.get(a)), r.get(b)); r.set(out, &v) }
+                        // The direction from one point to another.
+                        0x60 => {
+                            let (x, y): (Vec3, Vec3) = (r.get(a), r.get(b));
+                            r.set(out, &(glam::Vec3::from(y) - glam::Vec3::from(x)).normalize_or_zero().to_array());
+                        }
+                        0x61 => { let v = arc(r.get(a), r.get(b)); r.set(out, &v) }
                         0x41 | 0x45 | 0x48 | 0x4b => {
                             let (x, y): (Vec3, Vec3) = (r.get(a), r.get(b));
                             let v: Vec3 = std::array::from_fn(|i| match code {
@@ -314,14 +357,14 @@ impl<'a> Rig<'a> {
     }
 
     /// A piecewise linear curve through values held in registers: scalars,
-    /// vectors or rotations. The first key is at zero.
+    /// vectors or rotations.
     fn curve(&self, code: u8, o: usize, r: &mut Registers) -> Option<()> {
         let d = self.data;
         let (out, input, n) = (u16_at(d, o)? as usize, u16_at(d, o + 2)? as usize, u16_at(d, o + 8)? as usize);
         if n < 2 {
             return None;
         }
-        let time = |i: usize| if i == 0 { Some(0.0) } else { f32_at(d, o + 16 + 4 * (i - 1)) };
+        let time = |i: usize| f32_at(d, o + 12 + 4 * i);
         let slot = |i: usize| u16_at(d, o + 16 + 4 * (n - 1) + 2 * i).map(usize::from);
         let t = r.get::<1>(input)[0];
         let mut k = 0;
@@ -440,12 +483,33 @@ mod tests {
     fn a_layer_adds_weighted_deltas() {
         let b = sample();
         let rig = Rig::parse(&b).unwrap();
-        assert!(!rig.is_surface() && !rig.reads_pose());
+        assert!(!rig.is_surface());
         assert_eq!(rig.numbers().collect::<Vec<_>>(), [7]);
         let out = rig.run(|kind, id| (kind == NUMBER && id == 7).then_some([0.5, 0.0, 0.0, 0.0])).unwrap();
         assert_eq!(out, [Output { kind: TRANSLATION, bone: 9, value: [0.5, 1.0, 1.5, 0.0] }]);
         // Nothing to add: the bone stays at rest.
         assert_eq!(rig.run(|_, _| None).unwrap()[0].value, [0.0; 4]);
+    }
+
+    /// A rig over registers alone: `ops`, each with its data.
+    fn run_ops(inputs: &[Channel], output: usize, ops: &[(u8, &[u16])]) -> Quat {
+        let (mut data, mut list) = (Vec::new(), Vec::new());
+        for (code, words) in ops {
+            list.push((*code, data.len()));
+            data.extend(words.iter().flat_map(|w| w.to_le_bytes()));
+        }
+        let rig = Rig { inputs: inputs.to_vec(), outputs: vec![Channel { kind: ROTATION, slot: output, id: 1 }], ops: list, data: &data };
+        rig.run(|_, id| Some([[1.0, 2.0, 3.0, 0.0], [1.0, 4.0, 3.0, 0.0], [0.25, 0.0, 0.0, 0.0]][id as usize])).unwrap()[0].value
+    }
+
+    #[test]
+    fn vectors_are_copied_mixed_and_pointed() {
+        let at = |kind, slot, id| Channel { kind, slot, id };
+        let inputs = [at(TRANSLATION, 0, 0), at(TRANSLATION, 3, 1), at(NUMBER, 6, 2)];
+        assert_eq!(run_ops(&inputs, 8, &[(0x24, &[3, 8])])[..3], [1.0, 4.0, 3.0]);
+        assert_eq!(run_ops(&inputs, 8, &[(0x55, &[0, 3, 6, 8])])[..3], [1.0, 2.5, 3.0]);
+        // The direction from the first point to the second.
+        assert_eq!(run_ops(&inputs, 8, &[(0x60, &[0, 3, 8])])[..3], [0.0, 1.0, 0.0]);
     }
 
     #[test]

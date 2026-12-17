@@ -11,6 +11,7 @@ wgpu = "30"
 glam = "0.34"
 bytemuck = { version = "1.25", features = ["derive"] }
 pollster = "1.0"
+rayon = "1"
 
 [dev-dependencies]
 chomp-vfs = { path = "../chomp-vfs" }

@@ -30,8 +30,8 @@
 //!   `value * scale + min`, and the axis order says which header axis is
 //!   x, y and z.
 //! - slot 2: normals. Format 0x27: 10:10:10 unorm. Format 0x21 (most
-//!   geometries) is not understood yet (a packed tangent frame?): normals
-//!   are then made from the faces.
+//!   geometries): octahedral, in one of two precisions a vertex's bit 31
+//!   picks ([`oct_decode`]).
 //! - slots 3 and 4: texture coordinates, format 0x42 (f32 × 2) or 0x28
 //!   (u16 × 2, taken as unorm).
 //!
@@ -49,11 +49,19 @@ pub const UV_SLOTS: [usize; 4] = [3, 4, 14, 15];
 /// The vehicle shaders' material palette: 128 × 256, shared by every
 /// vehicle, one material's colour ramp per row (row 0 a debug pattern,
 /// rows 1 to 32 black: the vehicle's own paints, filled per instance). It
-/// is never a surface's texture: a vertex's colour is its vehicle's tint
-/// for the slot the alpha of its colour (slot 1) names
-/// ([`Mesh::vehicle_slots`], [`crate::recipe_tints`]). Its presence marks
+/// is never a surface's texture: a vertex wears what its vehicle's look
+/// gives the part number in the alpha of its colour (slot 1)
+/// ([`Mesh::vehicle_slots`], [`crate::vehicle_looks`]). Its presence marks
 /// the vehicle shaders.
 pub const VEHICLE_PALETTE: u32 = 0x19df_25d7;
+
+/// The glass shaders' palette, four rows: a vertex's glass is a column and a
+/// blend of two rows ([`Mesh::glass_at`]), the first pair of rows giving how
+/// much it scatters, the second how much it absorbs ([`Glass`]).
+pub const GLASS_PALETTE: u32 = 0x2f46_46cf;
+
+/// `standard_vehicle_glass`, its windscreen and its cracked glass.
+const WINDOW_SHADERS: [u32; 3] = [0xfa9c_c069, 0x886e_660c, 0x4917_c9a9];
 
 /// The ped garment shader's ID map: its R channel numbers the texel's
 /// region, `min(7, 63 · R)` ([`crate::palettes::Region`]).
@@ -93,18 +101,75 @@ pub struct Mesh {
     pub weights: Vec<[u8; 8]>,
     /// Encoded head deformation index (slot 8, word 2, high 16 bits).
     pub morph_indices: Vec<u16>,
-    /// The body region of each position (slot 13, format 0x26, its first
-    /// byte; 0 when the geometry has none): what clothes hide by
-    /// ([`crate::characters`]). A triangle's corners share one.
-    pub regions: Vec<u8>,
+    /// The regions of each position (slot 13, format 0x26, its first two
+    /// bytes; 0 when the geometry has none): the body region other clothes
+    /// hide it by, and the one of itself it is left without by
+    /// ([`crate::characters`]). A triangle's corners share them.
+    pub regions: Vec<[u8; 2]>,
     /// One per position, up to the last geometry drawn with the vehicle
-    /// shaders (empty when none is): the vertex's slot in its vehicle's
-    /// recipe tints (slot 1's alpha, see [`crate::recipe_tints`]), or
+    /// shaders (empty when none is): the number of the vehicle part it is of
+    /// (slot 1's alpha, see [`crate::vehicle_looks`]), or
     /// [`NO_VEHICLE_SLOT`].
     pub vehicle_slots: Vec<u16>,
+    /// Per vertex of vehicle paint and windows, the number of the area signs
+    /// are placed on (slot 12's alpha, slot 1's red, see [`crate::vehicle_looks::Sign`]).
+    pub sign_areas: Vec<u16>,
+    /// One per position, up to the last geometry of glass (empty when none
+    /// is): where its glass is in the palette ([`GLASS_PALETTE`]), across
+    /// and down (slot 12's R and G), then its number in the vehicle (slot
+    /// 13's A for a window, slot 1's B for a lamp).
+    pub glass_at: Vec<[u8; 3]>,
+    /// The tints a look gives the glass, by number.
+    pub glass_tints: crate::vehicle_looks::GlassTints,
 }
 
-/// A vertex no vehicle tint colours.
+/// What light loses in a material's glass. The shader passes on
+/// `exp(-(scattering + absorption) * thickness)` of it, each factor times
+/// the palette's colour.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Glass {
+    pub palette: u64,
+    /// Per metre, where the palette is white.
+    pub scattering: [f32; 3],
+    pub absorption: [f32; 3],
+    /// Metres.
+    pub thickness: f32,
+}
+
+impl Glass {
+    /// The share of light that passes the glass, and the share it scatters,
+    /// for a vertex's place in `palette` (RGBA, four rows). A `tint` stands
+    /// for what the palette absorbs, and scatters nothing.
+    pub fn light(&self, palette: &[u8], at: [u8; 3], tint: Option<[u8; 3]>) -> ([f32; 3], [f32; 3]) {
+        let width = palette.len() / 16;
+        if width == 0 {
+            return ([1.0; 3], [0.0; 3]);
+        }
+        let along = |x: f32| {
+            let x = (x - 0.5).clamp(0.0, (width - 1) as f32);
+            (x as usize, (x as usize + 1).min(width - 1), x.fract())
+        };
+        let (left, right, across) = along(f32::from(at[0]) / 255.0 * width as f32);
+        let down = f32::from(at[1]) / 255.0;
+        let colour = |row: usize, c: usize| {
+            let texel = |x: usize, y: usize| f32::from(palette[4 * (y * width + x) + c]) / 255.0;
+            let blend = |y: usize| texel(left, y) * (1.0 - across) + texel(right, y) * across;
+            blend(row) * (1.0 - down) + blend(row + 1) * down
+        };
+        let lost: [[f32; 2]; 3] = std::array::from_fn(|c| match tint {
+            Some(tint) => [0.0, f32::from(tint[c]) / 255.0 * self.absorption[c]],
+            None => [colour(0, c) * self.scattering[c], colour(2, c) * self.absorption[c]],
+        });
+        let passed = lost.map(|[s, a]| (-(s + a) * self.thickness).exp());
+        let scattered = std::array::from_fn(|c| {
+            let [s, a] = lost[c];
+            if s + a > 0.0 { s / (s + a) * (1.0 - passed[c]) } else { 0.0 }
+        });
+        (passed, scattered)
+    }
+}
+
+/// A vertex of no vehicle part.
 pub const NO_VEHICLE_SLOT: u16 = u16::MAX;
 
 #[derive(Debug, Clone, Default)]
@@ -112,8 +177,10 @@ pub struct Material {
     /// The textures' hashes, one per slot, 0 for an unused slot.
     pub textures: Vec<u64>,
     pub base_color_slots: Vec<usize>,
+    /// The outfit's tint, where it colours the part through a mask.
+    pub slot_paint: Option<std::sync::Arc<crate::palettes::SlotPaint>>,
     /// Resolved colour layers from the selected character outfit.
-    pub decoration_atlases: Vec<u64>,
+    pub decoration_atlases: Vec<crate::characters::DecorationLayer>,
     /// The triangles the decorations land on, each corner's colour-texture
     /// UV (set 0) then its decoration UV (set 1): the decoration atlases lay
     /// the body out on the second set, not on the colour texture's.
@@ -121,6 +188,8 @@ pub struct Material {
     pub render_bucket: u8,
     /// Draw both sides of generated strand ribbons in exported models.
     pub double_sided: bool,
+    /// Not seen where its colour picture's alpha is low, in exported models.
+    pub cutout: bool,
     /// Its indices are line segments (two each), not triangles: a groom's
     /// guide strands as they are stored.
     pub lines: bool,
@@ -130,6 +199,15 @@ pub struct Material {
     /// A colour for it when it has no colour texture (sRGB): a garment's
     /// palette hue, set by whoever assembles it.
     pub tint: Option<[u8; 3]>,
+    /// What it wears, on a vehicle dressed in one of its looks
+    /// ([`Mesh::wear`]).
+    pub surface: Option<crate::vehicle_looks::Surface>,
+    /// A sign laid over a vehicle's parts ([`Mesh::wear`]); `clear` where
+    /// that is glass.
+    pub sign: Option<std::sync::Arc<crate::vehicle_looks::Sign>>,
+    /// Glass whose vertices' colour ([`Mesh::world_tints`]) is the light it
+    /// passes, and its alpha what it does not scatter ([`Glass::light`]).
+    pub clear: bool,
     /// The shader's numeric parameters: name hash and the raw 32-bit words
     /// of its value, from the constant buffer the drawable carries.
     pub constants: Vec<(u32, Vec<u32>)>,
@@ -272,6 +350,20 @@ impl Material {
             })
     }
 
+    /// Drawn by a plain surface shader for characters, whose PBR map tells
+    /// metal from the rest. Cloth shaders keep other things in theirs.
+    pub fn is_plain_ped(&self) -> bool {
+        matches!(
+            self.shader_hash,
+            0x7574_b09b // ped_standard
+                | 0x1f74_7353 // ped_standard_alpha
+                | 0x9c0a_0d55 // ped_standard_alpha_secmo
+                | 0xa9df_b1e7 // ped_standard_cutout
+                | 0x8115_3bcc // ped_standard_cutout_secmo
+                | 0x84af_5c61 // ped_standard_secmo
+        )
+    }
+
     /// A numeric parameter's words.
     pub fn constant(&self, name: u32) -> Option<&[u32]> {
         self.constants.iter().find(|(n, _)| *n == name).map(|(_, v)| v.as_slice())
@@ -288,15 +380,44 @@ impl Material {
         self.textures.get(slot).copied().filter(|&h| h != 0)
     }
 
+    /// The texture a vehicle shader takes its shade from: its G is where
+    /// along a palette row's gradient the colour lies, its alpha the
+    /// coverage of the cutout and glass shaders.
+    pub fn vehicle_shade(&self) -> Option<u64> {
+        let slot = self.texture_parameters.iter().position(|&p| p == 0x3463_94ea)?;
+        self.textures.get(slot).copied().filter(|&h| h != 0)
+    }
+
+    /// The palette a vehicle shader reads ([`VEHICLE_PALETTE`]).
+    pub fn vehicle_palette(&self) -> Option<u64> {
+        let slot = self.texture_parameters.iter().position(|&p| p == VEHICLE_PALETTE)?;
+        self.textures.get(slot).copied().filter(|&h| h != 0)
+    }
+
     /// True for vehicle body/paint shaders that read their colour from `vehicle_slots`.
     pub fn is_vehicle_paint(&self) -> bool {
         self.texture_parameters.contains(&VEHICLE_PALETTE)
     }
 
-    /// True for windscreen wiper / rain-mask helper geometry (`0xbd71bdbf`),
-    /// which is invisible on dry glass.
-    pub fn is_wiper_mask(&self) -> bool {
-        self.shader_hash == 0xbd71_bdbf
+    /// The glass of a shader that has one.
+    pub fn glass(&self) -> Option<Glass> {
+        let slot = self.texture_parameters.iter().position(|&p| p == GLASS_PALETTE)?;
+        let palette = self.textures.get(slot).copied().filter(|&h| h != 0)?;
+        let rgb = |name| {
+            let c = self.constant(name)?;
+            Some([*c.first()?, *c.get(1)?, *c.get(2)?].map(f32::from_bits))
+        };
+        let glass = Glass { palette, scattering: rgb(0x2054_b735)?, absorption: rgb(0x1c25_0a16)?, thickness: self.float(0x0f2e_7960, 0)? };
+        let valid = |v: &f32| v.is_finite() && *v >= 0.0;
+        (glass.scattering.iter().chain(&glass.absorption).all(valid) && valid(&glass.thickness)).then_some(glass)
+    }
+
+    /// True for a vehicle's helper geometry, never seen itself: the
+    /// windscreen's rain mask (`0xbd71bdbf`), which is invisible on dry
+    /// glass, and what keeps the water out of a boat
+    /// (`vehicle_water_stencil`), which only marks pixels.
+    pub fn is_unseen(&self) -> bool {
+        matches!(self.shader_hash, 0xbd71_bdbf | 0xfc34_f08b)
     }
 
     /// The emissive layer (`emissivetex` `0x8e0d63ee`), for self-illuminated signs,
@@ -487,13 +608,16 @@ impl Mesh {
         let indices = self.indices.clone();
         face_normals(self, 0, &indices);
     }
-    /// Drops the triangles in the regions `hidden` has bits for (bit `b`
-    /// hides region `b + 1`). Returns how many were dropped.
-    pub fn hide_regions(&mut self, hidden: &[u8; 32]) -> usize {
+    /// Drops the triangles in the regions `hidden` has bits for, by others
+    /// and of itself (bit `b` hides region `b + 1`). Returns how many were
+    /// dropped.
+    pub fn hide_regions(&mut self, hidden: &[[u8; 32]; 2]) -> usize {
         let regions = &self.regions;
         // Bit b of the set hides region b + 1; region 0 is never hidden.
         let shown = |t: &[u32]| {
-            regions.get(t[0] as usize).is_none_or(|&r| r == 0 || hidden[(r as usize - 1) / 8] >> ((r - 1) % 8) & 1 == 0)
+            regions.get(t[0] as usize).is_none_or(|r| {
+                r.iter().zip(hidden).all(|(&r, set)| r == 0 || set[(r as usize - 1) / 8] >> ((r - 1) % 8) & 1 == 0)
+            })
         };
         let mut kept = Vec::with_capacity(self.indices.len());
         let mut dropped = 0;
@@ -550,7 +674,7 @@ impl Mesh {
     }
 
     /// Removes the vertices no triangle uses, keeping the others in order.
-    fn drop_unused_vertices(&mut self) {
+    pub fn drop_unused_vertices(&mut self) {
         let n = self.positions.len();
         let mut used = vec![false; n];
         for &i in &self.indices {
@@ -585,6 +709,14 @@ impl Mesh {
             self.vehicle_slots.resize(n, NO_VEHICLE_SLOT);
         }
         keep(&mut self.vehicle_slots, &used);
+        if !self.sign_areas.is_empty() {
+            self.sign_areas.resize(n, NO_VEHICLE_SLOT);
+        }
+        keep(&mut self.sign_areas, &used);
+        if !self.glass_at.is_empty() {
+            self.glass_at.resize(n, [0; 3]);
+        }
+        keep(&mut self.glass_at, &used);
         for i in &mut self.indices {
             *i = map[*i as usize];
         }
@@ -723,6 +855,58 @@ pub struct Layout {
     pub index: usize,
     /// The slots' words, `offset << 7 | format`.
     pub slots: [u32; 24],
+}
+
+/// No bone, in what [`vertex_bones`] returns.
+pub const NO_BONE: u16 = u16::MAX;
+
+/// The bone of the skeleton each vertex of `mesh` follows, for the mesh of a
+/// fragment's `layouts` as read: none when they do not match.
+///
+/// A fragment's vertices carry a number (the first 16 bits of stream 17).
+/// With the top bit set it is a bone; without, a cell of the lattice that
+/// dents, and the bone is the one the skinned vertices of that cell follow.
+pub fn vertex_bones(b: &[u8], layouts: &[Layout], mesh: &Mesh) -> Vec<u16> {
+    if mesh.parts.len() != layouts.len() {
+        return Vec::new();
+    }
+    let mut out = vec![NO_BONE; mesh.positions.len()];
+    let mut cells: Vec<(usize, u16)> = Vec::new();
+    let mut votes: std::collections::HashMap<(u16, u16), usize> = Default::default();
+    let mut base = 0;
+    for (part, l) in mesh.parts.iter().zip(layouts) {
+        let range = part.start as usize..(part.start + part.count) as usize;
+        let end = mesh.indices.get(range).and_then(|i| i.iter().max()).map_or(base, |&v| v as usize + 1);
+        let stream = stream_slot(l.slots[17]).filter(|s| s.1 == 0x42).map(|s| l.vertices + s.0);
+        for v in base..end.min(out.len()) {
+            let skinned = mesh.weights.get(v).filter(|w| w.iter().any(|&w| w > 0)).map(|w| {
+                let k = (0..8).max_by_key(|&k| w[k]).unwrap_or(0);
+                mesh.joints[v][k] as u16
+            });
+            let number = stream.map(|s| s + 8 * (v - base)).and_then(|at| Some(u16::from_le_bytes([*b.get(at)?, *b.get(at + 1)?])));
+            match (number, skinned) {
+                (Some(n), _) if n >> 15 == 1 => out[v] = n & 0x7fff,
+                (Some(n), Some(bone)) => {
+                    *votes.entry((n, bone)).or_default() += 1;
+                    out[v] = bone;
+                }
+                (Some(n), None) => cells.push((v, n)),
+                (None, bone) => out[v] = bone.unwrap_or(NO_BONE),
+            }
+        }
+        base = end;
+    }
+    let mut of: std::collections::HashMap<u16, (usize, u16)> = Default::default();
+    for ((cell, bone), n) in votes {
+        let e = of.entry(cell).or_insert((n, bone));
+        *e = (*e).max((n, bone));
+    }
+    for (v, cell) in cells {
+        if let Some(&(_, bone)) = of.get(&cell) {
+            out[v] = bone;
+        }
+    }
+    out
 }
 
 /// Every high detail geometry's [`Layout`], for a drawable or a fragment.
@@ -1011,7 +1195,7 @@ fn materials(r: &Res, at: usize) -> Vec<Material> {
                     if p[..3] == [255, 187, 255] { [255; 4] } else { [p[0], p[1], p[2], 255] }
                 }).collect())
                 .unwrap_or_default();
-            Material { textures, base_color_slots, decoration_atlases: Vec::new(), decoration_uvs: Vec::new(), render_bucket, double_sided: false, lines: false, shader_hash: r.u32(s).unwrap_or(0), texture_parameters, map_palette, tint: None, constants }
+            Material { textures, base_color_slots, cutout: false, slot_paint: None, decoration_atlases: Vec::new(), decoration_uvs: Vec::new(), render_bucket, double_sided: false, lines: false, shader_hash: r.u32(s).unwrap_or(0), texture_parameters, map_palette, tint: None, surface: None, sign: None, clear: false, constants }
         })
         .collect()
 }
@@ -1135,6 +1319,30 @@ fn geometry(r: &Res, at: usize, shader: u16, mesh: &mut Mesh, map_materials: boo
         mesh.vehicle_slots.resize(base as usize, NO_VEHICLE_SLOT);
         mesh.vehicle_slots.extend((0..nverts).map(|i| u16::from(r.b[at + 4 * i + 3])));
     }
+    let area = match material {
+        Some(m) if m.is_vehicle_paint() => Some((12, 3)),
+        Some(m) if WINDOW_SHADERS.contains(&m.shader_hash) => Some((1, 0)),
+        _ => None,
+    };
+    if let Some((from, byte)) = area
+        && let Some((at, 0x26)) = slot(from)
+        && need(at, 4).is_ok()
+    {
+        mesh.sign_areas.resize(base as usize, NO_VEHICLE_SLOT);
+        mesh.sign_areas.extend((0..nverts).map(|i| u16::from(r.b[at + 4 * i + byte])));
+    }
+    if material.is_some_and(|m| m.texture_parameters.contains(&GLASS_PALETTE))
+        && let Some((at, 0x26)) = slot(12)
+        && need(at, 4).is_ok()
+    {
+        // Without the attribute the shader reads 1 for it.
+        let windows = material.is_some_and(|m| WINDOW_SHADERS.contains(&m.shader_hash));
+        let (from, byte) = if windows { (13, 3) } else { (1, 2) };
+        let numbers = slot(from).filter(|&(at, format)| format == 0x26 && need(at, 4).is_ok());
+        let number = |i: usize| numbers.map_or(255, |(at, _)| r.b[at + 4 * i + byte]);
+        mesh.glass_at.resize(base as usize, [0; 3]);
+        mesh.glass_at.extend((0..nverts).map(|i| [r.b[at + 4 * i], r.b[at + 4 * i + 1], number(i)]));
+    }
     if map_materials || !palette.is_empty() || !mesh.world_tints.is_empty() {
         mesh.world_tints.resize(base as usize, [255; 4]);
         let layered_terrain = material.is_some_and(|m| {
@@ -1213,7 +1421,7 @@ fn geometry(r: &Res, at: usize, shader: u16, mesh: &mut Mesh, map_materials: boo
     }
     let region = slot(13).filter(|&(at, f)| f == 0x26 && need(at, 4).is_ok());
     for i in 0..nverts {
-        mesh.regions.push(region.map_or(0, |(at, _)| r.u32(at + 4 * i).unwrap_or(0) as u8));
+        mesh.regions.push(region.map_or([0; 2], |(at, _)| [0, 1].map(|k| (r.u32(at + 4 * i).unwrap_or(0) >> (8 * k)) as u8)));
     }
     Ok(())
 }
@@ -1588,19 +1796,17 @@ pub fn write_geometry(b: &mut [u8], virtual_size: usize, l: &Layout, new: &NewGe
                         put(&mut data, i, &v);
                     }
                 }
-                // Normal: octahedral in bits 0-19; bit 30 set when slot 3's
-                // tangent frame is right-handed, bit 31 set when the stored
-                // tangent's is left-handed; bits 20-29 are not understood and stay
-                // the nearest old vertex's.
+                // Normal: octahedral in bits 0-19, as bit 31 says; bit 30 set
+                // when slot 3's tangent frame is right-handed; bits 20-29 are not
+                // understood and stay the nearest old vertex's, where they
+                // mean the same.
                 (2, 0x21) if new.normals.len() == n && size == 4 => {
                     for i in 0..n {
                         let old = u32::from_le_bytes(data[4 * i..4 * i + 4].try_into().unwrap());
-                        let mut v = old & !0x000f_ffff | oct_encode(new.normals[i]);
+                        let rest = if old & OCT_10_BITS != 0 { old & 0x7ff0_0000 } else { 0 };
+                        let mut v = OCT_10_BITS | rest | oct_encode(new.normals[i]);
                         if let Some(f) = &frame0 {
                             v = v & !(1 << 30) | ((f[i][3] > 0.) as u32) << 30;
-                        }
-                        if let Some(f) = &frame2 {
-                            v = v & !(1 << 31) | ((f[i][3] < 0.) as u32) << 31;
                         }
                         put(&mut data, i, &v.to_le_bytes());
                     }
@@ -1759,9 +1965,17 @@ impl Grid {
     }
 }
 
-/// A normal in format 0x21's low 20 bits: octahedral, x and y 10-bit unorm.
+/// Set on a format 0x21 normal of 10-bit numbers.
+const OCT_10_BITS: u32 = 1 << 31;
+
+/// A normal in format 0x21: octahedral, x and y unorm, of 10 bits each where
+/// bit 31 is set and of 8 where it is clear, as the game's shaders read it.
+/// The bits above them are not understood.
 fn oct_decode(v: u32) -> [f32; 3] {
-    let (x, y) = ((v & 0x3ff) as f32 / 1023. * 2. - 1., ((v >> 10) & 0x3ff) as f32 / 1023. * 2. - 1.);
+    let bits = if v & OCT_10_BITS != 0 { 10 } else { 8 };
+    let max = (1u32 << bits) - 1;
+    let un = |v: u32| (v & max) as f32 / max as f32 * 2. - 1.;
+    let (x, y) = (un(v), un(v >> bits));
     let z = 1. - x.abs() - y.abs();
     if z < 0. {
         normalize([(1. - y.abs()) * x.signum(), (1. - x.abs()) * y.signum(), z])
@@ -1770,7 +1984,7 @@ fn oct_decode(v: u32) -> [f32; 3] {
     }
 }
 
-/// The low 20 bits of [`oct_decode`]'s format for `n`.
+/// The low 20 bits of [`oct_decode`]'s 10-bit kind for `n`.
 fn oct_encode(n: [f32; 3]) -> u32 {
     let s = n[0].abs() + n[1].abs() + n[2].abs();
     let (mut x, mut y) = if s > 1e-12 { (n[0] / s, n[1] / s) } else { (0., 0.) };
@@ -1905,6 +2119,53 @@ mod tests {
         b
     }
 
+    /// Glass that absorbs green and blue passes red light alone.
+    #[test]
+    fn vertices_tell_the_bone_they_follow() {
+        // Two geometries: a skinned one (vertices 0 to 2), and one without
+        // (3 to 5), each with its numbers.
+        let layout = |at: u32| {
+            let mut slots = [0; 24];
+            slots[17] = at << 7 | 0x42;
+            Layout { drawable: 0, skeleton: 0, model: 0, geometry: 0, vertex_buffer: 0, index_ref: 0, index_buffer: 0, vertices: 0, index: 0, slots }
+        };
+        let mut b = vec![0u8; 8];
+        for number in [5u16, 5, 6, 0x8000 | 9, 5, 7] {
+            b.extend(number.to_le_bytes());
+            b.extend([0; 6]);
+        }
+        let joint = |j| [j, 0, 0, 0, 0, 0, 0, 0];
+        let part = |start| Part { start, count: 3, shader: 0, bones: 0 };
+        let mesh = Mesh {
+            positions: vec![[0.; 3]; 6],
+            indices: (0..6).collect(),
+            parts: vec![part(0), part(3)],
+            joints: [2, 2, 4, 0, 0, 0].map(joint).to_vec(),
+            weights: [255, 255, 255, 0, 0, 0].map(joint).to_vec(),
+            ..Default::default()
+        };
+        // A bone by its number, one by its cell, and a cell nothing tells of.
+        assert_eq!(vertex_bones(&b, &[layout(8), layout(32)], &mesh), [2, 2, 4, 9, 2, NO_BONE]);
+        assert!(vertex_bones(&b, &[layout(8)], &mesh).is_empty());
+    }
+
+    #[test]
+    fn glass_passes_what_it_does_not_absorb() {
+        let mut palette = vec![0u8; 4 * 2 * 4];
+        palette[4 * 5..4 * 5 + 3].copy_from_slice(&[0, 255, 255]);
+        let glass = Glass { palette: 1, scattering: [1.0; 3], absorption: [1500.0; 3], thickness: 0.002 };
+        assert_eq!(glass.light(&palette, [63, 0, 0], None), ([1.0; 3], [0.0; 3]));
+        let (passed, scattered) = glass.light(&palette, [255, 0, 0], None);
+        assert_eq!((passed[0], scattered), (1.0, [0.0; 3]));
+        assert!((passed[1] - (-3.0f32).exp()).abs() < 1e-5 && passed[1] == passed[2]);
+        // Halfway to the pair's other row, the palette's colour halves.
+        assert!((glass.light(&palette, [255, 128, 0], None).0[1] - (-1.5f32).exp()).abs() < 0.01);
+        assert_eq!(glass.light(&[], [0; 3], None).0, [1.0; 3]);
+        // A tint takes the palette's place.
+        let passed = glass.light(&palette, [255, 0, 0], Some([255, 0, 0])).0;
+        assert!((passed[0] - (-3.0f32).exp()).abs() < 1e-5 && passed[1..] == [1.0; 2]);
+    }
+
     #[test]
     fn decodes_a_triangle() {
         let m = drawable(&triangle(), 0x30b).unwrap();
@@ -1967,10 +2228,14 @@ mod tests {
     fn normals_round_trip() {
         for n in [[0., 0., 1.], [0., 0., -1.], [0.6, -0.8, 0.], [0.3, 0.5, -0.81], [-0.7, -0.1, 0.7]] {
             let n = normalize(n);
-            let d = oct_decode(oct_encode(n));
+            let d = oct_decode(OCT_10_BITS | oct_encode(n));
             assert!(n.iter().zip(&d).map(|(a, b)| a * b).sum::<f32>() > 0.999, "{n:?} -> {d:?}");
             assert_eq!(oct_encode(d), oct_encode(n));
         }
+        // Bit 31 clear: 8-bit numbers, whatever the bits above them.
+        assert!(oct_decode(0x7fff_8080)[2] > 0.999);
+        assert!(oct_decode(0x1234_80ff)[0] > 0.999);
+        assert!(oct_decode(0x4321_0080)[1] < -0.999);
     }
 
     #[test]
@@ -2005,10 +2270,12 @@ mod tests {
     #[test]
     fn emissive_extracts_texture_color_and_intensity() {
         let mat = Material {
+            cutout: false, slot_paint: None,
             decoration_atlases: Vec::new(),
             decoration_uvs: Vec::new(),
             double_sided: false,
             lines: false,
+            sign: None,
             textures: vec![0x1111, 0x77ef_2b3d_b816_c966],
             texture_parameters: vec![0xc8e8_c282, 0x8e0d_63ee],
             constants: vec![
@@ -2019,7 +2286,7 @@ mod tests {
             render_bucket: 1,
             shader_hash: 0xf119_f925,
             map_palette: Vec::new(),
-            tint: None,
+            tint: None, surface: None, clear: false,
         };
         let em = mat.emissive().expect("emissive layer");
         assert_eq!(em.texture, 0x77ef_2b3d_b816_c966);
