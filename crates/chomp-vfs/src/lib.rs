@@ -25,6 +25,8 @@ pub mod mesh;
 pub mod head_morph;
 pub mod ogg;
 pub mod ttdb;
+pub mod harvest;
+pub mod namegen;
 pub mod palettes;
 pub mod pamh;
 pub mod population;
@@ -47,7 +49,7 @@ pub mod texture;
 mod toc_cipher;
 mod toc_profile;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -1032,180 +1034,6 @@ pub fn extension(format: &str) -> &'static str {
         "PSO metadata" => "pso",
         _ if f.starts_with("RDS5") || f == "TTPF" || f == "ETPF" => "rsc",
         _ => "bin",
-    }
-}
-
-// ------------------------------------------------------------ harvested names
-
-/// Cache of the names [`harvest_names`] found, next to the user's lists.
-fn harvest_file() -> Option<PathBuf> {
-    Some(Names::default_dirs().into_iter().next()?.join("harvest.txt"))
-}
-
-/// What the cache was built from: entries and archive files.
-fn harvest_stamp(ix: &Index) -> String {
-    format!("# chomp harvest v3 items={} files={}", ix.items.len(), ix.files.len())
-}
-
-fn printable_runs(b: &[u8], out: &mut HashSet<String>) {
-    let ok = |c: u8| c.is_ascii_alphanumeric() || b"_-./\\:%@ ".contains(&c);
-    let mut push = |s: &str| {
-        let s = s.trim();
-        if (3..=240).contains(&s.len()) {
-            out.insert(s.to_string());
-        }
-    };
-    let mut i = 0;
-    while i < b.len() {
-        let s = i;
-        while i < b.len() && ok(b[i]) {
-            i += 1;
-        }
-        if i - s >= 3 {
-            push(std::str::from_utf8(&b[s..i]).unwrap_or(""));
-        }
-        i += 1;
-    }
-    // UTF-16LE.
-    for start in 0..2 {
-        let mut cur = String::new();
-        let mut i = start;
-        while i + 1 < b.len() {
-            if b[i + 1] == 0 && ok(b[i]) {
-                cur.push(b[i] as char);
-            } else {
-                if cur.len() >= 3 {
-                    push(&cur);
-                }
-                cur.clear();
-            }
-            i += 2;
-        }
-    }
-}
-
-/// A string's pieces as paths: each piece, its tails after `/`, the folders
-/// above it, and the name without its extension.
-fn path_candidates(s: &str, out: &mut Vec<String>) {
-    for piece in s.split([' ', '"', '\'', '<', '>', '=', ',', ';']) {
-        let Some(p) = normalize_path(piece) else { continue };
-        let mut rest = p.as_str();
-        loop {
-            out.push(rest.to_string());
-            match rest.find('/') {
-                Some(i) => rest = &rest[i + 1..],
-                None => break,
-            }
-        }
-        let mut d = p.as_str();
-        while let Some(i) = d.rfind('/') {
-            d = &d[..i];
-            out.push(d.to_string());
-        }
-        if let Some(i) = p.rfind('.') {
-            out.push(p[..i].to_string());
-        }
-    }
-}
-
-/// Reads the game's own text (the executable and every small payload) and
-/// returns the paths whose hashes some entry of `ix` has. Nested archives'
-/// names are mostly found this way; a few seconds on a warm disk.
-pub fn harvest_names(ix: &Index) -> Vec<String> {
-    let want64: HashSet<u64> = ix.items.iter().filter_map(|i| i.hash64).collect();
-    // Only the names that hit an entry are kept, entry by entry: holding
-    // every string of every payload took tens of GB with fully indexed archives.
-    let hits = |strings: HashSet<String>, keep: &mut HashSet<String>| {
-        let mut c = Vec::new();
-        for s in strings {
-            c.clear();
-            path_candidates(&s, &mut c);
-            for p in c.drain(..) {
-                // Every row has the 64-bit hash; the 32-bit one alone admits junk.
-                if want64.contains(&rpf9::hash64(&p)) {
-                    keep.insert(p);
-                }
-            }
-        }
-    };
-    const LIMIT: u64 = 4 << 20;
-    let mut keep: HashSet<String> = ix
-        .items
-        .par_iter()
-        .filter(|i| i.size <= LIMIT && !matches!(i.kind, Kind::Archive | Kind::Video | Kind::Audio))
-        .fold(HashSet::new, |mut keep, i| {
-            let path = ix.root.join(&ix.files[i.file as usize]);
-            if let Ok(data) = i.read(&path) {
-                let mut s = HashSet::new();
-                printable_runs(&data, &mut s);
-                hits(s, &mut keep);
-            }
-            keep
-        })
-        .reduce(HashSet::new, |mut a, b| {
-            a.extend(b);
-            a
-        });
-    if let Ok(rd) = std::fs::read_dir(&ix.root) {
-        for e in rd.flatten() {
-            let p = e.path();
-            if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("exe")) {
-                if let Ok(b) = std::fs::read(&p) {
-                    let mut s = HashSet::new();
-                    printable_runs(&b, &mut s);
-                    hits(s, &mut keep);
-                }
-            }
-        }
-    }
-    let mut keep: Vec<String> = keep.into_iter().collect();
-    keep.sort();
-    keep
-}
-
-impl Index {
-    /// Names entries and nested archives whose hashes `names` knows.
-    pub fn apply_names(&mut self, names: &Names) {
-        for i in &mut self.items {
-            if let Some(n) = names.get(i.hash, i.hash64) {
-                i.name = n.to_string();
-            }
-        }
-        // Parents come before their children, so their paths are final.
-        for a in 0..self.archives.len() {
-            let Some(p) = self.archives[a].parent else { continue };
-            if let Some(n) = names.get(self.archives[a].hash, self.archives[a].hash64) {
-                self.archives[a].name = n.to_string();
-            }
-            self.archives[a].path = format!("{}/{}", self.archives[p as usize].path, self.archives[a].name);
-        }
-    }
-
-    /// Fills in names from the cached harvest, harvesting (and caching) when
-    /// the cache is missing or was built from other files. `CHOMP_HARVEST=0` skips it.
-    pub fn harvested_names(&mut self) {
-        if std::env::var("CHOMP_HARVEST").is_ok_and(|v| v == "0") {
-            return;
-        }
-        let Some(file) = harvest_file() else { return };
-        let stamp = harvest_stamp(self);
-        let cached = std::fs::read_to_string(&file).ok().filter(|t| t.lines().next() == Some(stamp.as_str()));
-        let text = match cached {
-            Some(t) => t,
-            None => {
-                let t = format!("{stamp}\n{}\n", harvest_names(self).join("\n"));
-                if let Some(d) = file.parent() {
-                    let _ = std::fs::create_dir_all(d);
-                }
-                let _ = std::fs::write(&file, &t);
-                t
-            }
-        };
-        let mut names = Names::default();
-        text.lines().for_each(|l| {
-            names.add(l);
-        });
-        self.apply_names(&names);
     }
 }
 

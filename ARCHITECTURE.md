@@ -62,7 +62,7 @@ RPF9 reader and writer.
   - `Unsigned`: plain archives (the mods).
   - `Plaintext`: a plain index the user provides (`toc_<salt>_NNN.bin` in `%LOCALAPPDATA%\chomp\toc`), matched to the archive by its header.
 - On-demand reads with `ReadAt`/mmap. Never load a 76 GB archive whole.
-- Name dictionary: the index holds only hashes of the lowercase path (a 32-bit JOAAT and a 64-bit hash). Names come from the game's own text files (harvested and cached) and from the user's path lists.
+- Name dictionary: the index holds only hashes of the lowercase path (a 32-bit JOAAT and a 64-bit hash). Names come from the game's own text (`harvest`), from names put together out of its words and naming conventions and confirmed by the 64-bit hash (`namegen`), and from the user's path lists. The first two are found once per game version, in the background, and kept in the names folder.
 
 ### chomp-formats — asset types
 

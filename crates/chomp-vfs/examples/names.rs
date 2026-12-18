@@ -1,5 +1,5 @@
 //! `CHOMP_GAME=<pasta> cargo run -p chomp-vfs --release --example names`: how many entries and
-//! nested archives have names (the index harvests and caches them in
+//! nested archives have names (the first time the index finds them and keeps them in
 //! `%LOCALAPPDATA%\chomp\names\harvest.txt`).
 fn main() {
     let inst = chomp_vfs::install_from_env().expect("game folder");

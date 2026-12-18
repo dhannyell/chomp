@@ -64,7 +64,7 @@ Chomp is an open-source Windows desktop tool for browsing local RPF9 archives, p
 - **Texture mod workflow (experimental):** preview texture replacements on supported models and build replacement patches and a specification file. Loading these patches in-game requires a compatible external workflow.
 - **Usability:** background indexing with cancellation, editable search with selection, copy and paste, resizable media lists, keyboard shortcuts, and English and Portuguese interface text.
 
-Many entries appear under their hashes until Chomp can resolve a name from local game text or a user-supplied name list. Preview, export, and animation support vary by format and build.
+The game's archives hold hashes, not names. The first time a version of the game is opened, Chomp works out most names in the background from the installed files, which takes several minutes; the result is kept. Entries it can't name appear under their hashes, and a user-supplied name list in `%LOCALAPPDATA%\chomp\names` can add more. Preview, export, and animation support vary by format and build.
 
 ## Getting started
 
@@ -103,8 +103,10 @@ Some optional tests require local game resources and are ignored by default. Git
 
 ## User data
 
-Settings, caches and generated indexes are stored under `%LOCALAPPDATA%\chomp`. Extraction and mod patch outputs are written to the destination you choose. Local TOC profiles are stored in `cipher-profiles` and record locations in the executable. `CHOMP_CIPHER_CACHE` overrides that directory.
+Settings, caches and generated indexes are stored under `%LOCALAPPDATA%\chomp`. **Clear cache** in the settings removes the caches, indexes and the file names Chomp found; settings, mods and your own name lists stay. Extraction and mod patch outputs are written to the destination you choose. Local TOC profiles are stored in `cipher-profiles` and record locations in the executable. `CHOMP_CIPHER_CACHE` overrides that directory.
 
 ## License
 
 Chomp's source code is available under MIT or Apache-2.0, at your option ([LICENSE-MIT](LICENSE-MIT), [LICENSE-APACHE](LICENSE-APACHE)). Game content and third-party marks remain subject to their respective rights and terms.
+
+Chomp includes no name list. Some of the naming conventions it follows were learned from [GTA6-StringsDatabase](https://github.com/ahmed605/GTA6-StringsDatabase) (MIT, © 2026 Ahmed Walid).
